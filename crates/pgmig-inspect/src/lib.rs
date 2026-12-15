@@ -137,20 +137,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             (Some(parent), Some(bound)) => Some(PartitionOf { parent, bound }),
             _ => None,
         };
-        let mut reloptions = match row.get(8).cloned().flatten() {
-            Some(printed) => text_array(&printed),
-            None => Vec::new(),
-        };
-        reloptions.sort();
-        let replica_identity = match row.get(9).cloned().flatten().as_deref() {
-            Some("n") => ReplicaIdentity::Nothing,
-            Some("f") => ReplicaIdentity::Full,
-            Some("i") => match row.get(10).cloned().flatten() {
-                Some(index) => ReplicaIdentity::Index(index),
-                None => ReplicaIdentity::Default,
-            },
-            _ => ReplicaIdentity::Default,
-        };
+        let (unlogged, reloptions, replica_identity) = table_attributes(&row);
         model.tables.insert(
             name.clone(),
             Table {
@@ -162,7 +149,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
                 partition_key: row.get(3).cloned().flatten(),
                 partition_of,
                 inherited: Default::default(),
-                unlogged: row.get(7).cloned().flatten().as_deref() == Some("u"),
+                unlogged,
                 reloptions,
                 replica_identity,
             },
@@ -267,11 +254,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             marked.insert(table.clone());
         }
         let expression = row.get(5).cloned().flatten();
-        let generated_column = match row.get(14).cloned().flatten().as_deref() {
-            Some("s") => Some(GeneratedColumn { expression: expression.clone().unwrap_or_default(), kind: GeneratedKind::Stored }),
-            Some("v") => Some(GeneratedColumn { expression: expression.clone().unwrap_or_default(), kind: GeneratedKind::Virtual }),
-            _ => None,
-        };
+        let generated_column = generated_column_info(&row, &expression);
         // A generated column's expression lives in `pg_attrdef` too, but it is not a default.
         let default = if generated_column.is_none() { expression } else { None };
         // A `nextval` default may name an extension-owned sequence: it resolves here by name
@@ -294,25 +277,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             let (options, sequence) = identities.get(&(table.clone(), name.clone())).cloned()?;
             Some(Identity { generated, options, sequence: Some(sequence) })
         });
-        let storage = match (row.get(15).cloned().flatten(), row.get(16).cloned().flatten()) {
-            (Some(attstorage), Some(typstorage)) if attstorage != typstorage => {
-                let mode = attstorage.chars().next().and_then(StorageMode::from_catalog);
-                let type_default = typstorage.chars().next().and_then(StorageMode::from_catalog);
-                match (mode, type_default) {
-                    (Some(mode), Some(type_default)) => Some(ColumnStorage { mode, type_default }),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let compression = match row.get(17).cloned().flatten() {
-            Some(value) => match value.chars().next() {
-                Some('p') => Some(ColumnCompression::Pglz),
-                Some('l') => Some(ColumnCompression::Lz4),
-                _ => None,
-            },
-            None => None,
-        };
+        let storage = column_storage(&row);
+        let compression = column_compression(&row);
         let column = Column {
             name,
             type_name: text(&row, 3, "columns")?,
@@ -639,6 +605,55 @@ fn qual_name(row: &Row, schema: usize, name: usize) -> Option<QualName> {
 /// The elements of an `int2vector` as the server prints it (`1 2`), as text.
 fn int_vector(printed: &str) -> impl Iterator<Item = String> + '_ {
     printed.trim_start_matches('{').trim_end_matches('}').split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_owned)
+}
+
+/// A table row's `unlogged`, sorted `reloptions` and replica identity (columns 7, 8 and 9-10).
+fn table_attributes(row: &Row) -> (bool, Vec<String>, ReplicaIdentity) {
+    let unlogged = row.get(7).cloned().flatten().as_deref() == Some("u");
+    let mut reloptions = row.get(8).cloned().flatten().map(|printed| text_array(&printed)).unwrap_or_default();
+    reloptions.sort();
+    let replica_identity = match row.get(9).cloned().flatten().as_deref() {
+        Some("n") => ReplicaIdentity::Nothing,
+        Some("f") => ReplicaIdentity::Full,
+        Some("i") => match row.get(10).cloned().flatten() {
+            Some(index) => ReplicaIdentity::Index(index),
+            None => ReplicaIdentity::Default,
+        },
+        _ => ReplicaIdentity::Default,
+    };
+    (unlogged, reloptions, replica_identity)
+}
+
+/// A column row's generated expression and kind (`attgenerated`, column 14), with the expression
+/// from `pg_attrdef` (column 5).
+fn generated_column_info(row: &Row, expression: &Option<String>) -> Option<GeneratedColumn> {
+    let kind = match row.get(14).cloned().flatten().as_deref() {
+        Some("s") => GeneratedKind::Stored,
+        Some("v") => GeneratedKind::Virtual,
+        _ => return None,
+    };
+    Some(GeneratedColumn { expression: expression.clone().unwrap_or_default(), kind })
+}
+
+/// A column row's explicit storage mode and its type's default (`attstorage`, `typstorage`;
+/// columns 15 and 16), when the column differs from its type's default.
+fn column_storage(row: &Row) -> Option<ColumnStorage> {
+    let (attstorage, typstorage) = (row.get(15).cloned().flatten()?, row.get(16).cloned().flatten()?);
+    if attstorage == typstorage {
+        return None;
+    }
+    let mode = attstorage.chars().next().and_then(StorageMode::from_catalog)?;
+    let type_default = typstorage.chars().next().and_then(StorageMode::from_catalog)?;
+    Some(ColumnStorage { mode, type_default })
+}
+
+/// A column row's compression method (`attcompression`, column 17), when not the default.
+fn column_compression(row: &Row) -> Option<ColumnCompression> {
+    match row.get(17).cloned().flatten()?.chars().next()? {
+        'p' => Some(ColumnCompression::Pglz),
+        'l' => Some(ColumnCompression::Lz4),
+        _ => None,
+    }
 }
 
 /// The elements of a `text[]` as the server prints it (`{a,b}`, `{a="x,y"}`), unquoted. A

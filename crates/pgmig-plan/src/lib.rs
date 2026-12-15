@@ -1709,7 +1709,52 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
     out
 }
 
+/// The statements for table and column attribute changes, or `None` for any other change.
+fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
+    let n = |q: &QualName| opts.name(q);
+    Some(match change {
+        Change::SetColumnStorage { table, column, storage } => {
+            format!("ALTER TABLE {} ALTER COLUMN {} SET STORAGE {}", n(table), quote_ident(column), storage.as_sql())
+        }
+        Change::SetColumnCompression { table, column, compression } => format!(
+            "ALTER TABLE {} ALTER COLUMN {} SET COMPRESSION {}",
+            n(table),
+            quote_ident(column),
+            compression.map_or("default", |c| c.as_sql())
+        ),
+        Change::UnsupportedGeneratedChange { table, column, .. } => {
+            format!("-- unsupported change to generated column {}.{}", n(table), quote_ident(column))
+        }
+        Change::SetTablePersistence { table, unlogged } => {
+            format!("ALTER TABLE {} SET {}", n(table), if *unlogged { "UNLOGGED" } else { "LOGGED" })
+        }
+        Change::AlterTableOptions { table, set, reset } => {
+            let mut actions = Vec::new();
+            if !set.is_empty() {
+                actions.push(format!("SET ({})", set.join(", ")));
+            }
+            if !reset.is_empty() {
+                actions.push(format!("RESET ({})", reset.join(", ")));
+            }
+            format!("ALTER TABLE {} {}", n(table), actions.join(", "))
+        }
+        Change::AlterReplicaIdentity { table, to, .. } => {
+            let identity = match to {
+                ReplicaIdentity::Default => "DEFAULT".to_owned(),
+                ReplicaIdentity::Nothing => "NOTHING".to_owned(),
+                ReplicaIdentity::Full => "FULL".to_owned(),
+                ReplicaIdentity::Index(index) => format!("USING INDEX {}", quote_ident(index)),
+            };
+            format!("ALTER TABLE {} REPLICA IDENTITY {identity}", n(table))
+        }
+        _ => return None,
+    })
+}
+
 fn statement(change: &Change, opts: &PlanOptions) -> String {
+    if let Some(sql) = attribute_statement(change, opts) {
+        return sql;
+    }
     let n = |q: &QualName| opts.name(q);
     let ine = if opts.if_exists { " IF NOT EXISTS" } else { "" };
     let ie = if opts.if_exists { " IF EXISTS" } else { "" };
@@ -1905,40 +1950,12 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default}", n(table), quote_ident(column))
         }
         Change::DropDefault { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT", n(table), quote_ident(column)),
-        Change::SetColumnStorage { table, column, storage } => {
-            format!("ALTER TABLE {} ALTER COLUMN {} SET STORAGE {}", n(table), quote_ident(column), storage.as_sql())
-        }
-        Change::SetColumnCompression { table, column, compression } => format!(
-            "ALTER TABLE {} ALTER COLUMN {} SET COMPRESSION {}",
-            n(table),
-            quote_ident(column),
-            compression.map_or("default", |c| c.as_sql())
-        ),
-        Change::UnsupportedGeneratedChange { table, column, .. } => {
-            format!("-- unsupported change to generated column {}.{}", n(table), quote_ident(column))
-        }
-        Change::SetTablePersistence { table, unlogged } => {
-            format!("ALTER TABLE {} SET {}", n(table), if *unlogged { "UNLOGGED" } else { "LOGGED" })
-        }
-        Change::AlterTableOptions { table, set, reset } => {
-            let mut actions = Vec::new();
-            if !set.is_empty() {
-                actions.push(format!("SET ({})", set.join(", ")));
-            }
-            if !reset.is_empty() {
-                actions.push(format!("RESET ({})", reset.join(", ")));
-            }
-            format!("ALTER TABLE {} {}", n(table), actions.join(", "))
-        }
-        Change::AlterReplicaIdentity { table, to, .. } => {
-            let identity = match to {
-                ReplicaIdentity::Default => "DEFAULT".to_owned(),
-                ReplicaIdentity::Nothing => "NOTHING".to_owned(),
-                ReplicaIdentity::Full => "FULL".to_owned(),
-                ReplicaIdentity::Index(index) => format!("USING INDEX {}", quote_ident(index)),
-            };
-            format!("ALTER TABLE {} REPLICA IDENTITY {identity}", n(table))
-        }
+        Change::SetColumnStorage { .. }
+        | Change::SetColumnCompression { .. }
+        | Change::UnsupportedGeneratedChange { .. }
+        | Change::SetTablePersistence { .. }
+        | Change::AlterTableOptions { .. }
+        | Change::AlterReplicaIdentity { .. } => unreachable!("attribute statements are handled by attribute_statement"),
         Change::AddConstraint { table, constraint } => format!("ALTER TABLE {} ADD {}", n(table), constraint_def(constraint)),
         Change::DropConstraint { table, constraint } => {
             format!("ALTER TABLE {} DROP CONSTRAINT{ie} {}{cascade}", n(table), quote_ident(&constraint.name))
