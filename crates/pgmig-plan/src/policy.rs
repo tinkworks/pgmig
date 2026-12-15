@@ -50,7 +50,13 @@
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
 //!   `drop_not_null` are skipped with a skipped `drop_identity`;
 //! - a primary key column cannot drop `NOT NULL`: `drop_not_null` is skipped with the primary
-//!   key's skipped `drop_constraint`.
+//!   key's skipped `drop_constraint`;
+//! - the lock-safe sequences the [`PlanOptions::not_valid_constraints`] and
+//!   [`PlanOptions::set_not_null_via_check`] policies expand an `add_constraint` or a
+//!   `set_not_null` change into are planned only after this policy has kept the change (see
+//!   `steps` in the crate root): skipping the change leaves out its whole sequence, so a skipped
+//!   `VALIDATE` never strands a constraint added `NOT VALID`, and a skipped `set_not_null` never
+//!   leaves its temporary check behind.
 //!
 //! The rule is applied until nothing more is skipped, so what is left always plans and applies.
 //!
