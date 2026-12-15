@@ -94,8 +94,7 @@ fn validate_replays_and_reports_the_failing_file_and_line() {
     let out = pgmig(&["migrate", "validate", "--dir", &d.arg(), "--shadow", &shadow]);
     assert_eq!(out.status.code(), Some(1));
     let file = d.0.join("2_orders.sql").to_string_lossy().into_owned();
-    // pgmem reports no error position (kaeawc/pgmem#166): the statement start stands in.
-    let at = if crate::support::shadow_is_postgres() { "2:25" } else { "2:1" };
+    let at = "2:25";
     assert!(stderr(&out).starts_with(&format!("error: {file}:{at}: type \"nosuchtype\" does not exist")), "{}", stderr(&out));
 
     let out = pgmig(&["migrate", "validate", "--dir", &d.arg(), "--shadow", &shadow, "--format", "json"]);

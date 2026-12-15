@@ -93,23 +93,7 @@ fix or document using a real Postgres shadow in the meantime.
 
 | pgmem issue | Needed by |
 |---|---|
-| [kaeawc/pgmem#145](https://github.com/kaeawc/pgmem/issues/145) Stable in-process embedding API | M0 |
-| [kaeawc/pgmem#164](https://github.com/kaeawc/pgmem/issues/164) `pg_get_keywords()` (keyword quoting test runs on Postgres only until then) | M0 |
-| [kaeawc/pgmem#162](https://github.com/kaeawc/pgmem/issues/162) LICENSE file and crate publishing | first crates.io release |
-| [kaeawc/pgmem#147](https://github.com/kaeawc/pgmem/issues/147) `pg_constraint.connamespace` is always `public` | M1 |
-| [kaeawc/pgmem#148](https://github.com/kaeawc/pgmem/issues/148) `pg_get_indexdef` drops `INCLUDE` | M1 |
-| [kaeawc/pgmem#152](https://github.com/kaeawc/pgmem/issues/152) Store `reloptions` | M1 |
-| [kaeawc/pgmem#153](https://github.com/kaeawc/pgmem/issues/153) `ALTER TABLE` column and table attributes | M1 |
 | [kaeawc/pgmem#160](https://github.com/kaeawc/pgmem/issues/160) Full-text search types and functions | M1 (common in app schemas) |
-| [kaeawc/pgmem#146](https://github.com/kaeawc/pgmem/issues/146) Cheap database fork | M3 |
-| [kaeawc/pgmem#155](https://github.com/kaeawc/pgmem/issues/155) `pg_depend` completeness and `pg_rewrite` | M3 |
-| [kaeawc/pgmem#149](https://github.com/kaeawc/pgmem/issues/149) Function attributes and `ALTER FUNCTION` | M3 |
-| [kaeawc/pgmem#150](https://github.com/kaeawc/pgmem/issues/150) `pg_get_triggerdef` schema-qualifies the function | M3 |
-| [kaeawc/pgmem#154](https://github.com/kaeawc/pgmem/issues/154) Partitioned index DDL (`ON ONLY`, `ATTACH PARTITION`) | M3 |
-| [kaeawc/pgmem#158](https://github.com/kaeawc/pgmem/issues/158) `ALTER EXTENSION` | M3 |
 | [kaeawc/pgmem#151](https://github.com/kaeawc/pgmem/issues/151) Row-level security and policies | M4 |
-| [kaeawc/pgmem#156](https://github.com/kaeawc/pgmem/issues/156) Column-level privileges | M4 |
-| [kaeawc/pgmem#157](https://github.com/kaeawc/pgmem/issues/157) `regrole`, `pg_default_acl`, `pg_policies` | M4 |
 | [kaeawc/pgmem#159](https://github.com/kaeawc/pgmem/issues/159) Remaining schema object types | M6, M8 |
-| [kaeawc/pgmem#161](https://github.com/kaeawc/pgmem/issues/161) DDL lock modes in `pg_locks` | optional (M8) |
 | [kaeawc/pgmem#141](https://github.com/kaeawc/pgmem/issues/141) Table inheritance, [kaeawc/pgmem#116](https://github.com/kaeawc/pgmem/issues/116) range types | M8 |
