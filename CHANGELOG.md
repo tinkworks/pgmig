@@ -2,9 +2,17 @@
 
 Notable changes to pgmig. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions follow [Semantic Versioning](https://semver.org/). Add entries under
-`## [Unreleased]`; `scripts/release.sh` moves them under the new version.
+`## [Unreleased]`; a release's section is written by hand before dispatching Release.
 
 ## [Unreleased]
+
+### Changed
+
+- Releases are dispatched from `main` (`gh workflow run release.yml`) and decided by the pinned `release-plan`:
+  it picks the newest green `main` commit, takes the `release-in-progress` lock, builds the seven CLI archives,
+  packages every workspace crate, publishes the crates with `scripts/publish.sh`, tags the commit with an
+  App-made annotated tag, creates the GitHub release and opens the `release-bump` pull request. `scripts/release.sh`
+  and the push/tag triggers are gone; see `RELEASING.md`.
 
 ### Fixed
 
