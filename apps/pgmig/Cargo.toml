@@ -19,7 +19,7 @@ doctest = false
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-pgmig = { workspace = true }
+pgmig = { workspace = true, features = ["shadow"] }
 pgmig-lint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

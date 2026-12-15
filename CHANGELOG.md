@@ -318,6 +318,19 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- The embedded pgmem shadow is now behind the `shadow` feature of the `pgmig` library crate, and off
+  by default there: `pgmig` without default features no longer depends on pgmem (or sqlparser through
+  it), so a build that only runs `migrate apply`, `status` and `set` against a real database, or uses
+  an empty real Postgres as its shadow, does not carry it. The `pgmig` CLI is unchanged (it enables
+  the feature). Library consumers who relied on the default embedded shadow (`ShadowSpec::Pgmem`,
+  the default) must now enable `features = ["shadow"]`; without it, opening `ShadowSpec::Pgmem` is an
+  error (code `shadow`) saying the embedded shadow is not included in the build, while
+  `ShadowSpec::Postgres` works in every build. In `pgmig-shadow` the dependency is the `pgmem`
+  feature, on by default there for its own consumers. Note Cargo's feature unification: a downstream
+  dependency graph containing both `pgmig-cli` and `pgmig` gets `shadow` turned on for `pgmig` too, so
+  the pgmem-free tree above is only for graphs without the CLI. `pgmig_shadow::Error` also gained a
+  `PgmemDisabled` variant, so an exhaustive match on it downstream needs a new arm.
+
 - A malformed `-- pgmig:` directive (`txmode`, `assert`, `rename`, ...) is now a diagnostic of
   `schema validate` and `migrate validate` (`diagnostics`, code `directive`, with file, line and
   column, in an `Ok` response) instead of an error response.

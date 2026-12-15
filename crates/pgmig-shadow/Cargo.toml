@@ -14,9 +14,13 @@ readme = "README.md"
 # Doctests compile and link one binary per example; unit tests cover the same ground far faster.
 doctest = false
 
+[features]
+default = ["pgmem"]
+pgmem = ["dep:pgmem"]
+
 [dependencies]
 pgmig-conn = { workspace = true }
-pgmem = { workspace = true }
+pgmem = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [lints]

@@ -15,6 +15,11 @@ exclude = ["tests/"]
 # Doctests compile and link one binary per example; unit tests cover the same ground far faster.
 doctest = false
 
+[features]
+# The embedded pgmem shadow (and pgmem itself). Off by default: a build that only runs migrations
+# against a real database, or uses a real Postgres shadow, does not need it. `pgmig-cli` turns it on.
+shadow = ["pgmig-shadow/pgmem", "dep:pgmem"]
+
 [dependencies]
 pgmig-config = { workspace = true }
 pgmig-conn = { workspace = true }
@@ -23,8 +28,11 @@ pgmig-inspect = { workspace = true }
 pgmig-migrate = { workspace = true }
 pgmig-model = { workspace = true }
 pgmig-plan = { workspace = true }
-pgmig-shadow = { workspace = true }
+pgmig-shadow = { workspace = true, default-features = false }
 pgmig-sql = { workspace = true }
+# Not used by the library (pgmem comes through pgmig-shadow): a direct optional dependency so the
+# integration tests can start a pgmem server as their target database when the feature is on.
+pgmem = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -33,5 +41,4 @@ thiserror = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-pgmem = { workspace = true }
 toml = { workspace = true }

@@ -167,6 +167,58 @@ jobs:
           PGMIG_TEST_TLS_ROOT: ${{ runner.temp }}/tls/ca.pem
           PGMIG_TEST_TLS_WRONG_ROOT: ${{ runner.temp }}/tls/wrong.pem
 
+  # The `pgmig` library without its `shadow` feature: no pgmem anywhere in its dependency tree,
+  # and the code that needs no shadow (migrate apply/status/set, database sources) still builds and
+  # its tests pass. The CLI turns the feature on; this job proves a consumer need not. The workspace
+  # test/postgres jobs unify `shadow` on via pgmig-cli, so only this job proves the feature-off build
+  # actually runs: against the Postgres service below (support.rs then uses a real Postgres as both
+  # target and shadow). The full it suite is not repeated here (the postgres job runs it, with the
+  # feature on, on four versions); the apply-path modules are, which is the issue's done-when.
+  no-shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: no-shadow
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-nextest
+      - run: cargo check --locked -p pgmig --no-default-features --all-targets --profile ci
+      - run: cargo clippy --locked -p pgmig --no-default-features --all-targets --profile ci -- -D warnings
+      - run: cargo test --locked -p pgmig --no-default-features --lib --profile ci
+      - name: Apply-path integration tests on real Postgres, without the shadow feature
+        run: >-
+          cargo nextest run --locked -p pgmig --no-default-features --test it
+          --cargo-profile ci --profile ci
+          -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::)'
+        env:
+          PGMIG_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
+      - name: pgmem is not in the no-default-features tree
+        run: |
+          if cargo tree --locked -p pgmig --no-default-features -i pgmem; then
+            echo "pgmem found in 'cargo tree -p pgmig --no-default-features', expected nothing"
+            exit 1
+          fi
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
