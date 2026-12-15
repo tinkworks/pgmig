@@ -156,12 +156,15 @@ impl TlsOptions {
     pub(crate) fn client_config(&self) -> Result<Option<ClientConfig>, Error> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let Some(verifier) = self.verifier(provider.clone())? else { return Ok(None) };
-        let config = ClientConfig::builder_with_provider(provider)
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| config_error(format!("TLS configuration: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
+        // Postgres connections advertise the `postgresql` ALPN protocol, as the sibling tinkworks
+        // services' clients do; endpoints that negotiate it see the same offer from pgmig.
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
         Ok(Some(config))
     }
 
@@ -691,7 +694,8 @@ mod tests {
     fn client_configs_build() {
         assert!(opts(SslMode::Disable, Roots::Bundled).client_config().expect("ok").is_none());
         for m in [SslMode::Prefer, SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
-            assert!(opts(m, Roots::Bundled).client_config().expect("config").is_some());
+            let config = opts(m, Roots::Bundled).client_config().expect("config").expect("tls");
+            assert_eq!(config.alpn_protocols, [b"postgresql".to_vec()], "{m:?}");
         }
     }
 
