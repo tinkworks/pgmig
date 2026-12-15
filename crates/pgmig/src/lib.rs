@@ -900,12 +900,13 @@ fn migrate_diff_at(
     // A directory that does not exist yet is an empty one; it is created when a file is written.
     let (lock, existing) = open_locked(dir)?;
     // The replay's shadow is wiped (dropped) before `to`'s opens: a real Postgres shadow must start
-    // empty.
-    let (current, a) = {
+    // empty. Verification starts from a fork of the replayed state so it does not replay it again.
+    let (current, a, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
         let full = inspect(sh.conn())?;
         let a = opts.managed(&full);
-        (clean::with_needs(&full, &a), a)
+        let verify_shadow = if verify { Some(sh.fork()?) } else { None };
+        (clean::with_needs(&full, &a), a, verify_shadow)
     };
     let (b, loaded, hints) = open_model_hinted(to, shadow)?;
     let b = opts.managed(&b);
@@ -930,14 +931,14 @@ fn migrate_diff_at(
         sql = edit_sql(&sql, editor)?;
         statements = edit::check_migration_sql(&sql, EDITED_MIGRATION)?;
     }
-    // `to`'s shadow is gone (dropped above): verification opens its own and replays the directory
-    // into it again, so the copy holds what the files made, unmodelled objects included.
+    // Verification runs on the fork of the replay made above, which holds what the files made,
+    // unmodelled objects included, without replaying the directory again.
     if verify && statements > 0 {
-        let current = Current::Migrations(existing.as_ref());
+        let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify_migration_sql_with(current, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
         } else {
-            verify_plan_with(current, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
         }
     }
     let written =
