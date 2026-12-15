@@ -6,6 +6,9 @@ mod clean;
 mod concurrent_indexes;
 mod corpus;
 mod drift;
+// These tests hold a pgmem server directly (as the caller's database), so they need the test
+// harness's pgmem, which the `shadow` feature enables.
+#[cfg(feature = "shadow")]
 mod embedded;
 mod filters;
 mod fingerprint;

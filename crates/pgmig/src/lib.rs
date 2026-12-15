@@ -420,7 +420,9 @@ impl Source {
     }
 }
 
-/// Where desired-state SQL is executed.
+/// Where desired-state SQL is executed. [`ShadowSpec::Pgmem`] needs the `shadow` feature of this
+/// crate (on in `pgmig-cli`, off by default here): without it, opening it is an error naming the
+/// feature, while [`ShadowSpec::Postgres`] works in every build.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShadowSpec {
