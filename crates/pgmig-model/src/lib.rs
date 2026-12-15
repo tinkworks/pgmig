@@ -38,6 +38,63 @@ pub struct Model {
     /// older JSON: none.
     #[serde(default, with = "as_list")]
     pub composites: BTreeMap<QualName, Composite>,
+    /// Installed extensions (`pg_extension`), by name. Objects an extension owns are not in the
+    /// model (see `pgmig_inspect`): no table, type or sequence of one appears here, so a schema
+    /// using `citext` keeps its columns but not the `citext` type. `plpgsql`, installed in every
+    /// database, is not here either. Absent from older JSON: none.
+    #[serde(default, with = "as_list")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// An installed extension (`pg_extension`). Its name is its identity (unique in a database,
+/// unlike a qualified name); [`Extension::schema`] is where its objects live (`extnamespace`:
+/// the schema named when it was created, movable with `SET SCHEMA` only while relocatable),
+/// and [`Extension::version`] is `extversion`.
+///
+/// The version is recorded for visibility (inspection, JSON) but is **not** compared by the
+/// diff or the fingerprint, and never planned: a desired model comes from replaying SQL in a
+/// shadow database, so an unversioned `CREATE EXTENSION` records the *shadow's* default
+/// version, and planning `UPDATE TO` that version against a target whose server offers a
+/// different default (and no upgrade path to the shadow's) fails or loops. Managing versions
+/// across backends would need the desired SQL's explicit `VERSION` to survive replay, which
+/// the catalog does not record.
+///
+/// The schema is compared through [`extension_schema_key`], not verbatim: the two
+/// backend-default namespaces, `pg_catalog` and `public`, compare equal (see there).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extension {
+    pub name: String,
+    pub schema: String,
+    pub version: String,
+}
+
+/// The schema an extension is compared and fingerprinted by: `public` and `pg_catalog` are the
+/// same key, every other schema is its own.
+///
+/// Where an extension's objects live by default is made by the backend, not the schema: the
+/// same unqualified `CREATE EXTENSION pgcrypto` installs into `pg_catalog` on Postgres and
+/// into `public` on pgmem, so comparing the recorded namespace verbatim would plan an unasked
+/// `SET SCHEMA` (and fingerprint drift) between a pgmem shadow and a Postgres target — the
+/// same cross-backend artifact as the version above, and for the same reason not comparable.
+/// An explicitly chosen non-default schema (`WITH SCHEMA ext`) is real desired state and
+/// compares normally, including planning `SET SCHEMA` to and from it.
+///
+/// Blind spot: a relocatable extension a user *explicitly* installs `WITH SCHEMA pg_catalog`
+/// on one side and `WITH SCHEMA public` on the other compares equal here, so that move is not
+/// planned. That is rare beside the backend-default case, and in the cases that matter the
+/// moved objects' printed names (a `citext` column's type) still differ and surface as column
+/// changes.
+pub fn extension_schema_key(schema: &str) -> &str {
+    if is_default_extension_schema(schema) { "pg_catalog" } else { schema }
+}
+
+/// Whether `schema` is one of the two backend-default namespaces [`extension_schema_key`]
+/// identifies: `public` and `pg_catalog`. An extension recorded in either (pgcrypto in
+/// `pg_catalog` on Postgres, in `public` on pgmem) is a default-installed extension: where
+/// it was recorded says which backend read it, not where the schema intends it, so retention
+/// and planning key on the canonical key above, never on the raw namespace.
+pub fn is_default_extension_schema(schema: &str) -> bool {
+    matches!(schema, "public" | "pg_catalog")
 }
 
 impl Model {
@@ -796,6 +853,13 @@ macro_rules! keyed_by_qualname {
 }
 keyed_by_qualname!(Table, Enum, Sequence, Domain, Composite);
 
+impl Keyed for Extension {
+    type Key = String;
+    fn key(&self) -> String {
+        self.name.clone()
+    }
+}
+
 /// A `BTreeMap` of [`Keyed`] objects as a list of them in key order; a list naming one object twice
 /// is refused.
 mod as_list {
@@ -1200,7 +1264,8 @@ mod tests {
   "enums": [],
   "sequences": [],
   "domains": [],
-  "composites": []
+  "composites": [],
+  "extensions": []
 }"#;
         assert_eq!(serde_json::to_string_pretty(&m).expect("serialize"), want);
     }

@@ -359,7 +359,10 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | UnsupportedCompositeChange { .. }
         | RenameEnum { .. }
         | RenameDomain { .. }
-        | RenameCompositeType { .. } => vec![],
+        | RenameCompositeType { .. }
+        | CreateExtension(_)
+        | AlterExtension { .. }
+        | DropExtension(_) => vec![],
     }
 }
 

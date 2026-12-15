@@ -54,11 +54,11 @@
 //! `INVALID` index behind; `DROP INDEX CONCURRENTLY` removes it.
 //!
 //! [`PlanOptions::if_exists`] writes `IF NOT EXISTS` on the creates Postgres has it for (`CREATE
-//! SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX [CONCURRENTLY]`, `ADD COLUMN`) and `IF EXISTS` on drops
-//! (`DROP SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX`, `TYPE`, `DOMAIN`, `DROP COLUMN`, `DROP
+//! SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX [CONCURRENTLY]`, `ADD COLUMN`, `EXTENSION`) and `IF EXISTS` on drops
+//! (`DROP SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX`, `TYPE`, `DOMAIN`, `EXTENSION`, `DROP COLUMN`, `DROP
 //! CONSTRAINT`, `DROP ATTRIBUTE`); `CREATE TYPE`, `CREATE DOMAIN` and `ADD CONSTRAINT` have no such
 //! form and stay as they are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP
-//! ATTRIBUTE` and `DROP INDEX CONCURRENTLY` (which has none); it can drop objects outside the diff
+//! ATTRIBUTE` and `DROP INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the diff
 //! (views, functions) without listing them.
 //!
 //! The policy also adds a primary key or unique constraint to a table that exists before the plan
@@ -172,6 +172,20 @@
 //! requires ([`graph::Object::Detached`]); a rename of its copy of an index is sorted like the
 //! other renames of copies, after the drop of whatever had the new name.
 //!
+//! # Extensions
+//!
+//! `CREATE EXTENSION` and `ALTER EXTENSION ... SET SCHEMA` run in the phase of the other type
+//! creates, before every table, column and domain that may use what they provide, and after
+//! the schemas they install into (an explicitly chosen non-default schema is named with
+//! `WITH SCHEMA`, created first when the plan creates it; a backend-default schema —
+//! recorded `public` or `pg_catalog` — is never named, so each backend installs its own
+//! default). `DROP EXTENSION` runs with the type drops, after the tables, columns and
+//! types that used it have been dropped or changed away, and before the schemas go. The
+//! graph cannot tie a use to an extension — an extension's types are not modeled, so a
+//! `citext` column names a type no change creates — so the phases carry the order, and an
+//! object's use outside the diff (a view the extension provides a function to) is dropped
+//! only under the `cascade` policy, as with other drops.
+//!
 //! # Domains and composite types
 //!
 //! A domain or composite type is created after the types it is over or its attributes use, and
@@ -204,8 +218,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition};
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Generated, Identity, OwnedBy, QualName, SequenceOptions, quote_ident,
-    quote_literal,
+    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Extension, Generated, Identity, OwnedBy, QualName, SequenceOptions,
+    extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -541,6 +555,11 @@ struct Step {
 /// `NOT VALID` then validated (see [`not_valid_add`]), four for a `NOT NULL` set via a validated
 /// check (see [`set_not_null_via_check`]).
 fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
+    // An extension alters by moving schema (see `statement`); a hand-built change that moves
+    // nothing (a version-only difference, which the diff never emits) plans no statement.
+    if let Change::AlterExtension { from, to } = change {
+        return alter_extension_statements(from, to).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
+    }
     // A recreated enum is its own sequence of statements (see [`recreate_statements`]), all in
     // the transaction that holds the change's place in the order.
     if matches!(change, Change::RecreateEnum { .. }) {
@@ -768,7 +787,12 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::RenameDomain { .. }
         | Change::RenameCompositeType { .. }
         | Change::RenameIndex { .. } => 0,
-        Change::CreateEnum(_) | Change::CreateSequence(_) | Change::CreateDomain(_) | Change::CreateCompositeType(_) => 1,
+        Change::CreateEnum(_)
+        | Change::CreateSequence(_)
+        | Change::CreateDomain(_)
+        | Change::CreateCompositeType(_)
+        | Change::CreateExtension(_)
+        | Change::AlterExtension { .. } => 1,
         // Before defaults that print the new name are set.
         Change::RenameEnumValue { .. } | Change::AlterSequence { .. } => 2,
         // Before the changes to the table standing alone, and to its parent, which would otherwise
@@ -801,7 +825,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         // After the table's columns match the parent's.
         Change::DropTable { .. } | Change::AttachPartition { .. } => 12,
         Change::DropSequence(_) => 13,
-        Change::DropEnum(_) | Change::DropDomain(_) | Change::DropCompositeType(_) => 14,
+        Change::DropEnum(_) | Change::DropDomain(_) | Change::DropCompositeType(_) | Change::DropExtension(_) => 14,
         Change::DropSchema(_) => 15,
         // After the object it describes exists and has settled.
         Change::SetComment { .. } => 16,
@@ -903,6 +927,13 @@ fn object_deps(change: &Change) -> Deps {
     let column = |table: &QualName, column: &str| Object::Column(table.clone(), column.to_owned());
     let in_table = |table: &QualName| Object::Table(table.clone());
     match change {
+        Change::CreateExtension(e) => {
+            Deps { creates: vec![Object::Extension(e.name.clone())], requires: vec![Object::Schema(e.schema.clone())], ..Deps::default() }
+        }
+        Change::AlterExtension { to, .. } => {
+            Deps { alters: vec![Object::Extension(to.name.clone())], requires: vec![Object::Schema(to.schema.clone())], ..Deps::default() }
+        }
+        Change::DropExtension(e) => Deps { drops: vec![Object::Extension(e.name.clone())], ..Deps::default() },
         Change::CreateSchema(name) => Deps { creates: vec![Object::Schema(name.clone())], ..Deps::default() },
         Change::DropSchema(name) => Deps { drops: vec![Object::Schema(name.clone())], ..Deps::default() },
         Change::CreateTable(t) => {
@@ -1506,6 +1537,20 @@ fn create_index_if_not_exists(sql: &str, opts: &PlanOptions) -> String {
     sql.to_owned()
 }
 
+/// `ALTER EXTENSION ... SET SCHEMA <schema>` when the canonical schema changed (the diff
+/// emits the change only then; a hand-built change between the two backend-default
+/// namespaces, `public` ↔ `pg_catalog`, plans nothing, matching the comparison). The
+/// version is never planned (`UPDATE TO`): a desired model read from a shadow replay carries
+/// the shadow's default version, which the target's server may not offer an upgrade path to
+/// (see [`pgmig_model::Extension::version`]).
+fn alter_extension_statements(from: &Extension, to: &Extension) -> Vec<String> {
+    if extension_schema_key(&from.schema) != extension_schema_key(&to.schema) {
+        vec![format!("ALTER EXTENSION {} SET SCHEMA {}", quote_ident(&to.name), quote_ident(&to.schema))]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The temporary name a recreated enum is created under, in the enum's schema. A type of this
 /// name already there fails the apply (and rolls it back) instead of being taken over.
 fn temp_enum_name(name: &QualName) -> QualName {
@@ -1619,6 +1664,21 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
     let cascade = if opts.cascade { " CASCADE" } else { "" };
     let drop = |kind: &str, name: String| format!("DROP {kind}{ie} {name}{cascade}");
     match change {
+        Change::CreateExtension(e) => {
+            // Both backend-default namespaces are omitted: naming either is wrong for the
+            // other backend's recording (a pgmem-recorded `public` pgcrypto would create
+            // `WITH SCHEMA public` on Postgres, and an extension whose control file pins
+            // `pg_catalog` would refuse it), and a non-relocatable extension must live in
+            // `pg_catalog` besides. Only an explicitly chosen non-default schema is named.
+            // The version is not named, here or by an `UPDATE TO` later: the recorded
+            // version is the replaying shadow's default, not a requirement (see
+            // `alter_extension_statements`).
+            let schema =
+                if is_default_extension_schema(&e.schema) { String::new() } else { format!(" WITH SCHEMA {}", quote_ident(&e.schema)) };
+            format!("CREATE EXTENSION{ine} {}{schema}", quote_ident(&e.name))
+        }
+        Change::AlterExtension { from, to } => alter_extension_statements(from, to).join("; "),
+        Change::DropExtension(e) => drop("EXTENSION", quote_ident(&e.name)),
         Change::CreateSchema(name) => format!("CREATE SCHEMA{ine} {}", quote_ident(name)),
         Change::DropSchema(name) => drop("SCHEMA", quote_ident(name)),
         Change::CreateTable(t) => {
@@ -1905,6 +1965,54 @@ mod tests {
 
     fn row_type(schema: &str, name: &str) -> Option<QualName> {
         Some(QualName::new(schema, name))
+    }
+
+    #[test]
+    fn extensions_are_created_before_their_users_and_dropped_after() {
+        let ext = |schema: &str, version: &str| Extension { name: "citext".into(), schema: schema.into(), version: version.into() };
+        let users = table("public", "users", vec![col("email", row_type("public", "citext"))]);
+        let changes = vec![
+            Change::CreateTable(users.clone()),
+            Change::CreateExtension(ext("public", "1.8")),
+            Change::CreateSchema("ext".into()),
+            Change::CreateExtension(Extension { name: "pgcrypto".into(), schema: "pg_catalog".into(), version: "1.4".into() }),
+        ];
+        let p = plan(&changes).expect("plan");
+        // Neither backend-default recording names a schema (see `CreateExtension`); only an
+        // explicit non-default schema does.
+        assert_eq!(
+            p.statements,
+            vec![
+                "CREATE SCHEMA ext",
+                "CREATE EXTENSION citext",
+                "CREATE EXTENSION pgcrypto",
+                "CREATE TABLE public.users (\n    email citext\n)",
+            ]
+        );
+        let p = plan(&[Change::CreateExtension(ext("ext", "1.8"))]).expect("plan");
+        assert_eq!(p.statements, vec!["CREATE EXTENSION citext WITH SCHEMA ext"]);
+        // A schema drift is `SET SCHEMA`; the version beside it is never planned.
+        let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("ext", "1.9") }]).expect("plan");
+        assert_eq!(p.statements, vec!["ALTER EXTENSION citext SET SCHEMA ext"]);
+        let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("public", "1.9") }]).expect("plan");
+        assert!(p.is_empty(), "a version-only alter plans nothing: {:?}", p.statements);
+        // Between the two backend-default namespaces there is likewise nothing to plan.
+        let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("pg_catalog", "1.8") }]).expect("plan");
+        assert!(p.is_empty(), "a public-to-pg_catalog alter plans nothing: {:?}", p.statements);
+        // Dropping runs after the column that used the type, before its schema.
+        let drop_column = Change::DropColumn {
+            table: QualName::new("public", "users"),
+            column: "email".into(),
+            type_ref: row_type("public", "citext"),
+            sequences: vec![],
+            owned_sequences: vec![],
+        };
+        let p = plan(&[Change::DropExtension(ext("public", "1.8")), Change::DropSchema("public".into()), drop_column]).expect("plan");
+        assert_eq!(p.statements, vec!["ALTER TABLE public.users DROP COLUMN email", "DROP EXTENSION citext", "DROP SCHEMA public"]);
+        // The policies write IF EXISTS / CASCADE where Postgres has them.
+        let opts = PlanOptions { if_exists: true, cascade: true, ..PlanOptions::default() };
+        let p = plan_with(&[Change::DropExtension(ext("public", "1.8"))], &opts).expect("plan");
+        assert_eq!(p.statements, vec!["DROP EXTENSION IF EXISTS citext CASCADE"]);
     }
 
     fn drop_table(table: Table) -> Change {

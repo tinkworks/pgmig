@@ -11,6 +11,8 @@
 //! Exactly what the diff compares, so two models have the same fingerprint when (and, up to hash
 //! collisions, only when) the diff finds nothing to change between them:
 //!
+//! - extensions: name, schema through [`extension_schema_key`] (not the version: see
+//!   [`Extension::version`]);
 //! - schemas: name, comment;
 //! - enums: name, labels in order, comment;
 //! - domains: name, base type, collation, default, `NOT NULL`, comment; check constraints by name,
@@ -51,8 +53,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Generated, Identity, Index, Model, OwnedBy,
-    PartitionOf, QualName, Schema, Sequence, SequenceOptions, Table,
+    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Generated, Identity, Index, Model,
+    OwnedBy, PartitionOf, QualName, Schema, Sequence, SequenceOptions, Table,
 };
 
 /// The first line of the canonical text. Changing what enters the fingerprint, or how it is
@@ -69,8 +71,18 @@ pub fn fingerprint(model: &Model) -> String {
 /// Every struct is destructured with all its fields named (no `..`), so a field added to the model
 /// does not compile here until it is either written or listed as excluded with the reason.
 pub fn canonical(model: &Model) -> String {
-    let Model { schemas, tables, enums, sequences, domains, composites } = model;
+    let Model { schemas, tables, enums, sequences, domains, composites, extensions } = model;
     let mut w = Writer(format!("{FORMAT}\n"));
+    // Only written when there are extensions, so a model without them keeps its fingerprint.
+    for e in extensions.values() {
+        // The version is recorded in the model but says nothing about the scheme (see
+        // `Extension::version`), so two models differing only in it fingerprint alike — as the
+        // diff, which ignores it too, finds nothing to change. The schema enters through
+        // `extension_schema_key`, as the diff compares it: `public` and `pg_catalog` (the two
+        // backend-default namespaces) fingerprint alike, any other schema as itself.
+        let Extension { name, schema, version: _ } = e;
+        w.tag("extension").str(name).str(crate::extension_schema_key(schema)).end();
+    }
     for s in schemas.values() {
         let Schema { name, comment } = s;
         w.tag("schema").str(name).opt(comment).end();
@@ -629,6 +641,34 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
 
     fn composite(m: &mut Model) -> &mut Composite {
         m.composites.values_mut().next().expect("composite")
+    }
+
+    #[test]
+    fn extensions_enter_the_canonical_text_only_when_present() {
+        let ext = |name: &str, schema: &str, version: &str| Extension { name: name.into(), schema: schema.into(), version: version.into() };
+        let mut m = Model::default();
+        assert!(!canonical(&m).contains("extension"), "a model without extensions keeps its fingerprint");
+        m.extensions.insert("citext".into(), ext("citext", "public", "1.8"));
+        let base = fingerprint(&m);
+        // `public` enters through its canonical key, `pg_catalog` (see `extension_schema_key`).
+        assert!(canonical(&m).contains("extension 6:citext 10:pg_catalog\n"), "{}", canonical(&m));
+        // The version is not compared (see `Extension::version`): a version-only change keeps
+        // the fingerprint, as it leaves the diff empty.
+        let mut reversioned = m.clone();
+        reversioned.extensions.insert("citext".into(), ext("citext", "public", "1.7"));
+        assert_eq!(fingerprint(&reversioned), base, "extension version");
+        // The two backend-default namespaces compare equal, as in the diff.
+        let mut catalog = m.clone();
+        catalog.extensions.insert("citext".into(), ext("citext", "pg_catalog", "1.8"));
+        assert_eq!(fingerprint(&catalog), base, "extension schema public vs pg_catalog");
+        for (what, change) in [("extension added", ext("pgcrypto", "public", "1.4")), ("extension schema", ext("citext", "ext", "1.8"))] {
+            let mut other = m.clone();
+            other.extensions.insert(change.name.clone(), change);
+            assert_ne!(fingerprint(&other), base, "{what}");
+        }
+        let mut gone = m.clone();
+        gone.extensions.clear();
+        assert_ne!(fingerprint(&gone), base, "extension dropped");
     }
 
     #[test]
