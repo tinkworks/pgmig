@@ -4,3 +4,4 @@ domains/over_enum  # tinkworks/pgmem#333
 renames/enum  # kaeawc/pgmem#303
 renames/column_with_serial  # kaeawc/pgmem#306
 partitions/detach_expression_index_copy  # kaeawc/pgmem#309
+constraints/set_not_null_via_check_partitioned  # tinkworks/pgmem#337

@@ -1,0 +1,2 @@
+ALTER TABLE public.c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES public.p(id) NOT VALID;
+ALTER TABLE public.c VALIDATE CONSTRAINT c_pid_fkey;
