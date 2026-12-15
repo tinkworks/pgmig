@@ -179,3 +179,8 @@ fn views_and_matviews_follow_filters_and_schema_scope() {
     let full = pgmig::schema_diff(&from.source(), &to.source(), &shadow, &Options::default()).expect("diff");
     assert_eq!(full.statements.len(), 2, "{:?}", full.statements);
 }
+
+#[test]
+fn planted_postgres_failure() {
+    assert!(crate::support::postgres_dsn().is_none(), "planted postgres failure for #162 proof");
+}
