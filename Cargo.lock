@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmem",
  "pgmig-config",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig-diff",
  "serde",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-conn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postgres",
  "rustls",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-diff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig-model",
  "serde",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig",
  "serde",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-inspect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig-conn",
  "pgmig-model",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-lint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig-conn",
  "pgmig-inspect",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "pgmig-conn",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "serde",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmig-diff",
  "pgmig-model",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-shadow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pgmem",
  "pgmig-conn",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "pgmig-sql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

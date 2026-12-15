@@ -139,11 +139,11 @@ Once, by the owner:
 5. Pin release-plan 0.4.4 or later in `ci/tools.txt` (`releases.py pin`).
 6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24).
 7. Before the first release, publish every publishable crate's first version by hand, with a crates.io token that
-   can only publish new crates and expires in a day (trusted publishing cannot create a crate). At v0.1.x these
+   can only publish new crates and expires in a day (trusted publishing cannot create a crate). At v0.2.x these
    are `pgmig`, `pgmig-cli`, `pgmig-config`, `pgmig-conn`, `pgmig-diff`, `pgmig-ffi`, `pgmig-inspect`, `pgmig-lint`,
    `pgmig-migrate`, `pgmig-model`, `pgmig-plan`, `pgmig-shadow` and `pgmig-sql`. Revoke the token afterwards.
 8. In each crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.
-9. Merge the release files with version 0.1.0 and dispatch Release: it builds the archives, makes the GitHub
+9. Merge the release files with version 0.2.0 and dispatch Release: it builds the archives, makes the GitHub
    release, publishes any crate not yet on crates.io and opens the bump pull request.
