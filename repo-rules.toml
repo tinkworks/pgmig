@@ -1,0 +1,38 @@
+# This repository's own rules, checked without compiling anything by https://github.com/tinkworks/repo-rules.
+
+[[agree]]
+id = "msrv"
+why = "the pinned toolchain, rust-version and clippy.toml agree on the Rust version"
+at = [
+    { file = "rust-toolchain.toml", pattern = '^channel = "(\d+\.\d+)' },
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+[[agree]]
+id = "internal-pins"
+why = "AGENTS.md: internal path dependencies pin the workspace version"
+at = [
+    { file = "Cargo.toml", pattern = '^version = "(.+)"' },
+    { file = "Cargo.toml", pattern = '^\S+ = \{ .*path = "crates/.*version = "=([^"]+)"' },
+]
+
+[[forbid]]
+id = "default-features"
+why = "AGENTS.md: a new dependency sets `default-features = false` and names only the features it uses"
+files = ["Cargo.toml"]
+pattern = '^[\w-]+ = ("[\^=~]?\d|\{ (version|git) = )'
+unless = '^(resolver|version|edition|rust-version) = |default-features = false'
+
+[[forbid]]
+id = "async"
+why = "AGENTS.md: the core is synchronous, no async in library crates"
+files = ["crates/*/src/**/*.rs"]
+pattern = '\basync\s+(fn|move|\{)|\.await\b'
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/workflows/*.yml"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
