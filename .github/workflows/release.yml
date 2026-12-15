@@ -327,6 +327,7 @@ jobs:
     steps:
       - name: Hold the lock
         if: needs.pick.outputs.lock
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           LOCK: ${{ needs.pick.outputs.lock }}
@@ -375,6 +376,7 @@ jobs:
     steps:
       - name: Hold the lock
         if: needs.pick.outputs.lock
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           LOCK: ${{ needs.pick.outputs.lock }}
