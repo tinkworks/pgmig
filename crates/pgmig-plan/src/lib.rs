@@ -82,6 +82,49 @@
 //! leaves an `INVALID` index under the constraint's name; a failed attach leaves a valid index
 //! that the next diff drops before planning the constraint again.
 //!
+//! # Lock-safe constraints and NOT NULL
+//!
+//! Adding a `CHECK` or `FOREIGN KEY` constraint already validated scans the table under a lock
+//! that blocks writes for the duration. With [`PlanOptions::not_valid_constraints`] the plan adds
+//! such a constraint on a table that exists before the plan as `NOT VALID` and then runs
+//! `VALIDATE CONSTRAINT`, which scans under a lock that lets writes continue. Setting a column
+//! `NOT NULL` likewise scans under an exclusive lock, unless a validated `CHECK (col IS NOT NULL)`
+//! proves there are no nulls. With [`PlanOptions::set_not_null_via_check`] the plan therefore adds
+//! that check `NOT VALID` (under the generated name `pgmig_not_null_<column>`), validates it,
+//! runs `SET NOT NULL`, and drops the check again. The validated check is the generated pre-check
+//! asserting no NULLs: `VALIDATE` fails, and the `SET NOT NULL` never runs, while a null is
+//! present. Every step of either sequence is transactional, so each stays in one unit with the
+//! rest of the plan (no `CONCURRENTLY`-style statement outside a transaction sneaks in), and a
+//! failure rolls the sequence back rather than stranding a half-applied one. Both policies are
+//! off by default, and with them off the plans are the ones written before they existed.
+//!
+//! The two steps of a `NOT VALID` add and the four of a `SET NOT NULL` are expanded from the one
+//! change they implement, in that change's place in the order: a validated check or foreign key
+//! is added after the columns it uses are set, `VALIDATE` follows its `NOT VALID` add, and the
+//! temporary check drops right after the `SET NOT NULL`. Because the expansion happens after
+//! [`skip`] has left changes out, skipping an `add_constraint` or a `set_not_null` leaves out
+//! its whole sequence: no constraint is added `NOT VALID` and left unvalidated, and
+//! no temporary check is left behind.
+//!
+//! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
+//! the desired state keeps its plain add (nobody validates it), as do primary keys, uniques and
+//! exclusions (Postgres allows no `NOT VALID` for them), constraints on a partitioned table, and
+//! constraints on a table the plan creates or drops (a new table's constraints ride in its
+//! `CREATE TABLE`, and an empty one scans nothing). `SET NOT NULL` keeps its plain statement on
+//! a table the plan creates or drops, and on a partition's own column (`ancestors`: the catalog
+//! carries the ancestors of such a change; it is planned after its ancestors' changes to the same
+//! column, which Postgres applies to the partition too, and in the principal case there is no
+//! parent change at all — the partition's column is its own, and the plain statement acts on the
+//! partition itself, which is sound either way). A partitioned
+//! parent's `SET NOT NULL` runs the sequence like any other table's: the planner cannot tell a
+//! partitioned parent from the change alone (nothing in a `SetNotNull` says so, and what other
+//! changes in the plan say cannot decide it either — the same change must not plan differently
+//! because an unrelated change is beside it), and the sequence on a partitioned parent works
+//! (its check is added to the parent and validated across its partitions). The generated check's
+//! name can collide
+//! with an existing constraint of the same name on the table; the add then fails inside its
+//! transaction, loudly, before anything is set.
+//!
 //! # Units
 //!
 //! A plan runs as an ordered list of units ([`Plan::units`]): a transactional unit is statements
@@ -325,6 +368,17 @@ pub struct PlanOptions {
     /// CONCURRENTLY`, which has no `CASCADE`. Absent from older JSON: false.
     #[serde(default)]
     pub cascade: bool,
+    /// Add `CHECK` and `FOREIGN KEY` constraints to a table that exists before the plan as
+    /// `NOT VALID`, then `VALIDATE CONSTRAINT`, so the validation scan runs without blocking
+    /// writes (see the module doc). Absent from older JSON: false.
+    #[serde(default)]
+    pub not_valid_constraints: bool,
+    /// Set `NOT NULL` on a column of an existing table via a validated temporary check
+    /// constraint (`pgmig_not_null_<column>`), so the scan proving there are no nulls runs
+    /// without the exclusive lock `SET NOT NULL` would otherwise hold it under (see the module
+    /// doc). Absent from older JSON: false.
+    #[serde(default)]
+    pub set_not_null_via_check: bool,
 }
 
 impl PlanOptions {
@@ -481,8 +535,10 @@ struct Step {
     non_transactional: bool,
 }
 
-/// `change` as steps: one statement, or with the policy, two for a key built concurrently (see
-/// [`using_index`]).
+/// `change` as steps: one statement, or with a policy, more than one in the change's place in
+/// the order: two for a key built concurrently (see [`using_index`]), two for a constraint added
+/// `NOT VALID` then validated (see [`not_valid_add`]), four for a `NOT NULL` set via a validated
+/// check (see [`set_not_null_via_check`]).
 fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     // A recreated enum is its own sequence of statements (see [`recreate_statements`]), all in
     // the transaction that holds the change's place in the order.
@@ -490,6 +546,16 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
         return recreate_statements(change, opts).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
     }
     let whole = &tables.whole;
+    if opts.not_valid_constraints
+        && let Some(pair) = not_valid_add(change, opts, tables)
+    {
+        return Vec::from(pair);
+    }
+    if opts.set_not_null_via_check
+        && let Some(sequence) = set_not_null_via_check(change, opts, tables)
+    {
+        return sequence;
+    }
     if opts.concurrent_indexes
         && let Some(pair) = using_index(change, opts, tables)
     {
@@ -572,6 +638,61 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
             sql: format!("ALTER TABLE {} ADD CONSTRAINT {name} {kind} USING INDEX {name}{timing}", opts.name(table)),
             non_transactional: false,
         },
+    ])
+}
+
+/// A `CHECK` or `FOREIGN KEY` constraint added to a table that exists before the plan, as two
+/// steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` (see the module doc).
+/// `None` when the constraint keeps its plain add: another kind, one that is `NOT VALID` in the
+/// desired state, a partitioned table's, or a table the plan creates or drops.
+fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[Step; 2]> {
+    let Change::AddConstraint { table, constraint: c } = change else { return None };
+    if !matches!(c.kind, ConstraintKind::Check | ConstraintKind::ForeignKey)
+        || !c.validated
+        || c.on_partitioned_table
+        || tables.whole.contains(table)
+        || c.definition.ends_with(" NOT VALID")
+        || c.definition.ends_with(" NOT ENFORCED")
+    {
+        return None;
+    }
+    let name = quote_ident(&c.name);
+    Some([
+        Step {
+            sql: format!("ALTER TABLE {} ADD CONSTRAINT {name} {} NOT VALID", opts.name(table), c.definition),
+            non_transactional: false,
+        },
+        Step { sql: format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table)), non_transactional: false },
+    ])
+}
+
+/// The name of the temporary check [`set_not_null_via_check`] proves a column not-null with.
+fn temp_not_null_name(column: &str) -> String {
+    format!("pgmig_not_null_{column}")
+}
+
+/// `SET NOT NULL` on a column of a table that exists before the plan, as four steps (see the
+/// module doc): add the temporary check `NOT VALID`, validate it, set the column `NOT NULL`, and
+/// drop the check. `None` when the plain statement stands: a table the plan creates or drops,
+/// or a partition's own column (`ancestors`). A partitioned parent takes the sequence too (see
+/// the module doc): nothing in the change says a table is partitioned, so the plan must not
+/// depend on unrelated changes saying so.
+fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<Vec<Step>> {
+    let Change::SetNotNull { table, column, ancestors } = change else { return None };
+    if !ancestors.is_empty() || tables.whole.contains(table) {
+        return None;
+    }
+    let check = quote_ident(&temp_not_null_name(column));
+    let column = quote_ident(column);
+    let on = opts.name(table);
+    let ie = if opts.if_exists { " IF EXISTS" } else { "" };
+    let cascade = if opts.cascade { " CASCADE" } else { "" };
+    let step = |sql: String| Step { sql, non_transactional: false };
+    Some(vec![
+        step(format!("ALTER TABLE {on} ADD CONSTRAINT {check} CHECK ({column} IS NOT NULL) NOT VALID")),
+        step(format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
+        step(format!("ALTER TABLE {on} ALTER COLUMN {column} SET NOT NULL")),
+        step(format!("ALTER TABLE {on} DROP CONSTRAINT{ie} {check}{cascade}")),
     ])
 }
 
@@ -3253,6 +3374,182 @@ mod tests {
         );
     }
 
+    fn lock_safe() -> PlanOptions {
+        PlanOptions { not_valid_constraints: true, set_not_null_via_check: true, ..PlanOptions::default() }
+    }
+
+    fn check_constraint() -> Constraint {
+        constraint("t_x_check", pgmig_model::ConstraintKind::Check, "CHECK ((x > 0))", &["x"])
+    }
+
+    #[test]
+    fn a_check_and_a_foreign_key_are_added_not_valid_then_validated_only_with_the_policy() {
+        let mut fk = fkey("c", "pid", "p");
+        fk.definition = "FOREIGN KEY (pid) REFERENCES public.p(id)".into();
+        let changes = [add_constraint("t", check_constraint()), add_constraint("c", fk.clone())];
+        // Without the policy the plan is the plain adds, as before.
+        assert_eq!(
+            plan(&changes).expect("plan").statements,
+            [
+                "ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0))",
+                "ALTER TABLE public.c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES public.p(id)",
+            ]
+        );
+        let planned = plan_with(&changes, &lock_safe()).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0)) NOT VALID",
+                "ALTER TABLE public.t VALIDATE CONSTRAINT t_x_check",
+                "ALTER TABLE public.c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES public.p(id) NOT VALID",
+                "ALTER TABLE public.c VALIDATE CONSTRAINT c_pid_fkey",
+            ]
+        );
+        // NOT VALID, VALIDATE and the plain add are all transactional: one unit, nothing outside.
+        assert!(planned.non_transactional.is_empty());
+        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+
+        // A deferrable foreign key keeps its deferrability, with NOT VALID after it.
+        fk.definition = "FOREIGN KEY (pid) REFERENCES public.p(id) DEFERRABLE INITIALLY DEFERRED".into();
+        (fk.deferrable, fk.deferred) = (true, true);
+        let planned = plan_with(&[add_constraint("c", fk)], &lock_safe()).expect("plan");
+        assert_eq!(
+            planned.statements[0],
+            "ALTER TABLE public.c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES public.p(id) DEFERRABLE INITIALLY DEFERRED NOT VALID"
+        );
+    }
+
+    #[test]
+    fn not_valid_constraints_leave_other_kinds_unvalidated_and_new_tables_plain() {
+        // A constraint NOT VALID in the desired state stays plain: nobody validates it.
+        let mut unvalidated = check_constraint();
+        unvalidated.definition = "CHECK ((x > 0)) NOT VALID".into();
+        unvalidated.validated = false;
+        let planned = plan_with(&[add_constraint("t", unvalidated)], &lock_safe()).expect("plan");
+        assert_eq!(planned.statements, ["ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0)) NOT VALID"]);
+
+        // Primary keys and uniques keep the plain add (concurrent indexes off).
+        let planned = plan_with(&[add_constraint("t", unique_key("t"))], &lock_safe()).expect("plan");
+        assert_eq!(planned.statements, ["ALTER TABLE public.t ADD CONSTRAINT t_x_key UNIQUE (x)"]);
+
+        // On a partitioned table.
+        let planned =
+            plan_with(&[add_constraint("t", Constraint { on_partitioned_table: true, ..check_constraint() })], &lock_safe()).expect("plan");
+        assert_eq!(planned.statements, ["ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0))"]);
+
+        // On a table the plan creates: the diff writes its constraints in CREATE TABLE, but a
+        // caller may pass them apart.
+        let changes = [Change::CreateTable(table("public", "t", vec![col("x", None)])), add_constraint("t", check_constraint())];
+        let planned = plan_with(&changes, &lock_safe()).expect("plan");
+        assert_eq!(planned.statements[1], "ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0))");
+        assert!(!planned.statements.iter().any(|s| s.contains("VALIDATE")), "{:?}", planned.statements);
+    }
+
+    #[test]
+    fn set_not_null_runs_via_a_validated_check_only_with_the_policy() {
+        let t = QualName::new("public", "t");
+        let set_not_null = Change::SetNotNull { table: t.clone(), column: "x".into(), ancestors: vec![] };
+        assert_eq!(
+            plan(std::slice::from_ref(&set_not_null)).expect("plan").statements,
+            ["ALTER TABLE public.t ALTER COLUMN x SET NOT NULL"]
+        );
+
+        let planned = plan_with(std::slice::from_ref(&set_not_null), &lock_safe()).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "ALTER TABLE public.t ADD CONSTRAINT pgmig_not_null_x CHECK (x IS NOT NULL) NOT VALID",
+                "ALTER TABLE public.t VALIDATE CONSTRAINT pgmig_not_null_x",
+                "ALTER TABLE public.t ALTER COLUMN x SET NOT NULL",
+                "ALTER TABLE public.t DROP CONSTRAINT pgmig_not_null_x",
+            ]
+        );
+        assert!(planned.non_transactional.is_empty());
+        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+
+        // The sequence keeps the change's place: before the constraints added over the column.
+        let changes = [add_constraint("t", check_constraint()), set_not_null];
+        let planned = plan_with(&changes, &lock_safe()).expect("plan");
+        assert_eq!(planned.statements.len(), 6, "{:?}", planned.statements);
+        assert_eq!(planned.statements[2], "ALTER TABLE public.t ALTER COLUMN x SET NOT NULL");
+        assert_eq!(planned.statements[4], "ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0)) NOT VALID");
+
+        // A partition's own column keeps the plain statement.
+        let own = Change::SetNotNull { table: t.clone(), column: "x".into(), ancestors: vec![QualName::new("public", "p")] };
+        assert_eq!(plan_with(&[own], &lock_safe()).expect("plan").statements, ["ALTER TABLE public.t ALTER COLUMN x SET NOT NULL"]);
+
+        // On a table the plan creates.
+        let changes = [
+            Change::CreateTable(table("public", "t", vec![col("x", None)])),
+            Change::SetNotNull { table: t.clone(), column: "x".into(), ancestors: vec![] },
+        ];
+        let planned = plan_with(&changes, &lock_safe()).expect("plan");
+        assert!(
+            planned.statements.last().is_some_and(|s| s == "ALTER TABLE public.t ALTER COLUMN x SET NOT NULL"),
+            "{:?}",
+            planned.statements
+        );
+        assert!(!planned.statements.iter().any(|s| s.contains("pgmig_not_null")), "{:?}", planned.statements);
+
+        // On a partitioned parent the sequence runs too, uniformly: nothing in a SetNotNull says
+        // the table is partitioned, so its plan must not depend on an unrelated change (pinned
+        // here beside an AttachPartition of that parent, and as the sole change, where no other
+        // change says so either).
+        let set_not_null = Change::SetNotNull { table: t.clone(), column: "x".into(), ancestors: vec![] };
+        let sequence = [
+            "ALTER TABLE public.t ADD CONSTRAINT pgmig_not_null_x CHECK (x IS NOT NULL) NOT VALID",
+            "ALTER TABLE public.t VALIDATE CONSTRAINT pgmig_not_null_x",
+            "ALTER TABLE public.t ALTER COLUMN x SET NOT NULL",
+            "ALTER TABLE public.t DROP CONSTRAINT pgmig_not_null_x",
+        ];
+        assert_eq!(plan_with(std::slice::from_ref(&set_not_null), &lock_safe()).expect("plan").statements, sequence);
+        let attach = Change::AttachPartition {
+            table: QualName::new("public", "c"),
+            partition_of: pgmig_model::PartitionOf { parent: t.clone(), bound: "FOR VALUES FROM (1) TO (10)".into() },
+            columns: vec![],
+        };
+        let planned = plan_with(&[attach, set_not_null], &lock_safe()).expect("plan");
+        assert_eq!(planned.statements[..4], sequence, "{:?}", planned.statements);
+        assert_eq!(planned.statements[4], "ALTER TABLE public.t ATTACH PARTITION public.c FOR VALUES FROM (1) TO (10)");
+    }
+
+    #[test]
+    fn a_skipped_lock_safe_change_takes_its_whole_sequence_with_it() {
+        use pgmig_diff::ChangeKind;
+        let changes = [
+            add_constraint("t", check_constraint()),
+            Change::SetNotNull { table: QualName::new("public", "t"), column: "x".into(), ancestors: vec![] },
+            Change::CreateSchema("other".into()),
+        ];
+        // Skipping the constraint leaves no NOT VALID add and no VALIDATE behind.
+        let (kept, skipped) = skip(&changes, &[ChangeKind::AddConstraint].into(), &lock_safe());
+        assert_eq!(skipped.iter().map(ToString::to_string).collect::<Vec<_>>(), ["add_constraint public.t.t_x_check (policy)"]);
+        let planned = plan_with(&kept, &lock_safe()).expect("plan");
+        assert!(
+            !planned.statements.iter().any(|s| s.contains("t_x_check") || s.contains("VALIDATE CONSTRAINT t")),
+            "{:?}",
+            planned.statements
+        );
+        assert!(planned.statements.iter().any(|s| s.contains("pgmig_not_null_x")), "{:?}", planned.statements);
+
+        // Skipping the SET NOT NULL leaves no temporary check behind.
+        let (kept, skipped) = skip(&changes, &[ChangeKind::SetNotNull].into(), &lock_safe());
+        assert_eq!(skipped.iter().map(ToString::to_string).collect::<Vec<_>>(), ["set_not_null public.t.x (policy)"]);
+        let planned = plan_with(&kept, &lock_safe()).expect("plan");
+        assert!(!planned.statements.iter().any(|s| s.contains("pgmig_not_null")), "{:?}", planned.statements);
+        assert_eq!(
+            planned.statements,
+            [
+                "CREATE SCHEMA other",
+                "ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0)) NOT VALID",
+                "ALTER TABLE public.t VALIDATE CONSTRAINT t_x_check",
+            ]
+        );
+
+        // And nothing is skipped when the kinds are not skipped.
+        assert_eq!(skip(&changes, &BTreeSet::new(), &lock_safe()).1, vec![]);
+    }
+
     #[test]
     fn units_split_a_plan_at_commit_points_and_statements_outside_a_transaction() {
         let plan = |n: usize, commit_after: Option<usize>, non_transactional: &[usize]| Plan {
@@ -3360,6 +3657,11 @@ mod tests {
         assert_eq!(opts, PlanOptions { unqualified_schema: Some("app".into()), ..PlanOptions::default() });
         let opts: PlanOptions = serde_json::from_str(r#"{"unqualified_schema":null,"concurrent_indexes":true}"#).expect("new shape");
         assert!(opts.concurrent_indexes);
+        assert!(!opts.not_valid_constraints && !opts.set_not_null_via_check);
+        let opts: PlanOptions =
+            serde_json::from_str(r#"{"unqualified_schema":null,"not_valid_constraints":true,"set_not_null_via_check":true}"#)
+                .expect("lock-safe shape");
+        assert!(opts.not_valid_constraints && opts.set_not_null_via_check);
     }
 
     fn partition(name: &str, parent: &str, bound: &str) -> Table {

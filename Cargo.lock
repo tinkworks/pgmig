@@ -714,6 +714,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgmig-ffi"
+version = "0.1.0"
+dependencies = [
+ "pgmig",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pgmig-inspect"
 version = "0.1.0"
 dependencies = [
