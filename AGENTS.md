@@ -51,14 +51,12 @@ After any change: `cargo c && cargo lint && cargo t`.
 
 ## Releasing
 
-Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. `scripts/release.sh X.Y.Z`
-opens a release PR: it bumps the workspace version (and the `=X.Y.Z` pins on the internal path
-dependencies in root `Cargo.toml`) and moves the Unreleased entries under the new version. Merging
-it runs `.github/workflows/release.yml`: `pgmig` binaries for Linux (gnu + musl) / macOS / Windows,
-`scripts/publish.sh` to crates.io via trusted publishing (environment `crates-io`; skips crates
-already published, so reruns are safe), then the tag and GitHub release with the changelog section
-as notes. Every crate is published and they share one version. Run the workflow by hand for a dry
-run.
+Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. A release is dispatched by hand from `main`
+(`gh workflow run release.yml`): it picks the newest green `main` commit, builds the seven CLI archives,
+packages and publishes the workspace crates with `scripts/publish.sh`, tags the commit and opens a bump pull
+request that raises the workspace version, the internal `=X.Y.Z` pins and `Cargo.lock` to the next patch. See
+`RELEASING.md` for the limits, locks, owner setup and what each failure means. Run the workflow by hand for a dry
+run on a branch.
 
 ## Map
 
