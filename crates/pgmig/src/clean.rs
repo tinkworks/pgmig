@@ -56,18 +56,9 @@ pub fn schema_plan_clean(target: &str, opts: &Options) -> Result<SchemaClean> {
     let full = inspect(&mut conn)?;
     let first = |rows: Vec<pgmig_conn::Row>| rows.into_iter().next().and_then(|r| r.into_iter().next().flatten());
     let database = first(conn.query("SELECT current_database()")?).unwrap_or_default();
-    // pgmem has no inet_server_addr() (kaeawc/pgmem#255): its address is then unknown, and the
-    // target's host alone decides.
-    let (server_address, server_local) = match conn.query("SELECT host(inet_server_addr())") {
-        // NULL: a Unix socket.
-        Ok(rows) => {
-            let addr = first(rows);
-            let local = addr.as_deref().is_none_or(is_loopback);
-            (addr, local)
-        }
-        Err(e) if e.code.as_deref() == Some("42883") => (None, false),
-        Err(e) => return Err(e.into()),
-    };
+    // NULL: a Unix socket.
+    let server_address = first(conn.query("SELECT host(inet_server_addr())")?);
+    let server_local = server_address.as_deref().is_none_or(is_loopback);
     // Local when the target names only this machine (a published container port reports the
     // container's address) or the server says so (a name that resolves to loopback).
     let local = Conn::is_local_target(target)? || server_local;

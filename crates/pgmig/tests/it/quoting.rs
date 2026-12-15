@@ -4,16 +4,12 @@
 //! server leaves bare (`json` on 16). That is always valid SQL. Quoting less than the server is a
 //! bug on any version; on the newest version the two must agree exactly.
 
-use crate::support::{TestDb, postgres_dsn};
+use crate::support::TestDb;
 
 const NEWEST_MAJOR: u32 = 18;
 
 #[test]
 fn quote_ident_matches_server_for_keywords() {
-    if postgres_dsn().is_none() {
-        eprintln!("skipped on pgmem: no pg_get_keywords() (kaeawc/pgmem#164)");
-        return;
-    }
     let db = TestDb::new();
     let mut conn = db.connect();
     let version: u32 = conn.query("SHOW server_version_num").expect("server_version_num")[0][0]

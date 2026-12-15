@@ -121,8 +121,7 @@ pub struct Table {
 /// diff compares them with the table it becomes. Checks and foreign keys are not here: a
 /// partition's copies of those have the parent's names.
 ///
-/// On pgmem, which leaves `conparentid` and the attached index's `pg_inherits` row unset
-/// (kaeawc/pgmem#205, kaeawc/pgmem#289), they are those the partition has defined like its
+/// Where the catalog marks are absent, they are those the partition has defined like its
 /// parent's ([`inherited_constraint`], [`inherited_index`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inherited {

@@ -210,10 +210,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         if text(&row, 11, "columns")? == "t" {
             marked.insert(table.clone());
         }
-        let default = match row.get(5).cloned().flatten() {
-            Some(expr) => Some(qualify_regclass_literals(&expr, |literal| resolve_cached(conn, &mut resolved, literal))?),
-            None => None,
-        };
+        let default = row.get(5).cloned().flatten();
         let mut default_sequences = Vec::new();
         for literal in default.as_deref().map(nextval_arguments).unwrap_or_default() {
             if let Some(seq) = resolve_cached(conn, &mut resolved, &literal)?
@@ -246,8 +243,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         }
     }
 
-    // A constraint's schema is its table's: pgmem reports `connamespace` as `public` for every
-    // constraint (kaeawc/pgmem#147), and Postgres always puts a table's constraints in its schema.
+    // A constraint's schema is its table's: Postgres always puts a table's constraints in its
+    // schema, so it is taken from the table rather than `connamespace`.
     // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; inherited ones are the parent's.
     // A partition's copies of its parent's primary key, unique and exclusion constraints are read
     // too, into [`Table::inherited`]; its copies of checks and foreign keys have the parent's names.
@@ -331,9 +328,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
 /// table's columns too), so a column stays only when it differs from the parent's
 /// ([`partition_column_differs`]).
 ///
-/// pgmem leaves the marks unset: `attinhcount` 0 (kaeawc/pgmem#288), `coninhcount` and
-/// `conparentid` 0 (kaeawc/pgmem#205), no `pg_inherits` row for an attached index
-/// (kaeawc/pgmem#289). A partition none of whose columns is marked (on Postgres, a partition of a
+/// A partition none of whose columns is marked (on Postgres, a partition of a
 /// table without columns, which has nothing to leave out) is compared with its parent instead:
 /// constraints and indexes defined like the parent's ([`inherited_constraint`],
 /// [`inherited_index`]) are taken for the parent's, and its copies of the parent's indexes and
@@ -433,9 +428,8 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
 
 /// Domains and their check constraints.
 ///
-/// pgmem leaves `typdefaultbin` empty and keeps only `typdefault` (kaeawc/pgmem#265), so the
-/// default falls back to it. On Postgres the two are set together, and `pg_get_expr` prints the
-/// default under inspection's search path.
+/// The default is read from `typdefaultbin`, falling back to `typdefault` where the binary form
+/// is absent; `pg_get_expr` prints it under inspection's search path.
 fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
     let what = "domains";
     let domains = format!(
@@ -545,8 +539,7 @@ fn qual_name(row: &Row, schema: usize, name: usize) -> Option<QualName> {
     Some(QualName::new(row.get(schema).cloned().flatten()?, row.get(name).cloned().flatten()?))
 }
 
-/// The elements of an `int2vector` as the server prints it (`1 2`; pgmem prints `{1,2}`,
-/// kaeawc/pgmem#170), as text.
+/// The elements of an `int2vector` as the server prints it (`1 2`), as text.
 fn int_vector(printed: &str) -> impl Iterator<Item = String> + '_ {
     printed.trim_start_matches('{').trim_end_matches('}').split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_owned)
 }
@@ -570,8 +563,8 @@ fn user_type(row: &Row, schema: usize, name: usize) -> Option<QualName> {
 
 /// The arguments of `nextval('<name>'::regclass)` calls in an expression as `pg_get_expr` prints
 /// it, unquoted from their literals. The server always prints the `regclass` cast, so this reads
-/// only its own output. Postgres records the same references in `pg_depend`, but pgmem does not
-/// (kaeawc/pgmem#155), and reading the expression gives the same answer on both.
+/// only its own output; `pg_depend` records the same references, and reading the expression gives
+/// the same answer on both.
 pub fn nextval_arguments(expr: &str) -> Vec<String> {
     const CALL: &str = "nextval('";
     let mut out = Vec::new();
@@ -602,72 +595,6 @@ pub fn nextval_arguments(expr: &str) -> Vec<String> {
     out
 }
 
-/// The `'<name>'::regclass` literals in an expression as the server prints it: each literal's byte
-/// range (quotes included) and its unquoted text. String literals and quoted identifiers are skipped
-/// whole, so a quote inside them starts nothing.
-fn regclass_literals(expr: &str) -> Vec<(std::ops::Range<usize>, String)> {
-    const CAST: &str = "::regclass";
-    let bytes = expr.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let quote = bytes[i];
-        if quote != b'\'' && quote != b'"' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut text = Vec::new();
-        i += 1;
-        let mut closed = false;
-        while i < bytes.len() {
-            if bytes[i] == quote {
-                if bytes.get(i + 1) == Some(&quote) {
-                    text.push(quote);
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                closed = true;
-                break;
-            }
-            text.push(bytes[i]);
-            i += 1;
-        }
-        if !closed {
-            break;
-        }
-        if quote == b'\'' && expr[i..].starts_with(CAST) {
-            out.push((start..i, String::from_utf8_lossy(&text).into_owned()));
-        }
-    }
-    out
-}
-
-/// `expr` with every unqualified `regclass` literal naming a user relation rewritten to the
-/// qualified, quoted form the server prints under inspection's search path
-/// (`nextval('public.t_id_seq'::regclass)`). `resolve` looks a literal up. On Postgres there is
-/// nothing to rewrite; pgmem prints `public` relations unqualified (kaeawc/pgmem#226), which would
-/// otherwise compare unequal to a Postgres target's defaults on every run.
-fn qualify_regclass_literals(expr: &str, mut resolve: impl FnMut(&str) -> Result<Option<QualName>>) -> Result<String> {
-    let mut out = String::new();
-    let mut last = 0;
-    for (range, literal) in regclass_literals(expr) {
-        if !is_unqualified(&literal) {
-            continue;
-        }
-        let Some(name) = resolve(&literal)? else { continue };
-        if name.schema == "pg_catalog" {
-            continue;
-        }
-        out.push_str(&expr[last..range.start]);
-        out.push_str(&quote_literal(&name.to_string()));
-        last = range.end;
-    }
-    out.push_str(&expr[last..]);
-    Ok(out)
-}
-
 /// [`resolve_relation`], remembering answers in `resolved` by literal.
 fn resolve_cached(conn: &mut Conn, resolved: &mut BTreeMap<String, Option<QualName>>, literal: &str) -> Result<Option<QualName>> {
     if let Some(found) = resolved.get(literal) {
@@ -681,9 +608,8 @@ fn resolve_cached(conn: &mut Conn, resolved: &mut BTreeMap<String, Option<QualNa
 /// The relation a `regclass` literal names, resolved by the server with inspection's search path,
 /// where `regclass` output names every user relation with its schema.
 ///
-/// pgmem prints a `public` relation unqualified whatever the search path (kaeawc/pgmem#226), so a
-/// literal that resolves to nothing is also tried in `public`. On Postgres that never matches: an
-/// unqualified literal there is a `pg_catalog` relation, which the first lookup finds.
+/// A literal that resolves to nothing is also tried in `public`: on Postgres that never matches an
+/// unqualified literal (it is a `pg_catalog` relation, which the first lookup finds).
 fn resolve_relation(conn: &mut Conn, literal: &str) -> Result<Option<QualName>> {
     let found = lookup_relation(conn, literal)?;
     if found.is_some() || !is_unqualified(literal) {
@@ -732,45 +658,7 @@ fn text(row: &Row, column: usize, what: &'static str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{int_array, int_vector, is_unqualified, nextval_arguments, qualify_regclass_literals, regclass_literals};
-    use pgmig_model::QualName;
-
-    #[test]
-    fn unqualified_regclass_literals_are_rewritten_qualified() {
-        let resolve = |literal: &str| {
-            Ok(match literal {
-                "t_id_seq" => Some(QualName::new("public", "t_id_seq")),
-                "\"Seq\"" => Some(QualName::new("Odd", "Seq")),
-                "pg_class" => Some(QualName::new("pg_catalog", "pg_class")),
-                _ => None,
-            })
-        };
-        let q = |expr: &str| qualify_regclass_literals(expr, resolve).expect("rewrite");
-        assert_eq!(q("nextval('t_id_seq'::regclass)"), "nextval('public.t_id_seq'::regclass)");
-        assert_eq!(q("nextval('\"Seq\"'::regclass)"), "nextval('\"Odd\".\"Seq\"'::regclass)");
-        assert_eq!(
-            q("(nextval('t_id_seq'::regclass) + nextval('app.s'::regclass))"),
-            "(nextval('public.t_id_seq'::regclass) + nextval('app.s'::regclass))"
-        );
-        assert_eq!(q("'pg_class'::regclass"), "'pg_class'::regclass");
-        assert_eq!(q("nextval('missing'::regclass)"), "nextval('missing'::regclass)");
-        assert_eq!(q("'t_id_seq'::text"), "'t_id_seq'::text");
-    }
-
-    #[test]
-    fn regclass_literals_are_found_with_their_ranges() {
-        let expr = "nextval('t_id_seq'::regclass)";
-        let found = regclass_literals(expr);
-        assert_eq!(found, [(8..18, "t_id_seq".to_owned())]);
-        assert_eq!(&expr[found[0].0.clone()], "'t_id_seq'");
-        assert_eq!(
-            regclass_literals("(nextval('\"Odd\".\"It''s\"'::regclass) + 'x'::text::regclass::oid)"),
-            [(9..24, "\"Odd\".\"It's\"".to_owned())]
-        );
-        assert!(regclass_literals("'nextval(''x''::regclass)'::text").is_empty());
-        assert!(regclass_literals("(\"it's\" + 1)").is_empty());
-        assert!(regclass_literals("'unterminated").is_empty());
-    }
+    use super::{int_array, int_vector, is_unqualified, nextval_arguments};
 
     #[test]
     fn qualified_names_are_told_apart() {

@@ -551,11 +551,12 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pgmem"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "336d8994a92691274d45806c7bcc8b2dfb181e230c57e1b400bde0d8c13e96bf"
+checksum = "26d6ac000c81ec0009e74a0ebd332f2a11dce59418a868df18144501f377cfbc"
 dependencies = [
  "pgmem-exec",
+ "pgmem-parse",
  "pgmem-storage",
  "pgmem-types",
  "pgmem-wire",
@@ -564,9 +565,9 @@ dependencies = [
 
 [[package]]
 name = "pgmem-catalog"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ee41723a52a52d6e3a4fe91e8a85f1e309cca48725c45e503d05104fb202197"
+checksum = "7eee3142d281980f92a73f9d6b5d5216c230c3a7022e7cc52066b1a3e75ef0b4"
 dependencies = [
  "pgmem-ir",
  "pgmem-types",
@@ -574,9 +575,9 @@ dependencies = [
 
 [[package]]
 name = "pgmem-exec"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03b73e7de95e5e08ccea3cff6236eb159388cc546876b9e067329012b3ccb317"
+checksum = "5dabbd62473ead65e9ce71738dbf6c364d1c2e44ecae59740a16eccd9e184bc8"
 dependencies = [
  "blowfish",
  "getrandom 0.4.3",
@@ -595,15 +596,15 @@ dependencies = [
 
 [[package]]
 name = "pgmem-ir"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13d6424eb2759e966b0bdc3196d8612c37dfefd234e82c804d3df12e8420f70a"
+checksum = "8ac8944df9918cb40ecb50c567e2309d21354951d5bd15db9b7fd8803ce288ba"
 
 [[package]]
 name = "pgmem-parse"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15b7dc663663ea52e13ad68de5ccf52f0b1493def43f9d481fcb7a10e225bf22"
+checksum = "18a44ba7c0de5a86bf0bafcb17f9ac1c3620af2d2360c8f1c6d17a21451c630f"
 dependencies = [
  "pgmem-ir",
  "pgmem-types",
@@ -612,9 +613,9 @@ dependencies = [
 
 [[package]]
 name = "pgmem-storage"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "183447420d3c2a67133aefe5749fd3efdb250a4c693a8be230094e3327ae8857"
+checksum = "6cb2228eecb9d7d94b74e477e275f399e0417ddb66a44c874030376fd3110e28"
 dependencies = [
  "pgmem-catalog",
  "pgmem-types",
@@ -622,9 +623,9 @@ dependencies = [
 
 [[package]]
 name = "pgmem-types"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ba1e7f074f7f6fb969dcbd5495b5d73685a6a1a6430a68ee97a885f01d08caa"
+checksum = "a73bcb2a4c7b76b52dd5a9b9c8b9a9bf1a96c2824a5a788f81fa1a23bcc32f08"
 dependencies = [
  "jiff",
  "num-bigint",
@@ -636,9 +637,9 @@ dependencies = [
 
 [[package]]
 name = "pgmem-wire"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03b825c7c55178e6975be8c7b3d1158e1a57c2b5cc5ac2ca7a7b88ee2dc9049d"
+checksum = "bcd45b27e8da23a3d4875352e755417284ddf3f869095353ceb52d8a4bd42763"
 dependencies = [
  "pgmem-exec",
  "pgmem-ir",

@@ -95,8 +95,7 @@ pub fn canonical(model: &Model) -> String {
         let mut constraints: Vec<_> = constraints.iter().collect();
         constraints.sort_by(|a, b| a.name.cmp(&b.name));
         for c in constraints {
-            // The body: Postgres prints `NOT VALID` after it, pgmem does not (kaeawc/pgmem#266);
-            // `validated` says it.
+            // `validated` says whether the body ends in `NOT VALID`.
             let DomainConstraint { name, definition: _, validated, comment } = c;
             w.tag("domain_constraint").str(name).str(c.body()).bool(*validated).opt(comment).end();
         }

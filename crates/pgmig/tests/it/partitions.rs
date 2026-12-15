@@ -119,10 +119,9 @@ fn clean_drops_partitions_before_their_parents() {
     assert_eq!(Options::default().managed(&inspect(&mut db.connect()).expect("inspect")), Model::empty_database());
 }
 
-/// On Postgres the catalog marks what a partition has from its parent, so an index or unique
+/// The catalog marks what a partition has from its parent, so an index or unique
 /// constraint of the partition's own stays in its model even when it is defined like its
-/// parent's. pgmem leaves the marks unset (kaeawc/pgmem#205, #288, #289), and pgmig then takes
-/// what is defined like the parent's for the parent's.
+/// parent's.
 #[test]
 fn a_partitions_own_index_and_key_defined_like_its_parents_stay_its_own() {
     let base = "
@@ -141,19 +140,12 @@ fn a_partitions_own_index_and_key_defined_like_its_parents_stay_its_own() {
     let changes = diff(&model(base), &m);
     let mut statements = plan(&changes).expect("plan").statements;
     statements.sort();
-    if crate::support::postgres_dsn().is_some() {
-        assert_eq!(indexes, ["t_1_dup"]);
-        assert_eq!(constraints, ["t_1_own"]);
-        assert_eq!(
-            statements,
-            ["ALTER TABLE public.t_1 ADD CONSTRAINT t_1_own UNIQUE (id)", "CREATE INDEX t_1_dup ON public.t_1 USING btree (v)"]
-        );
-    } else {
-        // kaeawc/pgmem#289 (the index), kaeawc/pgmem#205 (the constraint).
-        assert!(indexes.is_empty(), "{indexes:?}");
-        assert!(constraints.is_empty(), "{constraints:?}");
-        assert!(statements.is_empty(), "{statements:?}");
-    }
+    assert_eq!(indexes, ["t_1_dup"]);
+    assert_eq!(constraints, ["t_1_own"]);
+    assert_eq!(
+        statements,
+        ["ALTER TABLE public.t_1 ADD CONSTRAINT t_1_own UNIQUE (id)", "CREATE INDEX t_1_dup ON public.t_1 USING btree (v)"]
+    );
 }
 
 #[test]
