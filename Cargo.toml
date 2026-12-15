@@ -29,6 +29,7 @@ pgmig-sql = { path = "crates/pgmig-sql", version = "=0.2.0" }
 # Versions of shared dependencies (postgres, tokio) must match pgmem's or `cargo deny` fails on duplicates.
 pgmem = { version = "0.2.0", default-features = false, features = ["server"] }
 
+libc = "0.2"
 anyhow = { version = "1", default-features = false, features = ["std"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
