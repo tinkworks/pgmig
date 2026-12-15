@@ -8,6 +8,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- The `pgmig-ffi` crate: pgmig over a C ABI (`pgmig_version`, `pgmig_call`, `pgmig_free`,
+  JSON request/response envelopes around the library's `api` commands), building static and
+  dynamic libraries with a checked-in `pgmig.h`, for the Go package and other language
+  bindings. Every returned buffer is freed with `pgmig_free`.
+
 - `schema apply --plan` now refuses a saved plan (`plan_stale`, naming the copy) when a detached
   partition's copy of its parent's index or constraint that the plan names (to rename, drop,
   alter or comment on) was renamed out of band after the plan was saved. The names are recorded
