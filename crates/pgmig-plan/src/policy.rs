@@ -40,6 +40,10 @@
 //! - a type whose `rename_enum`, `rename_domain` or `rename_composite_type` is skipped keeps its old
 //!   name: a change whose statement casts to the new one (`::name` or `::schema.name`, as the
 //!   server prints a default or a check) is skipped, matched on text like an enum value;
+//! - an enum whose `recreate_enum` is skipped keeps its old type and values: the conversions are
+//!   part of that one change and go with it, and so do the changes ordered after it on the columns
+//!   it converts — their defaults set or dropped, a constraint or index over them, a column added
+//!   of the type — which would cast to values the old type may not have;
 //!
 //! and on one column:
 //!
@@ -60,7 +64,7 @@
 
 use std::collections::BTreeSet;
 
-use pgmig_diff::{Change, ChangeKind, CommentTarget};
+use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
 use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +191,10 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         {
             return true;
         }
+        // An enum not recreated: what is ordered after the conversion on its columns waits with it.
+        Change::RecreateEnum { name, columns, .. } if uses_converted(c, statement, name, columns) => {
+            return true;
+        }
         // A type not renamed: whatever casts to its new name waits with the rename.
         Change::RenameEnum { from, to } | Change::RenameDomain { from, to } | Change::RenameCompositeType { from, to }
             if statement.is_some_and(|st| mentions_type(st, &QualName::new(from.schema.clone(), to.clone()))) =>
@@ -211,6 +219,26 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether `c` (printed as `statement`) is ordered after a [`Change::RecreateEnum`] of `name` on
+/// one of the `columns` it converts: their defaults, a column added of the type, and a constraint
+/// or index over a converted column or casting to the type (see the module doc).
+fn uses_converted(c: &Change, statement: Option<&str>, name: &QualName, columns: &[EnumColumnUse]) -> bool {
+    let converted =
+        |table: &QualName, cols: &[String]| columns.iter().any(|u| &u.table == table && cols.iter().any(|col| col == &u.column));
+    use Change::*;
+    match c {
+        SetDefault { table, column, .. } | DropDefault { table, column, .. } => {
+            columns.iter().any(|u| &u.table == table && &u.column == column)
+        }
+        AddColumn { column, .. } => column.type_ref.as_ref() == Some(name),
+        AddConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
+            converted(table, &constraint.columns) || statement.is_some_and(|st| mentions_type(st, name))
+        }
+        CreateIndex { table, index } => converted(table, &index.columns) || statement.is_some_and(|st| mentions_type(st, name)),
         _ => false,
     }
 }
@@ -286,6 +314,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         RenameSequence { follows, .. } => follows.iter().map(|o| &o.table).collect(),
         SetSequenceOwner { owned_by, old, .. } => owned_by.iter().chain(old).map(|o| &o.table).collect(),
         RenameTable { from, .. } => vec![from],
+        RecreateEnum { columns, .. } => columns.iter().map(|c| &c.table).collect(),
         SetComment { target, .. } => match target {
             CommentTarget::Table(table)
             | CommentTarget::Column { table, .. }
@@ -577,6 +606,61 @@ mod tests {
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropDefault]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
         assert_eq!(skipped.len(), 3);
+    }
+
+    #[test]
+    fn a_skipped_recreate_takes_the_changes_on_its_columns_with_it() {
+        let mood = QualName::new("public", "mood");
+        let t = QualName::new("public", "t");
+        let recreate = || Change::RecreateEnum {
+            name: mood.clone(),
+            from: vec!["a".into(), "b".into()],
+            to: vec!["a".into()],
+            columns: vec![pgmig_diff::EnumColumnUse {
+                table: t.clone(),
+                column: "m".into(),
+                array: false,
+                default: None,
+                preserve_default: true,
+            }],
+            constraints: vec![],
+            indexes: vec![],
+            comment: None,
+        };
+        let set_default = |column: &str, default: &str| Change::SetDefault {
+            table: t.clone(),
+            column: column.into(),
+            default: default.into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            ancestors: vec![],
+        };
+        let check = Constraint {
+            name: "t_m_check".into(),
+            kind: ConstraintKind::Check,
+            definition: "CHECK ((m <> 'a'::public.mood))".into(),
+            columns: vec!["m".into()],
+            references: None,
+            deferrable: false,
+            deferred: false,
+            validated: true,
+            comment: None,
+            index_definition: None,
+            on_partitioned_table: false,
+        };
+        let changes = vec![
+            recreate(),
+            set_default("m", "'a'::public.mood"),
+            set_default("other", "'a'::public.mood"),
+            Change::AddConstraint { table: t.clone(), constraint: check },
+            Change::DropDefault { table: QualName::new("public", "u"), column: "m".into(), sequences: vec![], ancestors: vec![] },
+        ];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::RecreateEnum]), &PlanOptions::default());
+        // The other table's and column's changes stay; the converted column's go with the recreate.
+        assert_eq!(kept, changes[2..3].iter().chain(changes[4..].iter()).cloned().collect::<Vec<_>>());
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped.iter().skip(1).all(|s| s.because == Some(Cause { kind: ChangeKind::RecreateEnum, object: "public.mood".into() })));
+        assert!(skipped[0].statement.as_deref().is_some_and(|st| st.contains("CREATE TYPE public.mood_pgmig_new")));
     }
 
     #[test]

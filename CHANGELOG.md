@@ -310,6 +310,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   through a pooler's direct URL instead. `pgmig_migrate::Dir::embedded` holds the same migrations and
   sum in memory for the migrate crate's own callers; its file-changing operations (sum file, remove,
   rehash, rebase) refuse it with an error naming the operation.
+- Removing or reordering enum values: the type is recreated instead of refused. A pre-check fails
+  the apply while a row still holds a removed value (naming the value, table and column); then the
+  new type is created under a temporary name, the columns of the type (and arrays of it) are
+  converted through `text` with their defaults and the constraints and indexes that cast to the type
+  (and the foreign keys touching a converted column on either side) dropped and restored around it,
+  the old type is dropped and the new one renamed into place, all
+  in one transaction. A domain over the type, a composite type's attribute of it, or a partition's
+  own default on a column of it still refuses the plan, naming the use. Skipping `recreate_enum`
+  leaves the type (and the conversions) out as one change.
 
 ### Changed
 

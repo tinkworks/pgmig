@@ -97,10 +97,18 @@
 //! left alone, or one pgmig does not manage (filtered out, or outside the schema in scope). Such a
 //! reference orders nothing; the plan assumes the object exists.
 //!
-//! Changes Postgres cannot make in place (removing or reordering enum values, a new base type for a
-//! domain something keeps using, a new attribute type for a composite type a table column uses, a
-//! new partition key; see `pgmig_diff` for the partition changes) fail the plan with
-//! [`Error::Unsupported`].
+//! Removing or reordering enum values is planned by recreating the type
+//! ([`Change::RecreateEnum`]): a pre-check per removed value and converted column fails the apply
+//! while a row still holds the value, then the new type is created under a temporary name
+//! (`<name>_pgmig_new` in the same schema), the columns using the type are converted to it through
+//! `text` (their defaults dropped first and, when unchanged, set again after; the constraints and
+//! indexes the server prints casting to the type, and the foreign keys touching a converted column
+//! on either side, dropped and re-added around it), the old type is
+//! dropped and the new one renamed into place — all in the change's own statements, in one
+//! transaction, so a failure leaves the old type standing. Changes Postgres cannot make even that
+//! way (an enum a kept domain or composite attribute uses, a new base type for a domain something
+//! keeps using, a new attribute type for a composite type a table column uses, a new partition
+//! key; see `pgmig_diff` for the partition changes) fail the plan with [`Error::Unsupported`].
 //!
 //! # Partitions
 //!
@@ -152,7 +160,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition};
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, DomainConstraint, Generated, Identity, OwnedBy, QualName, SequenceOptions, quote_ident,
+    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Generated, Identity, OwnedBy, QualName, SequenceOptions, quote_ident,
     quote_literal,
 };
 use serde::{Deserialize, Serialize};
@@ -476,6 +484,11 @@ struct Step {
 /// `change` as steps: one statement, or with the policy, two for a key built concurrently (see
 /// [`using_index`]).
 fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
+    // A recreated enum is its own sequence of statements (see [`recreate_statements`]), all in
+    // the transaction that holds the change's place in the order.
+    if matches!(change, Change::RecreateEnum { .. }) {
+        return recreate_statements(change, opts).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
+    }
     let whole = &tables.whole;
     if opts.concurrent_indexes
         && let Some(pair) = using_index(change, opts, tables)
@@ -578,13 +591,14 @@ pub(crate) fn is_unsupported(change: &Change) -> bool {
 
 fn unsupported(change: &Change) -> Option<String> {
     match change {
-        Change::UnsupportedEnumChange { name, from, to } => {
+        Change::UnsupportedEnumChange { name, from, to, detail } => {
             let list = |labels: &[String]| labels.iter().map(|l| quote_literal(l)).collect::<Vec<_>>().join(", ");
-            Some(format!(
-                "enum {name}: values ({}) cannot become ({}); only adding values and renaming one value in place are supported, not removing or reordering values",
-                list(from),
-                list(to)
-            ))
+            let why = if detail.is_empty() {
+                "removing or reordering values requires recreating the type, which cannot convert every use of it".to_owned()
+            } else {
+                detail.clone()
+            };
+            Some(format!("enum {name}: values ({}) cannot become ({}): {why}", list(from), list(to)))
         }
         Change::UnsupportedDomainChange { name, from, to, used_by } => Some(format!(
             "domain {name}: the base type cannot change from {from} to {to}; Postgres cannot change it in place, and the domain cannot be dropped and created again while {} {} it",
@@ -648,7 +662,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::DropIndex { .. }
         | Change::DropDomainDefault { .. }
         | Change::DropDomainConstraint { .. } => 5,
-        Change::AlterColumnType { .. } | Change::AlterAttributeType { .. } => 6,
+        Change::AlterColumnType { .. } | Change::AlterAttributeType { .. } | Change::RecreateEnum { .. } => 6,
         Change::SetDefault { .. } | Change::SetDomainDefault { .. } => 7,
         Change::DropNotNull { .. } | Change::SetNotNull { .. } | Change::DropDomainNotNull { .. } | Change::SetDomainNotNull { .. } => 8,
         // After the type, the dropped default and NOT NULL that adding an identity needs.
@@ -849,6 +863,35 @@ fn object_deps(change: &Change) -> Deps {
         }
         Change::AddEnumValue { name, .. } | Change::RenameEnumValue { name, .. } => {
             Deps { alters: vec![Object::Type(name.clone())], ..Deps::default() }
+        }
+        // Recreating replaces the type under its name: it creates the type (the new one, renamed
+        // into place) and drops the old one, so what starts using the type runs after it and what
+        // stops using it (a dropped column, table or domain over it, a column changing away)
+        // runs before it. The converted columns' own changes keep their phase order against it
+        // through the columns and column types it alters.
+        Change::RecreateEnum { name, columns, constraints, indexes, .. } => {
+            let mut alters = Vec::new();
+            let mut requires = vec![Object::Schema(name.schema.clone())];
+            for col in columns {
+                alters.push(column(&col.table, &col.column));
+                alters.push(Object::ColumnType(col.table.clone(), col.column.clone()));
+                requires.push(in_table(&col.table));
+            }
+            for c in constraints {
+                alters.push(constraint(&c.table, &c.constraint.name));
+                requires.push(in_table(&c.table));
+            }
+            for i in indexes {
+                alters.push(index_object(&i.table, &i.index.name));
+                requires.push(in_table(&i.table));
+            }
+            Deps {
+                creates: vec![Object::Type(name.clone()), Object::NewValues(name.clone())],
+                drops: vec![Object::Type(name.clone()), Object::OldValues(name.clone())],
+                alters,
+                requires,
+                ..Deps::default()
+            }
         }
         Change::UnsupportedEnumChange { .. }
         | Change::UnsupportedDomainChange { .. }
@@ -1268,6 +1311,112 @@ fn create_index_if_not_exists(sql: &str, opts: &PlanOptions) -> String {
     sql.to_owned()
 }
 
+/// The temporary name a recreated enum is created under, in the enum's schema. A type of this
+/// name already there fails the apply (and rolls it back) instead of being taken over.
+fn temp_enum_name(name: &QualName) -> QualName {
+    QualName::new(name.schema.clone(), format!("{}_pgmig_new", name.name))
+}
+
+/// A [`Change::RecreateEnum`] as its statements (see the module doc): the pre-checks, the new type
+/// under its temporary name, the conversions, the old type dropped and the new one renamed into
+/// place, then what the conversion dropped restored. Defaults are set again only when they do not
+/// change (`preserve_default`): a changed default is its own change, ordered after this one.
+fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
+    let Change::RecreateEnum { name, from, to, columns, constraints, indexes, comment } = change else {
+        unreachable!("recreate_statements is called only for a RecreateEnum")
+    };
+    let n = |q: &QualName| opts.name(q);
+    let temp = temp_enum_name(name);
+    let mut out = Vec::new();
+    for label in from.iter().filter(|l| !to.contains(l)) {
+        for col in columns {
+            let held = if col.array {
+                format!(
+                    "SELECT 1 FROM {}, unnest({}) AS pgmig_value WHERE pgmig_value::text = {}",
+                    n(&col.table),
+                    quote_ident(&col.column),
+                    quote_literal(label)
+                )
+            } else {
+                format!("SELECT 1 FROM {} WHERE {}::text = {}", n(&col.table), quote_ident(&col.column), quote_literal(label))
+            };
+            let message = format!("pgmig: enum {name} value {label} is still used by {}.{}", col.table, quote_ident(&col.column));
+            out.push(format!("DO $$ BEGIN IF EXISTS ({held}) THEN RAISE EXCEPTION {}; END IF; END $$", quote_literal(&message)));
+        }
+    }
+    let new_type = Enum { name: temp.clone(), labels: to.to_vec(), comment: None };
+    out.push(statement(&Change::CreateEnum(new_type), opts));
+    for c in constraints {
+        out.push(statement(&Change::DropConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
+    }
+    for i in indexes {
+        out.push(statement(&Change::DropIndex { table: i.table.clone(), index: i.index.clone() }, opts));
+    }
+    for col in columns {
+        let column = quote_ident(&col.column);
+        if col.default.is_some() {
+            out.push(statement(
+                &Change::DropDefault { table: col.table.clone(), column: col.column.clone(), sequences: vec![], ancestors: vec![] },
+                opts,
+            ));
+        }
+        let (cast, ty) = if col.array {
+            (format!("{column}::text[]::{}[]", n(&temp)), format!("{}[]", n(&temp)))
+        } else {
+            (format!("{column}::text::{}", n(&temp)), n(&temp))
+        };
+        out.push(format!("ALTER TABLE {} ALTER COLUMN {column} TYPE {ty} USING {cast}", n(&col.table)));
+    }
+    let old_type = Enum { name: name.clone(), labels: from.to_vec(), comment: None };
+    out.push(statement(&Change::DropEnum(old_type), opts));
+    out.push(format!("ALTER TYPE {} RENAME TO {}", n(&temp), quote_ident(&name.name)));
+    if comment.is_some() {
+        out.push(statement(&Change::SetComment { target: CommentTarget::Type(name.clone()), comment: comment.clone() }, opts));
+    }
+    for c in constraints {
+        out.push(statement(&Change::AddConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
+        if c.constraint.comment.is_some() {
+            out.push(statement(
+                &Change::SetComment {
+                    target: CommentTarget::Constraint { table: c.table.clone(), name: c.constraint.name.clone() },
+                    comment: c.constraint.comment.clone(),
+                },
+                opts,
+            ));
+        }
+    }
+    for i in indexes {
+        out.push(statement(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone() }, opts));
+        if i.index.comment.is_some() {
+            out.push(statement(
+                &Change::SetComment {
+                    target: CommentTarget::Index { table: i.table.clone(), name: i.index.name.clone() },
+                    comment: i.index.comment.clone(),
+                },
+                opts,
+            ));
+        }
+    }
+    for col in columns {
+        if col.preserve_default
+            && let Some(default) = &col.default
+        {
+            out.push(statement(
+                &Change::SetDefault {
+                    table: col.table.clone(),
+                    column: col.column.clone(),
+                    default: default.clone(),
+                    sequences: vec![],
+                    old_sequences: vec![],
+                    ancestors: vec![],
+                },
+                opts,
+            ));
+        }
+    }
+    out
+}
+
 fn statement(change: &Change, opts: &PlanOptions) -> String {
     let n = |q: &QualName| opts.name(q);
     let ine = if opts.if_exists { " IF NOT EXISTS" } else { "" };
@@ -1378,6 +1527,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
                 quote_literal(to)
             )
         }
+        change @ Change::RecreateEnum { .. } => recreate_statements(change, opts).join("\n"),
         Change::UnsupportedEnumChange { name, .. } => format!("-- unsupported change to enum {}", n(name)),
         Change::UnsupportedDomainChange { name, .. } => format!("-- unsupported change to domain {}", n(name)),
         Change::UnsupportedCompositeChange { name, .. } => format!("-- unsupported change to composite type {}", n(name)),
@@ -1512,6 +1662,7 @@ fn column_def(c: &Column) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgmig_diff::{EnumColumnUse, EnumConstraintUse};
     use pgmig_model::{Enum, Sequence, Table};
 
     /// The JSON of a plan is part of pgmig's interface: a change here must be deliberate.
@@ -1890,16 +2041,118 @@ mod tests {
     }
 
     #[test]
-    fn removing_or_reordering_values_is_an_unsupported_change_error() {
+    fn removing_a_value_behind_a_domain_is_an_unsupported_change_error() {
         let changes = [
             Change::CreateSchema("app".into()),
-            Change::UnsupportedEnumChange { name: QualName::new("app", "mood"), from: vec!["a".into(), "b".into()], to: vec!["b".into()] },
+            Change::UnsupportedEnumChange {
+                name: QualName::new("app", "mood"),
+                from: vec!["a".into(), "b".into()],
+                to: vec!["b".into()],
+                detail: "domain app.d is over it".into(),
+            },
         ];
         let err = plan(&changes).expect_err("unsupported");
+        assert_eq!(err.to_string(), "unsupported changes: enum app.mood: values ('a', 'b') cannot become ('b'): domain app.d is over it");
+    }
+
+    #[test]
+    fn a_removed_value_recreates_the_type_and_converts_its_columns() {
+        let mood = QualName::new("app", "mood");
+        let people = QualName::new("app", "people");
+        let check = Constraint {
+            name: "people_mood_check".into(),
+            kind: ConstraintKind::Check,
+            definition: "CHECK ((mood <> 'sad'::app.mood))".into(),
+            columns: vec!["mood".into()],
+            references: None,
+            deferrable: false,
+            deferred: false,
+            validated: true,
+            comment: None,
+            index_definition: None,
+            on_partitioned_table: false,
+        };
+        let changes = vec![
+            Change::RecreateEnum {
+                name: mood.clone(),
+                from: vec!["sad".into(), "ok".into(), "happy".into()],
+                to: vec!["sad".into(), "happy".into()],
+                columns: vec![
+                    EnumColumnUse {
+                        table: people.clone(),
+                        column: "mood".into(),
+                        array: false,
+                        // The default changes (see the SetDefault below), so it is not restored.
+                        default: Some("'sad'::app.mood".into()),
+                        preserve_default: false,
+                    },
+                    EnumColumnUse { table: people.clone(), column: "moods".into(), array: true, default: None, preserve_default: true },
+                ],
+                constraints: vec![EnumConstraintUse { table: people.clone(), constraint: check }],
+                indexes: vec![],
+                comment: Some("how it feels".into()),
+            },
+            // The column's new default is ordered after the conversion.
+            Change::SetDefault {
+                table: people.clone(),
+                column: "mood".into(),
+                default: "'happy'::app.mood".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                ancestors: vec![],
+            },
+        ];
+        let p = plan(&changes).expect("plan");
         assert_eq!(
-            err.to_string(),
-            "unsupported changes: enum app.mood: values ('a', 'b') cannot become ('b'); only adding values and renaming one value \
-             in place are supported, not removing or reordering values"
+            p.statements,
+            [
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM app.people WHERE mood::text = 'ok') THEN RAISE EXCEPTION 'pgmig: enum app.mood value ok is still used by app.people.mood'; END IF; END $$",
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM app.people, unnest(moods) AS pgmig_value WHERE pgmig_value::text = 'ok') THEN RAISE EXCEPTION 'pgmig: enum app.mood value ok is still used by app.people.moods'; END IF; END $$",
+                "CREATE TYPE app.mood_pgmig_new AS ENUM ('sad', 'happy')",
+                "ALTER TABLE app.people DROP CONSTRAINT people_mood_check",
+                "ALTER TABLE app.people ALTER COLUMN mood DROP DEFAULT",
+                "ALTER TABLE app.people ALTER COLUMN mood TYPE app.mood_pgmig_new USING mood::text::app.mood_pgmig_new",
+                "ALTER TABLE app.people ALTER COLUMN moods TYPE app.mood_pgmig_new[] USING moods::text[]::app.mood_pgmig_new[]",
+                "DROP TYPE app.mood",
+                "ALTER TYPE app.mood_pgmig_new RENAME TO mood",
+                "COMMENT ON TYPE app.mood IS 'how it feels'",
+                "ALTER TABLE app.people ADD CONSTRAINT people_mood_check CHECK ((mood <> 'sad'::app.mood))",
+                "ALTER TABLE app.people ALTER COLUMN mood SET DEFAULT 'happy'::app.mood",
+            ]
+        );
+        assert_eq!(p.commit_after, None);
+    }
+
+    #[test]
+    fn a_recreated_enums_unchanged_default_is_set_again_after_the_rename() {
+        let mood = QualName::new("app", "mood");
+        let people = QualName::new("app", "people");
+        let changes = [Change::RecreateEnum {
+            name: mood,
+            from: vec!["sad".into(), "happy".into()],
+            to: vec!["happy".into(), "sad".into()],
+            columns: vec![EnumColumnUse {
+                table: people,
+                column: "mood".into(),
+                array: false,
+                default: Some("'sad'::app.mood".into()),
+                preserve_default: true,
+            }],
+            constraints: vec![],
+            indexes: vec![],
+            comment: None,
+        }];
+        // A reorder alone needs no pre-check: no value is removed.
+        assert_eq!(
+            sql(&changes),
+            [
+                "CREATE TYPE app.mood_pgmig_new AS ENUM ('happy', 'sad')",
+                "ALTER TABLE app.people ALTER COLUMN mood DROP DEFAULT",
+                "ALTER TABLE app.people ALTER COLUMN mood TYPE app.mood_pgmig_new USING mood::text::app.mood_pgmig_new",
+                "DROP TYPE app.mood",
+                "ALTER TYPE app.mood_pgmig_new RENAME TO mood",
+                "ALTER TABLE app.people ALTER COLUMN mood SET DEFAULT 'sad'::app.mood",
+            ]
         );
     }
 
