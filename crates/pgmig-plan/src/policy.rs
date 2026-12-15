@@ -300,6 +300,12 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | DropNotNull { table, .. }
         | SetDefault { table, .. }
         | DropDefault { table, .. }
+        | SetColumnStorage { table, .. }
+        | SetColumnCompression { table, .. }
+        | UnsupportedGeneratedChange { table, .. }
+        | SetTablePersistence { table, .. }
+        | AlterTableOptions { table, .. }
+        | AlterReplicaIdentity { table, .. }
         | AddIdentity { table, .. }
         | AlterIdentity { table, .. }
         | DropIdentity { table, .. }
@@ -374,6 +380,9 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
         | Change::DropNotNull { table, column, .. }
         | Change::SetDefault { table, column, .. }
         | Change::DropDefault { table, column, .. }
+        | Change::SetColumnStorage { table, column, .. }
+        | Change::SetColumnCompression { table, column, .. }
+        | Change::UnsupportedGeneratedChange { table, column, .. }
         | Change::AddIdentity { table, column, .. }
         | Change::AlterIdentity { table, column, .. }
         | Change::DropIdentity { table, column, .. } => Some((table, column)),
@@ -404,6 +413,12 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -417,6 +432,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         }
     }
 
@@ -601,6 +620,8 @@ mod tests {
                 type_ref: None,
                 old_type_ref: None,
                 using: Some("c::integer".into()),
+
+                collation: None,
             },
             Change::SetDefault {
                 table: t.clone(),

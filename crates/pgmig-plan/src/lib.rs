@@ -218,8 +218,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition};
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Extension, Generated, Identity, OwnedBy, QualName, SequenceOptions,
-    extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
+    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, OwnedBy,
+    QualName, ReplicaIdentity, SequenceOptions, extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -753,6 +753,25 @@ fn unsupported(change: &Change) -> Option<String> {
             if used_by.len() == 1 { "uses" } else { "use" }
         )),
         Change::UnsupportedPartitionChange { name, detail } => Some(format!("table {name}: {detail}")),
+        Change::UnsupportedGeneratedChange { table, column, from, to } => {
+            let describe = |g: &Option<GeneratedColumn>| match g {
+                Some(GeneratedColumn { expression, kind }) => {
+                    let kind = match kind {
+                        GeneratedKind::Stored => "STORED",
+                        GeneratedKind::Virtual => "VIRTUAL",
+                    };
+                    format!("GENERATED ALWAYS AS ({expression}) {kind}")
+                }
+                None => "not generated".to_owned(),
+            };
+            Some(format!(
+                "column {}.{}: a generated column's expression or kind cannot change from {} to {}; Postgres 15 and 16 cannot change it without dropping the column, and pgmig does not know which server version the plan runs on",
+                table,
+                quote_ident(column),
+                describe(from),
+                describe(to)
+            ))
+        }
         _ => None,
     }
 }
@@ -777,7 +796,10 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         }
         // Planned on their own, before everything else (see the module doc).
         Change::AddEnumValue { .. } | Change::UnsupportedEnumChange { .. } => 0,
-        Change::UnsupportedDomainChange { .. } | Change::UnsupportedCompositeChange { .. } | Change::UnsupportedPartitionChange { .. } => 0,
+        Change::UnsupportedDomainChange { .. }
+        | Change::UnsupportedCompositeChange { .. }
+        | Change::UnsupportedPartitionChange { .. }
+        | Change::UnsupportedGeneratedChange { .. } => 0,
         Change::CreateSchema(_) => 0,
         // Never sorted: they run before everything else (see `plan_with`).
         Change::RenameTable { .. }
@@ -811,8 +833,18 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::AlterColumnType { .. } | Change::AlterAttributeType { .. } | Change::RecreateEnum { .. } => 6,
         Change::SetDefault { .. } | Change::SetDomainDefault { .. } => 7,
         Change::DropNotNull { .. } | Change::SetNotNull { .. } | Change::DropDomainNotNull { .. } | Change::SetDomainNotNull { .. } => 8,
-        // After the type, the dropped default and NOT NULL that adding an identity needs.
-        Change::AddIdentity { .. } | Change::AlterIdentity { .. } => 9,
+        // After the type, the dropped default and NOT NULL that adding an identity needs, and
+        // after added columns exist.
+        Change::AddIdentity { .. }
+        | Change::AlterIdentity { .. }
+        | Change::SetColumnStorage { .. }
+        | Change::SetColumnCompression { .. }
+        | Change::SetTablePersistence { .. }
+        | Change::AlterTableOptions { .. } => 9,
+        // Resetting the replica identity releases its old index, so it runs before a new one is
+        // set (and before the index is dropped or replaced).
+        Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
+        Change::AlterReplicaIdentity { .. } => 9,
         // After the columns they use have settled.
         Change::SetSequenceOwner { .. }
         | Change::AddConstraint { .. }
@@ -1049,7 +1081,8 @@ fn object_deps(change: &Change) -> Deps {
         Change::UnsupportedEnumChange { .. }
         | Change::UnsupportedDomainChange { .. }
         | Change::UnsupportedCompositeChange { .. }
-        | Change::UnsupportedPartitionChange { .. } => Deps::default(),
+        | Change::UnsupportedPartitionChange { .. }
+        | Change::UnsupportedGeneratedChange { .. } => Deps::default(),
         Change::CreateDomain(d) => {
             let mut creates = vec![Object::Type(d.name.clone())];
             creates.extend(d.constraints.iter().map(|c| constraint(&d.name, &c.name)));
@@ -1289,6 +1322,25 @@ fn object_deps(change: &Change) -> Deps {
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
             ..Deps::default()
         },
+        Change::SetColumnStorage { table, column: c, .. } | Change::SetColumnCompression { table, column: c, .. } => {
+            Deps { alters: vec![column(table, c)], requires: vec![in_table(table), column(table, c)], ..Deps::default() }
+        }
+        Change::SetTablePersistence { table, .. } | Change::AlterTableOptions { table, .. } => {
+            Deps { alters: vec![in_table(table)], requires: vec![in_table(table)], ..Deps::default() }
+        }
+        Change::AlterReplicaIdentity { table, from, to } => {
+            let index = |r: &ReplicaIdentity| match r {
+                ReplicaIdentity::Index(name) => Some(index_object(table, name)),
+                _ => None,
+            };
+            let mut requires = vec![in_table(table)];
+            requires.extend(index(to));
+            let mut releases = Vec::new();
+            if let Some(old) = index(from) {
+                releases.push(old);
+            }
+            Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
+        }
     }
 }
 
@@ -1657,7 +1709,52 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
     out
 }
 
+/// The statements for table and column attribute changes, or `None` for any other change.
+fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
+    let n = |q: &QualName| opts.name(q);
+    Some(match change {
+        Change::SetColumnStorage { table, column, storage } => {
+            format!("ALTER TABLE {} ALTER COLUMN {} SET STORAGE {}", n(table), quote_ident(column), storage.as_sql())
+        }
+        Change::SetColumnCompression { table, column, compression } => format!(
+            "ALTER TABLE {} ALTER COLUMN {} SET COMPRESSION {}",
+            n(table),
+            quote_ident(column),
+            compression.map_or("default", |c| c.as_sql())
+        ),
+        Change::UnsupportedGeneratedChange { table, column, .. } => {
+            format!("-- unsupported change to generated column {}.{}", n(table), quote_ident(column))
+        }
+        Change::SetTablePersistence { table, unlogged } => {
+            format!("ALTER TABLE {} SET {}", n(table), if *unlogged { "UNLOGGED" } else { "LOGGED" })
+        }
+        Change::AlterTableOptions { table, set, reset } => {
+            let mut actions = Vec::new();
+            if !set.is_empty() {
+                actions.push(format!("SET ({})", set.join(", ")));
+            }
+            if !reset.is_empty() {
+                actions.push(format!("RESET ({})", reset.join(", ")));
+            }
+            format!("ALTER TABLE {} {}", n(table), actions.join(", "))
+        }
+        Change::AlterReplicaIdentity { table, to, .. } => {
+            let identity = match to {
+                ReplicaIdentity::Default => "DEFAULT".to_owned(),
+                ReplicaIdentity::Nothing => "NOTHING".to_owned(),
+                ReplicaIdentity::Full => "FULL".to_owned(),
+                ReplicaIdentity::Index(index) => format!("USING INDEX {}", quote_ident(index)),
+            };
+            format!("ALTER TABLE {} REPLICA IDENTITY {identity}", n(table))
+        }
+        _ => return None,
+    })
+}
+
 fn statement(change: &Change, opts: &PlanOptions) -> String {
+    if let Some(sql) = attribute_statement(change, opts) {
+        return sql;
+    }
     let n = |q: &QualName| opts.name(q);
     let ine = if opts.if_exists { " IF NOT EXISTS" } else { "" };
     let ie = if opts.if_exists { " IF EXISTS" } else { "" };
@@ -1685,15 +1782,21 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let mut cols: Vec<String> = t.columns.iter().map(|c| format!("    {}", column_def(c))).collect();
             cols.extend(t.constraints.iter().map(|c| format!("    {}", constraint_def(c))));
             let body = if cols.is_empty() { String::new() } else { format!("(\n{}\n)", cols.join(",\n")) };
+            let unlogged = if t.unlogged { "UNLOGGED " } else { "" };
             // A partition has its parent's columns: only its own constraints are written.
             let mut s = match &t.partition_of {
-                Some(p) if body.is_empty() => format!("CREATE TABLE{ine} {} PARTITION OF {} {}", n(&t.name), n(&p.parent), p.bound),
-                Some(p) => format!("CREATE TABLE{ine} {} PARTITION OF {} {body} {}", n(&t.name), n(&p.parent), p.bound),
-                None if body.is_empty() => format!("CREATE TABLE{ine} {} ()", n(&t.name)),
-                None => format!("CREATE TABLE{ine} {} {body}", n(&t.name)),
+                Some(p) if body.is_empty() => {
+                    format!("CREATE {unlogged}TABLE{ine} {} PARTITION OF {} {}", n(&t.name), n(&p.parent), p.bound)
+                }
+                Some(p) => format!("CREATE {unlogged}TABLE{ine} {} PARTITION OF {} {body} {}", n(&t.name), n(&p.parent), p.bound),
+                None if body.is_empty() => format!("CREATE {unlogged}TABLE{ine} {} ()", n(&t.name)),
+                None => format!("CREATE {unlogged}TABLE{ine} {} {body}", n(&t.name)),
             };
             if let Some(key) = &t.partition_key {
                 s.push_str(&format!(" PARTITION BY {key}"));
+            }
+            if !t.reloptions.is_empty() {
+                s.push_str(&format!(" WITH ({})", t.reloptions.join(", ")));
             }
             s
         }
@@ -1836,9 +1939,10 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         }
         Change::AddColumn { table, column } => format!("ALTER TABLE {} ADD COLUMN{ine} {}", n(table), column_def(column)),
         Change::DropColumn { table, column, .. } => format!("ALTER TABLE {} DROP COLUMN{ie} {}{cascade}", n(table), quote_ident(column)),
-        Change::AlterColumnType { table, column, type_name, using, .. } => {
+        Change::AlterColumnType { table, column, type_name, using, collation, .. } => {
+            let collate = collation.as_ref().map(|c| format!(" COLLATE {c}")).unwrap_or_default();
             let using = using.as_ref().map(|u| format!(" USING {u}")).unwrap_or_default();
-            format!("ALTER TABLE {} ALTER COLUMN {} TYPE {type_name}{using}", n(table), quote_ident(column))
+            format!("ALTER TABLE {} ALTER COLUMN {} TYPE {type_name}{collate}{using}", n(table), quote_ident(column))
         }
         Change::SetNotNull { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", n(table), quote_ident(column)),
         Change::DropNotNull { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL", n(table), quote_ident(column)),
@@ -1846,6 +1950,12 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default}", n(table), quote_ident(column))
         }
         Change::DropDefault { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT", n(table), quote_ident(column)),
+        Change::SetColumnStorage { .. }
+        | Change::SetColumnCompression { .. }
+        | Change::UnsupportedGeneratedChange { .. }
+        | Change::SetTablePersistence { .. }
+        | Change::AlterTableOptions { .. }
+        | Change::AlterReplicaIdentity { .. } => unreachable!("attribute statements are handled by attribute_statement"),
         Change::AddConstraint { table, constraint } => format!("ALTER TABLE {} ADD {}", n(table), constraint_def(constraint)),
         Change::DropConstraint { table, constraint } => {
             format!("ALTER TABLE {} DROP CONSTRAINT{ie} {}{cascade}", n(table), quote_ident(&constraint.name))
@@ -1900,6 +2010,16 @@ fn constraint_def(c: &Constraint) -> String {
 
 fn column_def(c: &Column) -> String {
     let mut s = format!("{} {}", quote_ident(&c.name), c.type_name);
+    if let Some(collation) = &c.collation {
+        s.push_str(&format!(" COLLATE {collation}"));
+    }
+    if let Some(generated) = &c.generated {
+        let kind = match generated.kind {
+            GeneratedKind::Stored => "STORED",
+            GeneratedKind::Virtual => "VIRTUAL",
+        };
+        s.push_str(&format!(" GENERATED ALWAYS AS ({}) {kind}", generated.expression));
+    }
     if let Some(identity) = &c.identity {
         s.push(' ');
         s.push_str(&identity_clause(&c.type_name, identity));
@@ -1918,7 +2038,7 @@ fn column_def(c: &Column) -> String {
 mod tests {
     use super::*;
     use pgmig_diff::{EnumColumnUse, EnumConstraintUse};
-    use pgmig_model::{Enum, Sequence, Table};
+    use pgmig_model::{Enum, Sequence, StorageMode, Table};
 
     /// The JSON of a plan is part of pgmig's interface: a change here must be deliberate.
     #[test]
@@ -1947,6 +2067,12 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -1960,6 +2086,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         }
     }
 
@@ -2067,6 +2197,8 @@ mod tests {
                 type_ref: row_type("public", "znew"),
                 old_type_ref: row_type("public", "aold"),
                 using: None,
+
+                collation: None,
             },
             Change::AddColumn { table: t, column: col("added", row_type("public", "znew")) },
             Change::CreateTable(new),
@@ -2102,6 +2234,8 @@ mod tests {
                 type_ref: None,
                 old_type_ref: None,
                 using: Some("n::integer".into()),
+
+                collation: None,
             },
             Change::DropDefault { table: t, column: "n".into(), sequences: vec![], ancestors: vec![] },
         ];
@@ -2808,6 +2942,8 @@ mod tests {
                 type_ref: None,
                 old_type_ref: None,
                 using: None,
+
+                collation: None,
             },
             Change::DropConstraint { table: t.clone(), constraint: pkey("t") },
             Change::AddColumn { table: t.clone(), column: col("x", None) },
@@ -2839,6 +2975,8 @@ mod tests {
             type_ref: None,
             old_type_ref: None,
             using: None,
+
+            collation: None,
         };
         let changes = [
             alter(&p, "id"),
@@ -2966,6 +3104,8 @@ mod tests {
                 type_ref: None,
                 old_type_ref: None,
                 using: None,
+
+                collation: None,
             },
             // A constraint taking the index's name waits for the drop too.
             Change::AddConstraint {
@@ -3227,6 +3367,8 @@ mod tests {
             type_ref: row_type("public", "pair"),
             old_type_ref: None,
             using: None,
+
+            collation: None,
         };
         assert_eq!(sql(&[retyped, retype_pair(vec![])]), [RETYPE_PAIR, "ALTER TABLE public.u ALTER COLUMN p TYPE public.pair[]"]);
     }
@@ -4266,5 +4408,146 @@ mod tests {
     fn plan_options_json_reads_if_exists_and_cascade() {
         let opts: PlanOptions = serde_json::from_str(r#"{"unqualified_schema":null,"if_exists":true,"cascade":true}"#).expect("shape");
         assert!(opts.if_exists && opts.cascade && !opts.concurrent_indexes);
+    }
+    #[test]
+    fn table_and_column_attribute_statements() {
+        let t = QualName::new("public", "t");
+        let ddl = |changes: &[Change]| sql(changes);
+        assert_eq!(ddl(&[Change::SetTablePersistence { table: t.clone(), unlogged: true }]), ["ALTER TABLE public.t SET UNLOGGED"]);
+        assert_eq!(ddl(&[Change::SetTablePersistence { table: t.clone(), unlogged: false }]), ["ALTER TABLE public.t SET LOGGED"]);
+        assert_eq!(
+            ddl(&[Change::AlterTableOptions {
+                table: t.clone(),
+                set: vec!["fillfactor=70".into()],
+                reset: vec!["autovacuum_enabled".into()],
+            }]),
+            ["ALTER TABLE public.t SET (fillfactor=70), RESET (autovacuum_enabled)"]
+        );
+        assert_eq!(
+            ddl(&[Change::AlterReplicaIdentity { table: t.clone(), from: Default::default(), to: ReplicaIdentity::Full }]),
+            ["ALTER TABLE public.t REPLICA IDENTITY FULL"]
+        );
+        assert_eq!(
+            ddl(&[Change::AlterReplicaIdentity {
+                table: t.clone(),
+                from: ReplicaIdentity::Full,
+                to: ReplicaIdentity::Index("t_id_idx".into()),
+            }]),
+            ["ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_id_idx"]
+        );
+        assert_eq!(
+            ddl(&[Change::SetColumnStorage { table: t.clone(), column: "c".into(), storage: StorageMode::External }]),
+            ["ALTER TABLE public.t ALTER COLUMN c SET STORAGE EXTERNAL"]
+        );
+        assert_eq!(
+            ddl(&[Change::SetColumnCompression {
+                table: t.clone(),
+                column: "c".into(),
+                compression: Some(pgmig_model::ColumnCompression::Lz4),
+            }]),
+            ["ALTER TABLE public.t ALTER COLUMN c SET COMPRESSION lz4"]
+        );
+        assert_eq!(
+            ddl(&[Change::SetColumnCompression { table: t.clone(), column: "c".into(), compression: None }]),
+            ["ALTER TABLE public.t ALTER COLUMN c SET COMPRESSION default"]
+        );
+        assert_eq!(
+            ddl(&[Change::AlterColumnType {
+                table: t.clone(),
+                column: "c".into(),
+                type_name: "text".into(),
+                type_ref: None,
+                old_type_ref: None,
+                using: None,
+                collation: Some(QualName::new("pg_catalog", "C")),
+            }]),
+            ["ALTER TABLE public.t ALTER COLUMN c TYPE text COLLATE pg_catalog.\"C\""]
+        );
+    }
+
+    #[test]
+    fn a_new_table_prints_its_attributes() {
+        let mut c = col("c", None);
+        c.type_name = "text".into();
+        c.collation = Some(QualName::new("pg_catalog", "C"));
+        c.generated = Some(GeneratedColumn { expression: "(a + 1)".into(), kind: GeneratedKind::Stored });
+        let mut t = table("public", "t", vec![c]);
+        t.unlogged = true;
+        t.reloptions = vec!["fillfactor=70".into()];
+        assert_eq!(
+            sql(&[Change::CreateTable(t)]),
+            [
+                "CREATE UNLOGGED TABLE public.t (\n    c text COLLATE pg_catalog.\"C\" GENERATED ALWAYS AS ((a + 1)) STORED\n) WITH (fillfactor=70)"
+            ]
+        );
+    }
+
+    #[test]
+    fn replica_identity_using_an_index_is_ordered_around_the_index() {
+        let t = QualName::new("public", "t");
+        let idx = index("t", "t_id_idx", "(id)", &["id"]);
+        let set = Change::AlterReplicaIdentity {
+            table: t.clone(),
+            from: ReplicaIdentity::Default,
+            to: ReplicaIdentity::Index("t_id_idx".into()),
+        };
+        let create = Change::CreateIndex { table: t.clone(), index: idx.clone() };
+        // Even when the diff lists the identity change first, the index is created before it.
+        assert_eq!(
+            sql(&[set.clone(), create.clone()]),
+            ["CREATE INDEX t_id_idx ON public.t USING btree (id)", "ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_id_idx",]
+        );
+        // Dropping the index waits for the identity to stop using it.
+        let reset = Change::AlterReplicaIdentity {
+            table: t.clone(),
+            from: ReplicaIdentity::Index("t_id_idx".into()),
+            to: ReplicaIdentity::Default,
+        };
+        let drop = Change::DropIndex { table: t.clone(), index: idx.clone() };
+        assert_eq!(sql(&[drop.clone(), reset.clone()]), ["ALTER TABLE public.t REPLICA IDENTITY DEFAULT", "DROP INDEX public.t_id_idx"]);
+        // Replacing the index resets the identity before the drop, then sets it after the create.
+        let set_again =
+            Change::AlterReplicaIdentity { table: t, from: ReplicaIdentity::Default, to: ReplicaIdentity::Index("t_id_idx".into()) };
+        assert_eq!(
+            sql(&[set_again, drop, reset, create]),
+            [
+                "ALTER TABLE public.t REPLICA IDENTITY DEFAULT",
+                "DROP INDEX public.t_id_idx",
+                "CREATE INDEX t_id_idx ON public.t USING btree (id)",
+                "ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_id_idx",
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_a_generated_column_is_refused() {
+        let t = QualName::new("public", "t");
+        let change = Change::UnsupportedGeneratedChange {
+            table: t,
+            column: "c".into(),
+            from: Some(GeneratedColumn { expression: "(a + 1)".into(), kind: GeneratedKind::Stored }),
+            to: Some(GeneratedColumn { expression: "(a + 2)".into(), kind: GeneratedKind::Stored }),
+        };
+        let err = plan(&[change]).expect_err("unsupported");
+        assert!(err.to_string().contains("generated column's expression or kind cannot change"), "{err}");
+    }
+
+    #[test]
+    fn column_storage_and_compression_follow_the_column() {
+        let t = QualName::new("public", "t");
+        let c = col("c", None);
+        let changes = [
+            Change::SetColumnStorage { table: t.clone(), column: "c".into(), storage: StorageMode::Main },
+            Change::SetColumnCompression { table: t, column: "c".into(), compression: None },
+            Change::AddColumn { table: QualName::new("public", "t"), column: c },
+        ];
+        assert_eq!(
+            sql(&changes),
+            [
+                "ALTER TABLE public.t ADD COLUMN c integer",
+                "ALTER TABLE public.t ALTER COLUMN c SET STORAGE MAIN",
+                "ALTER TABLE public.t ALTER COLUMN c SET COMPRESSION default",
+            ]
+        );
     }
 }

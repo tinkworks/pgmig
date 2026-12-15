@@ -1,6 +1,7 @@
 // One integration-test binary for the crate: one module per area.
 mod apply;
 mod apply_report;
+mod attributes;
 mod clean;
 mod concurrent_indexes;
 mod config;

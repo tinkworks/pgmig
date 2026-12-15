@@ -21,14 +21,17 @@
 //!   collation and comment;
 //! - sequences: name, data type, options, `OWNED BY`, comment;
 //! - tables: name, comment; columns by name (column order is not compared: Postgres cannot reorder
-//!   columns, so a diff never tries to), each with its type, `NOT NULL`, default, comment and
-//!   identity (how it is generated and its sequence options); constraints by name, each with its
-//!   kind, definition and comment; indexes by name, each with its definition and comment; a
-//!   partitioned table's partition key, and a partition's parent and bound.
+//!   columns, so a diff never tries to), each with its type, `NOT NULL`, default, comment,
+//!   identity (how it is generated and its sequence options), collation, generated expression,
+//!   storage and compression; constraints by name, each with its kind, definition and comment;
+//!   indexes by name, each with its definition and comment; a partitioned table's partition key,
+//!   a partition's parent and bound, whether the table is `UNLOGGED`, its storage parameters and
+//!   its replica identity.
 //!
 //! Left out, because they are derived from what enters or are named by the server rather than by
 //! the schema: [`Column::type_ref`] and [`Column::default_sequences`] (read from the type and the
-//! default), [`Identity::sequence`] (whatever name Postgres picked), and a constraint's flags,
+//! default), [`Identity::sequence`] (whatever name Postgres picked), [`ColumnStorage::type_default`]
+//! (read from the column's type), and a constraint's flags,
 //! columns and references (which say nothing its definition doesn't; the referenced index name
 //! is the catalog's), and an index's uniqueness and columns (its definition says them) and whether its
 //! table is partitioned (the table says that), and a partition's copies of its parent's indexes and
@@ -53,8 +56,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Generated, Identity, Index, Model,
-    OwnedBy, PartitionOf, QualName, Schema, Sequence, SequenceOptions, Table,
+    Attribute, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
+    Generated, GeneratedColumn, GeneratedKind, Identity, Index, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Schema, Sequence,
+    SequenceOptions, StorageMode, Table,
 };
 
 /// The first line of the canonical text. Changing what enters the fingerprint, or how it is
@@ -141,7 +145,19 @@ pub fn canonical(model: &Model) -> String {
     for t in tables.values() {
         // A partition's copies of its parent's indexes and keys are named by the server, and the
         // diff does not compare them.
-        let Table { name, columns, comment, constraints, indexes, partition_key, partition_of, inherited: _ } = t;
+        let Table {
+            name,
+            columns,
+            comment,
+            constraints,
+            indexes,
+            partition_key,
+            partition_of,
+            inherited: _,
+            unlogged,
+            reloptions,
+            replica_identity,
+        } = t;
         w.tag("table").name(name).opt(comment).end();
         // Written only for partitioned tables and partitions, so other tables keep their records.
         if let Some(key) = partition_key {
@@ -149,6 +165,18 @@ pub fn canonical(model: &Model) -> String {
         }
         if let Some(PartitionOf { parent, bound }) = partition_of {
             w.tag("partition_of").name(parent).str(bound).end();
+        }
+        if *unlogged {
+            w.tag("unlogged").end();
+        }
+        if !reloptions.is_empty() {
+            w.tag("table_options").list(reloptions).end();
+        }
+        match replica_identity {
+            ReplicaIdentity::Default => {}
+            ReplicaIdentity::Nothing => w.tag("replica_identity").raw("nothing").end(),
+            ReplicaIdentity::Full => w.tag("replica_identity").raw("full").end(),
+            ReplicaIdentity::Index(index) => w.tag("replica_identity").raw("index").str(index).end(),
         }
         let mut columns: Vec<_> = columns.iter().collect();
         columns.sort_by(|a, b| a.name.cmp(&b.name));
@@ -164,6 +192,10 @@ pub fn canonical(model: &Model) -> String {
                 // Derived from the default expression.
                 default_sequences: _,
                 identity,
+                collation,
+                generated: generated_column,
+                storage,
+                compression,
             } = c;
             w.tag("column").str(name).str(type_name).bool(*not_null).opt(default).opt(comment);
             match identity {
@@ -175,6 +207,27 @@ pub fn canonical(model: &Model) -> String {
                 }) => w.raw("+").raw(generated(*how)).options(options),
                 None => w.raw("-"),
             };
+            // Written only when present, so a column without them keeps its record.
+            if collation.is_some() || generated_column.is_some() || storage.is_some() || compression.is_some() {
+                w.opt_name(collation);
+                match generated_column {
+                    Some(GeneratedColumn { expression, kind }) => w.raw("+").str(expression).raw(match kind {
+                        GeneratedKind::Stored => "stored",
+                        GeneratedKind::Virtual => "virtual",
+                    }),
+                    None => w.raw("-"),
+                };
+                match storage {
+                    // The type default is derived from `type_name`.
+                    Some(ColumnStorage { mode, type_default: _ }) => w.raw("+").raw(storage_name(*mode)),
+                    None => w.raw("-"),
+                };
+                match compression {
+                    Some(ColumnCompression::Pglz) => w.raw("+pglz"),
+                    Some(ColumnCompression::Lz4) => w.raw("+lz4"),
+                    None => w.raw("-"),
+                };
+            }
             w.end();
         }
         let mut constraints: Vec<_> = constraints.iter().collect();
@@ -220,6 +273,15 @@ fn generated(g: Generated) -> &'static str {
     match g {
         Generated::Always => "always",
         Generated::ByDefault => "by_default",
+    }
+}
+
+fn storage_name(mode: StorageMode) -> &'static str {
+    match mode {
+        StorageMode::Plain => "plain",
+        StorageMode::External => "external",
+        StorageMode::Extended => "extended",
+        StorageMode::Main => "main",
     }
 }
 
@@ -314,6 +376,12 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -399,6 +467,10 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
         let mood = QualName::new("app", "mood");
@@ -731,5 +803,41 @@ sequence "
             assert_ne!(fp, base, "{what}");
             assert!(seen.insert(fp), "{what}: same fingerprint as another change");
         }
+    }
+    #[test]
+    fn table_and_column_attributes_enter_the_fingerprint() {
+        let base = fingerprint(&sample());
+        let changes: Vec<(&str, Edit)> = vec![
+            ("unlogged", |m| table(m).unlogged = true),
+            ("reloptions", |m| table(m).reloptions = vec!["fillfactor=70".into()]),
+            ("replica identity full", |m| table(m).replica_identity = ReplicaIdentity::Full),
+            ("replica identity nothing", |m| table(m).replica_identity = ReplicaIdentity::Nothing),
+            ("replica identity index", |m| table(m).replica_identity = ReplicaIdentity::Index("users_team_idx".into())),
+            ("column collation", |m| col(m, "team").collation = Some(QualName::new("pg_catalog", "C"))),
+            ("column generated", |m| {
+                col(m, "team").generated = Some(GeneratedColumn { expression: "(id + 1)".into(), kind: GeneratedKind::Stored })
+            }),
+            ("column generated kind", |m| {
+                col(m, "team").generated = Some(GeneratedColumn { expression: "(id + 1)".into(), kind: GeneratedKind::Virtual })
+            }),
+            ("column storage", |m| {
+                col(m, "team").storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Plain })
+            }),
+            ("column compression", |m| col(m, "team").compression = Some(ColumnCompression::Lz4)),
+        ];
+        let mut seen = std::collections::BTreeSet::from([base.clone()]);
+        for (what, change) in changes {
+            let mut m = sample();
+            change(&mut m);
+            let fp = fingerprint(&m);
+            assert_ne!(fp, base, "{what}");
+            assert!(seen.insert(fp), "{what}: same fingerprint as another change");
+        }
+        // The type's default storage is derived from the column's type, not compared.
+        let mut m = sample();
+        col(&mut m, "team").storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Extended });
+        let mut other = m.clone();
+        col(&mut other, "team").storage.as_mut().expect("storage").type_default = StorageMode::Plain;
+        assert_eq!(fingerprint(&m), fingerprint(&other));
     }
 }

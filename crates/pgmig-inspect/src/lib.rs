@@ -7,9 +7,9 @@ use pgmig_conn::{Conn, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Generated, Identity, Index, Model,
-    OwnedBy, PartitionOf, QualName, References, Schema, Sequence, SequenceOptions, Table, inherited_constraint, inherited_index,
-    partition_column_differs, quote_literal,
+    Attribute, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
+    Generated, GeneratedColumn, GeneratedKind, Identity, Index, Model, OwnedBy, PartitionOf, QualName, References, ReplicaIdentity, Schema,
+    Sequence, SequenceOptions, StorageMode, Table, inherited_constraint, inherited_index, partition_column_differs, quote_literal,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -120,11 +120,13 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     // that is not partitioned.
     let tables = format!(
         "SELECT n.nspname, c.relname, obj_description(c.oid, 'pg_class'), pg_get_partkeydef(c.oid), pn.nspname, pc.relname, \
-                pg_get_expr(c.relpartbound, c.oid) \
+                pg_get_expr(c.relpartbound, c.oid), c.relpersistence, c.reloptions, c.relreplident, ric.relname \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_inherits h ON c.relispartition AND h.inhrelid = c.oid \
          LEFT JOIN pg_class pc ON pc.oid = h.inhparent \
          LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
+         LEFT JOIN pg_index ri ON ri.indrelid = c.oid AND ri.indisreplident \
+         LEFT JOIN pg_class ric ON ric.oid = ri.indexrelid \
          WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {owned_class} ORDER BY 1, 2",
         owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
@@ -135,6 +137,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             (Some(parent), Some(bound)) => Some(PartitionOf { parent, bound }),
             _ => None,
         };
+        let (unlogged, reloptions, replica_identity) = table_attributes(&row);
         model.tables.insert(
             name.clone(),
             Table {
@@ -146,6 +149,9 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
                 partition_key: row.get(3).cloned().flatten(),
                 partition_of,
                 inherited: Default::default(),
+                unlogged,
+                reloptions,
+                replica_identity,
             },
         );
     }
@@ -221,7 +227,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     let columns = format!(
         "SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
                 pg_get_expr(d.adbin, d.adrelid), tn.nspname, COALESCE(e.typname, t.typname), \
-                col_description(a.attrelid, a.attnum), a.attidentity, a.attnum, a.attinhcount > 0 \
+                col_description(a.attrelid, a.attnum), a.attidentity, a.attnum, a.attinhcount > 0, \
+                cn.nspname, cl.collname, a.attgenerated, a.attstorage, t.typstorage, a.attcompression \
          FROM pg_attribute a \
          JOIN pg_class c ON c.oid = a.attrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -229,6 +236,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_type t ON t.oid = a.atttypid \
          LEFT JOIN pg_type e ON e.typarray = a.atttypid \
          LEFT JOIN pg_namespace tn ON tn.oid = COALESCE(e.typnamespace, t.typnamespace) \
+         LEFT JOIN pg_collation cl ON cl.oid = a.attcollation AND a.attcollation <> t.typcollation \
+         LEFT JOIN pg_namespace cn ON cn.oid = cl.collnamespace \
          WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} AND {owned_class} \
          ORDER BY 1, 2, a.attnum",
         owned_class = not_owned_by_extension("pg_class", "c.oid")
@@ -244,7 +253,10 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         if text(&row, 11, "columns")? == "t" {
             marked.insert(table.clone());
         }
-        let default = row.get(5).cloned().flatten();
+        let expression = row.get(5).cloned().flatten();
+        let generated_column = generated_column_info(&row, &expression);
+        // A generated column's expression lives in `pg_attrdef` too, but it is not a default.
+        let default = if generated_column.is_none() { expression } else { None };
         // A `nextval` default may name an extension-owned sequence: it resolves here by name
         // (so the planner orders the default after its creation) even though the sequence
         // itself is excluded from the model above.
@@ -265,6 +277,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             let (options, sequence) = identities.get(&(table.clone(), name.clone())).cloned()?;
             Some(Identity { generated, options, sequence: Some(sequence) })
         });
+        let storage = column_storage(&row);
+        let compression = column_compression(&row);
         let column = Column {
             name,
             type_name: text(&row, 3, "columns")?,
@@ -274,6 +288,10 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             comment: row.get(8).cloned().flatten(),
             default_sequences,
             identity,
+            collation: qual_name(&row, 12, 13),
+            generated: generated_column,
+            storage,
+            compression,
         };
         if let Some(t) = model.tables.get_mut(&table) {
             t.columns.push(column);
@@ -589,6 +607,97 @@ fn int_vector(printed: &str) -> impl Iterator<Item = String> + '_ {
     printed.trim_start_matches('{').trim_end_matches('}').split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_owned)
 }
 
+/// A table row's `unlogged`, sorted `reloptions` and replica identity (columns 7, 8 and 9-10).
+fn table_attributes(row: &Row) -> (bool, Vec<String>, ReplicaIdentity) {
+    let unlogged = row.get(7).cloned().flatten().as_deref() == Some("u");
+    let mut reloptions = row.get(8).cloned().flatten().map(|printed| text_array(&printed)).unwrap_or_default();
+    reloptions.sort();
+    let replica_identity = match row.get(9).cloned().flatten().as_deref() {
+        Some("n") => ReplicaIdentity::Nothing,
+        Some("f") => ReplicaIdentity::Full,
+        Some("i") => match row.get(10).cloned().flatten() {
+            Some(index) => ReplicaIdentity::Index(index),
+            None => ReplicaIdentity::Default,
+        },
+        _ => ReplicaIdentity::Default,
+    };
+    (unlogged, reloptions, replica_identity)
+}
+
+/// A column row's generated expression and kind (`attgenerated`, column 14), with the expression
+/// from `pg_attrdef` (column 5).
+fn generated_column_info(row: &Row, expression: &Option<String>) -> Option<GeneratedColumn> {
+    let kind = match row.get(14).cloned().flatten().as_deref() {
+        Some("s") => GeneratedKind::Stored,
+        Some("v") => GeneratedKind::Virtual,
+        _ => return None,
+    };
+    Some(GeneratedColumn { expression: expression.clone().unwrap_or_default(), kind })
+}
+
+/// A column row's explicit storage mode and its type's default (`attstorage`, `typstorage`;
+/// columns 15 and 16), when the column differs from its type's default.
+fn column_storage(row: &Row) -> Option<ColumnStorage> {
+    let (attstorage, typstorage) = (row.get(15).cloned().flatten()?, row.get(16).cloned().flatten()?);
+    if attstorage == typstorage {
+        return None;
+    }
+    let mode = attstorage.chars().next().and_then(StorageMode::from_catalog)?;
+    let type_default = typstorage.chars().next().and_then(StorageMode::from_catalog)?;
+    Some(ColumnStorage { mode, type_default })
+}
+
+/// A column row's compression method (`attcompression`, column 17), when not the default.
+fn column_compression(row: &Row) -> Option<ColumnCompression> {
+    match row.get(17).cloned().flatten()?.chars().next()? {
+        'p' => Some(ColumnCompression::Pglz),
+        'l' => Some(ColumnCompression::Lz4),
+        _ => None,
+    }
+}
+
+/// The elements of a `text[]` as the server prints it (`{a,b}`, `{a="x,y"}`), unquoted. A
+/// malformed literal yields what could be read: the server printed it, so it is well formed.
+fn text_array(printed: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if printed.is_empty() {
+        return out;
+    }
+    let rest = printed.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(printed);
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == ',' {
+            chars.next();
+            continue;
+        }
+        let mut item = String::new();
+        if c == '"' {
+            chars.next();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(escaped) = chars.next() {
+                            item.push(escaped);
+                        }
+                    }
+                    _ => item.push(ch),
+                }
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch == ',' {
+                    break;
+                }
+                item.push(ch);
+                chars.next();
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// The elements of an `int2[]` as the server prints it (`{1,2}`), as text.
 fn int_array(printed: &str) -> impl Iterator<Item = String> + '_ {
     printed.trim_start_matches('{').trim_end_matches('}').split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned)
@@ -703,7 +812,7 @@ fn text(row: &Row, column: usize, what: &'static str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{int_array, int_vector, is_unqualified, nextval_arguments};
+    use super::{int_array, int_vector, is_unqualified, nextval_arguments, text_array};
 
     #[test]
     fn qualified_names_are_told_apart() {
@@ -719,6 +828,14 @@ mod tests {
         assert_eq!(int_array("{3}").collect::<Vec<_>>(), ["3"]);
         assert!(int_array("{}").next().is_none());
         assert!(int_array("").next().is_none());
+    }
+
+    #[test]
+    fn text_arrays_are_read_as_printed() {
+        assert_eq!(text_array("{}"), Vec::<String>::new());
+        assert_eq!(text_array("{fillfactor=70,autovacuum_enabled=false}"), ["fillfactor=70", "autovacuum_enabled=false"]);
+        assert_eq!(text_array(r#"{"a,b=c\"d",fillfactor=70}"#), ["a,b=c\"d", "fillfactor=70"]);
+        assert_eq!(text_array(""), Vec::<String>::new());
     }
 
     #[test]

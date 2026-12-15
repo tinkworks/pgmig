@@ -98,3 +98,24 @@ fn plan_apply_then_apply() {
     assert_eq!((report.batches, report.statements), (1, 1));
     assert!(api::schema_plan_apply(&req).expect("plan again").plan.is_empty());
 }
+
+#[test]
+fn schema_diff_reports_column_order_warnings_without_planning_a_rewrite() {
+    let from = File::new("CREATE TABLE public.t (a int, b text);\n");
+    let to = File::new("CREATE TABLE public.t (b text, a int);\n");
+    let (spec, _db) = shadow();
+    let res = api::schema_diff(&api::DiffRequest {
+        from: Source::Sql(from.0.clone()),
+        to: Source::Sql(to.0.clone()),
+        shadow: spec,
+        options: Options::default(),
+    })
+    .expect("diff");
+    assert!(res.plan.is_empty(), "{:?}", res.plan.statements);
+    assert!(res.changes.is_empty(), "{:?}", res.changes);
+    let [warning] = res.warnings.as_slice() else { panic!("one warning: {:?}", res.warnings) };
+    assert_eq!(warning.table, pgmig_model::QualName::new("public", "t"));
+    assert_eq!(warning.current, ["a", "b"]);
+    assert_eq!(warning.desired, ["b", "a"]);
+    assert!(warning.to_string().contains("desired column order (b, a)"), "{warning}");
+}

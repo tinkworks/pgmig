@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pgmig_diff::{Change, Rename, Suggestion, resolve, suggest};
+use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_warnings, resolve, suggest};
 use pgmig_model::Model;
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,8 @@ pub(crate) struct Hinted {
     pub suggestions: Vec<Suggestion>,
     /// Hints that did not apply.
     pub unused: Vec<UnusedHint>,
+    /// Tables whose desired column order differs (not planned).
+    pub warnings: Vec<ColumnOrderWarning>,
 }
 
 /// Where the desired state comes from, for diffing again once the current one has been copied.
@@ -138,6 +140,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     if let Some(e) = reopen_failed {
         return Err(e);
     }
+    let warnings = column_order_warnings(&a, b);
     let mut changes = renamed;
     changes.extend(diffed);
     let suggestions = suggest(&changes, &a);
@@ -149,7 +152,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
             UnusedHint { directive: h.rename.directive(), file: h.path.clone(), line: h.pos.line, column: h.pos.col, reason }
         })
         .collect();
-    Ok(Hinted { changes, suggestions, unused })
+    Ok(Hinted { changes, suggestions, unused, warnings })
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that

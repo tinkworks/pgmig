@@ -157,6 +157,32 @@
 //! A type change that needs `USING` also drops the column's old default first and sets the new
 //! one after (Postgres would have to convert the default too, and refuses when it cannot).
 //!
+//! # Table and column attributes
+//!
+//! Tables compare `UNLOGGED`, storage parameters (`WITH (...)`, as sorted `reloptions` entries:
+//! option order is not a difference) and replica identity (`DEFAULT`, `NOTHING`, `FULL` or
+//! `USING INDEX`). A replica identity using an index is ordered after the index's creation and
+//! before its drop ([`Change::AlterReplicaIdentity`]); when the index changes definition and stays
+//! the replica identity, the identity is reset before the index is dropped and set again after it
+//! is created.
+//!
+//! Columns compare collation (`COLLATE`), generated expressions, storage and compression. Changing
+//! a column's collation is an `ALTER COLUMN ... TYPE <type> [COLLATE ...]` (folded into
+//! [`Change::AlterColumnType`]). Storage and compression changes are [`Change::SetColumnStorage`]
+//! and [`Change::SetColumnCompression`]; only non-default values are stored in the model, so an
+//! unset storage mode plans `SET STORAGE` with the column type's default (the syntax portable to
+//! Postgres 15, which has no `SET STORAGE DEFAULT`), and an unset compression plans
+//! `SET COMPRESSION default`. A change to a column's generated expression or kind is
+//! [`Change::UnsupportedGeneratedChange`], which the planner refuses: Postgres 17 added
+//! `SET EXPRESSION` and `DROP EXPRESSION`, earlier versions cannot change a generated expression
+//! without dropping the column, and the catalog does not record which server version the plan
+//! runs against. Virtual generated columns (Postgres 18) are modeled, but pgmem records them as
+//! stored.
+//!
+//! Column order cannot be altered by Postgres: a diff never plans a rewrite. The tables whose
+//! desired order differs from the order the target would have are reported by
+//! [`column_order_warnings`].
+//!
 //! # Serialization
 //!
 //! [`Change`], [`CommentTarget`] and [`EnumPosition`] are adjacently tagged: `{"kind": "<variant
@@ -168,8 +194,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use pgmig_model::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Identity, Index, Model, OwnedBy,
-    PartitionOf, QualName, Sequence, Table, extension_schema_key, quote_ident,
+    Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
+    GeneratedColumn, Identity, Index, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Sequence, StorageMode, Table,
+    extension_schema_key, quote_ident,
 };
 
 mod partitions;
@@ -285,6 +312,9 @@ pub enum Change {
     },
     /// `type_ref` is the new type's, `old_type_ref` the replaced one's. `using` is the `USING`
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
+    /// `collation` is the column's new `COLLATE` when it has one different from its type's
+    /// default; a change only to the collation is emitted with the same type name. Absent from
+    /// older JSON, and left out of it when `None`.
     AlterColumnType {
         table: QualName,
         column: String,
@@ -292,6 +322,8 @@ pub enum Change {
         type_ref: Option<QualName>,
         old_type_ref: Option<QualName>,
         using: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collation: Option<QualName>,
     },
     /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
     /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
@@ -328,6 +360,50 @@ pub enum Change {
         sequences: Vec<QualName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
+    },
+    /// `ALTER TABLE ... ALTER COLUMN ... SET STORAGE <storage>`; `storage` is a concrete mode
+    /// (the type's default when the desired state removes an explicit mode, for Postgres 15).
+    SetColumnStorage {
+        table: QualName,
+        column: String,
+        storage: StorageMode,
+    },
+    /// `ALTER TABLE ... ALTER COLUMN ... SET COMPRESSION <method>`; `None` is `default`.
+    SetColumnCompression {
+        table: QualName,
+        column: String,
+        compression: Option<ColumnCompression>,
+    },
+    /// The column's generated expression or kind changed (see the module doc); the planner
+    /// reports it as an error.
+    UnsupportedGeneratedChange {
+        table: QualName,
+        column: String,
+        from: Option<GeneratedColumn>,
+        to: Option<GeneratedColumn>,
+    },
+    /// `ALTER TABLE ... SET UNLOGGED` / `SET LOGGED`.
+    SetTablePersistence {
+        table: QualName,
+        unlogged: bool,
+    },
+    /// `ALTER TABLE ... SET (...) , RESET (...)` for changed, added and removed storage parameters
+    /// (`reloptions`), entries as the server prints them (`fillfactor=70`); `reset` holds option
+    /// names.
+    AlterTableOptions {
+        table: QualName,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset: Vec<String>,
+    },
+    /// `ALTER TABLE ... REPLICA IDENTITY ...` from `from` to `to`; an index in either is the table's
+    /// schema. `from` lets the planner order the change before the old index is dropped, `to`
+    /// after the new index is created.
+    AlterReplicaIdentity {
+        table: QualName,
+        from: ReplicaIdentity,
+        to: ReplicaIdentity,
     },
     /// `ADD GENERATED ... AS IDENTITY` on an existing column; `type_name` is the column's type
     /// once the other changes have run.
@@ -656,6 +732,12 @@ change_kinds! {
     DropNotNull => "drop_not_null",
     SetDefault => "set_default",
     DropDefault => "drop_default",
+    SetColumnStorage => "set_column_storage",
+    SetColumnCompression => "set_column_compression",
+    UnsupportedGeneratedChange => "unsupported_generated_change",
+    SetTablePersistence => "set_table_persistence",
+    AlterTableOptions => "alter_table_options",
+    AlterReplicaIdentity => "alter_replica_identity",
     AddIdentity => "add_identity",
     AlterIdentity => "alter_identity",
     DropIdentity => "drop_identity",
@@ -743,6 +825,9 @@ impl Change {
         match self {
             Change::CreateSchema(s) | Change::DropSchema(s) => quote_ident(s),
             Change::CreateTable(t) | Change::DropTable { table: t, .. } => t.name.to_string(),
+            Change::SetTablePersistence { table, .. }
+            | Change::AlterTableOptions { table, .. }
+            | Change::AlterReplicaIdentity { table, .. } => table.to_string(),
             Change::AddColumn { table, column } => col(table, &column.name),
             Change::DropColumn { table, column, .. }
             | Change::AlterColumnType { table, column, .. }
@@ -750,6 +835,9 @@ impl Change {
             | Change::DropNotNull { table, column, .. }
             | Change::SetDefault { table, column, .. }
             | Change::DropDefault { table, column, .. }
+            | Change::SetColumnStorage { table, column, .. }
+            | Change::SetColumnCompression { table, column, .. }
+            | Change::UnsupportedGeneratedChange { table, column, .. }
             | Change::AddIdentity { table, column, .. }
             | Change::AlterIdentity { table, column, .. }
             | Change::DropIdentity { table, column, .. } => col(table, column),
@@ -909,6 +997,53 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
     changes
 }
 
+/// A table both models have whose desired column order differs from the order the target has (or
+/// would have after the plan's `ADD COLUMN`s, which Postgres appends at the end). Postgres cannot
+/// reorder a table's columns, so the diff never plans a rewrite; this reports it instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnOrderWarning {
+    pub table: QualName,
+    /// The order the columns are (or will be) in.
+    pub current: Vec<String>,
+    /// The order the desired state lists them in.
+    pub desired: Vec<String>,
+}
+
+impl std::fmt::Display for ColumnOrderWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |v: &[String]| v.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+        write!(
+            f,
+            "table {}: desired column order ({}) differs from the table's order ({}); Postgres cannot reorder columns, so they are left in place",
+            self.table,
+            names(&self.desired),
+            names(&self.current)
+        )
+    }
+}
+
+/// The tables both models have whose desired column order differs from the order the table has
+/// once removed columns are gone and added columns are appended (see [`ColumnOrderWarning`]).
+/// Tables only one model has are not reported: a new table is created in desired order, and a
+/// dropped one goes.
+pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
+    let prepared = partitions::prepare(a, b);
+    let mut out = Vec::new();
+    for (name, desired_table) in &prepared.b.tables {
+        let Some(current_table) = prepared.a.tables.get(name) else { continue };
+        let desired: Vec<String> = desired_table.columns.iter().map(|c| c.name.clone()).collect();
+        let kept: Vec<String> =
+            current_table.columns.iter().map(|c| c.name.clone()).filter(|c| desired_table.column(c).is_some()).collect();
+        let added: Vec<String> = desired.iter().filter(|c| current_table.column(c).is_none()).cloned().collect();
+        let resulting: Vec<String> = kept.iter().chain(added.iter()).cloned().collect();
+        if resulting != desired {
+            out.push(ColumnOrderWarning { table: name.clone(), current: resulting, desired });
+        }
+    }
+    out
+}
+
 /// The changes between two models whose partitions have been prepared ([`partitions::prepare`]).
 fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     let mut changes = Vec::new();
@@ -1006,10 +1141,18 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                         col.comment.as_ref(),
                         &mut changes,
                     );
+                    column_attributes(name, &col.name, col, &mut changes);
                 }
                 for i in &table.indexes {
                     changes.push(Change::CreateIndex { table: name.clone(), index: i.clone() });
                     set_comment(index_target(name, i), None, i.comment.as_ref(), &mut changes);
+                }
+                if !table.replica_identity.is_default() {
+                    changes.push(Change::AlterReplicaIdentity {
+                        table: name.clone(),
+                        from: ReplicaIdentity::Default,
+                        to: table.replica_identity.clone(),
+                    });
                 }
             }
             Some(old) => diff_table(old, table, &|c| owned(name, Some(c)), &mut changes),
@@ -1639,14 +1782,65 @@ fn diff_composites(a: &Model, b: &Model, changes: &mut Vec<Change>) {
 fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, changes: &mut Vec<Change>) {
     let table = &b.name;
     set_comment(CommentTarget::Table(table.clone()), a.comment.as_ref(), b.comment.as_ref(), changes);
+    if a.unlogged != b.unlogged {
+        changes.push(Change::SetTablePersistence { table: table.clone(), unlogged: b.unlogged });
+    }
+    let (set, reset) = reloptions_diff(&a.reloptions, &b.reloptions);
+    if !set.is_empty() || !reset.is_empty() {
+        changes.push(Change::AlterTableOptions { table: table.clone(), set, reset });
+    }
+    // Indexes dropped or recreated by the diff: standalone indexes whose definition changed or
+    // that are gone, and primary key, unique or exclusion constraints (whose index has their name)
+    // that are replaced.
+    let mut replaced_indexes: BTreeSet<&str> =
+        a.indexes.iter().filter(|o| b.index(&o.name).is_none_or(|i| i.definition != o.definition)).map(|o| o.name.as_str()).collect();
+    replaced_indexes.extend(
+        a.constraints
+            .iter()
+            .filter(|c| {
+                matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
+                    && b.constraint(&c.name).is_none_or(|n| n.definition != c.definition)
+            })
+            .map(|c| c.name.as_str()),
+    );
+    let has_replica_index = |name: &str| {
+        b.index(name).is_some()
+            || b.constraints.iter().any(|c| {
+                matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion) && c.name == name
+            })
+    };
+    if a.replica_identity != b.replica_identity {
+        changes.push(Change::AlterReplicaIdentity {
+            table: table.clone(),
+            from: a.replica_identity.clone(),
+            to: b.replica_identity.clone(),
+        });
+    } else if let ReplicaIdentity::Index(index) = &a.replica_identity
+        && replaced_indexes.contains(index.as_str())
+    {
+        // The index the identity uses is dropped and created again: reset first, set it after.
+        changes.push(Change::AlterReplicaIdentity {
+            table: table.clone(),
+            from: ReplicaIdentity::Index(index.clone()),
+            to: ReplicaIdentity::Default,
+        });
+        if has_replica_index(index) {
+            changes.push(Change::AlterReplicaIdentity {
+                table: table.clone(),
+                from: ReplicaIdentity::Default,
+                to: ReplicaIdentity::Index(index.clone()),
+            });
+        }
+    }
     for col in &b.columns {
         let Some(old) = a.column(&col.name) else {
             changes.push(Change::AddColumn { table: table.clone(), column: col.clone() });
             set_comment(CommentTarget::Column { table: table.clone(), column: col.name.clone() }, None, col.comment.as_ref(), changes);
+            column_attributes(table, &col.name, col, changes);
             continue;
         };
         let column = || col.name.clone();
-        if old.type_name != col.type_name {
+        if old.type_name != col.type_name || old.collation != col.collation {
             changes.push(Change::AlterColumnType {
                 table: table.clone(),
                 column: column(),
@@ -1654,7 +1848,40 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 type_ref: col.type_ref.clone(),
                 old_type_ref: old.type_ref.clone(),
                 using: None,
+                collation: col.collation.clone(),
             });
+        }
+        if old.generated != col.generated {
+            changes.push(Change::UnsupportedGeneratedChange {
+                table: table.clone(),
+                column: column(),
+                from: old.generated.clone(),
+                to: col.generated.clone(),
+            });
+        }
+        let type_changed = old.type_name != col.type_name;
+        if type_changed {
+            // ALTER COLUMN TYPE resets storage and compression to the new type's defaults, so an
+            // explicit desired value must be set again even when the old column already had it.
+            if let Some(s) = &col.storage {
+                changes.push(Change::SetColumnStorage { table: table.clone(), column: column(), storage: s.mode });
+            }
+            if let Some(c) = col.compression {
+                changes.push(Change::SetColumnCompression { table: table.clone(), column: column(), compression: Some(c) });
+            }
+        } else {
+            if old.storage.as_ref().map(|s| s.mode) != col.storage.as_ref().map(|s| s.mode) {
+                let storage = match &col.storage {
+                    Some(s) => Some(s.mode),
+                    None => old.storage.as_ref().map(|s| s.type_default),
+                };
+                if let Some(storage) = storage {
+                    changes.push(Change::SetColumnStorage { table: table.clone(), column: column(), storage });
+                }
+            }
+            if old.compression != col.compression {
+                changes.push(Change::SetColumnCompression { table: table.clone(), column: column(), compression: col.compression });
+            }
         }
         match (&old.default, &col.default) {
             (_, Some(new)) if old.default.as_ref() != Some(new) => {
@@ -1732,6 +1959,31 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
     }
 }
 
+/// The storage and compression changes for a new column.
+fn column_attributes(table: &QualName, column: &str, col: &Column, changes: &mut Vec<Change>) {
+    if let Some(storage) = col.storage.as_ref().map(|s| s.mode) {
+        changes.push(Change::SetColumnStorage { table: table.clone(), column: column.to_owned(), storage });
+    }
+    if col.compression.is_some() {
+        changes.push(Change::SetColumnCompression { table: table.clone(), column: column.to_owned(), compression: col.compression });
+    }
+}
+
+/// The option name of a `reloptions` entry (`fillfactor=70` -> `fillfactor`).
+fn option_name(entry: &str) -> &str {
+    entry.split_once('=').map_or(entry, |(name, _)| name)
+}
+
+/// The options to `SET` and names to `RESET` to turn sorted `old` reloptions into sorted `new`.
+fn reloptions_diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
+    let by_name =
+        |entries: &[String]| -> BTreeMap<String, String> { entries.iter().map(|e| (option_name(e).to_owned(), e.clone())).collect() };
+    let (old, new) = (by_name(old), by_name(new));
+    let set: Vec<String> = new.iter().filter(|(name, entry)| old.get(*name) != Some(*entry)).map(|(_, e)| e.clone()).collect();
+    let reset: Vec<String> = old.keys().filter(|name| !new.contains_key(*name)).cloned().collect();
+    (set, reset)
+}
+
 fn index_target(table: &QualName, i: &Index) -> CommentTarget {
     CommentTarget::Index { table: table.clone(), name: i.name.clone() }
 }
@@ -1754,7 +2006,7 @@ fn removed_indexes(a: &Model, b: &Model) -> BTreeSet<(QualName, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgmig_model::Inherited;
+    use pgmig_model::{ColumnStorage, Inherited};
 
     /// Kind names are part of pgmig's interface (`skip`): they are the changes' `kind` tags.
     #[test]
@@ -1791,6 +2043,12 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -1808,9 +2066,37 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
         m
+    }
+
+    #[test]
+    fn a_type_change_resets_storage_and_compression_to_the_new_types_defaults() {
+        let mut old = col("c", "text");
+        old.storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Extended });
+        old.compression = Some(ColumnCompression::Pglz);
+        let mut new = col("c", "varchar(10)");
+        new.compression = Some(ColumnCompression::Pglz);
+        let changes = diff(&model(vec![old.clone()]), &model(vec![new]));
+        assert!(changes.iter().any(|c| matches!(c, Change::AlterColumnType { .. })));
+        // The type change resets storage to the new type's default, which is what an unset
+        // desired storage means; an explicit desired compression is set again.
+        assert!(!changes.iter().any(|c| matches!(c, Change::SetColumnStorage { .. })), "{changes:?}");
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::SetColumnCompression { compression: Some(ColumnCompression::Pglz), .. })),
+            "{changes:?}"
+        );
+        // Same type: the old explicit storage is cleared to the type's default, compression is left.
+        let plain = col("c", "text");
+        let changes = diff(&model(vec![old.clone()]), &model(vec![plain]));
+        assert!(changes.iter().any(|c| matches!(c, Change::SetColumnStorage { storage: StorageMode::Extended, .. })), "{changes:?}");
+        assert!(changes.iter().any(|c| matches!(c, Change::SetColumnCompression { compression: None, .. })), "{changes:?}");
+        assert!(diff(&model(vec![old.clone()]), &model(vec![old])).is_empty());
     }
 
     #[test]
@@ -1832,6 +2118,8 @@ mod tests {
             type_ref: None,
             old_type_ref: None,
             using: using.map(Into::into),
+
+            collation: None,
         };
         let set = |column: &str, default: &str| Change::SetDefault {
             table: t.clone(),
@@ -1886,7 +2174,9 @@ mod tests {
                     type_name: "bigint".into(),
                     type_ref: None,
                     old_type_ref: None,
-                    using: None
+                    using: None,
+
+                    collation: None,
                 },
                 Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
@@ -1912,6 +2202,10 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
         m
@@ -2072,6 +2366,12 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -2085,6 +2385,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         }
     }
 
@@ -2632,6 +2936,10 @@ mod tests {
                     partition_key: None,
                     partition_of: None,
                     inherited: Default::default(),
+
+                    reloptions: Vec::new(),
+                    replica_identity: Default::default(),
+                    unlogged: false,
                 },
             );
         }
@@ -2717,6 +3025,8 @@ mod tests {
             type_ref: None,
             old_type_ref: None,
             using: None,
+
+            collation: None,
         };
         let fk_changes =
             [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
@@ -2939,6 +3249,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -2965,6 +3279,8 @@ mod tests {
                 type_ref: None,
                 old_type_ref: Some(e.clone()),
                 using: Some("id::bigint".into()),
+
+                collation: None,
             },
             Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
             Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
@@ -3108,6 +3424,29 @@ mod tests {
                 to: Extension { name: "citext".into(), schema: "ext".into(), version: "1.9".into() },
             },
             Change::DropExtension(Extension { name: "citext".into(), schema: "public".into(), version: "1.8".into() }),
+            Change::SetColumnStorage { table: QualName::new("public", "t"), column: "id".into(), storage: StorageMode::External },
+            Change::SetColumnCompression {
+                table: QualName::new("public", "t"),
+                column: "id".into(),
+                compression: Some(ColumnCompression::Lz4),
+            },
+            Change::UnsupportedGeneratedChange {
+                table: QualName::new("public", "t"),
+                column: "id".into(),
+                from: Some(GeneratedColumn { expression: "(a + 1)".into(), kind: pgmig_model::GeneratedKind::Stored }),
+                to: Some(GeneratedColumn { expression: "(a + 2)".into(), kind: pgmig_model::GeneratedKind::Stored }),
+            },
+            Change::SetTablePersistence { table: QualName::new("public", "t"), unlogged: true },
+            Change::AlterTableOptions {
+                table: QualName::new("public", "t"),
+                set: vec!["fillfactor=70".into()],
+                reset: vec!["autovacuum_enabled".into()],
+            },
+            Change::AlterReplicaIdentity {
+                table: QualName::new("public", "t"),
+                from: ReplicaIdentity::Default,
+                to: ReplicaIdentity::Index("t_id_idx".into()),
+            },
         ]
     }
 
@@ -3175,6 +3514,12 @@ mod tests {
             Change::CreateExtension(_) => 57,
             Change::AlterExtension { .. } => 58,
             Change::DropExtension(_) => 59,
+            Change::SetColumnStorage { .. } => 60,
+            Change::SetColumnCompression { .. } => 61,
+            Change::UnsupportedGeneratedChange { .. } => 62,
+            Change::SetTablePersistence { .. } => 63,
+            Change::AlterTableOptions { .. } => 64,
+            Change::AlterReplicaIdentity { .. } => 65,
         }
     }
 
@@ -3182,7 +3527,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..60).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..66).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -3503,6 +3848,10 @@ mod tests {
                     partition_key: None,
                     partition_of: None,
                     inherited: Default::default(),
+
+                    reloptions: Vec::new(),
+                    replica_identity: Default::default(),
+                    unlogged: false,
                 }
             },
         );
@@ -3520,6 +3869,10 @@ mod tests {
                     partition_key: None,
                     partition_of: Some(of),
                     inherited: Default::default(),
+
+                    reloptions: Vec::new(),
+                    replica_identity: Default::default(),
+                    unlogged: false,
                 },
             );
         }
@@ -3539,6 +3892,10 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
     }
@@ -3852,5 +4209,167 @@ mod tests {
                 if table.name == "c" && constraint.name == "p_id_check" && constraint.definition == "CHECK ((id > 0))"),
             "{changes:?}"
         );
+    }
+    #[test]
+    fn table_attributes_are_diffed() {
+        let t = QualName::new("public", "t");
+        let mut a = model(vec![col("id", "integer")]);
+        let mut b = a.clone();
+        {
+            let table = b.tables.get_mut(&t).expect("t");
+            table.unlogged = true;
+            table.reloptions = vec!["autovacuum_enabled=false".into(), "fillfactor=70".into()];
+            table.replica_identity = ReplicaIdentity::Full;
+        }
+        assert_eq!(
+            diff(&a, &b),
+            vec![
+                Change::SetTablePersistence { table: t.clone(), unlogged: true },
+                Change::AlterTableOptions {
+                    table: t.clone(),
+                    set: vec!["autovacuum_enabled=false".into(), "fillfactor=70".into()],
+                    reset: vec![],
+                },
+                Change::AlterReplicaIdentity { table: t.clone(), from: ReplicaIdentity::Default, to: ReplicaIdentity::Full },
+            ]
+        );
+        assert!(column_order_warnings(&a, &b).is_empty());
+        // Changing one option and removing another sets only the changed one and resets the gone.
+        a = b.clone();
+        b.tables.get_mut(&t).expect("t").reloptions = vec!["fillfactor=80".into()];
+        assert_eq!(
+            diff(&a, &b),
+            vec![Change::AlterTableOptions {
+                table: t.clone(),
+                set: vec!["fillfactor=80".into()],
+                reset: vec!["autovacuum_enabled".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn column_attributes_are_diffed() {
+        let t = QualName::new("public", "t");
+        let with = |f: &dyn Fn(&mut Column)| {
+            let mut m = model(vec![col("c", "text")]);
+            f(m.tables.get_mut(&t).expect("t").columns.get_mut(0).expect("c"));
+            m
+        };
+        let plain = model(vec![col("c", "text")]);
+        let collated = with(&|c| c.collation = Some(QualName::new("pg_catalog", "C")));
+        assert_eq!(
+            diff(&plain, &collated),
+            vec![Change::AlterColumnType {
+                table: t.clone(),
+                column: "c".into(),
+                type_name: "text".into(),
+                type_ref: None,
+                old_type_ref: None,
+                using: None,
+                collation: Some(QualName::new("pg_catalog", "C")),
+            }]
+        );
+        // Changing type and collation together is one ALTER COLUMN TYPE.
+        let mut bigint = collated.clone();
+        bigint.tables.get_mut(&t).expect("t").columns[0].type_name = "varchar".into();
+        assert!(matches!(
+            &diff(&plain, &bigint)[..],
+            [Change::AlterColumnType { type_name, collation: Some(_), .. }] if type_name == "varchar"
+        ));
+
+        let generated =
+            with(&|c| c.generated = Some(GeneratedColumn { expression: "(id + 1)".into(), kind: pgmig_model::GeneratedKind::Stored }));
+        assert!(matches!(&diff(&plain, &generated)[..], [Change::UnsupportedGeneratedChange { from: None, to: Some(_), .. }]));
+        let regen =
+            with(&|c| c.generated = Some(GeneratedColumn { expression: "(id + 2)".into(), kind: pgmig_model::GeneratedKind::Stored }));
+        assert!(matches!(&diff(&generated, &regen)[..], [Change::UnsupportedGeneratedChange { from: Some(_), to: Some(_), .. }]));
+
+        let stored = with(&|c| c.storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Extended }));
+        assert_eq!(
+            diff(&plain, &stored),
+            vec![Change::SetColumnStorage { table: t.clone(), column: "c".into(), storage: StorageMode::External }]
+        );
+        // Removing the explicit mode sets the type's default (Postgres 15 has no SET STORAGE DEFAULT).
+        assert_eq!(
+            diff(&stored, &plain),
+            vec![Change::SetColumnStorage { table: t.clone(), column: "c".into(), storage: StorageMode::Extended }]
+        );
+
+        let compressed = with(&|c| c.compression = Some(ColumnCompression::Pglz));
+        assert_eq!(
+            diff(&plain, &compressed),
+            vec![Change::SetColumnCompression { table: t.clone(), column: "c".into(), compression: Some(ColumnCompression::Pglz) }]
+        );
+        assert_eq!(
+            diff(&compressed, &plain),
+            vec![Change::SetColumnCompression { table: t.clone(), column: "c".into(), compression: None }]
+        );
+    }
+
+    #[test]
+    fn column_order_warnings_name_tables_whose_desired_order_differs() {
+        let a = model(vec![col("a", "integer"), col("b", "text")]);
+        let b = model(vec![col("b", "text"), col("a", "integer")]);
+        assert!(diff(&a, &b).is_empty());
+        let warnings = column_order_warnings(&a, &b);
+        assert_eq!(
+            warnings,
+            [ColumnOrderWarning {
+                table: QualName::new("public", "t"),
+                current: vec!["a".into(), "b".into()],
+                desired: vec!["b".into(), "a".into()]
+            }]
+        );
+        assert!(warnings[0].to_string().contains("desired column order (b, a) differs from the table's order (a, b)"));
+        // Added columns are appended at the end by Postgres: a new column between existing ones
+        // cannot be where the desired state lists it.
+        let between = model(vec![col("a", "integer"), col("c", "bigint"), col("b", "text")]);
+        assert_eq!(column_order_warnings(&a, &between).len(), 1);
+        assert_eq!(column_order_warnings(&a, &between)[0].current, ["a", "b", "c"]);
+        // At the end is where ADD COLUMN puts it, and dropping one keeps the others in order.
+        let appended = model(vec![col("a", "integer"), col("b", "text"), col("c", "bigint")]);
+        assert!(column_order_warnings(&a, &appended).is_empty());
+        let dropped = model(vec![col("b", "text")]);
+        assert!(column_order_warnings(&a, &dropped).is_empty());
+        // A new table is created in its desired order.
+        assert!(column_order_warnings(&model(vec![]), &b).is_empty());
+    }
+
+    #[test]
+    fn replacing_the_replica_identity_index_resets_and_sets_the_identity() {
+        let t = QualName::new("public", "t");
+        let make = |def: &str| {
+            let mut m = model(vec![Column { not_null: true, ..col("id", "integer") }]);
+            let table = m.tables.get_mut(&t).expect("t");
+            table.indexes = vec![Index {
+                name: "t_id_idx".into(),
+                definition: def.into(),
+                unique: true,
+                columns: vec!["id".into()],
+                comment: None,
+                on_partitioned_table: false,
+            }];
+            table.replica_identity = ReplicaIdentity::Index("t_id_idx".into());
+            m
+        };
+        let a = make("CREATE UNIQUE INDEX t_id_idx ON public.t USING btree (id)");
+        let b = make("CREATE UNIQUE INDEX t_id_idx ON public.t USING btree (id) WITH (fillfactor='80')");
+        let changes = diff(&a, &b);
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::AlterReplicaIdentity { from: ReplicaIdentity::Index(i), to: ReplicaIdentity::Default, .. } if i == "t_id_idx"
+            )),
+            "{changes:?}"
+        );
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::AlterReplicaIdentity { from: ReplicaIdentity::Default, to: ReplicaIdentity::Index(i), .. } if i == "t_id_idx"
+            )),
+            "{changes:?}"
+        );
+        assert!(changes.iter().any(|c| matches!(c, Change::DropIndex { .. })));
+        assert!(changes.iter().any(|c| matches!(c, Change::CreateIndex { .. })));
     }
 }

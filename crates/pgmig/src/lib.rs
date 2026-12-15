@@ -47,7 +47,9 @@ pub use pgmig_conn::Conn;
 /// (`pgmig::postgres::Config`, `pgmig::postgres::Client`) for [`Conn::from_client`] without
 /// pinning a matching `postgres` version.
 pub use pgmig_conn::postgres;
-pub use pgmig_diff::{Change, ChangeKind, Rename, Resolution, Suggestion, UnknownKind, diff, resolve, suggest};
+pub use pgmig_diff::{
+    Change, ChangeKind, ColumnOrderWarning, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff, resolve, suggest,
+};
 pub use pgmig_inspect::inspect;
 /// What a database's history leaves to apply, lock keys and statement hashes.
 pub use pgmig_migrate::history;
@@ -812,6 +814,8 @@ pub struct MigrateDiff {
     pub hints: Vec<Suggestion>,
     /// `-- pgmig:rename` hints of the desired state that did not apply.
     pub unused_hints: Vec<UnusedHint>,
+    /// Orders the desired state asks of tables that Postgres cannot reorder (not planned).
+    pub warnings: Vec<ColumnOrderWarning>,
     /// The plan from the replayed directory to the desired state.
     pub plan: Plan,
     /// The file's contents: [`Plan::to_sql`], or what the editor saved. For several files, the plan
@@ -938,7 +942,17 @@ fn migrate_diff_at(
     }
     let written =
         if statements == 0 { Vec::new() } else { write_migrations(dir, lock, existing, migration_files(&plan, &description, &sql), now)? };
-    Ok(MigrateDiff { written, changes, skipped, hints: found.suggestions, unused_hints: found.unused, plan, sql, edited })
+    Ok(MigrateDiff {
+        written,
+        changes,
+        skipped,
+        hints: found.suggestions,
+        unused_hints: found.unused,
+        warnings: found.warnings,
+        plan,
+        sql,
+        edited,
+    })
 }
 
 /// The files [`migrate_diff`] writes for `plan`, each a description and its contents: `sql` as one
@@ -1207,6 +1221,8 @@ struct Diffed {
     suggestions: Vec<Suggestion>,
     /// Hints that did not apply.
     unused_hints: Vec<UnusedHint>,
+    /// Tables whose desired column order differs (not planned; Postgres cannot reorder columns).
+    warnings: Vec<ColumnOrderWarning>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
@@ -1243,6 +1259,7 @@ fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &O
         renames,
         suggestions: found.suggestions,
         unused_hints: found.unused,
+        warnings: found.warnings,
     })
 }
 

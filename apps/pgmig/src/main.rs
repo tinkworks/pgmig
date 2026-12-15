@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
-use pgmig::{ChangeKind, Filter, Options, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
+use pgmig::{ChangeKind, ColumnOrderWarning, Filter, Options, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
 use serde::Serialize;
 
 const AFTER_HELP: &str = "\
@@ -821,6 +821,13 @@ fn print_hints(suggestions: &[Suggestion], unused: &[UnusedHint]) {
     }
 }
 
+/// Column-order warnings, on stderr: Postgres cannot reorder columns, so no change is planned.
+fn print_warnings(warnings: &[ColumnOrderWarning]) {
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
 /// `[migrations] revisions_schema`, or the default.
 fn revisions_schema(s: &Settings) -> String {
     s.migrations_revisions_schema.clone().unwrap_or_else(|| pgmig::revisions::DEFAULT_SCHEMA.to_owned())
@@ -1143,6 +1150,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     std::io::stdout().flush()?;
                     print_skipped(&res.skipped);
                     print_hints(&res.hints, &res.unused_hints);
+                    print_warnings(&res.warnings);
                 }
                 Format::Json => print_json(&res)?,
             }
@@ -1446,6 +1454,7 @@ fn migrate_diff(req: &api::MigrateDiffRequest, format: Format) -> anyhow::Result
     }
     print_skipped(&res.skipped);
     print_hints(&res.hints, &res.unused_hints);
+    print_warnings(&res.warnings);
     if req.verify && res.file.is_some() {
         eprintln!("verified: in the shadow database the migration makes the desired state");
     }
@@ -1721,6 +1730,7 @@ fn schema_plan(req: &api::SchemaPlanRequest, target: &Target, out: Option<&Path>
     if format == Format::Text {
         print_skipped(&saved.skipped);
         print_hints(&saved.hints, &saved.unused_hints);
+        print_warnings(&saved.warnings);
         if req.verify {
             eprintln!("verified: in the shadow database the plan makes the desired state");
         }
@@ -1838,6 +1848,7 @@ fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, 
     if !json {
         print_skipped(&res.skipped);
         print_hints(&res.hints, &res.unused_hints);
+        print_warnings(&res.warnings);
     }
     if res.plan.is_empty() {
         if json {

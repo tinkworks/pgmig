@@ -8,6 +8,20 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Table and column attributes: tables compare `UNLOGGED` (`SET LOGGED` / `SET UNLOGGED`),
+  storage parameters (`WITH (...)`: `SET` / `RESET`), and replica identity (`DEFAULT`,
+  `NOTHING`, `FULL`, `USING INDEX`, ordered around the index's creation/drop and reset before
+  a replaced index is dropped). Columns compare `COLLATE` (via `ALTER COLUMN ... TYPE
+  ... COLLATE ...`), generated columns (`GENERATED ALWAYS AS (...) STORED | VIRTUAL`; a change
+  to an expression or kind is refused by the planner), storage (`SET STORAGE`) and compression
+  (`SET COMPRESSION`) — only non-default storage/compression values are modeled, and
+  `ALTER COLUMN TYPE` resets them as Postgres does. Column order cannot be altered: a diff
+  never plans a rewrite, and `schema diff`, `schema plan`, `schema apply` and `migrate diff`
+  report a warning (and a `warnings` JSON field) naming the table, current and desired order.
+  Corpus cases cover unlogged tables, storage parameters, replica identity, and column
+  collation, generated, storage and compression (collation alter is known-failing on pgmem,
+  tinkworks/pgmem#360).
+
 - Extensions are managed: inspection reads `pg_extension` (name, schema, version; `plpgsql`,
   present in every database, is not managed), and objects an extension owns
   (`pg_depend.deptype = 'e'`) never enter the model, so a schema using `citext` or `pgcrypto`
