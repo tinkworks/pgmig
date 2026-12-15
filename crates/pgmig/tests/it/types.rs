@@ -89,3 +89,123 @@ fn retyping_an_attribute_of_a_composite_type_a_column_uses_is_refused() {
          uses the type"
     );
 }
+
+#[test]
+fn removing_a_value_behind_a_domain_over_the_enum_is_refused() {
+    let changes = changes(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok'); CREATE DOMAIN public.m AS public.mood; CREATE TABLE public.t (m public.m);",
+        "CREATE TYPE public.mood AS ENUM ('sad'); CREATE DOMAIN public.m AS public.mood; CREATE TABLE public.t (m public.m);",
+    );
+    let err = plan(&changes).expect_err("unsupported");
+    assert_eq!(
+        err.to_string(),
+        "unsupported changes: enum public.mood: values ('sad', 'ok') cannot become ('sad'): domain public.m is over it"
+    );
+}
+
+#[test]
+fn a_row_holding_a_removed_value_fails_the_pre_check() {
+    // The schema `changes` diffs has no rows; load the data by hand so the guard has something
+    // to find.
+    let target = TestDb::new();
+    let mut conn = target.connect();
+    conn.batch("CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); CREATE TABLE public.t (m public.mood); INSERT INTO public.t VALUES ('ok');").expect("load");
+    let a = inspect(&mut conn).expect("inspect");
+    let (mut sh, _db) = shadow();
+    sh.load("CREATE TYPE public.mood AS ENUM ('sad', 'happy'); CREATE TABLE public.t (m public.mood);").expect("load to");
+    let b = inspect(sh.conn()).expect("inspect shadow");
+    let planned = plan(&diff(&a, &b)).expect("plan");
+    let err = conn.batch(&planned.to_sql()).expect_err("the pre-check refuses the removed value");
+    assert!(err.to_string().contains("pgmig: enum public.mood value ok is still used by public.t.m"), "{err}");
+    // Nothing was converted: the old type and the row are still there.
+    let after = inspect(&mut conn).expect("inspect after");
+    assert_eq!(after.enums[&QualName::new("public", "mood")].labels, ["sad", "ok", "happy"]);
+}
+
+/// Applying the plan from `from_data` (loaded with its rows) to `to`, and checking nothing is
+/// left to change.
+fn applies_and_round_trips(from_data: &str, to: &str) {
+    let target = TestDb::new();
+    let mut conn = target.connect();
+    conn.batch(from_data).expect("load from");
+    let a = inspect(&mut conn).expect("inspect target");
+    let (mut sh, _db) = shadow();
+    sh.load(to).expect("load to");
+    let b = inspect(sh.conn()).expect("inspect shadow");
+    let planned = plan(&diff(&a, &b)).expect("plan");
+    for unit in planned.units() {
+        let script = planned.unit_sql(&unit);
+        let script = if unit.transactional { format!("BEGIN;\n{script}COMMIT;") } else { script };
+        conn.batch(&script).expect("apply");
+    }
+    let applied = inspect(&mut conn).expect("inspect after");
+    assert_eq!(diff(&applied, &b), vec![], "changes left after applying the plan");
+}
+
+#[test]
+fn removing_a_value_behind_a_foreign_key_between_enum_columns_applies() {
+    // The referenced column is an enum primary key, the referencing column the same enum: the
+    // old key is dropped around the conversion and added again after it, over the converted rows.
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.o (m public.mood PRIMARY KEY); \
+         CREATE TABLE public.c (m public.mood REFERENCES public.o(m)); \
+         INSERT INTO public.o VALUES ('sad'), ('happy'); INSERT INTO public.c VALUES ('sad'), ('happy');",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.o (m public.mood PRIMARY KEY); \
+         CREATE TABLE public.c (m public.mood REFERENCES public.o(m));",
+    );
+}
+
+#[test]
+fn removing_a_value_behind_a_composite_foreign_key_over_a_retyped_column_applies() {
+    // The composite key's definition does not change, but x is retyped on both sides, so the diff
+    // drops and adds the key itself around the type changes; the recreation must not carry it.
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.o (m public.mood, x integer, UNIQUE (m, x)); \
+         CREATE TABLE public.c (m public.mood, x integer, FOREIGN KEY (m, x) REFERENCES public.o(m, x)); \
+         INSERT INTO public.o VALUES ('sad', 1), ('happy', 2); INSERT INTO public.c VALUES ('sad', 1), ('happy', 2);",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.o (m public.mood, x bigint, UNIQUE (m, x)); \
+         CREATE TABLE public.c (m public.mood, x bigint, FOREIGN KEY (m, x) REFERENCES public.o(m, x));",
+    );
+}
+
+#[test]
+fn removing_a_value_with_a_dropped_column_and_a_renamed_cast_index_applies() {
+    // The renamed expression index casts to the enum, so it must be created after the recreation
+    // (against the new type), even though the recreation waits for the dropped column.
+    let planned = plan(&changes(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood, other public.mood); \
+         CREATE INDEX t_cast_idx ON public.t (id) WHERE m = 'sad'::public.mood;",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood); \
+         CREATE INDEX t_cast_idx2 ON public.t (id) WHERE m = 'sad'::public.mood;",
+    ))
+    .expect("plan");
+    let at = |statement: &str| planned.statements.iter().position(|s| s == statement).expect(statement);
+    let created = planned.statements.iter().position(|s| s.contains("CREATE INDEX t_cast_idx2")).expect("the renamed index is created");
+    assert!(at("ALTER TYPE public.mood_pgmig_new RENAME TO mood") < created, "{:?}", planned.statements);
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood, other public.mood); \
+         CREATE INDEX t_cast_idx ON public.t (id) WHERE m = 'sad'::public.mood; \
+         INSERT INTO public.t VALUES (1, 'sad', 'happy');",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood); \
+         CREATE INDEX t_cast_idx2 ON public.t (id) WHERE m = 'sad'::public.mood;",
+    );
+}
+
+#[test]
+fn removing_a_value_behind_a_self_referencing_foreign_key_applies() {
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.t (m public.mood PRIMARY KEY, parent public.mood REFERENCES public.t(m)); \
+         INSERT INTO public.t VALUES ('sad', NULL), ('happy', 'sad');",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.t (m public.mood PRIMARY KEY, parent public.mood REFERENCES public.t(m));",
+    );
+}
