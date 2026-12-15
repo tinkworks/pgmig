@@ -22,15 +22,20 @@
 //! (indexes otherwise follow their table), and so does a sequence `OWNED BY` it (a `serial`'s): owned sequences are managed exactly when their column
 //! is, whatever patterns name the sequence itself. A column excluded from a partitioned table is
 //! excluded from its partitions too, with their constraints, indexes and copies of the parent's
-//! over it.
+//! over it. A partition's copies of its parent's indexes and key constraints follow the entry
+//! each mirrors in its parent: a copy stays exactly when that entry stays in the filtered
+//! parent (the parent's own entry, or the parent's copy of its own parent's). A copy over a
+//! column excluded only under the partition's or an intermediate's name therefore stays when
+//! the entry it mirrors is an ancestor's, and goes when it is that intermediate's own (the
+//! partition's own columns, constraints and indexes over an excluded column still go).
 //!
 //! A [`Filter`] serializes as `{"include": [...], "exclude": [...]}`, each pattern as the string it
 //! was parsed from (in its canonical spelling, [`Pattern`]'s `Display`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use pgmig_model::{Model, QualName};
+use pgmig_model::{Model, QualName, inherited_constraint, inherited_index};
 use serde::{Deserialize, Serialize};
 
 /// A pattern that is not `[kind:]glob` with one to three non-empty parts.
@@ -203,29 +208,148 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     // A partition's columns are its parent's (the model holds only those it has of its own): a
     // column left out of a managed table is left out of its partitions too, with the constraints
     // and indexes over it, and so are the partitions' copies of those (`Table::inherited`), which
-    // a detach counts against the parent's.
-    let gone = |name: &QualName| -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let ancestors = model.partition_ancestors(name).into_iter().map(|t| &t.name).filter(|t| filter.manages_object(Kind::Table, t));
-        for t in std::iter::once(name).chain(ancestors) {
+    // a detach counts against the parent's total (its own entries plus its copies). Each copy
+    // is kept exactly when the parent entry it mirrors is kept in the filtered parent, matched
+    // as inspect matches copies (`inherited_index` / `inherited_constraint` against the
+    // parent's own and copied entries), each parent entry mirroring at most one copy. A copy
+    // matching no parent entry, or whose parent is not in the model, follows its managed
+    // ancestors' excluded columns. The pair `gone` returns is (its own and its ancestors',
+    // its ancestors' only).
+    let gone = |name: &QualName| -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut own_and_ancestors = BTreeSet::new();
+        let mut ancestors_only = BTreeSet::new();
+        let excluded = |t: &QualName, out: &mut BTreeSet<String>| {
             let columns = model.table_columns(t).unwrap_or_default();
             out.extend(columns.into_iter().filter(|c| !filter.manages_column(t, &c.name)).map(|c| c.name));
+        };
+        excluded(name, &mut own_and_ancestors);
+        for t in model.partition_ancestors(name).into_iter().map(|t| &t.name).filter(|t| filter.manages_object(Kind::Table, t)) {
+            excluded(t, &mut own_and_ancestors);
+            excluded(t, &mut ancestors_only);
         }
-        out
+        (own_and_ancestors, ancestors_only)
     };
+    let uses = |excluded: &BTreeSet<String>, columns: &[String]| columns.iter().any(|col| excluded.contains(col));
+    // Whether each table's own and copied entries survive filtering, aligned with the model's
+    // lists; parents first, so a copy's mirrored entry already has its answer.
+    let mut own_indexes: BTreeMap<QualName, Vec<bool>> = BTreeMap::new();
+    let mut own_constraints: BTreeMap<QualName, Vec<bool>> = BTreeMap::new();
+    let mut inherited_indexes: BTreeMap<QualName, Vec<bool>> = BTreeMap::new();
+    let mut inherited_constraints: BTreeMap<QualName, Vec<bool>> = BTreeMap::new();
+    let mut order: Vec<QualName> = model.tables.keys().cloned().collect();
+    order.sort_by_key(|name| model.partition_ancestors(name).len());
+    for name in &order {
+        let Some(table) = model.tables.get(name) else { continue };
+        let (gone, ancestors_only) = gone(name);
+        let managed = filter.manages_object(Kind::Table, name);
+        own_indexes.insert(name.clone(), table.indexes.iter().map(|i| managed && !uses(&gone, &i.columns)).collect());
+        own_constraints.insert(name.clone(), table.constraints.iter().map(|c| managed && !uses(&gone, &c.columns)).collect());
+        // The parent's entries with their answers, when the parent's are already computed.
+        let parent =
+            table.partition_of.as_ref().and_then(|p| model.tables.get(&p.parent)).filter(|p| inherited_indexes.contains_key(&p.name));
+        let parent_name = parent.map_or(name, |p| &p.name);
+        let index_parents = parent.map_or_else(Vec::new, |p| {
+            parent_entries(&p.indexes, &own_indexes[&p.name], &p.inherited.indexes, &inherited_indexes[&p.name])
+        });
+        let kept = retained_copies(
+            &table.inherited.indexes,
+            &index_parents,
+            |pi, ci| inherited_index(parent_name, index_parents[pi].0, name, &table.inherited.indexes[ci]),
+            |ci| !uses(&ancestors_only, &table.inherited.indexes[ci].columns),
+        );
+        inherited_indexes.insert(name.clone(), kept);
+        let constraint_parents = parent.map_or_else(Vec::new, |p| {
+            parent_entries(&p.constraints, &own_constraints[&p.name], &p.inherited.constraints, &inherited_constraints[&p.name])
+        });
+        let kept = retained_copies(
+            &table.inherited.constraints,
+            &constraint_parents,
+            |pi, ci| inherited_constraint(constraint_parents[pi].0, &table.inherited.constraints[ci]),
+            |ci| !uses(&ancestors_only, &table.inherited.constraints[ci].columns),
+        );
+        inherited_constraints.insert(name.clone(), kept);
+    }
     for t in m.tables.values_mut() {
-        let gone = gone(&t.name);
-        if gone.is_empty() {
-            continue;
-        }
+        let (gone, _) = gone(&t.name);
         let uses = |columns: &[String]| columns.iter().any(|col| gone.contains(col));
         t.columns.retain(|c| !gone.contains(&c.name));
         t.constraints.retain(|c| !uses(&c.columns));
         t.indexes.retain(|i| !uses(&i.columns));
-        t.inherited.constraints.retain(|c| !uses(&c.columns));
-        t.inherited.indexes.retain(|i| !uses(&i.columns));
+        let keep = &inherited_indexes[&t.name];
+        t.inherited.indexes = std::mem::take(&mut t.inherited.indexes)
+            .into_iter()
+            .zip(keep.iter())
+            .filter(|(_, kept)| **kept)
+            .map(|(index, _)| index)
+            .collect();
+        let keep = &inherited_constraints[&t.name];
+        t.inherited.constraints = std::mem::take(&mut t.inherited.constraints)
+            .into_iter()
+            .zip(keep.iter())
+            .filter(|(_, kept)| **kept)
+            .map(|(constraint, _)| constraint)
+            .collect();
     }
     m
+}
+
+/// A parent's own entries and its copies, each with whether it survives filtering, in that
+/// order: the entries a partition's copies may mirror (as in inspect's `keep_partitions_own`).
+fn parent_entries<'a, E>(own: &'a [E], own_kept: &[bool], inherited: &'a [E], inherited_kept: &[bool]) -> Vec<(&'a E, bool)> {
+    own.iter().zip(own_kept.iter()).chain(inherited.iter().zip(inherited_kept.iter())).map(|(entry, kept)| (entry, *kept)).collect()
+}
+
+/// Whether each copy survives: assigned to the parent entry it mirrors (each such entry to at
+/// most one copy, so copies defined like two entries keep the count of the survivors among
+/// them), it survives exactly when that entry does; `without_parent` decides a copy assigned
+/// to none.
+fn retained_copies<E>(
+    copies: &[E],
+    parents: &[(&E, bool)],
+    mirrors: impl Fn(usize, usize) -> bool,
+    without_parent: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let assigned = mirror_assignments(parents.len(), copies.len(), &mirrors);
+    assigned.iter().enumerate().map(|(ci, parent)| parent.map_or_else(|| without_parent(ci), |pi| parents[pi].1)).collect()
+}
+
+/// A matching of copies to distinct parent entries each may mirror: `mirrors(parent, child)`.
+fn mirror_assignments(parents: usize, children: usize, mirrors: &dyn Fn(usize, usize) -> bool) -> Vec<Option<usize>> {
+    let mut taken_by: Vec<Option<usize>> = vec![None; parents];
+    for child in 0..children {
+        let mut seen = vec![false; parents];
+        augment_mirror(child, parents, mirrors, &mut seen, &mut taken_by);
+    }
+    let mut assigned = vec![None; children];
+    for (parent, child) in taken_by.iter().enumerate() {
+        if let Some(child) = child {
+            assigned[*child] = Some(parent);
+        }
+    }
+    assigned
+}
+
+/// One augmenting step of [`mirror_assignments`]: give `child` a parent, moving the copy that
+/// held it to another it mirrors when needed.
+fn augment_mirror(
+    child: usize,
+    parents: usize,
+    mirrors: &dyn Fn(usize, usize) -> bool,
+    seen: &mut [bool],
+    taken_by: &mut [Option<usize>],
+) -> bool {
+    for parent in 0..parents {
+        if seen[parent] || !mirrors(parent, child) {
+            continue;
+        }
+        seen[parent] = true;
+        let displaced = taken_by[parent].is_some_and(|other| augment_mirror(other, parents, mirrors, seen, taken_by));
+        if taken_by[parent].is_none() || displaced {
+            taken_by[parent] = Some(child);
+            return true;
+        }
+    }
+    false
 }
 
 /// `model` without schema `schema` and everything in it (an exact name, not a pattern).
@@ -281,7 +405,7 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgmig_model::{Column, Constraint, ConstraintKind, Enum, Index, Schema, Table};
+    use pgmig_model::{Column, Constraint, ConstraintKind, Enum, Index, Inherited, PartitionOf, Schema, Table};
 
     #[test]
     fn filters_serialize_as_pattern_strings() {
@@ -483,5 +607,190 @@ mod tests {
         assert_eq!(scoped.domains.keys().collect::<Vec<_>>(), [&q("public", "tmp_d")]);
         assert!(without_schema(&m, "app").domains.keys().all(|d| d.schema == "public"));
         assert_eq!(scoped.tables.len(), 2);
+    }
+
+    /// A partition's inherited copies are its parent's: they follow the managed ancestors'
+    /// exclusions, not the partition's own name. Its own indexes over a column excluded under
+    /// its own name still go, and a copy over a column both sides exclude still goes.
+    #[test]
+    fn inherited_copies_follow_the_parent_exclusions_not_the_partitions_own() {
+        let index = |table: &str, name: &str, col: &str| Index {
+            name: name.into(),
+            definition: format!("CREATE INDEX {name} ON public.{table} USING btree ({col})"),
+            unique: false,
+            columns: vec![col.into()],
+            comment: None,
+            on_partitioned_table: table == "t",
+        };
+        let mut m = Model::empty_database();
+        let parent = Table {
+            name: q("public", "t"),
+            columns: vec![column("id"), column("legacy")],
+            comment: None,
+            constraints: vec![],
+            indexes: vec![index("t", "t_id_idx", "id"), index("t", "t_legacy_idx", "legacy")],
+            partition_key: Some("RANGE (id)".into()),
+            partition_of: None,
+            inherited: Default::default(),
+        };
+        m.tables.insert(parent.name.clone(), parent);
+        let partition = Table {
+            name: q("public", "t_2"),
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            indexes: vec![index("t_2", "t_2_own_legacy_idx", "legacy")],
+            partition_key: None,
+            partition_of: Some(PartitionOf { parent: q("public", "t"), bound: "FOR VALUES FROM (100) TO (200)".into() }),
+            inherited: Inherited {
+                constraints: vec![],
+                indexes: vec![index("t_2", "t_2_id_idx", "id"), index("t_2", "t_2_legacy_idx", "legacy")],
+            },
+        };
+        m.tables.insert(partition.name.clone(), partition);
+
+        let names = |out: &Model, table: &str, inherited: bool| -> Vec<String> {
+            let t = &out.tables[&q("public", table)];
+            let source = if inherited { &t.inherited.indexes } else { &t.indexes };
+            source.iter().map(|i| i.name.clone()).collect()
+        };
+
+        // Only the partition's own name excludes `legacy`: the parent keeps its index, so the
+        // copy mirroring it stays; the partition's own index over `legacy` goes with its column.
+        let f = Filter::parse::<&str, _>(&[], &["public.t_2.legacy"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(names(&out, "t", false), ["t_id_idx", "t_legacy_idx"]);
+        assert_eq!(names(&out, "t_2", true), ["t_2_id_idx", "t_2_legacy_idx"]);
+        assert!(names(&out, "t_2", false).is_empty(), "the partition's own index over its excluded column goes");
+
+        // The parent's name (with or without the partition's) excludes `legacy`: the parent's
+        // index and the copy mirroring it both go.
+        for patterns in [&["public.t.legacy"][..], &["public.t.legacy", "public.t_2.legacy"][..]] {
+            let f = Filter::parse::<&str, _>(&[], patterns).expect("filter");
+            let out = filter_model(&m, &f);
+            assert_eq!(names(&out, "t", false), ["t_id_idx"], "{patterns:?}");
+            assert_eq!(names(&out, "t_2", true), ["t_2_id_idx"], "{patterns:?}");
+        }
+    }
+
+    /// Depth two: a leaf's copy follows the parent entry it mirrors, per copy. Excluding
+    /// `legacy` only under the intermediate `t_1` drops `t_1`'s own index and unique
+    /// constraint over it (and the leaf's copies of those), but `t_1` keeps its inherited
+    /// copies of the root's, so the leaf keeps its copies of those: a detach of the leaf
+    /// counts its copies against `t_1`'s total, which is exactly the retained ones.
+    #[test]
+    fn a_leaf_copies_follow_the_parent_entry_each_one_mirrors() {
+        let index = |table: &str, name: &str, cols: &[&str]| Index {
+            name: name.into(),
+            definition: format!("CREATE INDEX {name} ON public.{table} USING btree ({})", cols.join(", ")),
+            unique: false,
+            columns: cols.iter().map(|c| (*c).into()).collect(),
+            comment: None,
+            on_partitioned_table: table != "t_1_a",
+        };
+        let unique = |name: &str, cols: &[&str]| Constraint {
+            name: name.into(),
+            kind: ConstraintKind::Unique,
+            definition: format!("UNIQUE ({})", cols.join(", ")),
+            deferrable: false,
+            deferred: false,
+            validated: true,
+            columns: cols.iter().map(|c| (*c).into()).collect(),
+            references: None,
+            comment: None,
+            index_definition: None,
+            on_partitioned_table: false,
+        };
+        let table = |name: &str,
+                     partition_key: Option<&str>,
+                     partition_of: Option<QualName>,
+                     indexes: Vec<Index>,
+                     constraints: Vec<Constraint>,
+                     inherited: Inherited| Table {
+            name: q("public", name),
+            columns: if name == "t" { vec![column("id"), column("legacy")] } else { vec![] },
+            comment: None,
+            constraints,
+            indexes,
+            partition_key: partition_key.map(Into::into),
+            partition_of: partition_of.map(|parent| PartitionOf { parent, bound: "FOR VALUES FROM (1) TO (100)".into() }),
+            inherited,
+        };
+        let mut m = Model::empty_database();
+        let root = table(
+            "t",
+            Some("RANGE (id)"),
+            None,
+            vec![index("t", "t_id_idx", &["id"]), index("t", "t_legacy_idx", &["legacy"])],
+            vec![unique("t_legacy_key", &["legacy"])],
+            Inherited::default(),
+        );
+        m.tables.insert(root.name.clone(), root);
+        let sub = table(
+            "t_1",
+            Some("RANGE (id)"),
+            Some(q("public", "t")),
+            vec![index("t_1", "t_1_legacy_id_idx", &["legacy", "id"])],
+            vec![unique("t_1_legacy_id_key", &["legacy", "id"])],
+            Inherited {
+                constraints: vec![unique("t_1_legacy_key", &["legacy"])],
+                indexes: vec![index("t_1", "t_1_id_idx", &["id"]), index("t_1", "t_1_legacy_idx", &["legacy"])],
+            },
+        );
+        m.tables.insert(sub.name.clone(), sub);
+        let leaf = table(
+            "t_1_a",
+            None,
+            Some(q("public", "t_1")),
+            vec![],
+            vec![],
+            Inherited {
+                constraints: vec![unique("t_1_a_legacy_key", &["legacy"]), unique("t_1_a_legacy_id_key", &["legacy", "id"])],
+                indexes: vec![
+                    index("t_1_a", "t_1_a_id_idx", &["id"]),
+                    index("t_1_a", "t_1_a_legacy_idx", &["legacy"]),
+                    index("t_1_a", "t_1_a_legacy_id_idx", &["legacy", "id"]),
+                ],
+            },
+        );
+        m.tables.insert(leaf.name.clone(), leaf);
+
+        let index_names = |out: &Model, table: &str, inherited: bool| -> Vec<String> {
+            let t = &out.tables[&q("public", table)];
+            let source = if inherited { &t.inherited.indexes } else { &t.indexes };
+            source.iter().map(|i| i.name.clone()).collect()
+        };
+        let constraint_names = |out: &Model, table: &str, inherited: bool| -> Vec<String> {
+            let t = &out.tables[&q("public", table)];
+            let source = if inherited { &t.inherited.constraints } else { &t.constraints };
+            source.iter().map(|c| c.name.clone()).collect()
+        };
+
+        // Only the intermediate excludes `legacy`.
+        let f = Filter::parse::<&str, _>(&[], &["public.t_1.legacy"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(index_names(&out, "t", false), ["t_id_idx", "t_legacy_idx"]);
+        assert_eq!(constraint_names(&out, "t", false), ["t_legacy_key"]);
+        assert!(index_names(&out, "t_1", false).is_empty(), "t_1's own index over its excluded column goes");
+        assert!(constraint_names(&out, "t_1", false).is_empty(), "t_1's own key over its excluded column goes");
+        assert_eq!(index_names(&out, "t_1", true), ["t_1_id_idx", "t_1_legacy_idx"], "t_1 keeps the root's copies");
+        assert_eq!(constraint_names(&out, "t_1", true), ["t_1_legacy_key"]);
+        assert_eq!(
+            index_names(&out, "t_1_a", true),
+            ["t_1_a_id_idx", "t_1_a_legacy_idx"],
+            "the leaf keeps its copies of the root's entries and drops its copy of t_1's own index"
+        );
+        assert_eq!(constraint_names(&out, "t_1_a", true), ["t_1_a_legacy_key"]);
+
+        // The root excludes `legacy`: it goes at every level.
+        let f = Filter::parse::<&str, _>(&[], &["public.t.legacy"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(index_names(&out, "t", false), ["t_id_idx"]);
+        assert!(constraint_names(&out, "t", false).is_empty());
+        assert!(index_names(&out, "t_1", false).is_empty());
+        assert_eq!(index_names(&out, "t_1", true), ["t_1_id_idx"]);
+        assert!(constraint_names(&out, "t_1", true).is_empty());
+        assert_eq!(index_names(&out, "t_1_a", true), ["t_1_a_id_idx"]);
+        assert!(constraint_names(&out, "t_1_a", true).is_empty());
     }
 }

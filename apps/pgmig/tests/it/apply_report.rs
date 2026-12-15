@@ -69,15 +69,10 @@ fn apply(db: &TestDb, d: &Dir, extra: &[&str]) -> (Option<i32>, String) {
     (out.status.code(), text)
 }
 
-/// The column of the error: Postgres points at `nosuchtype` in `BAD`; pgmem reports no position
-/// (kaeawc/pgmem#166), so the CLI falls back to column 1.
+/// The column of the error: the server points at `nosuchtype` in `BAD`.
 fn col() -> usize {
-    if std::env::var("PGMIG_TEST_DSN").is_ok_and(|s| !s.is_empty()) {
-        let line = BAD.lines().find(|l| l.contains("nosuchtype")).expect("offending line");
-        line[..line.find("nosuchtype").expect("token")].chars().count() + 1
-    } else {
-        1
-    }
+    let line = BAD.lines().find(|l| l.contains("nosuchtype")).expect("offending line");
+    line[..line.find("nosuchtype").expect("token")].chars().count() + 1
 }
 
 /// The snapshot with `{COL}` replaced by [`col`].

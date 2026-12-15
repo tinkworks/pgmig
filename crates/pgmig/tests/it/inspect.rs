@@ -85,11 +85,7 @@ fn indexes_inspect_without_those_constraints_own() {
     let lower = items.index("items_lower_note_idx").expect("items_lower_note_idx");
     assert_eq!(lower.definition, "CREATE INDEX items_lower_note_idx ON app.items USING btree (lower(note)) WHERE (n > 0)");
     assert!(!lower.unique);
-    // pgmem records no pg_depend rows for index expressions (kaeawc/pgmem#155) and leaves these
-    // columns out; indkey has none of them.
-    if postgres_dsn().is_some() {
-        assert_eq!(lower.columns, ["n", "note"]);
-    }
+    assert_eq!(lower.columns, ["n", "note"]);
     // A foreign key's referenced index is the unique index, which stays an index.
     let fk = &model.tables[&QualName::new("app", "lines")].constraints[0];
     assert_eq!(fk.references.as_ref().and_then(|r| r.constraint.as_deref()), Some("items_n_idx"));

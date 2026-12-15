@@ -1383,8 +1383,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         Change::UnsupportedCompositeChange { name, .. } => format!("-- unsupported change to composite type {}", n(name)),
         Change::CreateDomain(d) => {
             let mut s = format!("CREATE DOMAIN {} AS {}", n(&d.name), d.base_type_clause());
-            // NOT NULL before DEFAULT: pgmem reads `DEFAULT <expr> NOT NULL` as a default of
-            // `<expr> IS NOT NULL` (kaeawc/pgmem#261); Postgres takes either order.
+            // NOT NULL before DEFAULT: the order the plan text uses.
             if d.not_null {
                 s.push_str(" NOT NULL");
             }
@@ -1458,7 +1457,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             format!("ALTER TABLE {} ALTER CONSTRAINT {} {timing}", n(table), quote_ident(&to.name))
         }
         // Postgres prints a partitioned table's index `ON ONLY`, which would build it without its
-        // partitions' indexes (and leave it invalid): the plan builds it on all of them. pgmem prints no `ONLY` (kaeawc/pgmem#287).
+        // partitions' indexes (and leave it invalid): the plan builds it on all of them.
         Change::CreateIndex { index, .. } if index.on_partitioned_table => {
             create_index_if_not_exists(&index.definition.replacen(" ON ONLY ", " ON ", 1), opts)
         }
@@ -1483,7 +1482,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
 
 /// `CONSTRAINT <name> <check>`, with `NOT VALID` when the constraint is not validated, as written
 /// in `CREATE DOMAIN` (which only carries validated ones) and `ADD`. Postgres prints `NOT VALID` in
-/// the definition, pgmem does not (kaeawc/pgmem#266): it is written from the flag either way.
+/// the definition; it is written from the flag either way (the body has it stripped).
 fn domain_constraint_def(c: &DomainConstraint) -> String {
     let not_valid = if c.validated { "" } else { " NOT VALID" };
     format!("CONSTRAINT {} {}{not_valid}", quote_ident(&c.name), c.body())

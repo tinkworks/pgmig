@@ -158,9 +158,8 @@ fn validate_prints_diagnostics() {
     let out = pgmig(&["schema", "validate", &bad.path(), "--shadow", &shadow, "--format", "json"]);
     assert_eq!(code(&out), Some(1));
     assert!(out.stderr.is_empty());
-    // Postgres points at the type; pgmem reports no position (kaeawc/pgmem#166), so the statement
-    // start is used.
-    let col = if std::env::var("PGMIG_TEST_DSN").is_ok_and(|s| !s.is_empty()) { 20 } else { 1 };
+    // The server points at the type.
+    let col = 20;
     let expected = format!(
         r#"{{
   "diagnostics": [
