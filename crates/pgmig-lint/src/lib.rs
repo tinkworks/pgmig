@@ -14,6 +14,10 @@
 //!
 //! Rule configuration comes from `[lint.rules]` in `pgmig.toml` (parsed by
 //! `pgmig-config` into its `Settings`); see `config` for the shape this crate consumes.
+//!
+//! With [`Options::git_base`], the directory is also compared with a git base ref: only new
+//! migration files (not in the base tree) are linted, and `history/non-linear` flags new files
+//! that sort before an already-merged migration and edits to already-merged files.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,8 @@ use std::path::{Path, PathBuf};
 use pgmig_shadow::Shadow;
 
 pub mod config;
+mod history;
+mod pattern;
 pub mod report;
 pub mod rules;
 
@@ -54,6 +60,9 @@ pub enum Error {
     UnknownRule { name: String, known: String },
     #[error("duplicate lint rule {name:?}")]
     DuplicateRule { name: String },
+    /// `--git-base` could not be resolved: not a git repository, an unknown ref, or git failed.
+    #[error("{dir}: {message}")]
+    Git { dir: PathBuf, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -70,9 +79,26 @@ pub struct StatementContext<'a> {
     pub before: &'a pgmig_model::Model,
     /// The schema after the statement ran.
     pub after: &'a pgmig_model::Model,
+    /// The rule's configured `pattern` option, when the config set one (the `naming/*` rules'
+    /// name glob).
+    pub pattern: Option<&'a str>,
 }
 
-/// A lint rule over the semantic change one statement makes.
+/// What a file-level rule sees about one migration file.
+pub struct FileContext<'a> {
+    /// The file's path.
+    pub file: &'a Path,
+    /// The rule's configured `pattern` option.
+    pub pattern: Option<&'a str>,
+    /// The `--git-base` ref when one was given; file-level git comparisons are off otherwise.
+    pub git_base: Option<&'a str>,
+    /// The file was already merged in `git_base` and its working-tree bytes changed.
+    pub git_edited: bool,
+    /// A new file whose version sorts before this already-merged migration at `git_base`.
+    pub git_out_of_order_before: Option<&'a str>,
+}
+
+/// A lint rule over the semantic change one statement makes, and optionally over files.
 pub trait Rule {
     /// `category/name`, e.g. `destructive/drop-table`.
     fn name(&self) -> &str;
@@ -82,13 +108,22 @@ pub trait Rule {
     }
     /// Messages for what this statement did wrong; empty when it is fine.
     fn check(&self, ctx: &StatementContext<'_>) -> Vec<String>;
+    /// Messages about the file itself, such as `history/non-linear`; empty when it is fine.
+    fn check_file(&self, _ctx: &FileContext<'_>) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-/// Which migration files to lint: all of them (the default), or only the last `n`
-/// (earlier files are replayed in the shadow database without being linted).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Which migration files to lint: all of them (the default), only the last `n`, and/or only
+/// files new compared with a git base ref. Every file is still replayed in version order in the
+/// shadow database; files that are not linted are replayed only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub last: Option<usize>,
+    /// `--git-base`: lint only migration files not present at this git ref, and let
+    /// `history/non-linear` judge new files' order and edits to already-merged files. A bad
+    /// repository or ref is [`Error::Git`].
+    pub git_base: Option<String>,
 }
 
 /// Lint the migration directory at `dir`: replay in the shadow database named by
@@ -106,35 +141,42 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         Some(n) => dir.files().len().saturating_sub(n),
         None => 0,
     };
-    if start == dir.files().len() {
-        return Ok(Report::new(Vec::new()));
+    let git = match &options.git_base {
+        Some(reference) => Some(history::GitBase::load(&dir.path, reference)?),
+        None => None,
+    };
+    let statuses = git.as_ref().map(|g| g.statuses(dir.files()));
+    let linted: Vec<bool> = (0..dir.files().len()).map(|i| i >= start && statuses.as_ref().is_none_or(|s| s[i].new)).collect();
+    let history_findings = file_findings(&dir, git.as_ref(), statuses.as_deref(), config, rules)?;
+    if !linted.iter().any(|&l| l) {
+        return Ok(Report::new(history_findings));
     }
     let mut sh = open_shadow(shadow)?;
     let mut before = pgmig_inspect::inspect(sh.conn())?;
-    let mut findings = Vec::new();
+    let mut findings = history_findings;
     for (file_index, file) in dir.files().iter().enumerate() {
         let path = dir.path.join(&file.name);
         let text = String::from_utf8(file.bytes.clone()).map_err(|source| Error::Utf8 { path: path.clone(), source })?;
         let split = pgmig_sql::split(&text).map_err(|source| Error::Split { path: path.clone(), source })?;
         let file_nolint = nolint_patterns(&split.directives);
-        let linted = file_index >= start;
+        let is_linted = linted[file_index];
         for (index, statement) in split.statements.iter().enumerate() {
             sh.conn().batch(&statement.sql).map_err(|source| Error::Load {
                 path: path.clone(),
                 pos: source.position.map_or(statement.pos, |n| statement.locate(n)),
                 source,
             })?;
-            if !linted {
+            if !is_linted {
                 continue;
             }
             let after = pgmig_inspect::inspect(sh.conn())?;
             let stmt_nolint = nolint_patterns(&statement.directives);
-            let ctx = StatementContext { file: &path, statement, index, before: &before, after: &after };
             for rule in rules {
                 let effective = config.effective(rule.name(), rule.default_level());
                 if effective.level == Level::Off {
                     continue;
                 }
+                let ctx = StatementContext { file: &path, statement, index, before: &before, after: &after, pattern: effective.pattern };
                 for message in rule.check(&ctx) {
                     if !effective.force && (file_nolint.iter().chain(&stmt_nolint).any(|p| config::rule_matches(p, rule.name()))) {
                         continue;
@@ -151,13 +193,68 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
             }
             before = after;
         }
-        if !linted && file_index + 1 == start {
-            // The replayed prefix is in place; the next file's first statement is
+        if !is_linted && linted.iter().skip(file_index + 1).any(|&l| l) {
+            // The replayed prefix is in place; the next linted file's first statement is
             // judged against it.
             before = pgmig_inspect::inspect(sh.conn())?;
         }
     }
     Ok(Report::new(findings))
+}
+
+/// File-level rule findings (`history/non-linear`), with the file's `-- pgmig:nolint` honoured.
+fn file_findings(
+    dir: &pgmig_migrate::Dir,
+    git: Option<&history::GitBase>,
+    statuses: Option<&[history::FileStatus]>,
+    config: &LintConfig,
+    rules: &[Box<dyn Rule>],
+) -> Result<Vec<Finding>> {
+    let Some(git) = git else { return Ok(Vec::new()) };
+    let statuses = statuses.unwrap_or(&[]);
+    let mut findings = Vec::new();
+    for (file, status) in dir.files().iter().zip(statuses) {
+        let path = dir.path.join(&file.name);
+        for rule in rules {
+            let effective = config.effective(rule.name(), rule.default_level());
+            if effective.level == Level::Off {
+                continue;
+            }
+            let ctx = FileContext {
+                file: &path,
+                pattern: effective.pattern,
+                git_base: Some(&git.reference),
+                git_edited: status.edited,
+                git_out_of_order_before: status.out_of_order_before.as_deref(),
+            };
+            let messages = rule.check_file(&ctx);
+            if messages.is_empty() {
+                continue;
+            }
+            let nolint = if effective.force { Vec::new() } else { read_file_nolint(file, &path)? };
+            for message in messages {
+                if nolint.iter().any(|p| config::rule_matches(p, rule.name())) {
+                    continue;
+                }
+                findings.push(Finding {
+                    file: path.clone(),
+                    line: 1,
+                    col: 1,
+                    rule: rule.name().to_owned(),
+                    level: effective.level,
+                    message,
+                });
+            }
+        }
+    }
+    Ok(findings)
+}
+
+/// The file-level `-- pgmig:nolint` patterns of a migration file.
+fn read_file_nolint(file: &pgmig_migrate::File, path: &Path) -> Result<Vec<String>> {
+    let text = String::from_utf8(file.bytes.clone()).map_err(|source| Error::Utf8 { path: path.to_owned(), source })?;
+    let split = pgmig_sql::split(&text).map_err(|source| Error::Split { path: path.to_owned(), source })?;
+    Ok(nolint_patterns(&split.directives))
 }
 
 fn open_shadow(shadow: &str) -> Result<Shadow> {

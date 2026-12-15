@@ -22,6 +22,7 @@ dir = "migrations"                # --dir
 [lint.rules]
 "destructive/drop-table" = "error"             # level: "error", "warn" or "off"
 "lock/index-not-concurrent" = { level = "warn", force = true }  # force: -- pgmig:nolint cannot suppress it
+"naming/table" = { level = "error", pattern = "t_*" }  # pattern: option for naming/* rules
 
 [env.local]
 url = "postgres://localhost/app"  # --url: the target database
@@ -32,7 +33,8 @@ schema = "app"                    # --schema: manage only this schema's objects
 ```
 
 Keys: `url`, `shadow`, `from`, `to`, `include`, `exclude`, `schema`, `format`, `migrations.dir`,
-`diff.*`, `lint.rules.<rule>`.
+`diff.*`, `lint.rules.<rule>`. A `[lint.rules]` table accepts `level`, `force` and `pattern` (a
+string, interpreted by the rule; `naming/*` takes a name glob).
 `include` and `exclude` are arrays of strings; the others are strings. Any other key is an
 error naming its path (`env.prod.urll`). `[lint.rules]` keys are lint rule names or patterns
 (`"lock/*"`, a bare `"destructive"`); an environment's entries override the top level rule by rule.

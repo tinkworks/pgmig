@@ -37,8 +37,9 @@ diff`), `include`, `exclude`, `schema`,
 is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true` is --concurrent-indexes, `[diff] if_exists = true` is --if-exists,
 `[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint`: each key is a
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
-(`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true }` (`force` means
-`-- pgmig:nolint` cannot suppress the rule). `[env.NAME]` sections, selected with --env NAME,
+(`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true, pattern = ... }`
+(`force` means `-- pgmig:nolint` cannot suppress the rule; `pattern` is the name glob for a
+`naming/*` rule: `*`, `?` and `[...]` character classes). `[env.NAME]` sections, selected with --env NAME,
 override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
@@ -380,6 +381,12 @@ enum MigrateCommand {
         /// Lint only the last N migration files; earlier files are replayed only.
         #[arg(long, value_name = "N")]
         last: Option<usize>,
+        /// Compare the migration directory with this git ref (branch, tag or commit): lint only
+        /// migration files that are not in that commit, and report `history/non-linear` for new
+        /// files that sort before an already-merged migration and for edits to already-merged
+        /// files. Errors when the directory is not in a git repository or the ref is unknown.
+        #[arg(long, value_name = "REF", conflicts_with = "last")]
+        git_base: Option<String>,
         #[command(flatten)]
         format: LintFormatArg,
     },
@@ -1326,7 +1333,7 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 Format::Json => print_json(&res)?,
             }
         }
-        MigrateCommand::Lint { path, dir: d, shadow, last, format: lf } => {
+        MigrateCommand::Lint { path, dir: d, shadow, last, git_base, format: lf } => {
             // The lint flag wins; without it, the shared format (a config `format = "json"`
             // included) decides between text and json.
             let lint_format = lf.format.unwrap_or(match format {
@@ -1335,8 +1342,9 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             });
             let dir = need(path.or(d.dir), s.migrations_dir.clone().map(PathBuf::from), "DIR", "migrations.dir")?;
             let shadow = shadow.shadow.or_else(|| s.shadow.clone()).unwrap_or_else(|| "pgmem".to_owned());
-            let report = pgmig_lint::lint_dir(&dir, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &pgmig_lint::Options { last })
-                .map_err(lint_error)?;
+            let options = pgmig_lint::Options { last, git_base };
+            let report =
+                pgmig_lint::lint_dir(&dir, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options).map_err(lint_error)?;
             match lint_format {
                 LintFormat::Text => print!("{}", report.to_text()),
                 LintFormat::Github => print!("{}", report.to_github()),
@@ -1381,7 +1389,7 @@ fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
             .map(str::parse::<pgmig_lint::Level>)
             .transpose()
             .map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
-        config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false) });
+        config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false), pattern: entry.pattern.clone() });
     }
     Ok(config)
 }
@@ -1439,7 +1447,10 @@ fn lint_error(e: pgmig_lint::Error) -> ApiError {
         }
         pgmig_lint::Error::Shadow(_) => err.code = ErrorCode::Shadow,
         pgmig_lint::Error::Inspect(_) => err.code = ErrorCode::Inspect,
-        pgmig_lint::Error::Json(_) | pgmig_lint::Error::UnknownRule { .. } | pgmig_lint::Error::DuplicateRule { .. } => {
+        pgmig_lint::Error::Json(_)
+        | pgmig_lint::Error::UnknownRule { .. }
+        | pgmig_lint::Error::DuplicateRule { .. }
+        | pgmig_lint::Error::Git { .. } => {
             err.code = ErrorCode::Usage;
         }
     }
