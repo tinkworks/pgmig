@@ -14,6 +14,9 @@
 //! file's when the clock does not give a greater one ([`next_version`]), so it always sorts last;
 //! its description is the name it was given made of `[a-z0-9_]` ([`sanitize_description`]).
 //!
+//! The same files and sum file can be held in memory instead ([`Dir::embedded`]), for a binary
+//! that embeds its migrations: every check here is the same, and no directory is read or written.
+//!
 //! # Sum file
 //!
 //! [`SUM_FILE`] (`pgmig.sum`) sits next to the migrations:
@@ -78,6 +81,10 @@ pub enum Error {
     Ambiguous { dir: PathBuf, key: String, candidates: Vec<String> },
     #[error("{path} already exists")]
     Exists { path: PathBuf },
+    /// An operation that changes files on disk was asked of migrations held in memory
+    /// ([`Dir::embedded`]), which have no directory to change.
+    #[error("{operation} needs a migration directory on disk; these migrations are in memory")]
+    InMemory { operation: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -147,11 +154,20 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+/// Where a [`Dir`]'s sum file comes from: the file in the directory, or the bytes a caller
+/// embedded in its binary alongside the migrations ([`Dir::embedded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SumSource {
+    Disk,
+    Memory(Option<SumFile>),
+}
+
 /// A migration directory: its files in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dir {
     pub path: PathBuf,
     files: Vec<File>,
+    sum_source: SumSource,
 }
 
 impl Dir {
@@ -180,7 +196,20 @@ impl Dir {
         if let Some(w) = files.windows(2).find(|w| compare_versions(&w[0].version, &w[1].version).is_eq()) {
             return Err(Error::DuplicateVersion { first: path.join(&w[0].name), second: path.join(&w[1].name) });
         }
-        Ok(Dir { path: path.to_owned(), files })
+        Ok(Dir { path: path.to_owned(), files, sum_source: SumSource::Disk })
+    }
+
+    /// Migrations held in memory, with no directory on disk: `files` in any order, checked and
+    /// ordered as [`Dir::from_files`] checks them, and `sum` the parsed sum file embedded with
+    /// them (`None` when none was embedded, which [`validate`] then reports as missing, exactly as
+    /// a directory without one).
+    ///
+    /// The path is empty, so a file is named by itself (`1_a.sql`) and the sum file as
+    /// [`SUM_FILE`] in errors and reports.
+    pub fn embedded(files: Vec<File>, sum: Option<SumFile>) -> Result<Dir> {
+        let mut dir = Dir::from_files(Path::new(""), files)?;
+        dir.sum_source = SumSource::Memory(sum);
+        Ok(dir)
     }
 
     pub fn files(&self) -> &[File] {
@@ -217,7 +246,11 @@ impl Dir {
 
     /// This directory without the files named `names`, without touching the file system.
     pub fn without(&self, names: &[&str]) -> Dir {
-        Dir { path: self.path.clone(), files: self.files.iter().filter(|f| !names.contains(&f.name.as_str())).cloned().collect() }
+        Dir {
+            path: self.path.clone(),
+            files: self.files.iter().filter(|f| !names.contains(&f.name.as_str())).cloned().collect(),
+            sum_source: self.sum_source.clone(),
+        }
     }
 
     /// Where this directory's sum file is.
@@ -240,8 +273,12 @@ impl Dir {
         SumFile::from_lines(lines)
     }
 
-    /// The sum file on disk; `None` when there is none.
+    /// The sum file: on disk for a directory from the file system, the embedded one for
+    /// [`Dir::embedded`]; `None` when there is none.
     pub fn read_sum(&self) -> std::result::Result<Option<SumFile>, ValidateError> {
+        if let SumSource::Memory(sum) = &self.sum_source {
+            return Ok(sum.clone());
+        }
         let path = self.sum_path();
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -254,9 +291,21 @@ impl Dir {
         }
     }
 
+    /// Refuse `operation` for an in-memory directory ([`Dir::embedded`]): its path is empty, so
+    /// joining a file name to it would name that file in the working directory, and changing it
+    /// there is never what the caller asked for.
+    pub(crate) fn ensure_on_disk(&self, operation: &'static str) -> Result<()> {
+        match self.sum_source {
+            SumSource::Memory(_) => Err(Error::InMemory { operation }),
+            SumSource::Disk => Ok(()),
+        }
+    }
+
     /// Write [`Dir::sum`] to the sum file, unless it already holds exactly that. Returns the sum
-    /// file and whether it was written.
+    /// file and whether it was written. Refused for [`Dir::embedded`], which has no directory to
+    /// write to: its sum is the caller's, embedded with the files.
     pub fn write_sum(&self) -> Result<(SumFile, bool)> {
+        self.ensure_on_disk("writing the sum file")?;
         let sum = self.sum();
         let path = self.sum_path();
         let text = sum.render();
@@ -524,7 +573,7 @@ impl ValidateError {
     }
 }
 
-/// Check `dir` against its sum file on disk.
+/// Check `dir` against its sum file (on disk, or the embedded one of [`Dir::embedded`]).
 pub fn validate(dir: &Dir) -> std::result::Result<(), ValidateError> {
     match dir.read_sum()? {
         None => Err(ValidateError::MissingSum { path: dir.sum_path() }),
@@ -1022,6 +1071,26 @@ mod tests {
         assert!(err.to_string().contains("001_b.sql") && err.to_string().contains("1_a.sql"), "{err}");
         let missing = t.0.join("nope");
         assert!(matches!(Dir::open(&missing), Err(Error::Io { .. })));
+    }
+
+    #[test]
+    fn embedded_dir_validates_against_its_sum_without_a_directory() {
+        let files = vec![File::new("2_b.sql", "B").expect("b"), File::new("1_a.sql", "A").expect("a")];
+        let on_disk = Dir::from_files(Path::new("m"), files.clone()).expect("dir");
+        let sum = on_disk.sum();
+        let embedded = Dir::embedded(files.clone(), Some(sum.clone())).expect("embedded");
+        assert_eq!(names(&embedded), ["1_a.sql", "2_b.sql"]);
+        assert_eq!(embedded.path, Path::new(""));
+        assert_eq!(embedded.read_sum().expect("sum"), Some(sum.clone()));
+        validate(&embedded).expect("valid");
+        // No sum embedded is missing, as a directory without one is.
+        assert!(matches!(validate(&Dir::embedded(files.clone(), None).expect("embedded")), Err(ValidateError::MissingSum { .. })));
+        // An edited file is named by itself, with no directory in front of it.
+        let edited = Dir::embedded(vec![File::new("1_a.sql", "A!").expect("a"), File::new("2_b.sql", "B").expect("b")], Some(sum))
+            .expect("embedded");
+        assert!(matches!(validate(&edited), Err(ValidateError::Edited { file }) if file == Path::new("1_a.sql")));
+        // Nothing is written to a would-be sum file in the working directory.
+        assert!(matches!(embedded.write_sum(), Err(Error::InMemory { operation: "writing the sum file" })));
     }
 
     #[test]

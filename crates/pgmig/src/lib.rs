@@ -43,6 +43,10 @@ pub use migrate_status::{
 /// `pgmig.toml`: project configuration.
 pub use pgmig_config as config;
 pub use pgmig_conn::Conn;
+/// The `postgres` crate, as re-exported by `pgmig-conn`: build a caller client from it
+/// (`pgmig::postgres::Config`, `pgmig::postgres::Client`) for [`Conn::from_client`] without
+/// pinning a matching `postgres` version.
+pub use pgmig_conn::postgres;
 pub use pgmig_diff::{Change, ChangeKind, Rename, Resolution, Suggestion, UnknownKind, diff, resolve, suggest};
 pub use pgmig_inspect::inspect;
 /// What a database's history leaves to apply, lock keys and statement hashes.
@@ -662,6 +666,97 @@ fn open_checked(path: &Path) -> Result<MigrationDir> {
     Ok(dir)
 }
 
+/// Migrations embedded in the caller's binary, applied over a connection the caller built: the
+/// library path for a service, which ships its migrations with `include_str!`/`include_bytes!`
+/// and keeps its own TLS, CA and `sslmode` for the database it already talks to.
+///
+/// ```text
+/// let mut migrator = Migrator::embedded(
+///     [("20260101000000_create_users.sql", include_str!("migrations/20260101000000_create_users.sql"))],
+///     Some(include_str!("migrations/pgmig.sum").as_bytes()),
+///     Conn::from_client(client),
+/// )?;
+/// migrator.apply(&ApplyOptions::default())?;
+/// let status = migrator.status(pgmig::revisions::DEFAULT_SCHEMA)?;
+/// ```
+///
+/// The checks are a directory's: file names and duplicate versions when the `Migrator` is built, then
+/// the sum file (`sum`, the embedded `pgmig.sum` bytes: required, as [`migrate_apply`] requires a
+/// directory's), `-- pgmig:import` refused, and the history checks of [`migrate_apply`]. No
+/// directory is read or written, and files are named as they were given (`1_a.sql`).
+///
+/// Everything here is synchronous. From async code, run the `Migrator` on a blocking thread (for
+/// example `spawn_blocking` in tokio): move it and its connection into the blocking task, apply
+/// and read the status there, and await only the task's result. Never block an async runtime
+/// thread on it.
+///
+/// The connection is one session, and the advisory lock is per session: use a direct connection,
+/// or one a pooler pins to a single server session. A transaction-mode pooler must not be used
+/// (for example Neon's pooler: use its separate direct URL there), because each transaction could
+/// run on another server connection and the lock would not exclude other runs. See
+/// [`Conn::from_client`].
+pub struct Migrator {
+    dir: MigrationDir,
+    conn: Conn,
+}
+
+impl Migrator {
+    /// Embedded migrations from `(name, bytes)` pairs, in any order: each name is a migration file
+    /// name (`<version>_<description>.sql`, the same names a directory holds), each bytes its
+    /// contents, `&str` from `include_str!` or `&[u8]` from `include_bytes!` alike. `sum` is the
+    /// embedded sum file's bytes (`Some(include_str!("pgmig.sum").as_bytes())`), or `None` for
+    /// none embedded, which [`Migrator::apply`] then refuses as it refuses a directory without
+    /// one. `conn` is the caller's session ([`Conn::from_client`]); no conninfo is parsed.
+    ///
+    /// A malformed sum file, a bad file name and two files with one version are refused here; a
+    /// sum file that does not match the files is refused by [`Migrator::apply`] and reported by
+    /// [`Migrator::status`], as a directory's is.
+    pub fn embedded<N, B>(files: impl IntoIterator<Item = (N, B)>, sum: Option<&[u8]>, conn: Conn) -> Result<Migrator>
+    where
+        N: AsRef<str>,
+        B: AsRef<[u8]>,
+    {
+        let mut parsed = Vec::new();
+        for (name, bytes) in files {
+            let name = name.as_ref();
+            let file = pgmig_migrate::File::new(name, bytes.as_ref())
+                .map_err(|reason| pgmig_migrate::Error::Name { path: PathBuf::from(name), reason })?;
+            parsed.push(file);
+        }
+        let sum = match sum {
+            Some(bytes) => Some(parse_sum(bytes)?),
+            None => None,
+        };
+        Ok(Migrator { dir: MigrationDir::embedded(parsed, sum)?, conn })
+    }
+
+    /// Apply the pending embedded migrations on the caller's session: [`migrate_apply`] without a
+    /// directory or a conninfo, lock included (see the type docs on the session).
+    pub fn apply(&mut self, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
+        migrate_apply::apply_with_conn(&mut self.conn, &self.dir, opts)
+    }
+
+    /// The embedded migrations against the history in the caller's database: [`migrate_status`]
+    /// without a directory or a conninfo. Only reads; takes no lock.
+    pub fn status(&mut self, revisions_schema: &str) -> Result<MigrateStatus> {
+        migrate_status::status_with_conn(&mut self.conn, &self.dir, revisions_schema).map(|(status, _)| status)
+    }
+
+    /// The caller's connection back, as it was given ([`Conn::into_client`] for the client itself).
+    pub fn into_conn(self) -> Conn {
+        self.conn
+    }
+}
+
+/// Parse embedded sum-file `bytes` as [`MigrationDir::read_sum`] reports a bad one on disk: not
+/// UTF-8, or malformed, named [`SUM_FILE`] (there is no directory for it to sit in).
+fn parse_sum(bytes: &[u8]) -> Result<SumFile> {
+    let path = PathBuf::from(SUM_FILE);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Checksum(pgmig_migrate::ValidateError::Malformed { path: path.clone(), line: 1, reason: "not UTF-8" }))?;
+    SumFile::parse(text).map_err(|e| Error::Checksum(pgmig_migrate::ValidateError::Malformed { path, line: e.line, reason: e.reason }))
+}
+
 /// A migration file written by [`migrate_diff`] or [`migrate_new`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMigration {
@@ -1087,7 +1182,15 @@ struct Diffed {
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
     // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
-    let current = without_schema(&load_model(from, shadow)?, &opts.revisions_schema);
+    let from_model = load_model(from, shadow)?;
+    diff_from_model(from_model, to, shadow, opts, names)
+}
+
+/// [`diff_sources`] with `from`'s model already loaded (from a database on the caller's
+/// connection, say), so no source is opened for it.
+fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
+    opts.validate()?;
+    let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
     let (b, loaded, hints) = open_model_hinted(to, shadow)?;
@@ -1173,6 +1276,36 @@ fn plan_apply_changes(target: &str, desired: &Source, shadow: &ShadowSpec, opts:
     diff_sources(&Source::Database(target.to_owned()), desired, shadow, opts, &opts.qualified_plan_options())
 }
 
+/// [`schema_plan_apply`] on a connection the caller built ([`Conn::from_client`]): the target is
+/// inspected over `conn` and no target conninfo is parsed. `conn` is only read — but inspection sets
+/// the session's `search_path` while it runs, so `conn` must be a direct session, or one a pooler
+/// pins to a single server session: over a transaction-mode pooler (for example Neon's, which wants
+/// its own direct URL here) the catalog queries can land on other backends, where the session
+/// setting does not apply and objects print unqualified, silently yielding the wrong model. Pair it
+/// with [`apply_conn`] to run the plan on the same session.
+pub fn schema_plan_apply_conn(conn: &mut Conn, desired: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<Plan> {
+    plan_apply_changes_conn(conn, desired, shadow, opts).map(|d| d.plan)
+}
+
+/// [`schema_plan_apply_conn`], with the changes the plan makes and those it skips.
+fn plan_apply_changes_conn(conn: &mut Conn, desired: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<Diffed> {
+    opts.validate()?;
+    let from_model = inspect(conn)?;
+    diff_from_model(from_model, desired, shadow, opts, &opts.qualified_plan_options())
+}
+
+/// [`schema_diff`] with `from` held by a connection the caller built ([`Conn::from_client`]): it
+/// is inspected over `conn` (only read) and no conninfo for it is parsed. `to` is loaded as
+/// [`schema_diff`] loads it. As in [`schema_plan_apply_conn`], `conn` must be a direct or
+/// session-pinned session, not one a transaction-mode pooler (for example Neon's; use its separate
+/// direct URL) can move between backends: inspection sets the session's `search_path`, and queries
+/// landing elsewhere would silently yield an unqualified model.
+pub fn schema_diff_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<Plan> {
+    opts.validate()?;
+    let from_model = inspect(conn)?;
+    diff_from_model(from_model, to, shadow, opts, &opts.plan_options()).map(|d| d.plan)
+}
+
 /// `schema apply --verify`: check that `plan` (as planned or edited), applied in a fresh shadow
 /// database to a copy of the database at `target`, makes it `desired` but for the changes the policy
 /// skips ([`verify_plan`]). The copy is the target's managed objects and what they need
@@ -1215,6 +1348,13 @@ pub(crate) fn is_zero(n: &usize) -> bool {
 /// `INVALID` index behind, which the error says how to remove. Earlier units stay committed.
 pub fn apply(target: &str, plan: &Plan) -> Result<ApplyReport> {
     let mut conn = Conn::connect(target)?;
+    apply_conn(&mut conn, plan)
+}
+
+/// [`apply`] on a connection the caller built ([`Conn::from_client`]): no conninfo is parsed, and
+/// the plan runs on `conn`'s session (see [`Conn::from_client`] on why that session must be a
+/// direct one).
+pub fn apply_conn(conn: &mut Conn, plan: &Plan) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
     for unit in plan.units() {
         let (committed_batches, committed_outside_transaction) = (report.batches, report.non_transactional);

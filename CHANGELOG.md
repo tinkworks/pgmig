@@ -290,6 +290,21 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Comments on schemas, tables and columns are inspected and planned (`COMMENT ON`), after the
   object they describe.
 
+- Library API for services: embedded migrations and the caller's own connection. `Migrator::embedded`
+  takes migrations as in-memory `(name, bytes)` pairs (for example `include_str!` files) plus the
+  embedded `pgmig.sum` bytes, with the same name, duplicate-version, sum-file and import checks as a
+  directory, and no directory on disk; `Migrator::apply` and `Migrator::status` run them over a
+  `Conn` built from a caller-made client. `Conn::from_client` wraps a `postgres::Client` the caller
+  built (its own TLS, CA and `sslmode`; no conninfo parsed), and the `postgres` crate is re-exported
+  (`pgmig_conn::postgres`, `pgmig::postgres`) so the client is built against the same version. The
+  declarative path has the same shape: `schema_plan_apply_conn`, `schema_diff_conn` and `apply_conn`
+  take a `&mut Conn`. All of it is synchronous (call it from `spawn_blocking` in async code), and the
+  connection must be a direct session (or a session-pinned pooler session), never a transaction-mode
+  pooler: the advisory lock and inspection's session `search_path` are per session, so route those
+  through a pooler's direct URL instead. `pgmig_migrate::Dir::embedded` holds the same migrations and
+  sum in memory for the migrate crate's own callers; its file-changing operations (sum file, remove,
+  rehash, rebase) refuse it with an error naming the operation.
+
 ### Changed
 
 - A malformed `-- pgmig:` directive (`txmode`, `assert`, `rename`, ...) is now a diagnostic of

@@ -4,6 +4,11 @@
 //!
 //! Requests may leave out `shadow` (pgmem) and `options` (manage everything, database mode).
 //! Responses hold everything a caller prints: the plan, and the changes or model it was made from.
+//!
+//! A request's `target`/`dir` are strings, so this serde surface cannot carry a caller's
+//! connection or embedded migrations: those go through the crate root ([`crate::Migrator`],
+//! [`crate::Conn::from_client`], [`crate::apply_conn`]), which take a built client instead of a
+//! conninfo. The responses and errors here are the same either way.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -931,6 +936,7 @@ impl From<&Error> for ApiError {
                 pgmig_migrate::Error::NotFound { .. } => err(ErrorCode::MigrationNotFound),
                 pgmig_migrate::Error::Ambiguous { .. } => err(ErrorCode::MigrationAmbiguous),
                 pgmig_migrate::Error::Exists { path } => err(ErrorCode::MigrationName).at(path, None),
+                pgmig_migrate::Error::InMemory { .. } => err(ErrorCode::Usage),
             },
             Error::MigrationApplied { path, .. } => err(ErrorCode::MigrationApplied).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),

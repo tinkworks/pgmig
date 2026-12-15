@@ -6,6 +6,7 @@ mod clean;
 mod concurrent_indexes;
 mod corpus;
 mod drift;
+mod embedded;
 mod filters;
 mod fingerprint;
 mod import;

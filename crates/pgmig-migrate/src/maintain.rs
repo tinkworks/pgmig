@@ -3,6 +3,10 @@
 //! Each function takes the directory as it was read (and, normally, checked against its sum file)
 //! and writes the sum file for those files with its change only: a file that appeared on disk in
 //! the meantime is left unhashed, so the next check reports it instead of hashing it unseen.
+//!
+//! The file-changing functions refuse an in-memory directory ([`Dir::embedded`](crate::Dir::embedded))
+//! with [`Error::InMemory`](crate::Error::InMemory) naming the operation: it has no directory to
+//! change, and its empty path would otherwise name files in the working directory.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -11,6 +15,7 @@ use crate::{Dir, Error, File, Result, SumFile, next_version};
 
 /// Delete the migration `name` of `dir` and write the sum file of the files left.
 pub fn remove(dir: &Dir, name: &str) -> Result<SumFile> {
+    dir.ensure_on_disk("removing a migration")?;
     let path = dir.path.join(name);
     std::fs::remove_file(&path).map_err(|source| Error::Io { path, source })?;
     Ok(dir.without(&[name]).write_sum()?.0)
@@ -19,6 +24,7 @@ pub fn remove(dir: &Dir, name: &str) -> Result<SumFile> {
 /// Read the migration `name` of `dir` from disk again (it was edited) and write the sum file with
 /// its new contents. Returns the file as it is now and the sum file.
 pub fn rehash_file(dir: &Dir, name: &str) -> Result<(File, SumFile)> {
+    dir.ensure_on_disk("rehashing a migration file")?;
     let path = dir.path.join(name);
     let bytes = std::fs::read(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
     let file = File::new(name, bytes).map_err(|reason| Error::Name { path, reason })?;
@@ -63,6 +69,7 @@ pub fn rebase_moves(dir: &Dir, names: &[&str], now: SystemTime) -> Vec<Move> {
 /// write the sum file. A file already at a new name is never overwritten. The caller holds the
 /// [`DirLock`](crate::DirLock) of the directory from before `dir` was read.
 pub fn rebase(dir: &Dir, names: &[&str], now: SystemTime) -> Result<(Vec<Move>, SumFile)> {
+    dir.ensure_on_disk("rebasing migrations")?;
     let moves = rebase_moves(dir, names, now);
     for m in &moves {
         let to = dir.path.join(&m.to);
@@ -240,6 +247,58 @@ mod tests {
         let err = rebase(&d, &["20261103000000_mine.sql"], at(0)).expect_err("exists");
         assert!(matches!(&err, Error::Exists { path } if path.ends_with("20261104000001_mine.sql")), "{err}");
         assert!(t.0.join("20261103000000_mine.sql").is_file());
+    }
+
+    /// An embedded (in-memory) directory has no path on disk: `remove`, `rehash_file` and `rebase`
+    /// refuse it by name, and touch nothing in the working directory (where its empty path would
+    /// otherwise name files). Runs under nextest's one-process-per-test; the cwd is restored.
+    #[test]
+    fn embedded_dir_is_refused_by_the_file_changing_operations() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path =
+            std::env::temp_dir().join(format!("pgmig-maintain-embedded-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        // Sentinels in the working directory, under the embedded files' names.
+        std::fs::write(path.join("1_a.sql"), "keep").expect("sentinel");
+        std::fs::write(path.join("pgmig.sum"), "keep-sum").expect("sentinel");
+        let saved = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&path).expect("chdir");
+        // Restored even if an assertion below panics before the manual restore.
+        struct RestoreCwd(std::path::PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = RestoreCwd(saved.clone());
+        let files =
+            vec![File::new("1_a.sql", "A").expect("a"), File::new("2_b.sql", "B").expect("b"), File::new("3_c.sql", "C").expect("c")];
+        let sum = Dir::from_files(Path::new("m"), files.clone()).expect("dir").sum();
+        let d = Dir::embedded(files, Some(sum)).expect("embedded");
+        let removed = remove(&d, "1_a.sql").expect_err("remove refuses");
+        let rehashed = rehash_file(&d, "1_a.sql").expect_err("rehash refuses");
+        let rebased = rebase(&d, &["1_a.sql"], at(0)).expect_err("rebase refuses");
+        let written = d.write_sum().expect_err("write_sum refuses");
+        std::env::set_current_dir(&saved).expect("restore cwd");
+        for (err, op) in [
+            (&removed, "removing a migration"),
+            (&rehashed, "rehashing a migration file"),
+            (&rebased, "rebasing migrations"),
+            (&written, "writing the sum file"),
+        ] {
+            assert!(matches!(err, Error::InMemory { operation } if *operation == op), "{op}: {err}");
+            assert!(err.to_string().contains(op) && err.to_string().contains("in memory"), "{op}: {err}");
+        }
+        // Nothing in the working directory was touched: no deletion, rewrite or rename.
+        assert_eq!(std::fs::read(path.join("1_a.sql")).expect("read"), b"keep");
+        assert_eq!(std::fs::read(path.join("pgmig.sum")).expect("read"), b"keep-sum");
+        let mut names: Vec<String> =
+            std::fs::read_dir(&path).expect("read dir").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["1_a.sql", "pgmig.sum"]);
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]
