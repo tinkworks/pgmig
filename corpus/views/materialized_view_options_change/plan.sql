@@ -1,0 +1,3 @@
+DROP MATERIALIZED VIEW public.mv;
+CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=80) AS SELECT id
+   FROM public.t WITH DATA;

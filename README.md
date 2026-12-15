@@ -7,12 +7,12 @@ pgmig reads the result back from the catalog, so the plan follows Postgres' own 
 
 Status: core schema management is implemented: inspect, diff, plan and apply of schemas, tables,
 columns and their attributes, constraints, indexes (including concurrent and partitioned), sequences,
-enums, domains, composite types, extensions and partitions; saved plans, drift checks, versioned
-migrations, `pgmig.toml` configuration, the lint engine with its first rules, the library API and the
-`pgmig-ffi` C ABI crate. Views, functions, triggers, policies, roles and grants, the rest of the lint
-rules, language bindings and tooling are in progress: see [docs/ROADMAP.md](docs/ROADMAP.md),
-[CHANGELOG.md](CHANGELOG.md) and the full feature list in [docs/FEATURES.md](docs/FEATURES.md). The
-design is in [DESIGN.md](DESIGN.md).
+enums, domains, composite types, extensions, partitions, views and materialized views; saved plans,
+drift checks, versioned migrations, `pgmig.toml` configuration, the lint engine with its first rules,
+the library API and the `pgmig-ffi` C ABI crate. Functions, triggers, policies, roles and grants, the
+rest of the lint rules, language bindings and tooling are in progress: see
+[docs/ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and the full feature list in
+[docs/FEATURES.md](docs/FEATURES.md). The design is in [DESIGN.md](DESIGN.md).
 
 ## Install
 

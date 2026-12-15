@@ -264,19 +264,27 @@ struct Names<'a> {
 
 /// Whether `m` has a table, enum, domain or composite type of this name (they share `pg_type`).
 fn has_type(m: &Model, n: &QualName) -> bool {
-    m.tables.contains_key(n) || m.enums.contains_key(n) || m.domains.contains_key(n) || m.composites.contains_key(n)
+    m.tables.contains_key(n)
+        || m.enums.contains_key(n)
+        || m.domains.contains_key(n)
+        || m.composites.contains_key(n)
+        || m.views.contains_key(n)
+        || m.materialized_views.contains_key(n)
 }
 
-/// Whether `m` has a relation of this name: a table, sequence, composite type or index (also the
-/// one a constraint owns), which share `pg_class`.
+/// Whether `m` has a relation of this name: a table, view, materialized view, sequence, composite
+/// type or index (also the one a constraint owns), which share `pg_class`.
 fn has_relation(m: &Model, n: &QualName) -> bool {
     m.tables.contains_key(n)
+        || m.views.contains_key(n)
+        || m.materialized_views.contains_key(n)
         || m.sequences.contains_key(n)
         || m.composites.contains_key(n)
         || m.tables.values().any(|t| {
             t.name.schema == n.schema
                 && (t.index(&n.name).is_some() || t.constraints.iter().any(|c| c.name == n.name && c.index_definition.is_some()))
         })
+        || m.materialized_views.values().any(|v| v.name.schema == n.schema && v.index(&n.name).is_some())
 }
 
 /// The table of `m` in `schema` that has a standalone index of this name.

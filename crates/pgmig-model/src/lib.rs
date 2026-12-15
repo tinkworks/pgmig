@@ -10,6 +10,8 @@
 //! are snake_case strings (`"primary_key"`), a [`QualName`] is `{"schema": ..., "name": ...}`, and
 //! the maps of a [`Model`] are lists of their objects in key order (each object carries its own
 //! name, and a `QualName` cannot be a JSON object key). Text the server printed stays a string.
+//! `views` and `materialized_views` are left out when empty, so a model without them keeps the
+//! JSON it had; JSON without them reads as empty maps.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -44,6 +46,166 @@ pub struct Model {
     /// database, is not here either. Absent from older JSON: none.
     #[serde(default, with = "as_list")]
     pub extensions: BTreeMap<String, Extension>,
+    /// Views (`pg_class.relkind = 'v'`), by qualified name. Absent from older JSON: none. Left out
+    /// of JSON when empty, so a model without views keeps the JSON it had.
+    #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<QualName, View>,
+    /// Materialized views (`pg_class.relkind = 'm'`), by qualified name. Absent from older JSON:
+    /// none. Left out of JSON when empty, so a model without them keeps the JSON it had.
+    #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
+    pub materialized_views: BTreeMap<QualName, MaterializedView>,
+}
+
+/// A view (`pg_class.relkind = 'v'`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    pub name: QualName,
+    /// `pg_get_viewdef(c.oid, true)`: the pretty-printed `SELECT`, with the leading space and
+    /// trailing semicolon the server prints.
+    pub definition: String,
+    /// The view's columns in `attnum` order (dropped columns left out), used by the diff to decide
+    /// whether a body change can be `CREATE OR REPLACE VIEW` (same names and types in the existing
+    /// positions) or needs a drop and recreate.
+    pub columns: Vec<ViewColumn>,
+    /// `obj_description` of the view.
+    pub comment: Option<String>,
+    /// The view's options from `pg_class.reloptions` (`security_barrier`, `security_invoker`,
+    /// `check_option`).
+    pub options: ViewOptions,
+    /// The modeled objects the view's query references, from `pg_depend` for its `_RETURN` rule
+    /// (`pg_rewrite`), by name with the referenced columns. Used to order plan statements; not
+    /// compared by the diff or the fingerprint.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A view's or materialized view's column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewColumn {
+    pub name: String,
+    /// `format_type(atttypid, atttypmod)`.
+    pub type_name: String,
+    /// The user-defined type the column uses, as for [`Column::type_ref`]; `None` for types in
+    /// system schemas.
+    pub type_ref: Option<QualName>,
+}
+
+impl ViewColumn {
+    /// Whether two column lists can be replaced in place (`CREATE OR REPLACE VIEW`): the desired
+    /// columns keep every existing position's name and type and may only append new columns at
+    /// the end. Postgres refuses the replace otherwise (`42P16`).
+    pub fn replaceable(old: &[ViewColumn], new: &[ViewColumn]) -> bool {
+        old.len() <= new.len() && old.iter().zip(new).all(|(a, b)| a.name == b.name && a.type_name == b.type_name)
+    }
+}
+
+/// A view's options, as stored in `pg_class.reloptions`. The defaults are absent (`false`, no
+/// `check_option`), so an option set to false compares equal to an unset one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ViewOptions {
+    #[serde(default)]
+    pub security_barrier: bool,
+    #[serde(default)]
+    pub security_invoker: bool,
+    #[serde(default)]
+    pub check_option: Option<CheckOption>,
+}
+
+impl ViewOptions {
+    pub fn is_default(&self) -> bool {
+        *self == ViewOptions::default()
+    }
+
+    /// The non-default options as `WITH (...)` entries (`security_barrier=true`,
+    /// `check_option=local`), in a fixed order.
+    pub fn entries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.security_barrier {
+            out.push("security_barrier=true".to_owned());
+        }
+        if self.security_invoker {
+            out.push("security_invoker=true".to_owned());
+        }
+        if let Some(option) = self.check_option {
+            out.push(format!("check_option={}", option.as_sql()));
+        }
+        out
+    }
+}
+
+/// `WITH CHECK OPTION` for a view (`reloptions` `check_option`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOption {
+    /// `check_option=local`.
+    Local,
+    /// `check_option=cascaded`.
+    Cascaded,
+}
+
+impl CheckOption {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            CheckOption::Local => "local",
+            CheckOption::Cascaded => "cascaded",
+        }
+    }
+}
+
+/// A materialized view (`pg_class.relkind = 'm'`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedView {
+    pub name: QualName,
+    /// `pg_get_viewdef(c.oid, true)`, or `pg_matviews.definition` where `pg_get_viewdef` cannot
+    /// read a materialized view (tinkworks/pgmem#372); both print the same pretty form, with the
+    /// leading space and trailing semicolon the server prints.
+    pub definition: String,
+    /// Columns in `attnum` order.
+    pub columns: Vec<ViewColumn>,
+    /// `obj_description` of the materialized view.
+    pub comment: Option<String>,
+    /// `pg_matviews.ispopulated`: false for a materialized view created `WITH NO DATA` that has
+    /// not been refreshed (tinkworks/pgmem#373: pgmem's `pg_class.relispopulated` is always true).
+    /// It selects `WITH [NO] DATA` when the plan creates the view; it is data state, so the diff
+    /// and fingerprint do not compare existing views by it.
+    pub populated: bool,
+    /// Storage parameters (`pg_class.reloptions`), each as the server prints it (`fillfactor=70`),
+    /// sorted in byte order so option order is not a difference.
+    pub reloptions: Vec<String>,
+    /// Indexes on the materialized view, by name (no constraint owns them).
+    pub indexes: Vec<Index>,
+    /// The modeled objects the view's query references, as for [`View::dependencies`].
+    pub dependencies: Vec<Dependency>,
+}
+
+impl MaterializedView {
+    pub fn column(&self, name: &str) -> Option<&ViewColumn> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    pub fn index(&self, name: &str) -> Option<&Index> {
+        self.indexes.iter().find(|i| i.name == name)
+    }
+}
+
+/// A modeled object a view's or materialized view's query references, from `pg_depend` for its
+/// `_RETURN` rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependency {
+    pub name: QualName,
+    /// The referenced columns of a relation (`pg_depend.refobjsubid > 0`), by `attname`, once
+    /// each. Empty for type references and whole-relation references.
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+impl Model {
+    /// The view or materialized view named `name`, if the model has one.
+    pub fn view_dependencies(&self, name: &QualName) -> Option<&[Dependency]> {
+        self.views
+            .get(name)
+            .map(|v| v.dependencies.as_slice())
+            .or_else(|| self.materialized_views.get(name).map(|m| m.dependencies.as_slice()))
+    }
 }
 
 /// An installed extension (`pg_extension`). Its name is its identity (unique in a database,
@@ -992,7 +1154,7 @@ macro_rules! keyed_by_qualname {
         }
     )*};
 }
-keyed_by_qualname!(Table, Enum, Sequence, Domain, Composite);
+keyed_by_qualname!(Table, Enum, Sequence, Domain, Composite, View, MaterializedView);
 
 impl Keyed for Extension {
     type Key = String;
@@ -1459,5 +1621,74 @@ mod tests {
         ] {
             assert!(json.contains(needle), "missing {needle} in {json}");
         }
+    }
+
+    #[test]
+    fn views_and_matviews_round_trip_through_json() {
+        let mut m = Model::empty_database();
+        let vname = QualName::new("public", "v");
+        let column = ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None };
+        m.views.insert(
+            vname.clone(),
+            View {
+                name: vname.clone(),
+                definition: " SELECT 1 AS id;".into(),
+                columns: vec![column.clone()],
+                comment: Some("a view".into()),
+                options: ViewOptions { security_barrier: true, security_invoker: true, check_option: Some(CheckOption::Cascaded) },
+                dependencies: vec![Dependency { name: QualName::new("public", "t"), columns: vec!["id".into()] }],
+            },
+        );
+        let mvname = QualName::new("public", "mv");
+        m.materialized_views.insert(
+            mvname.clone(),
+            MaterializedView {
+                name: mvname,
+                definition: " SELECT 1 AS id;".into(),
+                columns: vec![column],
+                comment: Some("a matview".into()),
+                populated: false,
+                reloptions: vec!["fillfactor=70".into()],
+                indexes: vec![Index {
+                    name: "mv_id_idx".into(),
+                    definition: "CREATE INDEX mv_id_idx ON public.mv USING btree (id)".into(),
+                    unique: false,
+                    columns: vec!["id".into()],
+                    comment: None,
+                    on_partitioned_table: false,
+                }],
+                dependencies: vec![],
+            },
+        );
+        let json = serde_json::to_string(&m).expect("serialize");
+        assert!(json.contains(r#""views":[{"name""#) && json.contains(r#""materialized_views":[{"name""#), "{json}");
+        assert!(json.contains(r#""options":{"security_barrier":true,"security_invoker":true,"check_option":"cascaded"}"#), "{json}");
+        let back: Model = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        // A model without views or materialized views serializes without the new fields, and
+        // older JSON without them parses.
+        let plain = serde_json::to_string(&Model::empty_database()).expect("serialize");
+        assert!(!plain.contains("views"), "{plain}");
+        let old: Model = serde_json::from_str(r#"{"schemas":[],"tables":[],"enums":[],"sequences":[]}"#).expect("old");
+        assert!(old.views.is_empty() && old.materialized_views.is_empty());
+    }
+
+    #[test]
+    fn view_columns_can_be_replaced_only_when_kept_and_appended() {
+        let col = |name: &str, ty: &str| ViewColumn { name: name.into(), type_name: ty.into(), type_ref: None };
+        let old = vec![col("id", "integer"), col("name", "text")];
+        let appended = vec![col("id", "integer"), col("name", "text"), col("n", "bigint")];
+        let renamed = vec![col("id", "integer"), col("title", "text")];
+        let retyped = vec![col("id", "integer"), col("name", "varchar")];
+        let dropped = vec![col("id", "integer")];
+        assert!(ViewColumn::replaceable(&old, &old));
+        assert!(ViewColumn::replaceable(&old, &appended));
+        assert!(!ViewColumn::replaceable(&old, &renamed));
+        assert!(!ViewColumn::replaceable(&old, &retyped));
+        assert!(!ViewColumn::replaceable(&old, &dropped));
+        assert_eq!(
+            ViewOptions { security_barrier: true, check_option: Some(CheckOption::Local), ..Default::default() }.entries(),
+            ["security_barrier=true", "check_option=local"]
+        );
     }
 }

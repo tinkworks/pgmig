@@ -8,3 +8,4 @@ constraints/set_not_null_via_check_partitioned  # tinkworks/pgmem#337
 extensions/into_new_schema  # tinkworks/pgmem#341
 extensions/create_and_use  # tinkworks/pgmem#344
 columns/collation  # tinkworks/pgmem#360
+views/materialized_view_comment  # tinkworks/pgmem#374

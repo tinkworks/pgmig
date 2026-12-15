@@ -1,9 +1,13 @@
 //! Which objects pgmig manages: `--include` / `--exclude` patterns over `schema.object[.column]`.
 //!
 //! A pattern is `[kind:]glob`, where `kind` is `schema`, `table`, `enum`, `domain`, `composite` (a
-//! composite type) or `sequence` (no prefix matches any kind) and `glob` has one part per level separated by `.`: `schema`, `schema.object`
-//! or `schema.table.column`. Each part matches an unquoted name with `*` (any run of characters)
-//! and `?` (one character); everything else matches itself. Names containing `.` cannot be named.
+//! composite type), `sequence`, `view` or `materialized_view` (no prefix matches any kind) and
+//! `glob` has one part per level separated by `.`: `schema`, `schema.object` or
+//! `schema.table.column`. Each part matches an unquoted name with `*` (any run of characters) and
+//! `?` (one character); everything else matches itself. Names containing `.` cannot be named.
+//! Views and materialized views are objects of their own kind (a pattern without a kind matches
+//! them too, and a schema includes them); a materialized view's indexes are part of it and follow
+//! the materialized view. Only tables have column patterns.
 //!
 //! An object is managed when it is included and not excluded:
 //!
@@ -75,6 +79,8 @@ pub enum Kind {
     Domain,
     /// A composite type.
     Composite,
+    View,
+    MaterializedView,
 }
 
 /// One `--include` or `--exclude` pattern. Serialized as its string.
@@ -98,7 +104,11 @@ impl Pattern {
                     "sequence" => Kind::Sequence,
                     "domain" => Kind::Domain,
                     "composite" => Kind::Composite,
-                    _ => return Err(err("the kind must be schema, table, enum, domain, composite or sequence")),
+                    "view" => Kind::View,
+                    "materialized_view" => Kind::MaterializedView,
+                    _ => {
+                        return Err(err("the kind must be schema, table, enum, domain, composite, sequence, view or materialized_view"));
+                    }
                 };
                 (Some(kind), rest)
             }
@@ -110,10 +120,12 @@ impl Pattern {
         }
         match (kind, parts.len()) {
             (Some(Kind::Schema), n) if n != 1 => Err(err("a schema pattern has one part")),
-            (Some(Kind::Table | Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite), 1) => {
+            (Some(Kind::Table | Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite | Kind::View | Kind::MaterializedView), 1) => {
                 Err(err("an object pattern needs schema.object"))
             }
-            (Some(Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite), 3) => Err(err("only tables have columns")),
+            (Some(Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite | Kind::View | Kind::MaterializedView), 3) => {
+                Err(err("only tables have columns"))
+            }
             _ => Ok(Pattern { kind, parts }),
         }
     }
@@ -143,6 +155,8 @@ impl fmt::Display for Pattern {
             Some(Kind::Sequence) => "sequence:",
             Some(Kind::Domain) => "domain:",
             Some(Kind::Composite) => "composite:",
+            Some(Kind::View) => "view:",
+            Some(Kind::MaterializedView) => "materialized_view:",
         };
         write!(f, "{kind}{}", self.parts.join("."))
     }
@@ -234,6 +248,8 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     m.enums.retain(|name, _| filter.manages_object(Kind::Enum, name));
     m.domains.retain(|name, _| filter.manages_object(Kind::Domain, name));
     m.composites.retain(|name, _| filter.manages_object(Kind::Composite, name));
+    m.views.retain(|name, _| filter.manages_object(Kind::View, name));
+    m.materialized_views.retain(|name, _| filter.manages_object(Kind::MaterializedView, name));
     // A sequence `OWNED BY` a column follows that column: it is created and dropped with it.
     m.sequences.retain(|name, seq| match &seq.owned_by {
         Some(o) => filter.manages_object(Kind::Table, &o.table) && filter.manages_column(&o.table, &o.column),
@@ -396,6 +412,8 @@ pub fn without_schema(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema != schema);
     m.composites.retain(|n, _| n.schema != schema);
     m.sequences.retain(|n, _| n.schema != schema);
+    m.views.retain(|n, _| n.schema != schema);
+    m.materialized_views.retain(|n, _| n.schema != schema);
     // Extensions follow their canonical schema: removing either backend-default name
     // (`public` or `pg_catalog`, whose keys are one) removes both recordings of a
     // default-installed extension; removing any other schema keeps them.
@@ -421,6 +439,8 @@ pub fn scope_model(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema == schema);
     m.composites.retain(|n, _| n.schema == schema);
     m.sequences.retain(|n, _| n.schema == schema);
+    m.views.retain(|n, _| n.schema == schema);
+    m.materialized_views.retain(|n, _| n.schema == schema);
     m.extensions.retain(|_, e| is_default_extension_schema(&e.schema) || extension_schema_key(&e.schema) == schema);
     m
 }
@@ -458,19 +478,29 @@ mod tests {
     #[test]
     fn filters_serialize_as_pattern_strings() {
         let f = Filter::parse(
-            &["app", "table:public.t*.a?", "enum:x.e", "sequence:x.s", "schema:s", "domain:x.d", "composite:x.c"],
+            &[
+                "app",
+                "table:public.t*.a?",
+                "enum:x.e",
+                "sequence:x.s",
+                "schema:s",
+                "domain:x.d",
+                "composite:x.c",
+                "view:x.v",
+                "materialized_view:x.m",
+            ],
             &["public.tmp_*"],
         )
         .expect("patterns");
         let json = serde_json::to_string(&f).expect("serialize");
         assert_eq!(
             json,
-            r#"{"include":["app","table:public.t*.a?","enum:x.e","sequence:x.s","schema:s","domain:x.d","composite:x.c"],"exclude":["public.tmp_*"]}"#
+            r#"{"include":["app","table:public.t*.a?","enum:x.e","sequence:x.s","schema:s","domain:x.d","composite:x.c","view:x.v","materialized_view:x.m"],"exclude":["public.tmp_*"]}"#
         );
         assert_eq!(serde_json::from_str::<Filter>(&json).expect("deserialize"), f);
         assert_eq!(serde_json::from_str::<Filter>("{}").expect("defaults"), Filter::default());
-        let err = serde_json::from_str::<Filter>(r#"{"include":["view:public.v"]}"#).expect_err("bad pattern");
-        assert!(err.to_string().contains("invalid filter pattern \"view:public.v\""), "{err}");
+        let err = serde_json::from_str::<Filter>(r#"{"include":["policy:public.v"]}"#).expect_err("bad pattern");
+        assert!(err.to_string().contains("invalid filter pattern \"policy:public.v\""), "{err}");
     }
 
     #[test]
@@ -496,13 +526,29 @@ mod tests {
         assert_eq!(p, Pattern { kind: Some(Kind::Table), parts: vec!["public".into(), "tmp_*".into()] });
         assert_eq!(Pattern::parse("public.t.c").expect("parse").parts.len(), 3);
         assert_eq!(Pattern::parse("schema:app").expect("parse").kind, Some(Kind::Schema));
-        for bad in ["", "a..b", "a.b.c.d", "view:a.b", "schema:a.b", "table:a", "enum:a.b.c", "domain:a", "composite:a.b.c", "public."] {
+        for bad in [
+            "",
+            "a..b",
+            "a.b.c.d",
+            "policy:a.b",
+            "schema:a.b",
+            "table:a",
+            "enum:a.b.c",
+            "domain:a",
+            "composite:a.b.c",
+            "view:a.b.c",
+            "materialized_view:a",
+            "public.",
+        ] {
             assert!(Pattern::parse(bad).is_err(), "{bad}");
         }
         assert_eq!(
-            Pattern::parse("view:a.b").expect_err("bad").to_string(),
-            "invalid filter pattern \"view:a.b\": the kind must be schema, table, enum, domain, composite or sequence"
+            Pattern::parse("policy:a.b").expect_err("bad").to_string(),
+            "invalid filter pattern \"policy:a.b\": the kind must be schema, table, enum, domain, composite, sequence, view or materialized_view"
         );
+        assert_eq!(Pattern::parse("view:x.v").expect("view").kind, Some(Kind::View));
+        assert_eq!(Pattern::parse("materialized_view:x.m").expect("matview").kind, Some(Kind::MaterializedView));
+        assert_eq!(Pattern::parse("materialized_view:x.m").expect("matview").to_string(), "materialized_view:x.m");
     }
 
     fn q(s: &str, n: &str) -> QualName {
@@ -545,6 +591,52 @@ mod tests {
         assert!(f.manages_column(&q("public", "t"), "c"));
         assert!(!f.manages_object(Kind::Sequence, &q("public", "t_id_seq")));
         assert!(!f.manages_schema("app"));
+    }
+
+    #[test]
+    fn views_and_materialized_views_filter_by_kind_and_schema() {
+        use pgmig_model::{MaterializedView, Model, View, ViewOptions};
+        let mut m = Model::empty_database();
+        m.schemas.insert("app".into(), Schema { name: "app".into(), comment: None });
+        let view = |name: &str| View {
+            name: q("public", name),
+            definition: " SELECT 1 AS id;".into(),
+            columns: vec![],
+            comment: None,
+            options: ViewOptions::default(),
+            dependencies: vec![],
+        };
+        for name in ["v", "tmp_v"] {
+            m.views.insert(q("public", name), view(name));
+        }
+        m.views.insert(q("app", "av"), View { name: q("app", "av"), ..view("av") });
+        let mv = MaterializedView {
+            name: q("public", "mv"),
+            definition: " SELECT 1 AS id;".into(),
+            columns: vec![],
+            comment: None,
+            populated: false,
+            reloptions: vec![],
+            indexes: vec![],
+            dependencies: vec![],
+        };
+        m.materialized_views.insert(mv.name.clone(), mv.clone());
+        m.materialized_views.insert(q("app", "amv"), MaterializedView { name: q("app", "amv"), ..mv });
+
+        // A pattern with a kind limits it; a pattern without one covers views and matviews too.
+        let f = Filter::parse::<&str, _>(&[], &["view:public.*", "materialized_view:public.*"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(out.views.keys().collect::<Vec<_>>(), [&q("app", "av")]);
+        assert_eq!(out.materialized_views.keys().collect::<Vec<_>>(), [&q("app", "amv")]);
+        let f = Filter::parse::<&str, _>(&[], &["public.tmp_*"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(out.views.keys().collect::<Vec<_>>(), [&q("app", "av"), &q("public", "v")]);
+        assert_eq!(out.materialized_views.len(), 2);
+        // Scope and without_schema drop views and matviews outside the schema.
+        assert_eq!(scope_model(&m, "public").views.keys().collect::<Vec<_>>(), [&q("public", "tmp_v"), &q("public", "v")]);
+        assert_eq!(scope_model(&m, "public").materialized_views.keys().collect::<Vec<_>>(), [&q("public", "mv")]);
+        assert_eq!(without_schema(&m, "app").views.keys().collect::<Vec<_>>(), [&q("public", "tmp_v"), &q("public", "v")]);
+        assert_eq!(without_schema(&m, "app").materialized_views.keys().collect::<Vec<_>>(), [&q("public", "mv")]);
     }
 
     #[test]

@@ -11,8 +11,8 @@
 //!
 //! `options.toml` sets the case's plan options; a missing file is the defaults, and an unknown key
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
-//! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints` and `set_not_null_via_check`
-//! (booleans, default false). On pgmem, the failing cases must be exactly those in
+//! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
+//! and `matview_no_data` (booleans, default false). On pgmem, the failing cases must be exactly those in
 //! `corpus/pgmem_known_failures.txt`; on Postgres, every case must pass.
 
 use std::collections::BTreeSet;
@@ -65,13 +65,17 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
             ("cascade", toml::Value::Boolean(b)) => opts.cascade = *b,
             ("not_valid_constraints", toml::Value::Boolean(b)) => opts.not_valid_constraints = *b,
             ("set_not_null_via_check", toml::Value::Boolean(b)) => opts.set_not_null_via_check = *b,
-            ("concurrent_indexes" | "if_exists" | "cascade" | "not_valid_constraints" | "set_not_null_via_check", _) => {
+            ("matview_no_data", toml::Value::Boolean(b)) => opts.matview_no_data = *b,
+            (
+                "concurrent_indexes" | "if_exists" | "cascade" | "not_valid_constraints" | "set_not_null_via_check" | "matview_no_data",
+                _,
+            ) => {
                 return Err(format!("options.toml: {key}: expected a boolean"));
             }
             _ => {
                 return Err(format!(
                     "options.toml: unknown key `{key}` (expected `concurrent_indexes`, `if_exists`, `cascade`, \
-                     `not_valid_constraints` or `set_not_null_via_check`)"
+                     `not_valid_constraints`, `set_not_null_via_check` or `matview_no_data`)"
                 ));
             }
         }
@@ -212,7 +216,7 @@ mod tests {
             (
                 "concurent_indexes = true\n",
                 Err(
-                    "options.toml: unknown key `concurent_indexes` (expected `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints` or `set_not_null_via_check`)",
+                    "options.toml: unknown key `concurent_indexes` (expected `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check` or `matview_no_data`)",
                 ),
             ),
             ("if_exists = 1\n", Err("options.toml: if_exists: expected a boolean")),
@@ -228,6 +232,10 @@ mod tests {
         fs::write(dir.join("options.toml"), "not_valid_constraints = true\nset_not_null_via_check = true\n").expect("write");
         let lock_safe = case_options(&dir).expect("lock-safe");
         assert!(lock_safe.not_valid_constraints && lock_safe.set_not_null_via_check && !lock_safe.concurrent_indexes);
+        fs::write(dir.join("options.toml"), "matview_no_data = true\n").expect("write");
+        assert!(case_options(&dir).expect("no data").matview_no_data);
+        fs::write(dir.join("options.toml"), "matview_no_data = 1\n").expect("write");
+        assert_eq!(case_options(&dir), Err("options.toml: matview_no_data: expected a boolean".to_owned()));
         fs::write(dir.join("options.toml"), "set_not_null_via_check = 1\n").expect("write");
         assert_eq!(case_options(&dir), Err("options.toml: set_not_null_via_check: expected a boolean".to_owned()));
         fs::write(dir.join("options.toml"), "concurrent_indexes = \n").expect("write");

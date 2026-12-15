@@ -60,11 +60,12 @@
 //!
 //! [`PlanOptions::if_exists`] writes `IF NOT EXISTS` on the creates Postgres has it for (`CREATE
 //! SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX [CONCURRENTLY]`, `ADD COLUMN`, `EXTENSION`) and `IF EXISTS` on drops
-//! (`DROP SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX`, `TYPE`, `DOMAIN`, `EXTENSION`, `DROP COLUMN`, `DROP
-//! CONSTRAINT`, `DROP ATTRIBUTE`); `CREATE TYPE`, `CREATE DOMAIN` and `ADD CONSTRAINT` have no such
-//! form and stay as they are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP
-//! ATTRIBUTE` and `DROP INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the diff
-//! (views, functions) without listing them.
+//! (`DROP SCHEMA`, `TABLE`, `VIEW`, `MATERIALIZED VIEW`, `SEQUENCE`, `INDEX`, `TYPE`, `DOMAIN`,
+//! `EXTENSION`, `DROP COLUMN`, `DROP CONSTRAINT`, `DROP ATTRIBUTE`); `CREATE TYPE`, `CREATE DOMAIN`,
+//! `CREATE VIEW`, `CREATE MATERIALIZED VIEW` and `ADD CONSTRAINT` have no such form and stay as they
+//! are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP ATTRIBUTE` and `DROP
+//! INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the
+//! diff (functions, policies) without listing them.
 //!
 //! The policy also adds a primary key or unique constraint to a table that exists before the plan
 //! in two steps: `CREATE UNIQUE INDEX CONCURRENTLY` builds its index under the constraint's name,
@@ -177,6 +178,20 @@
 //! requires ([`graph::Object::Detached`]); a rename of its copy of an index is sorted like the
 //! other renames of copies, after the drop of whatever had the new name.
 //!
+//! # Views and materialized views
+//!
+//! Views are created after the schemas, tables, types, sequences and other views their catalog
+//! dependencies (`pg_depend` for their `_RETURN` rule) name, and dropped before them; dependent
+//! views follow their dependencies and drop in reverse. `CREATE OR REPLACE VIEW` keeps the
+//! view's identity but requires its new dependencies and releases its old ones; option changes
+//! are `ALTER VIEW ... SET/RESET`. Materialized views create and drop their relation and columns
+//! like tables; their indexes are plain `CREATE INDEX`/`DROP INDEX` statements that require the
+//! materialized view (and its columns) and are dropped before it. `CREATE MATERIALIZED VIEW`
+//! creates the view `WITH NO DATA` when its desired populated state is false or
+//! [`PlanOptions::matview_no_data`] is set, and `WITH DATA` otherwise. Comments wait for the
+//! view or materialized view to exist (`COMMENT ON MATERIALIZED VIEW` is correct Postgres, but
+//! pgmem rejects it: tinkworks/pgmem#374).
+//!
 //! # Extensions
 //!
 //! `CREATE EXTENSION` and `ALTER EXTENSION ... SET SCHEMA` run in the phase of the other type
@@ -223,8 +238,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, OwnedBy,
-    QualName, ReplicaIdentity, SequenceOptions, extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
+    Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
+    OwnedBy, QualName, ReplicaIdentity, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key, is_default_extension_schema,
+    quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -376,16 +392,17 @@ pub struct PlanOptions {
     pub concurrent_indexes: bool,
     /// `IF NOT EXISTS` on the creating statements Postgres has it for (`CREATE SCHEMA`, `CREATE
     /// TABLE`, `CREATE SEQUENCE`, `CREATE INDEX`, `ADD COLUMN`) and `IF EXISTS` on dropping ones
-    /// (`DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `DROP COLUMN`, `DROP CONSTRAINT`,
-    /// `DROP ATTRIBUTE`), so a plan can run again over a database it was partly applied to.
-    /// Postgres has no `IF NOT EXISTS` for `CREATE TYPE`, `CREATE DOMAIN` or `ADD CONSTRAINT`:
-    /// those stay as they are. Absent from older JSON: false.
+    /// (`DROP SCHEMA`/`TABLE`/`VIEW`/`MATERIALIZED VIEW`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `DROP
+    /// COLUMN`, `DROP CONSTRAINT`, `DROP ATTRIBUTE`), so a plan can run again over a database it
+    /// was partly applied to. Postgres has no `IF NOT EXISTS` for `CREATE TYPE`, `CREATE DOMAIN`,
+    /// `CREATE VIEW`, `CREATE MATERIALIZED VIEW` or `ADD CONSTRAINT`: those stay as they are.
+    /// Absent from older JSON: false.
     #[serde(default)]
     pub if_exists: bool,
-    /// `CASCADE` on `DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN` and on `DROP COLUMN`
-    /// and `DROP CONSTRAINT`: Postgres then also drops what depends on the object (views,
-    /// functions, objects outside the diff's scope) without listing it. Not on `DROP INDEX
-    /// CONCURRENTLY`, which has no `CASCADE`. Absent from older JSON: false.
+    /// `CASCADE` on `DROP SCHEMA`/`TABLE`/`VIEW`/`MATERIALIZED VIEW`/`SEQUENCE`/`INDEX`/`TYPE`/
+    /// `DOMAIN` and on `DROP COLUMN` and `DROP CONSTRAINT`: Postgres then also drops what depends
+    /// on the object (functions, policies, objects outside the diff's scope) without listing it.
+    /// Not on `DROP INDEX CONCURRENTLY`, which has no `CASCADE`. Absent from older JSON: false.
     #[serde(default)]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to a table that exists before the plan as
@@ -399,6 +416,11 @@ pub struct PlanOptions {
     /// doc). Absent from older JSON: false.
     #[serde(default)]
     pub set_not_null_via_check: bool,
+    /// Create materialized views `WITH NO DATA`, whatever their desired populated state says: the
+    /// plan creates every materialized view unpopulated, and `REFRESH MATERIALIZED VIEW` populates
+    /// it when wanted. Absent from older JSON, and left out of it when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matview_no_data: bool,
 }
 
 impl PlanOptions {
@@ -425,6 +447,7 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
         .iter()
         .filter_map(|c| match c {
             Change::CreateTable(t) | Change::DropTable { table: t, .. } => Some(&t.name),
+            Change::CreateMaterializedView(m) | Change::DropMaterializedView(m) => Some(&m.name),
             _ => None,
         })
         .collect();
@@ -917,6 +940,9 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::DetachPartition { .. } => 2,
         Change::CreateTable(_) => 3,
         Change::AddColumn { .. } | Change::AddAttribute { .. } => 4,
+        // Views and materialized views come after their schemas, tables, types and sequences
+        // (the graph orders them against what their definitions reference).
+        Change::CreateView(_) | Change::ReplaceView { .. } | Change::CreateMaterializedView(_) | Change::AlterViewOptions { .. } => 10,
         // A column cannot have a default and an identity at once. A constraint goes before the
         // columns it uses change (a primary key column cannot drop NOT NULL).
         Change::DropIdentity { .. }
@@ -949,6 +975,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::AddDomainConstraint { .. }
         | Change::ValidateDomainConstraint { .. } => 10,
         Change::DropColumn { .. } | Change::DropAttribute { .. } => 11,
+        Change::DropView(_) | Change::DropMaterializedView(_) => 11,
         // After the table's columns match the parent's.
         Change::DropTable { .. } | Change::AttachPartition { .. } => 12,
         Change::DropSequence(_) => 13,
@@ -974,7 +1001,9 @@ fn deps(change: &Change, partitions: &Partitions) -> Deps {
         objects
             .iter()
             .filter_map(|o| match o {
-                Object::Table(q) | Object::Sequence(q) | Object::Index(q) => Some(Object::Relation(q.clone())),
+                Object::Table(q) | Object::View(q) | Object::MaterializedView(q) | Object::Sequence(q) | Object::Index(q) => {
+                    Some(Object::Relation(q.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -1063,6 +1092,27 @@ fn object_deps(change: &Change) -> Deps {
         Change::DropExtension(e) => Deps { drops: vec![Object::Extension(e.name.clone())], ..Deps::default() },
         Change::CreateSchema(name) => Deps { creates: vec![Object::Schema(name.clone())], ..Deps::default() },
         Change::DropSchema(name) => Deps { drops: vec![Object::Schema(name.clone())], ..Deps::default() },
+        Change::CreateView(v) => view_create_deps(v),
+        Change::DropView(v) => view_drop_deps(v),
+        Change::ReplaceView { from, to } => view_replace_deps(from, to),
+        Change::AlterViewOptions { view, .. } => {
+            Deps { alters: vec![Object::View(view.clone())], requires: vec![Object::View(view.clone())], ..Deps::default() }
+        }
+        Change::CreateMaterializedView(mv) => {
+            let mut creates = vec![Object::MaterializedView(mv.name.clone())];
+            creates.extend(view_column_objects(&mv.name, &mv.columns));
+            let mut requires = vec![Object::Schema(mv.name.schema.clone())];
+            requires.extend(view_requires(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            Deps { creates, requires, ..Deps::default() }
+        }
+        Change::DropMaterializedView(mv) => {
+            let mut drops = vec![Object::MaterializedView(mv.name.clone())];
+            drops.extend(view_column_objects(&mv.name, &mv.columns));
+            drops.extend(mv.indexes.iter().map(|i| index_object(&mv.name, &i.name)));
+            let mut releases = vec![Object::Schema(mv.name.schema.clone())];
+            releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            Deps { drops, releases, ..Deps::default() }
+        }
         Change::CreateTable(t) => {
             let mut requires = vec![Object::Schema(t.name.schema.clone())];
             requires.extend(types(t.columns.iter().map(|c| &c.type_ref)));
@@ -1336,7 +1386,10 @@ fn object_deps(change: &Change) -> Deps {
             // index is created: requiring its new values orders it after whatever recreates the
             // type (an enum recreation, an attribute type change), so the cast binds the type
             // as it becomes, not the one about to be dropped. Plain indexes need no such edge.
-            let mut requires: Vec<Object> = std::iter::once(in_table(table)).chain(columns).collect();
+            // Requiring the materialized view too lets an index on one follow its creation (a
+            // table and a materialized view cannot share a name, so the other object is inert).
+            let mut requires: Vec<Object> =
+                std::iter::once(in_table(table)).chain(std::iter::once(Object::MaterializedView(table.clone()))).chain(columns).collect();
             requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
             let mut creates = vec![index_object(table, &index.name)];
             for p in partitions {
@@ -1350,7 +1403,10 @@ fn object_deps(change: &Change) -> Deps {
             let columns = index.columns.iter().map(|col| column(table, col));
             Deps {
                 drops: vec![index_object(table, &index.name)],
-                releases: std::iter::once(in_table(table)).chain(columns).collect(),
+                releases: std::iter::once(in_table(table))
+                    .chain(std::iter::once(Object::MaterializedView(table.clone())))
+                    .chain(columns)
+                    .collect(),
                 ..Deps::default()
             }
         }
@@ -1400,9 +1456,13 @@ fn object_deps(change: &Change) -> Deps {
                 CommentTarget::Type(t) => vec![Object::Type(t.clone())],
                 CommentTarget::Sequence(s) => vec![Object::Sequence(s.clone())],
                 CommentTarget::Constraint { table: t, name: c } => vec![in_table(t), constraint(t, c)],
-                CommentTarget::Index { table: t, name: i } => vec![in_table(t), index_object(t, i)],
+                CommentTarget::Index { table: t, name: i } => {
+                    vec![in_table(t), Object::MaterializedView(t.clone()), index_object(t, i)]
+                }
                 CommentTarget::DomainConstraint { domain: d, name: c } => vec![Object::Type(d.clone()), constraint(d, c)],
                 CommentTarget::Attribute { composite: t, attribute: a } => vec![Object::Type(t.clone()), column(t, a)],
+                CommentTarget::View(v) => vec![Object::View(v.clone())],
+                CommentTarget::MaterializedView(m) => vec![Object::MaterializedView(m.clone())],
             };
             Deps { requires, ..Deps::default() }
         }
@@ -1443,6 +1503,74 @@ fn object_deps(change: &Change) -> Deps {
             Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
         }
     }
+}
+
+/// The column objects of a view or materialized view.
+fn view_column_objects(view: &QualName, columns: &[ViewColumn]) -> Vec<Object> {
+    columns.iter().map(|c| Object::Column(view.clone(), c.name.clone())).collect()
+}
+
+/// The objects a view's or materialized view's definition references: from its catalog
+/// dependencies, its column types and the types its printed body casts to. A dependency is
+/// declared against every object kind that can have the name (a table, view, materialized view,
+/// type or sequence); only the creator or dropper of the matching kind exists, so the other
+/// declarations add no edges.
+fn dependency_objects(dependencies: &[Dependency]) -> Vec<Object> {
+    let mut out = Vec::new();
+    for d in dependencies {
+        out.push(Object::Table(d.name.clone()));
+        out.push(Object::View(d.name.clone()));
+        out.push(Object::MaterializedView(d.name.clone()));
+        out.push(Object::Type(d.name.clone()));
+        out.push(Object::Sequence(d.name.clone()));
+        out.extend(d.columns.iter().map(|c| Object::Column(d.name.clone(), c.clone())));
+    }
+    out
+}
+
+/// What creating or replacing a view with `definition`, `columns` and `dependencies` needs to
+/// exist: its dependencies, its column types and the new values of the types its body casts to.
+fn view_requires(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+    let mut out = dependency_objects(dependencies);
+    out.extend(types(columns.iter().map(|c| &c.type_ref)));
+    let casts = cast_targets(definition, &view.schema);
+    out.extend(casts.iter().cloned().map(Object::Type));
+    out.extend(casts.into_iter().map(Object::NewValues));
+    out
+}
+
+/// What dropping or replacing a view stops using: its old dependencies, column types and the old
+/// values of the types its body casts to.
+fn view_releases(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+    let mut out = dependency_objects(dependencies);
+    out.extend(types(columns.iter().map(|c| &c.type_ref)));
+    let casts = cast_targets(definition, &view.schema);
+    out.extend(casts.iter().cloned().map(Object::Type));
+    out.extend(casts.into_iter().map(Object::OldValues));
+    out
+}
+
+fn view_create_deps(v: &View) -> Deps {
+    let mut creates = vec![Object::View(v.name.clone())];
+    creates.extend(view_column_objects(&v.name, &v.columns));
+    let mut requires = vec![Object::Schema(v.name.schema.clone())];
+    requires.extend(view_requires(&v.name, &v.columns, &v.definition, &v.dependencies));
+    Deps { creates, requires, ..Deps::default() }
+}
+
+fn view_drop_deps(v: &View) -> Deps {
+    let mut drops = vec![Object::View(v.name.clone())];
+    drops.extend(view_column_objects(&v.name, &v.columns));
+    let mut releases = vec![Object::Schema(v.name.schema.clone())];
+    releases.extend(view_releases(&v.name, &v.columns, &v.definition, &v.dependencies));
+    Deps { drops, releases, ..Deps::default() }
+}
+
+fn view_replace_deps(from: &View, to: &View) -> Deps {
+    let creates = view_column_objects(&to.name, &to.columns);
+    let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies);
+    let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies);
+    Deps { creates, alters: vec![Object::View(to.name.clone())], requires, releases, ..Deps::default() }
 }
 
 /// The column `c` of a partition's `ancestors`: a change to the partition's own column alters
@@ -1659,6 +1787,21 @@ fn option_clauses(old: Option<&SequenceOptions>, new: &SequenceOptions, bounds: 
     out
 }
 
+/// A view or materialized view definition as `AS <query>` is written: the server prints it with a
+/// leading space and a trailing semicolon (`pg_get_viewdef`), neither of which belongs inside a
+/// statement the plan adds its own terminator to.
+fn definition_sql(definition: &str) -> &str {
+    let s = definition.trim();
+    let s = s.strip_suffix(';').unwrap_or(s);
+    s.trim_end()
+}
+
+/// ` WITH (...)` for a view's non-default options, or nothing.
+fn view_options_clause(options: &ViewOptions) -> String {
+    let entries = options.entries();
+    if entries.is_empty() { String::new() } else { format!(" WITH ({})", entries.join(", ")) }
+}
+
 fn generated(g: Generated) -> &'static str {
     match g {
         Generated::Always => "ALWAYS",
@@ -1813,7 +1956,32 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
 /// The statements for table and column attribute changes, or `None` for any other change.
 fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
     let n = |q: &QualName| opts.name(q);
+    let ie = if opts.if_exists { " IF EXISTS" } else { "" };
+    let cascade = if opts.cascade { " CASCADE" } else { "" };
     Some(match change {
+        Change::CreateView(v) => {
+            format!("CREATE VIEW {}{} AS {}", n(&v.name), view_options_clause(&v.options), definition_sql(&v.definition))
+        }
+        Change::DropView(v) => format!("DROP VIEW{ie} {}{cascade}", n(&v.name)),
+        Change::ReplaceView { to, .. } => {
+            format!("CREATE OR REPLACE VIEW {}{} AS {}", n(&to.name), view_options_clause(&to.options), definition_sql(&to.definition))
+        }
+        Change::AlterViewOptions { view, set, reset } => {
+            let mut actions = Vec::new();
+            if !set.is_empty() {
+                actions.push(format!("SET ({})", set.join(", ")));
+            }
+            if !reset.is_empty() {
+                actions.push(format!("RESET ({})", reset.join(", ")));
+            }
+            format!("ALTER VIEW {} {}", n(view), actions.join(", "))
+        }
+        Change::CreateMaterializedView(mv) => {
+            let options = if mv.reloptions.is_empty() { String::new() } else { format!(" WITH ({})", mv.reloptions.join(", ")) };
+            let data = if opts.matview_no_data || !mv.populated { "WITH NO DATA" } else { "WITH DATA" };
+            format!("CREATE MATERIALIZED VIEW {}{} AS {} {}", n(&mv.name), options, definition_sql(&mv.definition), data)
+        }
+        Change::DropMaterializedView(mv) => format!("DROP MATERIALIZED VIEW{ie} {}{cascade}", n(&mv.name)),
         Change::SetColumnStorage { table, column, storage } => {
             format!("ALTER TABLE {} ALTER COLUMN {} SET STORAGE {}", n(table), quote_ident(column), storage.as_sql())
         }
@@ -1902,6 +2070,12 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             s
         }
         Change::DropTable { table: t, .. } => drop("TABLE", n(&t.name)),
+        Change::CreateView(_)
+        | Change::DropView(_)
+        | Change::ReplaceView { .. }
+        | Change::AlterViewOptions { .. }
+        | Change::CreateMaterializedView(_)
+        | Change::DropMaterializedView(_) => unreachable!("view statements are handled by attribute_statement"),
         Change::DetachPartition { table, parent, .. } => format!("ALTER TABLE {} DETACH PARTITION {}", n(parent), n(table)),
         Change::AttachPartition { table, partition_of: p, .. } => {
             format!("ALTER TABLE {} ATTACH PARTITION {} {}", n(&p.parent), n(table), p.bound)
@@ -2090,6 +2264,8 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
                 CommentTarget::Index { table: t, name: i } => format!("INDEX {}", n(&QualName::new(t.schema.clone(), i.clone()))),
                 CommentTarget::DomainConstraint { domain: d, name: c } => format!("CONSTRAINT {} ON DOMAIN {}", quote_ident(c), n(d)),
                 CommentTarget::Attribute { composite: t, attribute: a } => format!("COLUMN {}.{}", n(t), quote_ident(a)),
+                CommentTarget::View(v) => format!("VIEW {}", n(v)),
+                CommentTarget::MaterializedView(m) => format!("MATERIALIZED VIEW {}", n(m)),
             };
             format!("COMMENT ON {object} IS {}", comment.as_deref().map_or("NULL".to_owned(), quote_literal))
         }
@@ -4287,11 +4463,17 @@ mod tests {
         assert_eq!(opts, PlanOptions { unqualified_schema: Some("app".into()), ..PlanOptions::default() });
         let opts: PlanOptions = serde_json::from_str(r#"{"unqualified_schema":null,"concurrent_indexes":true}"#).expect("new shape");
         assert!(opts.concurrent_indexes);
-        assert!(!opts.not_valid_constraints && !opts.set_not_null_via_check);
+        assert!(!opts.not_valid_constraints && !opts.set_not_null_via_check && !opts.matview_no_data);
         let opts: PlanOptions =
             serde_json::from_str(r#"{"unqualified_schema":null,"not_valid_constraints":true,"set_not_null_via_check":true}"#)
                 .expect("lock-safe shape");
         assert!(opts.not_valid_constraints && opts.set_not_null_via_check);
+        let opts: PlanOptions = serde_json::from_str(r#"{"unqualified_schema":null,"matview_no_data":true}"#).expect("no-data shape");
+        assert!(opts.matview_no_data);
+        assert_eq!(
+            serde_json::to_string(&opts).expect("serialize"),
+            r#"{"unqualified_schema":null,"concurrent_indexes":false,"if_exists":false,"cascade":false,"not_valid_constraints":false,"set_not_null_via_check":false,"matview_no_data":true}"#
+        );
     }
 
     fn partition(name: &str, parent: &str, bound: &str) -> Table {
@@ -4820,6 +5002,171 @@ mod tests {
                 "ALTER TABLE public.t ADD COLUMN c integer",
                 "ALTER TABLE public.t ALTER COLUMN c SET STORAGE MAIN",
                 "ALTER TABLE public.t ALTER COLUMN c SET COMPRESSION default",
+            ]
+        );
+    }
+
+    fn view_change(name: &str, definition: &str, deps: &[(&str, &[&str])]) -> View {
+        View {
+            name: QualName::new("public", name),
+            definition: definition.into(),
+            columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            options: ViewOptions::default(),
+            dependencies: deps
+                .iter()
+                .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
+                .collect(),
+        }
+    }
+
+    fn mv_change(name: &str, definition: &str, populated: bool, indexes: Vec<pgmig_model::Index>) -> pgmig_model::MaterializedView {
+        pgmig_model::MaterializedView {
+            name: QualName::new("public", name),
+            definition: definition.into(),
+            columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            populated,
+            reloptions: Vec::new(),
+            indexes,
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn views_are_created_after_what_they_reference_and_dropped_before_it() {
+        let t = table("public", "t", vec![col("id", None)]);
+        let tv = Change::CreateTable(t.clone());
+        let z = Change::CreateView(view_change("z", " SELECT id\n   FROM public.t;", &[("t", &["id"])]));
+        let a = Change::CreateView(view_change("a", " SELECT id\n   FROM public.z;", &[("z", &["id"])]));
+        // The diff's name order is wrong (a before z); dependencies order z before a.
+        assert_eq!(
+            sql(&[a.clone(), z.clone(), tv.clone()]),
+            [
+                "CREATE TABLE public.t (\n    id integer\n)",
+                "CREATE VIEW public.z AS SELECT id\n   FROM public.t",
+                "CREATE VIEW public.a AS SELECT id\n   FROM public.z",
+            ]
+        );
+        // Drops run in reverse: the dependent view before what it uses, then the table.
+        let drop_t = Change::DropTable { table: t, owned_sequences: vec![] };
+        assert_eq!(
+            sql(&[
+                drop_t,
+                Change::DropView(view_change("z", " SELECT id\n   FROM public.t;", &[("t", &["id"])])),
+                Change::DropView(view_change("a", " SELECT id\n   FROM public.z;", &[("z", &["id"])]))
+            ]),
+            ["DROP VIEW public.a", "DROP VIEW public.z", "DROP TABLE public.t"]
+        );
+    }
+
+    #[test]
+    fn view_create_replace_options_and_drop_statements() {
+        let mut v = view_change("v", " SELECT 1 AS id;", &[]);
+        v.options = ViewOptions { security_barrier: true, check_option: Some(pgmig_model::CheckOption::Local), ..Default::default() };
+        assert_eq!(
+            sql(&[Change::CreateView(v.clone())]),
+            ["CREATE VIEW public.v WITH (security_barrier=true, check_option=local) AS SELECT 1 AS id"]
+        );
+        let mut replaced = v.clone();
+        replaced.definition = " SELECT 2 AS id;".into();
+        assert_eq!(
+            sql(&[Change::ReplaceView { from: v.clone(), to: replaced }]),
+            ["CREATE OR REPLACE VIEW public.v WITH (security_barrier=true, check_option=local) AS SELECT 2 AS id"]
+        );
+        assert_eq!(
+            sql(&[Change::AlterViewOptions {
+                view: v.name.clone(),
+                set: vec!["security_invoker=true".into()],
+                reset: vec!["security_barrier".into()],
+            }]),
+            ["ALTER VIEW public.v SET (security_invoker=true), RESET (security_barrier)"]
+        );
+        assert_eq!(sql(&[Change::DropView(v.clone())]), ["DROP VIEW public.v"]);
+        let opts = PlanOptions { if_exists: true, cascade: true, ..PlanOptions::default() };
+        assert_eq!(plan_with(&[Change::DropView(v)], &opts).expect("plan").statements, ["DROP VIEW IF EXISTS public.v CASCADE"]);
+    }
+
+    #[test]
+    fn materialized_views_plan_with_data_no_data_indexes_and_comments() {
+        let idx = index("mv", "mv_id_idx", "(id)", &["id"]);
+        let unpopulated = mv_change("mv", " SELECT 1 AS id;", false, vec![]);
+        assert_eq!(
+            sql(&[Change::CreateMaterializedView(unpopulated.clone())]),
+            ["CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS id WITH NO DATA"]
+        );
+        let mut populated = unpopulated.clone();
+        populated.populated = true;
+        populated.reloptions = vec!["fillfactor=70".into()];
+        assert_eq!(
+            sql(&[Change::CreateMaterializedView(populated.clone())]),
+            ["CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=70) AS SELECT 1 AS id WITH DATA"]
+        );
+        let opts = PlanOptions { matview_no_data: true, ..PlanOptions::default() };
+        assert_eq!(
+            plan_with(
+                &[
+                    Change::CreateMaterializedView(populated.clone()),
+                    Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![] }
+                ],
+                &opts
+            )
+            .expect("plan")
+            .statements,
+            [
+                "CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=70) AS SELECT 1 AS id WITH NO DATA",
+                "CREATE INDEX mv_id_idx ON public.mv USING btree (id)",
+            ]
+        );
+        assert_eq!(
+            sql(&[
+                Change::SetComment { target: CommentTarget::MaterializedView(populated.name.clone()), comment: Some("mat".into()) },
+                Change::CreateMaterializedView(populated.clone()),
+                Change::SetComment {
+                    target: CommentTarget::Index { table: populated.name.clone(), name: idx.name.clone() },
+                    comment: Some("by id".into())
+                },
+                Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![] },
+            ]),
+            [
+                "CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=70) AS SELECT 1 AS id WITH DATA",
+                "CREATE INDEX mv_id_idx ON public.mv USING btree (id)",
+                "COMMENT ON MATERIALIZED VIEW public.mv IS 'mat'",
+                "COMMENT ON INDEX public.mv_id_idx IS 'by id'",
+            ]
+        );
+        assert_eq!(
+            sql(&[
+                Change::CreateMaterializedView(populated.clone()),
+                Change::SetComment { target: CommentTarget::View(QualName::new("public", "v")), comment: Some("v".into()) },
+                Change::CreateView(view_change("v", " SELECT 1 AS id;", &[])),
+            ]),
+            [
+                "CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=70) AS SELECT 1 AS id WITH DATA",
+                "CREATE VIEW public.v AS SELECT 1 AS id",
+                "COMMENT ON VIEW public.v IS 'v'",
+            ]
+        );
+    }
+
+    #[test]
+    fn materialized_view_body_change_drops_indexes_before_the_view_and_recreates_them() {
+        let idx = index("mv", "mv_id_idx", "(id)", &["id"]);
+        let old = mv_change("mv", " SELECT id\n   FROM public.t;", true, vec![idx.clone()]);
+        let new = mv_change("mv", " SELECT id + 1 AS id\n   FROM public.t;", true, vec![idx.clone()]);
+        let changes = vec![
+            Change::CreateIndex { table: new.name.clone(), index: idx.clone(), partitions: vec![] },
+            Change::CreateMaterializedView(new.clone()),
+            Change::DropMaterializedView(old.clone()),
+            Change::DropIndex { table: old.name.clone(), index: idx.clone() },
+        ];
+        assert_eq!(
+            sql(&changes),
+            [
+                "DROP INDEX public.mv_id_idx",
+                "DROP MATERIALIZED VIEW public.mv",
+                "CREATE MATERIALIZED VIEW public.mv AS SELECT id + 1 AS id\n   FROM public.t WITH DATA",
+                "CREATE INDEX mv_id_idx ON public.mv USING btree (id)",
             ]
         );
     }

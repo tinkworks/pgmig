@@ -12,8 +12,9 @@
 //! indexes; managed indexes go (with their table, or alone when the table stays).
 //!
 //! The revisions schema is never managed, so it stays with the migration history it records.
-//! Objects pgmig does not model (extensions, views, functions) are not dropped; one that depends on
-//! a dropped object makes the plan fail, and its transaction is rolled back.
+//! Objects pgmig does not model (functions, policies, triggers, rules) are not dropped; one that
+//! depends on a dropped object makes the plan fail, and its transaction is rolled back. A kept
+//! view or materialized view keeps what its definition references.
 
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +94,8 @@ pub fn clean_desired(full: &Model, opts: &Options) -> (Model, Vec<Kept>) {
     d.domains.retain(|n, _| !managed.domains.contains_key(n));
     d.composites.retain(|n, _| !managed.composites.contains_key(n));
     d.sequences.retain(|n, _| !managed.sequences.contains_key(n));
+    d.views.retain(|n, _| !managed.views.contains_key(n));
+    d.materialized_views.retain(|n, _| !managed.materialized_views.contains_key(n));
     d.tables = full
         .tables
         .iter()
@@ -158,6 +161,8 @@ enum Need {
     Sequence(QualName),
     Column(QualName, String),
     Constraint(QualName, String),
+    View(QualName),
+    MaterializedView(QualName),
 }
 
 /// Everything the objects of `d` need, with what needs it. `full` resolves type references.
@@ -228,7 +233,48 @@ fn needs(full: &Model, d: &Model) -> Vec<(Need, String)> {
             out.push((Need::Column(o.table.clone(), o.column.clone()), format!("sequence {} is owned by it", s.name)));
         }
     }
+    for v in d.views.values() {
+        let what = format!("view {}", v.name);
+        out.push((Need::Schema(v.name.schema.clone()), format!("{what} is in it")));
+        push_dependency_needs(full, &v.dependencies, &what, &mut out);
+    }
+    for m in d.materialized_views.values() {
+        let what = format!("materialized view {}", m.name);
+        out.push((Need::Schema(m.name.schema.clone()), format!("{what} is in it")));
+        push_dependency_needs(full, &m.dependencies, &what, &mut out);
+    }
     out
+}
+
+/// The needs of a kept view's or materialized view's model dependencies, including the table
+/// columns its definition uses.
+fn push_dependency_needs(full: &Model, dependencies: &[pgmig_model::Dependency], user: &str, out: &mut Vec<(Need, String)>) {
+    for dep in dependencies {
+        if let Some((need, because)) = dependency_need(full, &dep.name, user) {
+            out.push((need, because));
+        }
+        if full.tables.contains_key(&dep.name) {
+            for column in &dep.columns {
+                out.push((Need::Column(dep.name.clone(), column.clone()), format!("{user} uses it")));
+            }
+        }
+    }
+}
+
+/// What `user` (`view public.v`) needs to reference `r`: a modeled relation, type or sequence of
+/// that name in `full`, if any.
+fn dependency_need(full: &Model, r: &QualName, user: &str) -> Option<(Need, String)> {
+    if full.tables.contains_key(r) {
+        Some((Need::Table(r.clone()), format!("{user} references it")))
+    } else if full.views.contains_key(r) {
+        Some((Need::View(r.clone()), format!("{user} references it")))
+    } else if full.materialized_views.contains_key(r) {
+        Some((Need::MaterializedView(r.clone()), format!("{user} references it")))
+    } else if full.sequences.contains_key(r) {
+        Some((Need::Sequence(r.clone()), format!("{user} references it")))
+    } else {
+        type_need(full, r, user)
+    }
 }
 
 /// What `user` (`column public.t.c`) needs to use type `r`: the enum, domain, composite type or
@@ -288,6 +334,20 @@ fn restore(full: &Model, d: &mut Model, need: &Need) -> Option<String> {
             Some(format!("sequence {n}"))
         }
         Need::Table(n) => restore_table(full, d, n),
+        Need::View(n) => {
+            if d.views.contains_key(n) {
+                return None;
+            }
+            d.views.insert(n.clone(), full.views.get(n)?.clone());
+            Some(format!("view {n}"))
+        }
+        Need::MaterializedView(n) => {
+            if d.materialized_views.contains_key(n) {
+                return None;
+            }
+            d.materialized_views.insert(n.clone(), full.materialized_views.get(n)?.clone());
+            Some(format!("materialized view {n}"))
+        }
         Need::Column(n, c) => {
             let Some(t) = d.tables.get_mut(n) else { return restore_table(full, d, n) };
             if t.column(c).is_some() {
@@ -500,5 +560,34 @@ mod tests {
         );
         let changes = diff(&opts.managed(&full), &opts.managed(&d));
         assert_eq!(changes, [Change::DropIndex { table: gone, index: index("gone", "gone_id_idx", &["id"]) }]);
+    }
+
+    #[test]
+    fn views_follow_the_clean_and_a_kept_view_keeps_its_table_and_columns() {
+        use pgmig_model::{Dependency, View, ViewColumn, ViewOptions};
+        let mut full = model();
+        let vname = QualName::new("public", "v");
+        full.views.insert(
+            vname.clone(),
+            View {
+                name: vname.clone(),
+                definition: " SELECT id\n   FROM public.gone;".into(),
+                columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+                comment: None,
+                options: ViewOptions::default(),
+                dependencies: vec![Dependency { name: QualName::new("public", "gone"), columns: vec!["id".into()] }],
+            },
+        );
+        // Managed views go with the rest.
+        let (bare, kept) = clean_desired(&full, &Options::default());
+        assert!(bare.views.is_empty());
+        assert!(kept.is_empty());
+        // An excluded view stays and keeps the table (and column) its definition references.
+        let opts = Options { filter: Filter::parse::<&str, _>(&[], &["view:public.v"]).expect("filter"), ..Options::default() };
+        let (d, kept) = clean_desired(&full, &opts);
+        assert!(d.views.contains_key(&vname));
+        assert!(d.tables.contains_key(&QualName::new("public", "gone")));
+        let shown: Vec<String> = kept.iter().map(|k| format!("{} ({})", k.object, k.because)).collect();
+        assert_eq!(shown, ["table public.gone (view public.v references it)"]);
     }
 }

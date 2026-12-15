@@ -26,7 +26,9 @@
 //!   storage and compression; constraints by name, each with its kind, definition and comment;
 //!   indexes by name, each with its definition and comment; a partitioned table's partition key,
 //!   a partition's parent and bound, whether the table is `UNLOGGED`, its storage parameters and
-//!   its replica identity.
+//!   its replica identity; views: name, definition, options and comment; materialized views:
+//!   name, definition, storage options and comment, and their indexes by name with definition
+//!   and comment.
 //!
 //! Left out, because they are derived from what enters or are named by the server rather than by
 //! the schema: [`Column::type_ref`] and [`Column::default_sequences`] (read from the type and the
@@ -35,7 +37,9 @@
 //! columns and references (which say nothing its definition doesn't; the referenced index name
 //! is the catalog's), and an index's uniqueness and columns (its definition says them) and whether its
 //! table is partitioned (the table says that), and a partition's copies of its parent's indexes and
-//! keys ([`Table::inherited`], named by the server).
+//! keys ([`Table::inherited`], named by the server), views' and materialized views' columns and
+//! catalog dependencies (derived from their definitions), and a materialized view's populated
+//! state (data state, read only to choose `WITH [NO] DATA` when created).
 //!
 //! Indexes, domains, composite types and partitioning entered the fingerprint without a new [`FORMAT`]: a model
 //! without them writes no record of them, so its fingerprint is what it was. A schema with them
@@ -56,9 +60,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Attribute, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
-    Generated, GeneratedColumn, GeneratedKind, Identity, Index, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Schema, Sequence,
-    SequenceOptions, StorageMode, Table,
+    Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint,
+    Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName,
+    ReplicaIdentity, Schema, Sequence, SequenceOptions, StorageMode, Table, View, ViewOptions,
 };
 
 /// The first line of the canonical text. Changing what enters the fingerprint, or how it is
@@ -75,7 +79,7 @@ pub fn fingerprint(model: &Model) -> String {
 /// Every struct is destructured with all its fields named (no `..`), so a field added to the model
 /// does not compile here until it is either written or listed as excluded with the reason.
 pub fn canonical(model: &Model) -> String {
-    let Model { schemas, tables, enums, sequences, domains, composites, extensions } = model;
+    let Model { schemas, tables, enums, sequences, domains, composites, extensions, views, materialized_views } = model;
     let mut w = Writer(format!("{FORMAT}\n"));
     // Only written when there are extensions, so a model without them keeps its fingerprint.
     for e in extensions.values() {
@@ -266,6 +270,61 @@ pub fn canonical(model: &Model) -> String {
             w.tag("index").str(name).str(definition).opt(comment).end();
         }
     }
+    for v in views.values() {
+        let View {
+            name,
+            definition,
+            // Derived from the definition.
+            columns: _,
+            comment,
+            options,
+            // Read from pg_depend; the definition says what the view uses.
+            dependencies: _,
+        } = v;
+        let ViewOptions { security_barrier, security_invoker, check_option } = options;
+        w.tag("view").name(name).str(definition).opt(comment).bool(*security_barrier).bool(*security_invoker);
+        match check_option {
+            Some(CheckOption::Local) => w.raw("local"),
+            Some(CheckOption::Cascaded) => w.raw("cascaded"),
+            None => w.raw("-"),
+        };
+        w.end();
+    }
+    for m in materialized_views.values() {
+        let MaterializedView {
+            name,
+            definition,
+            // Derived from the definition.
+            columns: _,
+            comment,
+            // Data state: only selects WITH [NO] DATA when created, and the diff does not
+            // compare existing views by it.
+            populated: _,
+            reloptions,
+            indexes,
+            // Read from pg_depend; the definition says what the view uses.
+            dependencies: _,
+        } = m;
+        w.tag("materialized_view").name(name).str(definition).opt(comment).end();
+        if !reloptions.is_empty() {
+            w.tag("materialized_view_options").list(reloptions).end();
+        }
+        let mut indexes: Vec<_> = indexes.iter().collect();
+        indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        for i in indexes {
+            let Index {
+                name,
+                definition,
+                // The definition already says these.
+                unique: _,
+                columns: _,
+                // A materialized view is not partitioned.
+                on_partitioned_table: _,
+                comment,
+            } = i;
+            w.tag("materialized_view_index").str(name).str(definition).opt(comment).end();
+        }
+    }
     w.0
 }
 
@@ -364,7 +423,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Index, References};
+    use crate::{Dependency, Index, References, ViewColumn};
 
     fn column(name: &str, type_name: &str) -> Column {
         Column {
@@ -839,5 +898,92 @@ sequence "
         let mut other = m.clone();
         col(&mut other, "team").storage.as_mut().expect("storage").type_default = StorageMode::Plain;
         assert_eq!(fingerprint(&m), fingerprint(&other));
+    }
+
+    fn with_views() -> Model {
+        let mut m = sample();
+        let vname = QualName::new("app", "active_users");
+        let column = ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None };
+        m.views.insert(
+            vname.clone(),
+            View {
+                name: vname,
+                definition: " SELECT id\n   FROM app.users;".into(),
+                columns: vec![column.clone()],
+                comment: Some("active".into()),
+                options: ViewOptions { security_invoker: true, ..Default::default() },
+                dependencies: vec![Dependency { name: t(), columns: vec!["id".into()] }],
+            },
+        );
+        let mvname = QualName::new("app", "user_counts");
+        m.materialized_views.insert(
+            mvname.clone(),
+            MaterializedView {
+                name: mvname,
+                definition: " SELECT count(*) AS n\n   FROM app.users;".into(),
+                columns: vec![ViewColumn { name: "n".into(), type_name: "bigint".into(), type_ref: None }],
+                comment: None,
+                populated: true,
+                reloptions: vec!["fillfactor=70".into()],
+                indexes: vec![Index {
+                    name: "user_counts_n_idx".into(),
+                    definition: "CREATE INDEX user_counts_n_idx ON app.user_counts USING btree (n)".into(),
+                    unique: false,
+                    columns: vec!["n".into()],
+                    comment: Some("n".into()),
+                    on_partitioned_table: false,
+                }],
+                dependencies: vec![],
+            },
+        );
+        m
+    }
+
+    #[test]
+    fn views_and_matviews_enter_the_fingerprint_only_when_present() {
+        let base = fingerprint(&with_views());
+        let text = canonical(&with_views());
+        assert!(text.contains("view 3:app 12:active_users 29: SELECT id\n   FROM app.users; + 6:active f t -"), "{text}");
+        assert!(text.contains("materialized_view 3:app 11:user_counts 40: SELECT count(*) AS n\n   FROM app.users; -\n"), "{text}");
+        assert!(text.contains("materialized_view_options 1 13:fillfactor=70"), "{text}");
+        assert!(text.contains("materialized_view_index 17:user_counts_n_idx"), "{text}");
+        // A model without them writes no view records, so its fingerprint is unchanged.
+        assert!(!canonical(&sample()).contains("view"));
+        // Ignored: derived columns/dependencies and data state (populated).
+        let same: Vec<(&str, Edit)> = vec![
+            ("view columns", |m| m.views.values_mut().for_each(|v| v.columns.clear())),
+            ("view dependencies", |m| m.views.values_mut().for_each(|v| v.dependencies.clear())),
+            ("matview columns", |m| m.materialized_views.values_mut().for_each(|v| v.columns.clear())),
+            ("matview dependencies", |m| m.materialized_views.values_mut().for_each(|v| v.dependencies.clear())),
+            ("matview populated", |m| m.materialized_views.values_mut().for_each(|v| v.populated = false)),
+        ];
+        for (what, change) in same {
+            let mut m = with_views();
+            change(&mut m);
+            assert_eq!(fingerprint(&m), base, "{what}");
+        }
+        let changes: Vec<(&str, Edit)> = vec![
+            ("view definition", |m| m.views.values_mut().for_each(|v| v.definition.push_str(" WHERE true;"))),
+            ("view comment", |m| m.views.values_mut().for_each(|v| v.comment = None)),
+            ("view security_invoker", |m| m.views.values_mut().for_each(|v| v.options.security_invoker = false)),
+            ("view security_barrier", |m| m.views.values_mut().for_each(|v| v.options.security_barrier = true)),
+            ("view check option", |m| m.views.values_mut().for_each(|v| v.options.check_option = Some(CheckOption::Local))),
+            ("matview definition", |m| m.materialized_views.values_mut().for_each(|v| v.definition.push_str(" WHERE true;"))),
+            ("matview comment", |m| m.materialized_views.values_mut().for_each(|v| v.comment = Some("c".into()))),
+            ("matview reloptions", |m| m.materialized_views.values_mut().for_each(|v| v.reloptions.clear())),
+            ("matview index definition", |m| {
+                m.materialized_views.values_mut().for_each(|v| v.indexes[0].definition.push_str(" WHERE (n > 0)"))
+            }),
+            ("matview index comment", |m| m.materialized_views.values_mut().for_each(|v| v.indexes[0].comment = None)),
+            ("matview index dropped", |m| m.materialized_views.values_mut().for_each(|v| v.indexes.clear())),
+        ];
+        let mut seen = std::collections::BTreeSet::from([base.clone()]);
+        for (what, change) in changes {
+            let mut m = with_views();
+            change(&mut m);
+            let fp = fingerprint(&m);
+            assert_ne!(fp, base, "{what}");
+            assert!(seen.insert(fp), "{what}: same fingerprint as another change");
+        }
     }
 }
