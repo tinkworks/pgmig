@@ -30,7 +30,8 @@ fn extensions_are_inspected_and_their_objects_never_enter_the_model() {
     assert!(model.enums.is_empty() && model.domains.is_empty() && model.composites.is_empty(), "{model:?}");
     assert_eq!(model.tables.keys().collect::<Vec<_>>(), [&QualName::new("public", "users")]);
     let email = model.tables[&QualName::new("public", "users")].column("email").expect("email column");
-    assert_eq!(email.type_name, "citext");
+    // Postgres qualifies the extension member under inspection's search_path; pgmem prints it bare.
+    assert!(email.type_name == "citext" || email.type_name == "public.citext", "{}", email.type_name);
 
     assert!(diff(&model, &model).is_empty(), "a schema using extensions diffs empty against itself");
     assert_eq!(pgmig::fingerprint(&model), pgmig::fingerprint(&model.clone()));
