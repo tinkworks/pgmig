@@ -1,0 +1,24 @@
+[default]
+locale = "en-us"
+
+[default.extend-words]
+# British spellings used throughout the documentation and comments.
+analyse = "analyse"
+behaviour = "behaviour"
+defence = "defence"
+honour = "honour"
+honoured = "honoured"
+honouring = "honouring"
+honours = "honours"
+modelled = "modelled"
+neighbouring = "neighbouring"
+recognise = "recognise"
+# PostgreSQL terms and deliberate test fixtures that are not words.
+brin = "brin"
+caf = "caf"
+concurent = "concurent"
+errorr = "errorr"
+ine = "ine"
+pn = "pn"
+skipp = "skipp"
+tabel = "tabel"

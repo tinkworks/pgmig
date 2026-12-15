@@ -477,5 +477,5 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Prebuilt binaries for Linux (glibc and static musl), macOS and Windows on each GitHub release;
   `cargo binstall pgmig-cli` installs them.
 
-[Unreleased]: https://github.com/kaeawc/pgmig/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/kaeawc/pgmig/releases/tag/v0.1.0
+[Unreleased]: https://github.com/tinkworks/pgmig/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/tinkworks/pgmig/releases/tag/v0.1.0

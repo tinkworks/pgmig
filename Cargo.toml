@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/kaeawc/pgmig"
+repository = "https://github.com/tinkworks/pgmig"
 keywords = ["postgres", "postgresql", "migration", "schema", "database"]
 categories = ["database", "development-tools", "command-line-utilities"]
 

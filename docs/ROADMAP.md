@@ -93,7 +93,7 @@ fix or document using a real Postgres shadow in the meantime.
 
 | pgmem issue | Needed by |
 |---|---|
-| [kaeawc/pgmem#160](https://github.com/kaeawc/pgmem/issues/160) Full-text search types and functions | M1 (common in app schemas) |
-| [kaeawc/pgmem#151](https://github.com/kaeawc/pgmem/issues/151) Row-level security and policies | M4 |
-| [kaeawc/pgmem#159](https://github.com/kaeawc/pgmem/issues/159) Remaining schema object types | M6, M8 |
-| [kaeawc/pgmem#141](https://github.com/kaeawc/pgmem/issues/141) Table inheritance, [kaeawc/pgmem#116](https://github.com/kaeawc/pgmem/issues/116) range types | M8 |
+| [tinkworks/pgmem#160](https://github.com/tinkworks/pgmem/issues/160) Full-text search types and functions | M1 (common in app schemas) |
+| [tinkworks/pgmem#151](https://github.com/tinkworks/pgmem/issues/151) Row-level security and policies | M4 |
+| [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6, M8 |
+| [tinkworks/pgmem#141](https://github.com/tinkworks/pgmem/issues/141) Table inheritance, [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) range types | M8 |

@@ -1,9 +1,9 @@
 # Corpus cases that fail on pgmem but pass on Postgres, one per line: `<area>/<case>  # <pgmem issue>`.
 # CI fails when this list is out of date in either direction.
 domains/over_enum  # tinkworks/pgmem#333
-renames/enum  # kaeawc/pgmem#303
-renames/column_with_serial  # kaeawc/pgmem#306
-partitions/detach_expression_index_copy  # kaeawc/pgmem#309
+renames/enum  # tinkworks/pgmem#303
+renames/column_with_serial  # tinkworks/pgmem#306
+partitions/detach_expression_index_copy  # tinkworks/pgmem#309
 constraints/set_not_null_via_check_partitioned  # tinkworks/pgmem#337
 extensions/into_new_schema  # tinkworks/pgmem#341
 extensions/create_and_use  # tinkworks/pgmem#344

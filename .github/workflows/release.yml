@@ -131,7 +131,7 @@ jobs:
       - run: cargo package --locked --workspace
 
   # crates.io trusted publishing (OIDC): each crate's trusted publisher on crates.io is
-  # repository kaeawc/pgmig, workflow release.yml, environment crates-io.
+  # repository tinkworks/pgmig, workflow release.yml, environment crates-io.
   publish:
     needs: [version, build, package]
     if: needs.version.outputs.mode == 'release'
