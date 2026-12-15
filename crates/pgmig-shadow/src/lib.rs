@@ -4,8 +4,14 @@ use pgmig_conn::Conn;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "pgmem")]
     #[error("starting pgmem: {0}")]
     Pgmem(String),
+    #[error(
+        "the embedded pgmem shadow is not included in this build: rebuild with the pgmem feature of pgmig-shadow \
+         (the shadow feature of pgmig), or use an empty real Postgres database as the shadow instead"
+    )]
+    PgmemDisabled,
     #[error("shadow database: {0}")]
     Conn(#[from] pgmig_conn::Error),
     #[error("the shadow database must be empty, but it contains {0} user objects; pgmig wipes it after each use")]
@@ -21,16 +27,27 @@ pub struct Shadow {
 
 enum Backend {
     // Held so the server outlives the connection; it stops on drop.
-    Pgmem { _server: pgmem::Server },
+    #[cfg(feature = "pgmem")]
+    Pgmem {
+        _server: pgmem::Server,
+    },
     Postgres,
 }
 
 impl Shadow {
-    /// A fresh embedded pgmem instance.
+    /// A fresh embedded pgmem instance. Without the `pgmem` feature this is
+    /// [`Error::PgmemDisabled`], so the API stays the same in both builds.
+    #[cfg(feature = "pgmem")]
     pub fn pgmem() -> Result<Shadow> {
         let server = pgmem::Server::start().map_err(|e| Error::Pgmem(e.to_string()))?;
         let conn = Conn::connect(&server.conninfo())?;
         Ok(Shadow { conn, backend: Backend::Pgmem { _server: server } })
+    }
+
+    /// Without the `pgmem` feature there is no embedded instance to start.
+    #[cfg(not(feature = "pgmem"))]
+    pub fn pgmem() -> Result<Shadow> {
+        Err(Error::PgmemDisabled)
     }
 
     /// A real Postgres database. It must be empty; it is wiped when the shadow is dropped.

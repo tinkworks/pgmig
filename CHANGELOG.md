@@ -8,6 +8,23 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `schema apply --plan` now refuses a saved plan (`plan_stale`, naming the copy) when a detached
+  partition's copy of its parent's index or constraint that the plan names (to rename, drop,
+  alter or comment on) was renamed out of band after the plan was saved. The names are recorded
+  in the plan file (`partition_copies`) and checked against the target before anything applies;
+  they are not part of the schema fingerprint, whose meaning is unchanged. Plans saved before
+  this carry no copies and are checked by fingerprint only, as before.
+- The lint engine: `pgmig migrate lint [DIR]` (also `--dir`, `--last <n>`, `--shadow`) replays a
+  migration directory in the shadow database and runs lint rules over the semantic change each
+  statement makes, judging the schema inspected before and after it; earlier files are replayed
+  without being linted under `--last`. Rules are configured under `[lint.rules]` in `pgmig.toml`
+  (a level — `"error"`, `"warn"` or `"off"` — by rule name or pattern such as `"lock/*"` or a bare
+  category, or `{ level = ..., force = true }`, where `force` means the rule cannot be suppressed),
+  and `-- pgmig:nolint [rule...]` suppresses rules on a file or a statement. Output is text
+  (`file:line:col: level [rule]: message`), JSON (`--format json`), or GitHub annotations
+  (`--format github`); the command exits 1 when an error-level finding is reported. The first
+  built-in rule is `destructive/drop-table`; the rest of the rule catalogue follows on this engine.
+
 - Rename hints: `-- pgmig:rename <kind> <old> <new>` anywhere in a desired-state SQL file (`table
   <schema>.<old> <new>`, `column <schema>.<table>.<old> <new>`, `enum`, `domain`, `type` (composite),
   `sequence` and `index`, each `<schema>.<old> <new>`) plans a `RENAME` instead of a drop and an add,
@@ -314,6 +331,19 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   rehash, rebase) refuse it with an error naming the operation.
 
 ### Changed
+
+- The embedded pgmem shadow is now behind the `shadow` feature of the `pgmig` library crate, and off
+  by default there: `pgmig` without default features no longer depends on pgmem (or sqlparser through
+  it), so a build that only runs `migrate apply`, `status` and `set` against a real database, or uses
+  an empty real Postgres as its shadow, does not carry it. The `pgmig` CLI is unchanged (it enables
+  the feature). Library consumers who relied on the default embedded shadow (`ShadowSpec::Pgmem`,
+  the default) must now enable `features = ["shadow"]`; without it, opening `ShadowSpec::Pgmem` is an
+  error (code `shadow`) saying the embedded shadow is not included in the build, while
+  `ShadowSpec::Postgres` works in every build. In `pgmig-shadow` the dependency is the `pgmem`
+  feature, on by default there for its own consumers. Note Cargo's feature unification: a downstream
+  dependency graph containing both `pgmig-cli` and `pgmig` gets `shadow` turned on for `pgmig` too, so
+  the pgmem-free tree above is only for graphs without the CLI. `pgmig_shadow::Error` also gained a
+  `PgmemDisabled` variant, so an exhaustive match on it downstream needs a new arm.
 
 - A malformed `-- pgmig:` directive (`txmode`, `assert`, `rename`, ...) is now a diagnostic of
   `schema validate` and `migrate validate` (`diagnostics`, code `directive`, with file, line and

@@ -970,7 +970,7 @@ impl From<&Error> for ApiError {
             }
             Error::RenameSetup { source, .. } => err(ErrorCode::RenameHint).sqlstate(source),
             Error::SavedPlan(_) => err(ErrorCode::SavedPlan),
-            Error::PlanStale { .. } => err(ErrorCode::PlanStale),
+            Error::PlanStale { .. } | Error::PlanStaleCopy { .. } => err(ErrorCode::PlanStale),
             Error::PlanDiverged { .. } => err(ErrorCode::PlanDiverged),
             Error::Checksum(c) => {
                 let code = match c {
@@ -1183,6 +1183,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::RenameSetup { .. }
         | Error::SavedPlan(_)
         | Error::PlanStale { .. }
+        | Error::PlanStaleCopy { .. }
         | Error::PlanDiverged { .. } => false,
     }
 }
@@ -1852,5 +1853,20 @@ mod tests {
         assert!(serde_json::from_str::<PlanApplyRequest>(&json).is_err());
         assert!(serde_json::from_str::<ApplyRequest>(r#"{"target":"h=a","plan":{"statements":[],"commit_after":null},"x":1}"#).is_err());
         assert!(serde_json::from_str::<ApplyRequest>(r#"{"target":"h=a","plan":{"statements":[],"commit_after":null,"x":1}}"#).is_err());
+    }
+
+    /// Without the `shadow` feature, asking for the embedded shadow is a `shadow` error that names
+    /// the feature, and a Postgres shadow spec still parses.
+    #[cfg(not(feature = "shadow"))]
+    #[test]
+    fn pgmem_shadow_without_the_feature_is_a_shadow_error() {
+        let err = match crate::ShadowSpec::Pgmem.open() {
+            Ok(_) => panic!("pgmem shadow without the feature must be refused"),
+            Err(e) => e,
+        };
+        let api = ApiError::from(&err);
+        assert_eq!(api.code, ErrorCode::Shadow);
+        assert!(api.message.contains("not included in this build"), "{}", api.message);
+        assert_eq!(crate::ShadowSpec::parse("host=db dbname=shadow"), crate::ShadowSpec::Postgres("host=db dbname=shadow".into()));
     }
 }
