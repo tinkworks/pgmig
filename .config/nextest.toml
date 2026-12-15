@@ -2,11 +2,22 @@
 fail-fast = true
 slow-timeout = { period = "10s", terminate-after = 3 }
 
+[[profile.default.overrides]]
+# The corpus test replays every case in its own database one after another, so its time grows with
+# the case count (144 cases: 76 s locally, ~105 s on the 2-CPU CI runner), well past the 30 s
+# generic cap.
+filter = 'test(corpus)'
+slow-timeout = { period = "30s", terminate-after = 6 }
+
 [profile.ci]
 fail-fast = false
 retries = 1
 failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.ci.overrides]]
+filter = 'test(corpus)'
+slow-timeout = { period = "60s", terminate-after = 6 }
 
 [profile.ci.junit]
 path = "junit.xml"
