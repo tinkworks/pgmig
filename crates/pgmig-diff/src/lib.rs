@@ -196,7 +196,7 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Sequence, StorageMode, Table,
-    extension_schema_key, quote_ident,
+    extension_schema_key, inherited_index, quote_ident,
 };
 
 mod partitions;
@@ -279,6 +279,16 @@ pub struct EnumConstraintUse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumIndexUse {
     pub table: QualName,
+    pub index: Index,
+}
+
+/// A partition's copy of an index on its partitioned table (or on a partitioned ancestor): the
+/// partition table, its immediate parent table, and the index as the catalog has it on the
+/// partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionIndex {
+    pub table: QualName,
+    pub parent: QualName,
     pub index: Index,
 }
 
@@ -583,10 +593,14 @@ pub enum Change {
         table: QualName,
         to: Constraint,
     },
-    /// `CREATE INDEX` as the server printed it ([`Index::definition`]).
+    /// `CREATE INDEX` as the server printed it ([`Index::definition`]). For an index on a
+    /// partitioned table, `partitions` lists its partitions' copies of it, shallowest first (see
+    /// [`PartitionIndex`]); empty otherwise, and absent from older JSON.
     CreateIndex {
         table: QualName,
         index: Index,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<PartitionIndex>,
     },
     /// `DROP INDEX`; `index` is the index as it was.
     DropIndex {
@@ -868,7 +882,7 @@ impl Change {
             Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint } => col(table, &constraint.name),
             Change::RenameConstraint { table, from, .. } => col(table, from),
             Change::AlterConstraint { table, to } => col(table, &to.name),
-            Change::CreateIndex { table, index } | Change::DropIndex { table, index } => {
+            Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => {
                 QualName::new(table.schema.clone(), index.name.clone()).to_string()
             }
             Change::DetachPartition { table, .. } | Change::AttachPartition { table, .. } => table.to_string(),
@@ -993,8 +1007,36 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
     let prepared = partitions::prepare(a, b);
     let mut changes = diff_models(&prepared.a, &prepared.b);
+    for change in &mut changes {
+        if let Change::CreateIndex { table, index, partitions } = change {
+            *partitions = partition_indexes(b, table, index);
+        }
+    }
     changes.extend(prepared.changes);
     changes
+}
+
+/// The desired partitions' copies of `index` on partitioned table `table`, shallowest first:
+/// every partition of `b` that is under `table` and has a copy matching `index` in its
+/// [`Table::inherited`]. Each copy names the partition and its immediate parent, in whose
+/// inherited or own indexes the planner finds the parent index to attach it to.
+fn partition_indexes(b: &Model, table: &QualName, index: &Index) -> Vec<PartitionIndex> {
+    if !index.on_partitioned_table {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, PartitionIndex)> = Vec::new();
+    for t in b.tables.values() {
+        if t.partition_of.is_none() || &t.name == table {
+            continue;
+        }
+        let ancestors = b.partition_ancestors(&t.name);
+        let Some(depth) = ancestors.iter().position(|a| &a.name == table) else { continue };
+        let Some(parent) = ancestors.first() else { continue };
+        let Some(copy) = t.inherited.indexes.iter().find(|i| inherited_index(table, index, &t.name, i)) else { continue };
+        found.push((depth + 1, PartitionIndex { table: t.name.clone(), parent: parent.name.clone(), index: copy.clone() }));
+    }
+    found.sort_by(|(da, a), (db, b)| da.cmp(db).then_with(|| a.table.cmp(&b.table)));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 /// A table both models have whose desired column order differs from the order the target has (or
@@ -1144,7 +1186,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                     column_attributes(name, &col.name, col, &mut changes);
                 }
                 for i in &table.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: i.clone() });
+                    changes.push(Change::CreateIndex { table: name.clone(), index: i.clone(), partitions: Vec::new() });
                     set_comment(index_target(name, i), None, i.comment.as_ref(), &mut changes);
                 }
                 if !table.replica_identity.is_default() {
@@ -1945,11 +1987,11 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             Some(o) if o.definition == i.definition => set_comment(index_target(table, i), o.comment.as_ref(), i.comment.as_ref(), changes),
             Some(o) => {
                 changes.push(Change::DropIndex { table: table.clone(), index: o.clone() });
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
             None => {
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
         }
@@ -3161,11 +3203,11 @@ mod tests {
             vec![
                 set(target("same"), Some("new")),
                 Change::DropIndex { table: t("t"), index: commented(idx("changed", "(n)"), "kept") },
-                Change::CreateIndex { table: t("t"), index: commented(idx("changed", "(n DESC)"), "kept") },
+                Change::CreateIndex { table: t("t"), index: commented(idx("changed", "(n DESC)"), "kept"), partitions: Vec::new() },
                 set(target("changed"), Some("kept")),
-                Change::CreateIndex { table: t("t"), index: idx("added", "(n)") },
+                Change::CreateIndex { table: t("t"), index: idx("added", "(n)"), partitions: Vec::new() },
                 // A rename is a drop and a create: the catalog cannot tell them apart.
-                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)") },
+                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)"), partitions: Vec::new() },
                 Change::DropIndex { table: t("t"), index: idx("gone", "(n)") },
                 Change::DropIndex { table: t("t"), index: idx("old_name", "(n)") },
             ]
@@ -3184,7 +3226,11 @@ mod tests {
         assert_eq!(
             created[1..],
             [
-                Change::CreateIndex { table: t("t"), index: Index { comment: Some("c".into()), ..idx("i", "(n)") } },
+                Change::CreateIndex {
+                    table: t("t"),
+                    index: Index { comment: Some("c".into()), ..idx("i", "(n)") },
+                    partitions: Vec::new()
+                },
                 set(CommentTarget::Index { table: t("t"), name: "i".into() }, Some("c")),
             ]
         );
@@ -3212,7 +3258,7 @@ mod tests {
             diff(&with("(id)"), &with("(id) NULLS NOT DISTINCT")),
             vec![
                 Change::DropIndex { table: t("p"), index: unique_index("(id)") },
-                Change::CreateIndex { table: t("p"), index: unique_index("(id) NULLS NOT DISTINCT") },
+                Change::CreateIndex { table: t("p"), index: unique_index("(id) NULLS NOT DISTINCT"), partitions: Vec::new() },
                 Change::DropConstraint { table: t("t"), constraint: f.clone() },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
@@ -3338,7 +3384,7 @@ mod tests {
             Change::DropConstraint { table: t.clone(), constraint: constraint.clone() },
             Change::RenameConstraint { table: t.clone(), from: "old".into(), to: constraint.clone() },
             Change::AlterConstraint { table: t.clone(), to: constraint },
-            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)") },
+            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new() },
             Change::DropIndex { table: t.clone(), index: idx("t_n_idx", "(n)") },
             Change::SetComment { target: CommentTarget::Schema("app".into()), comment: Some("x".into()) },
             Change::SetComment { target: CommentTarget::Table(t.clone()), comment: None },

@@ -45,13 +45,18 @@
 //! With [`PlanOptions::concurrent_indexes`] the plan creates and drops indexes `CONCURRENTLY`, so
 //! writes to the table are not blocked while an index is built or removed. Postgres refuses these
 //! statements inside a transaction block, so each one is a unit of its own that runs outside a
-//! transaction (see [Units](#units)). Four kinds of index keep the plain statement, in the
-//! transaction with the rest: one on a table the plan creates (the table is new and empty, so
-//! there is nothing to wait for), one on a table the plan drops, one a constraint owns (the
-//! constraint drops it, as without the policy, and creates it as below), and one on a partitioned
-//! table (Postgres does not allow `CONCURRENTLY` there; see
-//! [`pgmig_model::Index::on_partitioned_table`]). A `CONCURRENTLY` build that fails leaves an
-//! `INVALID` index behind; `DROP INDEX CONCURRENTLY` removes it.
+//! transaction (see [Units](#units)). A new index on an existing partitioned table is built
+//! without blocking writes in four steps (see [Partitions](#partitions)): `CREATE [UNIQUE] INDEX
+//! ... ON ONLY <parent>` (non-concurrent: Postgres does not allow `CONCURRENTLY` on a partitioned
+//! table, and the parent index is invalid until its partitions are attached), `CREATE [UNIQUE]
+//! INDEX CONCURRENTLY` on each leaf partition (plain for a partition the plan creates), `ON ONLY`
+//! on a partitioned partition, and `ALTER INDEX <parent> ATTACH PARTITION <partition index>`
+//! bottom-up. Three kinds of index keep the plain statement, in the transaction with the rest:
+//! one on a table the plan creates (the table is new and empty, so there is nothing to wait for),
+//! one on a table the plan drops, and one a constraint owns (the constraint drops it, as without
+//! the policy, and creates it as below). `DROP INDEX` on a partitioned table stays plain too: it
+//! drops the parent index and its partitions' copies with it. A `CONCURRENTLY` build that fails
+//! leaves an `INVALID` index behind; `DROP INDEX CONCURRENTLY` removes it.
 //!
 //! [`PlanOptions::if_exists`] writes `IF NOT EXISTS` on the creates Postgres has it for (`CREATE
 //! SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX [CONCURRENTLY]`, `ADD COLUMN`, `EXTENSION`) and `IF EXISTS` on drops
@@ -216,7 +221,7 @@ pub use policy::{Cause, Skipped, skip};
 use std::collections::{BTreeMap, BTreeSet};
 
 use graph::{Deps, Node, Object};
-use pgmig_diff::{Change, CommentTarget, EnumPosition};
+use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, OwnedBy,
     QualName, ReplicaIdentity, SequenceOptions, extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
@@ -492,6 +497,10 @@ struct Tables<'a> {
 pub(crate) struct Partitions<'a> {
     /// Partitioned tables a partition is detached from or attached to.
     parents: BTreeSet<&'a QualName>,
+    /// Partitioned tables a plan attaches a partition to or drops a partition of: a new index on
+    /// one keeps the plain `CREATE INDEX ... ON <parent>` so the partition's table change and the
+    /// index agree, and no partition is left without its copy when the parent index is attached.
+    attached_or_dropped: BTreeSet<&'a QualName>,
     /// Partitions detached and attached again with a new bound.
     rebound: BTreeSet<&'a QualName>,
     /// The detached partitions' indexes and constraints from their parents, by table (see
@@ -502,6 +511,7 @@ pub(crate) struct Partitions<'a> {
 impl<'a> Partitions<'a> {
     pub(crate) fn of(changes: &'a [Change]) -> Partitions<'a> {
         let (mut detached, mut attached, mut parents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut attached_or_dropped = BTreeSet::new();
         let mut copies = BTreeMap::new();
         for c in changes {
             match c {
@@ -513,13 +523,20 @@ impl<'a> Partitions<'a> {
                 Change::AttachPartition { table, partition_of, .. } => {
                     attached.insert(table);
                     parents.insert(&partition_of.parent);
+                    attached_or_dropped.insert(&partition_of.parent);
+                }
+                Change::DropTable { table, .. } => {
+                    if let Some(p) = &table.partition_of {
+                        parents.insert(&p.parent);
+                        attached_or_dropped.insert(&p.parent);
+                    }
                 }
                 _ => {}
             }
         }
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
-        Partitions { parents, rebound, copies }
+        Partitions { parents, attached_or_dropped, rebound, copies }
     }
 
     /// The detached partition whose index or constraint from its parent `change` drops, renames
@@ -581,6 +598,11 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     {
         return Vec::from(pair);
     }
+    if opts.concurrent_indexes
+        && let Some(sequence) = partitioned_index_steps(change, opts, tables)
+    {
+        return sequence;
+    }
     let sql = statement(change, opts);
     if opts.concurrent_indexes
         && let Some(sql) = concurrently(change, &sql, whole, opts)
@@ -590,11 +612,84 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     vec![Step { sql, non_transactional: false }]
 }
 
+/// The steps that build a new index on an existing partitioned table without blocking writes:
+/// `ON ONLY` on the parent and any partitioned partition, `CONCURRENTLY` on each leaf partition
+/// that exists before the plan (plain on one the plan creates), then `ATTACH PARTITION`
+/// bottom-up so each partitioned partition index is valid before it is attached to its parent
+/// (see the module doc). `None` when the plain `CREATE INDEX ... ON <parent>` stands: the parent
+/// or partition is created, attached or dropped by the plan, or the change has no partitions.
+fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<Vec<Step>> {
+    let Change::CreateIndex { table, index, partitions } = change else { return None };
+    if !index.on_partitioned_table
+        || partitions.is_empty()
+        || tables.whole.contains(table)
+        || tables.partitions.attached_or_dropped.contains(table)
+    {
+        return None;
+    }
+    let depths = partition_depths(table, partitions)?;
+    let mut names = BTreeMap::new();
+    names.insert(table.clone(), index.name.clone());
+    for p in partitions {
+        names.insert(p.table.clone(), p.index.name.clone());
+    }
+    let mut order: Vec<usize> = (0..partitions.len()).collect();
+    order.sort_by(|&a, &b| (depths[a], &partitions[a].table).cmp(&(depths[b], &partitions[b].table)));
+    let mut steps = vec![Step { sql: create_index_if_not_exists(&index.definition, opts), non_transactional: false }];
+    for &i in &order {
+        let p = &partitions[i];
+        let sql = partition_index_create(p, opts, tables)?;
+        let concurrent = !p.index.on_partitioned_table && !tables.whole.contains(&p.table);
+        steps.push(Step { sql, non_transactional: concurrent });
+    }
+    order.sort_by(|&a, &b| (std::cmp::Reverse(depths[a]), &partitions[a].table).cmp(&(std::cmp::Reverse(depths[b]), &partitions[b].table)));
+    for &i in &order {
+        let p = &partitions[i];
+        let parent_name = names.get(&p.parent)?;
+        let parent = opts.name(&QualName::new(p.parent.schema.clone(), parent_name.clone()));
+        let child = opts.name(&QualName::new(p.table.schema.clone(), p.index.name.clone()));
+        let ie = if opts.if_exists { " IF EXISTS" } else { "" };
+        steps.push(Step { sql: format!("ALTER INDEX{ie} {parent} ATTACH PARTITION {child}"), non_transactional: false });
+    }
+    Some(steps)
+}
+
+/// The depth of each partition below `root` (direct partitions are 1); `None` when a partition's
+/// parent is neither the root nor another partition in the list.
+fn partition_depths(root: &QualName, partitions: &[PartitionIndex]) -> Option<Vec<usize>> {
+    let parents: BTreeMap<&QualName, &QualName> = partitions.iter().map(|p| (&p.table, &p.parent)).collect();
+    let mut out = Vec::with_capacity(partitions.len());
+    for p in partitions {
+        let mut at = &p.table;
+        let mut depth = 0;
+        while at != root {
+            at = parents.get(at)?;
+            depth += 1;
+            if depth > partitions.len() {
+                return None;
+            }
+        }
+        out.push(depth);
+    }
+    Some(out)
+}
+
+/// The statement creating one partition's copy of a partitioned table's index: `ON ONLY` as the
+/// server printed it for a partitioned partition, plain for a leaf partition the plan creates, and
+/// `CONCURRENTLY` for a leaf partition that exists before the plan.
+fn partition_index_create(p: &PartitionIndex, opts: &PlanOptions, tables: &Tables) -> Option<String> {
+    let sql = create_index_if_not_exists(&p.index.definition, opts);
+    if p.index.on_partitioned_table || tables.whole.contains(&p.table) {
+        return Some(sql);
+    }
+    concurrent_create(&sql, opts.if_exists)
+}
+
 /// The `CONCURRENTLY` form of `sql`, the statement for `change`, when the policy applies to it
 /// (see the module doc).
 fn concurrently(change: &Change, sql: &str, whole: &BTreeSet<&QualName>, opts: &PlanOptions) -> Option<String> {
     match change {
-        Change::CreateIndex { table, index } if !index.on_partitioned_table && !whole.contains(table) => {
+        Change::CreateIndex { table, index, .. } if !index.on_partitioned_table && !whole.contains(table) => {
             concurrent_create(sql, opts.if_exists)
         }
         Change::DropIndex { table, index } if !index.on_partitioned_table && !whole.contains(table) => {
@@ -1235,7 +1330,7 @@ fn object_deps(change: &Change) -> Deps {
         Change::AlterConstraint { table, to } => {
             Deps { alters: vec![constraint(table, &to.name)], requires: vec![in_table(table)], ..Deps::default() }
         }
-        Change::CreateIndex { table, index } => {
+        Change::CreateIndex { table, index, partitions } => {
             let columns = index.columns.iter().map(|col| column(table, col));
             // An index whose definition casts to a type binds that type as it stands when the
             // index is created: requiring its new values orders it after whatever recreates the
@@ -1243,7 +1338,13 @@ fn object_deps(change: &Change) -> Deps {
             // as it becomes, not the one about to be dropped. Plain indexes need no such edge.
             let mut requires: Vec<Object> = std::iter::once(in_table(table)).chain(columns).collect();
             requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
-            Deps { creates: vec![index_object(table, &index.name)], requires, ..Deps::default() }
+            let mut creates = vec![index_object(table, &index.name)];
+            for p in partitions {
+                requires.push(in_table(&p.table));
+                requires.extend(cast_targets(&p.index.definition, &p.table.schema).into_iter().map(Object::NewValues));
+                creates.push(index_object(&p.table, &p.index.name));
+            }
+            Deps { creates, requires, ..Deps::default() }
         }
         Change::DropIndex { table, index } => {
             let columns = index.columns.iter().map(|col| column(table, col));
@@ -1678,7 +1779,7 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
         }
     }
     for i in indexes {
-        out.push(statement(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone() }, opts));
+        out.push(statement(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone(), partitions: Vec::new() }, opts));
         if i.index.comment.is_some() {
             out.push(statement(
                 &Change::SetComment {
@@ -2568,7 +2669,7 @@ mod tests {
         let mood = QualName::new("app", "mood");
         let t = QualName::new("public", "t");
         let changes = vec![
-            Change::CreateIndex { table: t.clone(), index: index("t", "t_cast_idx", "((m::app.mood))", &["m"]) },
+            Change::CreateIndex { table: t.clone(), index: index("t", "t_cast_idx", "((m::app.mood))", &["m"]), partitions: Vec::new() },
             Change::RecreateEnum {
                 name: mood.clone(),
                 from: vec!["sad".into(), "ok".into(), "happy".into()],
@@ -3070,9 +3171,13 @@ mod tests {
         let i = index("t", "t_x_idx", "(lower(x))", &["x"]);
         let changes = [
             Change::SetComment { target: CommentTarget::Index { table: t.clone(), name: i.name.clone() }, comment: Some("it's".into()) },
-            Change::CreateIndex { table: t.clone(), index: i },
+            Change::CreateIndex { table: t.clone(), index: i, partitions: Vec::new() },
             Change::AddColumn { table: t.clone(), column: col("x", None) },
-            Change::CreateIndex { table: QualName::new("public", "n"), index: index("n", "n_idx", "(id)", &["id"]) },
+            Change::CreateIndex {
+                table: QualName::new("public", "n"),
+                index: index("n", "n_idx", "(id)", &["id"]),
+                partitions: Vec::new(),
+            },
             Change::CreateTable(table("public", "n", vec![col("id", None)])),
         ];
         assert_eq!(
@@ -3095,7 +3200,7 @@ mod tests {
     fn an_index_is_dropped_before_its_columns_change_or_go_and_before_its_name_is_reused() {
         let t = QualName::new("public", "t");
         let changes = [
-            Change::CreateIndex { table: t.clone(), index: index("t", "t_idx", "(y)", &["y"]) },
+            Change::CreateIndex { table: t.clone(), index: index("t", "t_idx", "(y)", &["y"]), partitions: Vec::new() },
             Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -3137,7 +3242,7 @@ mod tests {
         let unique = pgmig_model::Index { unique: true, ..index("p", "p_id_idx", "(id)", &["id"]) };
         let changes = [
             Change::DropIndex { table: p.clone(), index: unique.clone() },
-            Change::CreateIndex { table: p, index: unique },
+            Change::CreateIndex { table: p, index: unique, partitions: Vec::new() },
             Change::AddConstraint { table: t.clone(), constraint: f.clone() },
             Change::DropConstraint { table: t, constraint: f },
         ];
@@ -3157,7 +3262,7 @@ mod tests {
         let t = QualName::new("public", "t");
         let foo = || index("t", "foo", "(id)", &["id"]);
         let drop_index = || Change::DropIndex { table: t.clone(), index: foo() };
-        let create_index = || Change::CreateIndex { table: t.clone(), index: foo() };
+        let create_index = || Change::CreateIndex { table: t.clone(), index: foo(), partitions: Vec::new() };
         // Index `foo` dropped, a table or sequence `foo` created.
         assert_eq!(
             sql(&[drop_index(), Change::CreateTable(table("public", "foo", vec![col("id", None)]))]),
@@ -3462,7 +3567,7 @@ mod tests {
     }
 
     fn create_index(table: &str, name: &str) -> Change {
-        Change::CreateIndex { table: QualName::new("public", table), index: index(table, name, "(x)", &["x"]) }
+        Change::CreateIndex { table: QualName::new("public", table), index: index(table, name, "(x)", &["x"]), partitions: Vec::new() }
     }
 
     fn drop_index(table: &str, name: &str) -> Change {
@@ -3497,7 +3602,10 @@ mod tests {
         let odd = pgmig_model::Index { definition: "create index odd on public.t (x)".into(), ..index("t", "odd", "(x)", &["x"]) };
         let t = QualName::new("public", "t");
         let planned = plan_with(
-            &[Change::CreateIndex { table: t.clone(), index: unique }, Change::CreateIndex { table: t, index: odd }],
+            &[
+                Change::CreateIndex { table: t.clone(), index: unique, partitions: Vec::new() },
+                Change::CreateIndex { table: t, index: odd, partitions: Vec::new() },
+            ],
             &concurrent(),
         )
         .expect("plan");
@@ -3537,7 +3645,7 @@ mod tests {
         let p = QualName::new("public", "p");
         let planned = plan_with(
             &[
-                Change::CreateIndex { table: p.clone(), index: partitioned("p_new") },
+                Change::CreateIndex { table: p.clone(), index: partitioned("p_new"), partitions: Vec::new() },
                 Change::DropIndex { table: p, index: partitioned("p_old") },
             ],
             &concurrent(),
@@ -3545,6 +3653,171 @@ mod tests {
         .expect("plan");
         assert_eq!(planned.statements, ["DROP INDEX public.p_old", "CREATE INDEX p_new ON public.p USING btree (x)"]);
         assert!(planned.non_transactional.is_empty());
+    }
+
+    /// A partition's copy of a partitioned table's index `x_idx`: `table` under `parent`, with the
+    /// index as the server prints it (`ON ONLY` when the partition is partitioned too).
+    fn partition_index(parent: &str, table: &str, name: &str, definition: &str, partitioned: bool) -> PartitionIndex {
+        PartitionIndex {
+            table: QualName::new("public", table),
+            parent: QualName::new("public", parent),
+            index: pgmig_model::Index {
+                name: name.into(),
+                definition: definition.into(),
+                unique: false,
+                columns: vec!["x".into()],
+                comment: None,
+                on_partitioned_table: partitioned,
+            },
+        }
+    }
+
+    fn partitioned_index(name: &str, partitions: Vec<PartitionIndex>) -> Change {
+        let index = pgmig_model::Index {
+            name: name.into(),
+            definition: format!("CREATE INDEX {name} ON ONLY public.p USING btree (x)"),
+            unique: false,
+            columns: vec!["x".into()],
+            comment: None,
+            on_partitioned_table: true,
+        };
+        Change::CreateIndex { table: QualName::new("public", "p"), index, partitions }
+    }
+
+    #[test]
+    fn a_concurrent_index_on_a_partitioned_table_builds_each_partition_then_attaches_it() {
+        let change = partitioned_index(
+            "p_x_idx",
+            vec![
+                partition_index("p", "p_1", "p_1_x_idx", "CREATE INDEX p_1_x_idx ON public.p_1 USING btree (x)", false),
+                partition_index("p", "p_2", "p_2_x_idx", "CREATE INDEX p_2_x_idx ON public.p_2 USING btree (x)", false),
+            ],
+        );
+        let planned = plan_with(std::slice::from_ref(&change), &concurrent()).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "CREATE INDEX p_x_idx ON ONLY public.p USING btree (x)",
+                "CREATE INDEX CONCURRENTLY p_1_x_idx ON public.p_1 USING btree (x)",
+                "CREATE INDEX CONCURRENTLY p_2_x_idx ON public.p_2 USING btree (x)",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_2_x_idx",
+            ]
+        );
+        assert_eq!(planned.non_transactional, [1, 2]);
+        assert_eq!(
+            planned.units(),
+            [
+                Unit { statements: 0..1, transactional: true },
+                Unit { statements: 1..2, transactional: false },
+                Unit { statements: 2..3, transactional: false },
+                Unit { statements: 3..5, transactional: true },
+            ]
+        );
+        // Without the policy the plain statement builds the parent and its partitions together.
+        let plain = plan_with(&[change], &PlanOptions::default()).expect("plain");
+        assert_eq!(plain.statements, ["CREATE INDEX p_x_idx ON public.p USING btree (x)"]);
+        assert!(plain.non_transactional.is_empty());
+    }
+
+    #[test]
+    fn a_partitioned_partitions_index_is_built_on_only_and_attached_bottom_up() {
+        let change = partitioned_index(
+            "p_x_idx",
+            vec![
+                partition_index("p", "p_1", "p_1_x_idx", "CREATE INDEX p_1_x_idx ON ONLY public.p_1 USING btree (x)", true),
+                partition_index("p", "p_2", "p_2_x_idx", "CREATE INDEX p_2_x_idx ON public.p_2 USING btree (x)", false),
+                partition_index("p_1", "p_1_a", "p_1_a_x_idx", "CREATE INDEX p_1_a_x_idx ON public.p_1_a USING btree (x)", false),
+            ],
+        );
+        let planned = plan_with(&[change], &concurrent()).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "CREATE INDEX p_x_idx ON ONLY public.p USING btree (x)",
+                "CREATE INDEX p_1_x_idx ON ONLY public.p_1 USING btree (x)",
+                "CREATE INDEX CONCURRENTLY p_2_x_idx ON public.p_2 USING btree (x)",
+                "CREATE INDEX CONCURRENTLY p_1_a_x_idx ON public.p_1_a USING btree (x)",
+                "ALTER INDEX public.p_1_x_idx ATTACH PARTITION public.p_1_a_x_idx",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_2_x_idx",
+            ]
+        );
+        assert_eq!(planned.non_transactional, [2, 3]);
+    }
+
+    #[test]
+    fn a_new_partition_of_an_existing_parent_gets_its_index_plain_and_attached() {
+        let change = partitioned_index(
+            "p_x_idx",
+            vec![
+                partition_index("p", "p_1", "p_1_x_idx", "CREATE INDEX p_1_x_idx ON public.p_1 USING btree (x)", false),
+                partition_index("p", "p_2", "p_2_x_idx", "CREATE INDEX p_2_x_idx ON public.p_2 USING btree (x)", false),
+            ],
+        );
+        let planned = plan_with(&[Change::CreateTable(partition("p_2", "p", "FOR VALUES IN (2)")), change], &concurrent()).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "CREATE TABLE public.p_2 PARTITION OF public.p FOR VALUES IN (2)",
+                "CREATE INDEX p_x_idx ON ONLY public.p USING btree (x)",
+                "CREATE INDEX CONCURRENTLY p_1_x_idx ON public.p_1 USING btree (x)",
+                "CREATE INDEX p_2_x_idx ON public.p_2 USING btree (x)",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_2_x_idx",
+            ]
+        );
+        assert_eq!(planned.non_transactional, [2]);
+        assert_eq!(planned.units().iter().map(|u| u.transactional).collect::<Vec<_>>(), [true, false, true]);
+    }
+
+    #[test]
+    fn a_partitioned_index_stays_plain_when_the_plan_creates_the_parent_or_changes_a_partition() {
+        let partitions = || vec![partition_index("p", "p_1", "p_1_x_idx", "CREATE INDEX p_1_x_idx ON public.p_1 USING btree (x)", false)];
+        let base = "CREATE INDEX p_x_idx ON public.p USING btree (x)";
+        // The parent is new: the plain statement builds every partition's index too.
+        let new_parent =
+            plan_with(&[Change::CreateTable(partitioned("p")), partitioned_index("p_x_idx", partitions())], &concurrent()).expect("plan");
+        assert_eq!(new_parent.statements.last().map(String::as_str), Some(base));
+        assert!(new_parent.non_transactional.is_empty());
+        // A partition is attached or dropped in the same plan: the table change and index agree.
+        let attach = Change::AttachPartition {
+            table: QualName::new("public", "c"),
+            partition_of: pgmig_model::PartitionOf { parent: QualName::new("public", "p"), bound: "FOR VALUES FROM (1) TO (10)".into() },
+            columns: vec!["id".into(), "x".into()],
+        };
+        let attached = plan_with(&[attach, partitioned_index("p_x_idx", partitions())], &concurrent()).expect("plan");
+        assert!(attached.statements.iter().any(|s| s == base), "{:?}", attached.statements);
+        assert!(attached.non_transactional.is_empty());
+        let dropped = plan_with(
+            &[
+                Change::DropTable { table: partition("p_1", "p", "FOR VALUES IN (1)"), owned_sequences: vec![] },
+                partitioned_index("p_x_idx", partitions()),
+            ],
+            &concurrent(),
+        )
+        .expect("plan");
+        assert!(dropped.statements.iter().any(|s| s == base), "{:?}", dropped.statements);
+        assert!(dropped.non_transactional.is_empty());
+    }
+
+    #[test]
+    fn concurrent_partitioned_indexes_take_if_exists() {
+        let opts = PlanOptions { concurrent_indexes: true, if_exists: true, ..PlanOptions::default() };
+        let change = partitioned_index(
+            "p_x_idx",
+            vec![partition_index("p", "p_1", "p_1_x_idx", "CREATE INDEX p_1_x_idx ON public.p_1 USING btree (x)", false)],
+        );
+        let planned = plan_with(&[change], &opts).expect("plan");
+        assert_eq!(
+            planned.statements,
+            [
+                "CREATE INDEX IF NOT EXISTS p_x_idx ON ONLY public.p USING btree (x)",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS p_1_x_idx ON public.p_1 USING btree (x)",
+                "ALTER INDEX IF EXISTS public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
+            ]
+        );
+        assert_eq!(planned.non_transactional, [1]);
     }
 
     #[test]
@@ -4234,7 +4507,7 @@ mod tests {
             ..index("p", "p_x_idx", "(x)", &["x"])
         };
         assert_eq!(
-            sql(&[Change::CreateIndex { table: QualName::new("public", "p"), index: i }]),
+            sql(&[Change::CreateIndex { table: QualName::new("public", "p"), index: i, partitions: Vec::new() }]),
             ["CREATE INDEX p_x_idx ON public.p USING btree (x)"]
         );
     }
@@ -4491,7 +4764,7 @@ mod tests {
             from: ReplicaIdentity::Default,
             to: ReplicaIdentity::Index("t_id_idx".into()),
         };
-        let create = Change::CreateIndex { table: t.clone(), index: idx.clone() };
+        let create = Change::CreateIndex { table: t.clone(), index: idx.clone(), partitions: Vec::new() };
         // Even when the diff lists the identity change first, the index is created before it.
         assert_eq!(
             sql(&[set.clone(), create.clone()]),

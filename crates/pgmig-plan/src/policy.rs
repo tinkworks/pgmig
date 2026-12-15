@@ -244,7 +244,11 @@ fn uses_converted(c: &Change, statement: Option<&str>, name: &QualName, columns:
         AddConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
             converted(table, &constraint.columns) || statement.is_some_and(|st| mentions_type(st, name))
         }
-        CreateIndex { table, index } => converted(table, &index.columns) || statement.is_some_and(|st| mentions_type(st, name)),
+        CreateIndex { table, index, partitions } => {
+            converted(table, &index.columns)
+                || statement.is_some_and(|st| mentions_type(st, name))
+                || partitions.iter().any(|p| converted(&p.table, &p.index.columns) || mentions_type(&p.index.definition, name))
+        }
         _ => false,
     }
 }
@@ -745,7 +749,7 @@ mod tests {
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
-            Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)") },
+            Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
             Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::DropColumn { table: t, column: "y".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
         ];
@@ -791,7 +795,11 @@ mod tests {
         let changes = vec![
             Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
             Change::DropIndex { table: p.clone(), index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id)") },
-            Change::CreateIndex { table: p, index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id) NULLS NOT DISTINCT") },
+            Change::CreateIndex {
+                table: p,
+                index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id) NULLS NOT DISTINCT"),
+                partitions: Vec::new(),
+            },
             Change::AddConstraint { table: c, constraint: fkey },
         ];
         for kind in [ChangeKind::DropIndex, ChangeKind::CreateIndex, ChangeKind::DropConstraint, ChangeKind::AddConstraint] {
