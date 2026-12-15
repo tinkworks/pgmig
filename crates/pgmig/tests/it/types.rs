@@ -173,6 +173,33 @@ fn removing_a_value_behind_a_composite_foreign_key_over_a_retyped_column_applies
 }
 
 #[test]
+fn removing_a_value_with_a_dropped_column_and_a_renamed_cast_index_applies() {
+    // The renamed expression index casts to the enum, so it must be created after the recreation
+    // (against the new type), even though the recreation waits for the dropped column.
+    let planned = plan(&changes(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood, other public.mood); \
+         CREATE INDEX t_cast_idx ON public.t (id) WHERE m = 'sad'::public.mood;",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood); \
+         CREATE INDEX t_cast_idx2 ON public.t (id) WHERE m = 'sad'::public.mood;",
+    ))
+    .expect("plan");
+    let at = |statement: &str| planned.statements.iter().position(|s| s == statement).expect(statement);
+    let created = planned.statements.iter().position(|s| s.contains("CREATE INDEX t_cast_idx2")).expect("the renamed index is created");
+    assert!(at("ALTER TYPE public.mood_pgmig_new RENAME TO mood") < created, "{:?}", planned.statements);
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood, other public.mood); \
+         CREATE INDEX t_cast_idx ON public.t (id) WHERE m = 'sad'::public.mood; \
+         INSERT INTO public.t VALUES (1, 'sad', 'happy');",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.t (id integer, m public.mood); \
+         CREATE INDEX t_cast_idx2 ON public.t (id) WHERE m = 'sad'::public.mood;",
+    );
+}
+
+#[test]
 fn removing_a_value_behind_a_self_referencing_foreign_key_applies() {
     applies_and_round_trips(
         "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \

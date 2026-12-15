@@ -146,7 +146,8 @@
 //! (`<name>_pgmig_new` in the same schema), the columns using the type are converted to it through
 //! `text` (their defaults dropped first and, when unchanged, set again after; the constraints and
 //! indexes the server prints casting to the type, and the foreign keys touching a converted column
-//! on either side, dropped and re-added around it), the old type is
+//! on either side, dropped and re-added around it; an index the plan creates whose definition casts
+//! to the type is ordered after the recreation, so its cast binds the new type), the old type is
 //! dropped and the new one renamed into place — all in the change's own statements, in one
 //! transaction, so a failure leaves the old type standing. Changes Postgres cannot make even that
 //! way (an enum a kept domain or composite attribute uses, a new base type for a domain something
@@ -1172,11 +1173,13 @@ fn object_deps(change: &Change) -> Deps {
         }
         Change::CreateIndex { table, index } => {
             let columns = index.columns.iter().map(|col| column(table, col));
-            Deps {
-                creates: vec![index_object(table, &index.name)],
-                requires: std::iter::once(in_table(table)).chain(columns).collect(),
-                ..Deps::default()
-            }
+            // An index whose definition casts to a type binds that type as it stands when the
+            // index is created: requiring its new values orders it after whatever recreates the
+            // type (an enum recreation, an attribute type change), so the cast binds the type
+            // as it becomes, not the one about to be dropped. Plain indexes need no such edge.
+            let mut requires: Vec<Object> = std::iter::once(in_table(table)).chain(columns).collect();
+            requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
+            Deps { creates: vec![index_object(table, &index.name)], requires, ..Deps::default() }
         }
         Change::DropIndex { table, index } => {
             let columns = index.columns.iter().map(|col| column(table, col));
@@ -1338,6 +1341,77 @@ fn new_values<'a>(refs: impl IntoIterator<Item = &'a Option<QualName>>) -> Vec<O
 
 fn sequences<'a>(names: impl IntoIterator<Item = &'a QualName>) -> Vec<Object> {
     names.into_iter().map(|s| Object::Sequence(s.clone())).collect()
+}
+
+/// The types `text` (a printed index definition) casts to: `::schema.type` and `::type` (the
+/// latter in `default_schema`, the index's table's schema — the server prints cross-schema casts
+/// qualified, so a bare cast's type is in the schema it was printed beside). Textual and
+/// conservative like the diff's cast matching: a `::` inside a literal can name a type that is
+/// not cast to, which only adds an ordering edge that nothing contradicts.
+fn cast_targets(text: &str, default_schema: &str) -> Vec<QualName> {
+    let mut out: Vec<QualName> = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find("::") {
+        let start = at + found + 2;
+        let start = start + text[start..].len() - text[start..].trim_start().len();
+        let Some((first, after)) = parse_ident(text, start) else {
+            at = start;
+            continue;
+        };
+        if text[after..].starts_with('.')
+            && let Some((second, after_second)) = parse_ident(text, after + 1)
+        {
+            out.push(QualName::new(first, second));
+            at = after_second;
+        } else {
+            out.push(QualName::new(default_schema.to_owned(), first));
+            at = after;
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// The identifier at `start` in `text` (quoted `"…"`, with `""` escapes, or unquoted), and the
+/// index just past it.
+fn parse_ident(text: &str, start: usize) -> Option<(String, usize)> {
+    let rest = text.get(start..)?;
+    let mut chars = rest.char_indices();
+    match chars.next()? {
+        (_, '"') => {
+            let mut name = String::new();
+            let mut skip_next = false;
+            for (i, c) in rest[1..].char_indices() {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if c == '"' {
+                    if rest[1 + i + 1..].starts_with('"') {
+                        name.push('"');
+                        skip_next = true;
+                    } else {
+                        return Some((name, start + 1 + i + 1));
+                    }
+                } else {
+                    name.push(c);
+                }
+            }
+            None
+        }
+        (_, first) if first == '_' || first.is_alphabetic() => {
+            let mut end = first.len_utf8();
+            for (i, c) in chars {
+                if c.is_alphanumeric() || c == '_' || c == '$' {
+                    end = i + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            Some((rest[..end].to_owned(), start + end))
+        }
+        _ => None,
+    }
 }
 
 /// An identity column's sequence, by the name the catalog gave it ([`Identity::sequence_name`]).
@@ -2242,6 +2316,39 @@ mod tests {
             ]
         );
         assert_eq!(p.commit_after, None);
+    }
+
+    #[test]
+    fn a_cast_index_is_created_after_the_recreation_it_casts_to() {
+        // The recreation is held behind the phase-11 column drop that releases the old type;
+        // without an edge, the phase-10 index create would run first, bind the old type, and
+        // pin it against the recreation's DROP TYPE.
+        let mood = QualName::new("app", "mood");
+        let t = QualName::new("public", "t");
+        let changes = vec![
+            Change::CreateIndex { table: t.clone(), index: index("t", "t_cast_idx", "((m::app.mood))", &["m"]) },
+            Change::RecreateEnum {
+                name: mood.clone(),
+                from: vec!["sad".into(), "ok".into(), "happy".into()],
+                to: vec!["sad".into(), "happy".into()],
+                columns: vec![EnumColumnUse { table: t.clone(), column: "m".into(), array: false, default: None, preserve_default: true }],
+                constraints: vec![],
+                indexes: vec![],
+                comment: None,
+            },
+            Change::DropColumn {
+                table: t.clone(),
+                column: "other".into(),
+                type_ref: Some(mood),
+                sequences: vec![],
+                owned_sequences: vec![],
+            },
+        ];
+        let statements = plan(&changes).expect("plan").statements;
+        let at = |statement: &str| statements.iter().position(|s| s == statement).expect(statement);
+        let recreated = at("ALTER TYPE app.mood_pgmig_new RENAME TO mood");
+        assert!(at("ALTER TABLE public.t DROP COLUMN other") < recreated, "{statements:?}");
+        assert!(recreated < at("CREATE INDEX t_cast_idx ON public.t USING btree ((m::app.mood))"), "{statements:?}");
     }
 
     #[test]
