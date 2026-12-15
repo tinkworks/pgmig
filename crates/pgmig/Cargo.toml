@@ -42,3 +42,8 @@ workspace = true
 
 [dev-dependencies]
 toml = { workspace = true }
+
+[package.metadata.cargo-shear]
+# pgmem is an optional normal dependency, not a dev-dependency: Cargo has no optional
+# dev-dependencies, so the `shadow` feature enables it for the test harness's target database.
+ignored = ["pgmem"]
