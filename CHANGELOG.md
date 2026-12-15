@@ -20,6 +20,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Views and materialized views are inspected, diffed and planned. A view's body is compared via
+  `pg_get_viewdef` with options `security_barrier`, `security_invoker` and `check_option`; a body
+  change plans `CREATE OR REPLACE VIEW` when existing columns keep their names and types and new
+  columns only append, and drops and creates the view otherwise. Option changes plan
+  `ALTER VIEW ... SET/RESET`. Materialized views carry their `WITH [NO] DATA` populated state,
+  storage options and indexes: a body or storage-option change drops its indexes and the view and
+  recreates both; `PlanOptions::matview_no_data` creates materialized views `WITH NO DATA`.
+  Materialized view comments plan `COMMENT ON MATERIALIZED VIEW` (tinkworks/pgmem#374).
+  `--include`/`--exclude` gained `view:` and `materialized_view:` kind prefixes.
+
 - `--concurrent-indexes` builds a new index on an existing partitioned table without blocking
   writes: `CREATE [UNIQUE] INDEX ... ON ONLY` on the parent and any partitioned partition,
   `CREATE [UNIQUE] INDEX CONCURRENTLY` on each existing leaf partition (plain for a partition the

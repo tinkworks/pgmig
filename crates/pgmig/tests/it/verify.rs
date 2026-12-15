@@ -326,7 +326,7 @@ fn migrate_diff_verify_copies_unmodelled_objects() {
     let req = PlanApplyRequest { target: db.conninfo.clone(), desired: to, shadow: spec.clone(), options: opts, verify: true };
     let err = api::schema_plan_apply(&req).expect_err("f is not copied");
     assert_eq!(err.code, ErrorCode::VerifyFailed, "{err}");
-    assert!(err.message.contains("objects outside that (extensions, functions, views, ...) are not copied"), "{err}");
+    assert!(err.message.contains("objects outside that (extensions, functions, ...) are not copied"), "{err}");
 }
 
 #[test]

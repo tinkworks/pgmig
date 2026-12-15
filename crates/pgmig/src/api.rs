@@ -1701,7 +1701,7 @@ mod tests {
         let e = ApiError::from(&apply);
         assert_eq!((e.code, e.sqlstate.as_deref(), e.file), (ErrorCode::Apply, Some("42704"), None));
         assert!(!is_diagnostic(&apply));
-        let pattern = Filter::parse(&["view:x.v"], &[] as &[&str]).expect_err("bad pattern");
+        let pattern = Filter::parse(&["policy:x.v"], &[] as &[&str]).expect_err("bad pattern");
         assert_eq!(ApiError::from(&pattern).code, ErrorCode::Pattern);
     }
 

@@ -44,6 +44,11 @@
 //!   part of that one change and go with it, and so do the changes ordered after it on the columns
 //!   it converts — their defaults set or dropped, a constraint or index over them, a column added
 //!   of the type — which would cast to values the old type may not have;
+//! - a skipped `drop_view` or `drop_materialized_view` keeps the objects its definition releases
+//!   (a table or column it uses is not dropped), and skips creating or replacing the same object
+//!   again and its comments; a skipped `create_view` or `create_materialized_view` skips dependent
+//!   views, comments and indexes waiting for it; a skipped `drop_materialized_view` also skips the
+//!   explicit `drop_index` and `create_index` changes of its recreation;
 //!
 //! and on one column:
 //!
@@ -207,6 +212,11 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         {
             return true;
         }
+        // A materialized view not dropped: the explicit index drops of a recreation would drop
+        // its indexes while the view stays.
+        Change::DropMaterializedView(mv) if matches!(c, Change::DropIndex { table, .. } if table == &mv.name) => {
+            return true;
+        }
         _ => {}
     }
     let (Some(at), Some(sat)) = (column_of(c), column_of(s)) else {
@@ -331,6 +341,10 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         SetSequenceOwner { owned_by, old, .. } => owned_by.iter().chain(old).map(|o| &o.table).collect(),
         RenameTable { from, .. } => vec![from],
         RecreateEnum { columns, .. } => columns.iter().map(|c| &c.table).collect(),
+        CreateView(v) | DropView(v) => v.dependencies.iter().map(|d| &d.name).collect(),
+        ReplaceView { to, .. } => to.dependencies.iter().map(|d| &d.name).collect(),
+        CreateMaterializedView(m) | DropMaterializedView(m) => m.dependencies.iter().map(|d| &d.name).collect(),
+        AlterViewOptions { .. } => vec![],
         SetComment { target, .. } => match target {
             CommentTarget::Table(table)
             | CommentTarget::Column { table, .. }
@@ -342,7 +356,9 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
             | CommentTarget::Type(_)
             | CommentTarget::Sequence(_)
             | CommentTarget::DomainConstraint { .. }
-            | CommentTarget::Attribute { .. } => vec![],
+            | CommentTarget::Attribute { .. }
+            | CommentTarget::View(_)
+            | CommentTarget::MaterializedView(_) => vec![],
         },
         CreateSchema(_)
         | DropSchema(_)
@@ -808,5 +824,95 @@ mod tests {
             assert_eq!(skipped.len(), 4, "{kind}");
             assert!(skipped.iter().filter(|s| s.because.is_none()).all(|s| s.kind == kind), "{kind}: {skipped:?}");
         }
+    }
+
+    fn test_view(name: &str, deps: &[(&str, &[&str])]) -> pgmig_model::View {
+        use pgmig_model::{Dependency, ViewColumn, ViewOptions};
+        pgmig_model::View {
+            name: QualName::new("public", name),
+            definition: " SELECT id\n   FROM public.t;".into(),
+            columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            options: ViewOptions::default(),
+            dependencies: deps
+                .iter()
+                .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
+                .collect(),
+        }
+    }
+
+    fn test_matview(name: &str) -> pgmig_model::MaterializedView {
+        use pgmig_model::ViewColumn;
+        pgmig_model::MaterializedView {
+            name: QualName::new("public", name),
+            definition: " SELECT id\n   FROM public.t;".into(),
+            columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            populated: true,
+            reloptions: Vec::new(),
+            indexes: vec![pgmig_model::Index {
+                name: "mv_id_idx".into(),
+                definition: "CREATE INDEX mv_id_idx ON public.mv USING btree (id)".into(),
+                unique: false,
+                columns: vec!["id".into()],
+                comment: None,
+                on_partitioned_table: false,
+            }],
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_skipped_view_drop_keeps_the_table_it_needs_and_skipped_creates_cascade() {
+        let changes = vec![
+            Change::DropView(test_view("v", &[("t", &["id"])])),
+            Change::DropTable { table: table("public", "t"), owned_sequences: vec![] },
+        ];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropView]), &PlanOptions::default());
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[0].kind, ChangeKind::DropView);
+        assert_eq!(skipped[1].kind, ChangeKind::DropTable);
+        assert_eq!(skipped[1].because, Some(Cause { kind: ChangeKind::DropView, object: "public.v".into() }));
+
+        // Skipping create_view skips the comment that waits for the view.
+        let created = test_view("v", &[]);
+        let changes = vec![
+            Change::CreateView(created),
+            Change::SetComment { target: CommentTarget::View(QualName::new("public", "v")), comment: Some("c".into()) },
+        ];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::CreateView]), &PlanOptions::default());
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[1].kind, ChangeKind::SetComment);
+        assert_eq!(skipped[1].because, Some(Cause { kind: ChangeKind::CreateView, object: "public.v".into() }));
+
+        // Skipping drop_view skips a replacement of the same view.
+        let changes = vec![Change::DropView(test_view("v", &[])), Change::CreateView(test_view("v", &[]))];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropView]), &PlanOptions::default());
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(skipped.len(), 2);
+    }
+
+    #[test]
+    fn a_skipped_materialized_view_drop_skips_its_recreation_and_indexes() {
+        let old = test_matview("mv");
+        let mut new = old.clone();
+        new.definition = " SELECT id + 1 AS id\n   FROM public.t;".into();
+        let idx = old.indexes[0].clone();
+        let changes = vec![
+            Change::DropIndex { table: old.name.clone(), index: idx.clone() },
+            Change::DropMaterializedView(old.clone()),
+            Change::CreateMaterializedView(new.clone()),
+            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![] },
+        ];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropMaterializedView]), &PlanOptions::default());
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(skipped.len(), 4, "{skipped:?}");
+        assert_eq!(skipped[0].kind, ChangeKind::DropIndex);
+        assert_eq!(skipped[0].because, Some(Cause { kind: ChangeKind::DropMaterializedView, object: "public.mv".into() }));
+        assert_eq!(skipped[1].kind, ChangeKind::DropMaterializedView);
+        assert_eq!(skipped[2].kind, ChangeKind::CreateMaterializedView);
+        assert_eq!(skipped[3].kind, ChangeKind::CreateIndex);
     }
 }

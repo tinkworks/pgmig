@@ -133,6 +133,26 @@
 //! with indexes or keys when the model lacks the partition's copies of them (a model read by an
 //! older pgmig) are [`Change::UnsupportedPartitionChange`], which the planner refuses.
 //!
+//! # Views and materialized views
+//!
+//! Views are compared by their printed definition (`pg_get_viewdef(c.oid, true)`), columns,
+//! options (`security_barrier`, `security_invoker`, `check_option`) and comment. A changed body
+//! plans `CREATE OR REPLACE VIEW` when the existing columns keep their names and types and new
+//! columns only appear at the end ([`ViewColumn::replaceable`]); otherwise the view is dropped
+//! and created again, and its comment is set again when it has one. An option change on an
+//! unchanged body is [`Change::AlterViewOptions`] (`ALTER VIEW ... SET/RESET`); a body change
+//! carries the desired options in its `CREATE [OR REPLACE] VIEW ... WITH (...)`.
+//!
+//! Materialized views have no `CREATE OR REPLACE` in Postgres: a changed definition, column list
+//! or storage options drops its indexes, drops the view, creates it again and recreates its
+//! indexes and their comments. Their indexes are ordinary [`Index`]es on the materialized view's
+//! schema and name ([`Change::CreateIndex`], [`Change::DropIndex`]) and are compared like table
+//! indexes. `pg_matviews.ispopulated` selects `WITH [NO] DATA` when the view is created (or
+//! `PlanOptions::matview_no_data` forces `WITH NO DATA`); it is data state, so a difference only
+//! in it between two kept materialized views is not a schema change and does not enter the
+//! fingerprint. Comments plan `COMMENT ON VIEW` / `COMMENT ON MATERIALIZED VIEW`; materialized
+//! view comments fail on pgmem (tinkworks/pgmem#374).
+//!
 //! # Extensions
 //!
 //! Extensions are compared by name and schema only — never by version
@@ -195,8 +215,8 @@ use serde::{Deserialize, Serialize};
 
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
-    GeneratedColumn, Identity, Index, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Sequence, StorageMode, Table,
-    extension_schema_key, inherited_index, quote_ident,
+    GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Sequence, StorageMode,
+    Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
 };
 
 mod partitions;
@@ -238,6 +258,10 @@ pub enum CommentTarget {
         composite: QualName,
         attribute: String,
     },
+    /// A view by its name.
+    View(QualName),
+    /// A materialized view by its name.
+    MaterializedView(QualName),
 }
 
 /// Where [`Change::AddEnumValue`] puts the new value.
@@ -307,6 +331,33 @@ pub enum Change {
         table: Table,
         owned_sequences: Vec<QualName>,
     },
+    /// `CREATE VIEW ... AS <definition>` with the view's options. The view's comment follows as a
+    /// [`Change::SetComment`].
+    CreateView(View),
+    /// `DROP VIEW`; the view as it was.
+    DropView(View),
+    /// `CREATE OR REPLACE VIEW`, when a body change keeps every existing column's name and type and
+    /// only appends new columns at the end (see [`ViewColumn::replaceable`]); `from` is the view as
+    /// it was, so the planner orders it against what the old definition referenced.
+    ReplaceView {
+        from: View,
+        to: View,
+    },
+    /// `ALTER VIEW ... SET (...) / RESET (...)` for changed view options; `set` holds entries as
+    /// `name=value` (`security_barrier=true`, `check_option=local`) and `reset` holds option names.
+    AlterViewOptions {
+        view: QualName,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset: Vec<String>,
+    },
+    /// `CREATE MATERIALIZED VIEW ... AS <definition> WITH [NO] DATA` with the view's storage
+    /// parameters (`reloptions`). Its indexes follow as [`Change::CreateIndex`]s and comments as
+    /// [`Change::SetComment`]s.
+    CreateMaterializedView(MaterializedView),
+    /// `DROP MATERIALIZED VIEW`; the materialized view as it was, with its indexes.
+    DropMaterializedView(MaterializedView),
     AddColumn {
         table: QualName,
         column: Column,
@@ -739,6 +790,12 @@ change_kinds! {
     DropSchema => "drop_schema",
     CreateTable => "create_table",
     DropTable => "drop_table",
+    CreateView => "create_view",
+    DropView => "drop_view",
+    ReplaceView => "replace_view",
+    AlterViewOptions => "alter_view_options",
+    CreateMaterializedView => "create_materialized_view",
+    DropMaterializedView => "drop_materialized_view",
     AddColumn => "add_column",
     DropColumn => "drop_column",
     AlterColumnType => "alter_column_type",
@@ -839,6 +896,10 @@ impl Change {
         match self {
             Change::CreateSchema(s) | Change::DropSchema(s) => quote_ident(s),
             Change::CreateTable(t) | Change::DropTable { table: t, .. } => t.name.to_string(),
+            Change::CreateView(v) | Change::DropView(v) => v.name.to_string(),
+            Change::ReplaceView { to, .. } => to.name.to_string(),
+            Change::AlterViewOptions { view, .. } => view.to_string(),
+            Change::CreateMaterializedView(m) | Change::DropMaterializedView(m) => m.name.to_string(),
             Change::SetTablePersistence { table, .. }
             | Change::AlterTableOptions { table, .. }
             | Change::AlterReplicaIdentity { table, .. } => table.to_string(),
@@ -906,6 +967,8 @@ impl Change {
                 CommentTarget::Index { table, name } => format!("index {}", QualName::new(table.schema.clone(), name.clone())),
                 CommentTarget::DomainConstraint { domain, name } => format!("domain constraint {}", col(domain, name)),
                 CommentTarget::Attribute { composite, attribute } => format!("attribute {}", col(composite, attribute)),
+                CommentTarget::View(v) => format!("view {v}"),
+                CommentTarget::MaterializedView(m) => format!("materialized view {m}"),
             },
         }
     }
@@ -1209,8 +1272,125 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None) });
     }
 
+    diff_views(a, b, &mut changes);
+    diff_materialized_views(a, b, &mut changes);
     diff_constraints(a, b, &mut changes);
     changes
+}
+
+/// View changes: create and drop; a body change uses `CREATE OR REPLACE VIEW` when the existing
+/// columns keep their names and types and new columns only appear at the end, and drops and
+/// creates the view otherwise; an option change on an unchanged body is `ALTER VIEW ... SET/RESET`.
+fn diff_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    for (name, view) in &b.views {
+        let target = CommentTarget::View(name.clone());
+        match a.views.get(name) {
+            None => {
+                changes.push(Change::CreateView(view.clone()));
+                set_comment(target, None, view.comment.as_ref(), changes);
+            }
+            Some(old) => {
+                let body_changed = old.definition != view.definition || old.columns != view.columns;
+                if body_changed && ViewColumn::replaceable(&old.columns, &view.columns) {
+                    changes.push(Change::ReplaceView { from: old.clone(), to: view.clone() });
+                    set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
+                } else if body_changed {
+                    changes.push(Change::DropView(old.clone()));
+                    changes.push(Change::CreateView(view.clone()));
+                    set_comment(target, None, view.comment.as_ref(), changes);
+                } else {
+                    if old.options != view.options {
+                        let (set, reset) = view_options_diff(&old.options, &view.options);
+                        changes.push(Change::AlterViewOptions { view: name.clone(), set, reset });
+                    }
+                    set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
+                }
+            }
+        }
+    }
+    for old in a.views.values().filter(|v| !b.views.contains_key(&v.name)) {
+        changes.push(Change::DropView(old.clone()));
+    }
+}
+
+/// The `SET` entries and `RESET` names that turn view options `old` into `new`.
+fn view_options_diff(old: &ViewOptions, new: &ViewOptions) -> (Vec<String>, Vec<String>) {
+    let mut set = Vec::new();
+    let mut reset = Vec::new();
+    for (name, before, after) in
+        [("security_barrier", old.security_barrier, new.security_barrier), ("security_invoker", old.security_invoker, new.security_invoker)]
+    {
+        if before != after {
+            if after {
+                set.push(format!("{name}=true"));
+            } else {
+                reset.push(name.to_owned());
+            }
+        }
+    }
+    if old.check_option != new.check_option {
+        match new.check_option {
+            Some(option) => set.push(format!("check_option={}", option.as_sql())),
+            None => reset.push("check_option".to_owned()),
+        }
+    }
+    (set, reset)
+}
+
+/// Materialized view changes: create and drop; a body or storage-option change drops the indexes
+/// first, drops the view, creates it again and recreates its indexes (Postgres has no
+/// `CREATE OR REPLACE MATERIALIZED VIEW`). Indexes on a kept view are compared like table indexes.
+fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    for (name, view) in &b.materialized_views {
+        let target = CommentTarget::MaterializedView(name.clone());
+        match a.materialized_views.get(name) {
+            None => {
+                changes.push(Change::CreateMaterializedView(view.clone()));
+                for index in &view.indexes {
+                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+                }
+                set_comment(target, None, view.comment.as_ref(), changes);
+            }
+            Some(old) if old.definition != view.definition || old.columns != view.columns || old.reloptions != view.reloptions => {
+                for index in &old.indexes {
+                    changes.push(Change::DropIndex { table: name.clone(), index: index.clone() });
+                }
+                changes.push(Change::DropMaterializedView(old.clone()));
+                changes.push(Change::CreateMaterializedView(view.clone()));
+                for index in &view.indexes {
+                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+                }
+                set_comment(target, None, view.comment.as_ref(), changes);
+            }
+            Some(old) => {
+                for index in &view.indexes {
+                    match old.index(&index.name) {
+                        Some(o) if o.definition == index.definition => {
+                            set_comment(index_target(name, index), o.comment.as_ref(), index.comment.as_ref(), changes);
+                        }
+                        Some(o) => {
+                            changes.push(Change::DropIndex { table: name.clone(), index: o.clone() });
+                            changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                            set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+                        }
+                        None => {
+                            changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                            set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+                        }
+                    }
+                }
+                for index in old.indexes.iter().filter(|i| view.index(&i.name).is_none()) {
+                    changes.push(Change::DropIndex { table: name.clone(), index: index.clone() });
+                }
+                set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
+            }
+        }
+    }
+    for old in a.materialized_views.values().filter(|m| !b.materialized_views.contains_key(&m.name)) {
+        changes.push(Change::DropMaterializedView(old.clone()));
+    }
 }
 
 /// Whether a new table's constraint is written in its `CREATE TABLE` (see the module doc).
@@ -3403,6 +3583,8 @@ mod tests {
     fn domain_and_composite_changes() -> Vec<Change> {
         let d = QualName::new("public", "d");
         let p = QualName::new("public", "p");
+        let (view, matview) = sample_views();
+        let vname = view.name.clone();
         let check = domain_check("d_check", "CHECK ((VALUE > 0)) NOT VALID", false);
         let domain = posint();
         let comp = pair();
@@ -3493,7 +3675,39 @@ mod tests {
                 from: ReplicaIdentity::Default,
                 to: ReplicaIdentity::Index("t_id_idx".into()),
             },
+            Change::CreateView(view.clone()),
+            Change::DropView(view.clone()),
+            Change::ReplaceView { from: view.clone(), to: view.clone() },
+            Change::AlterViewOptions { view: vname.clone(), set: vec!["security_barrier=true".into()], reset: vec![] },
+            Change::CreateMaterializedView(matview.clone()),
+            Change::DropMaterializedView(matview),
+            Change::SetComment { target: CommentTarget::View(vname.clone()), comment: Some("v".into()) },
+            Change::SetComment { target: CommentTarget::MaterializedView(vname), comment: Some("m".into()) },
         ]
+    }
+
+    fn sample_views() -> (View, MaterializedView) {
+        let vname = QualName::new("public", "v");
+        let column = ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None };
+        let view = View {
+            name: vname.clone(),
+            definition: " SELECT 1 AS id;".into(),
+            columns: vec![column.clone()],
+            comment: Some("a view".into()),
+            options: ViewOptions { security_barrier: true, ..Default::default() },
+            dependencies: Vec::new(),
+        };
+        let matview = MaterializedView {
+            name: vname,
+            definition: " SELECT 1 AS id;".into(),
+            columns: vec![column],
+            comment: Some("a matview".into()),
+            populated: false,
+            reloptions: vec!["fillfactor=70".into()],
+            indexes: vec![idx("mv_id_idx", "(id)")],
+            dependencies: Vec::new(),
+        };
+        (view, matview)
     }
 
     /// A number per variant, by an exhaustive match (the recreated enum last, out of declaration
@@ -3566,6 +3780,12 @@ mod tests {
             Change::SetTablePersistence { .. } => 63,
             Change::AlterTableOptions { .. } => 64,
             Change::AlterReplicaIdentity { .. } => 65,
+            Change::CreateView(_) => 66,
+            Change::DropView(_) => 67,
+            Change::ReplaceView { .. } => 68,
+            Change::AlterViewOptions { .. } => 69,
+            Change::CreateMaterializedView(_) => 70,
+            Change::DropMaterializedView(_) => 71,
         }
     }
 
@@ -3573,7 +3793,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..66).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..72).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4417,5 +4637,177 @@ mod tests {
         );
         assert!(changes.iter().any(|c| matches!(c, Change::DropIndex { .. })));
         assert!(changes.iter().any(|c| matches!(c, Change::CreateIndex { .. })));
+    }
+
+    fn view(name: &str, definition: &str, columns: &[(&str, &str)]) -> View {
+        View {
+            name: QualName::new("public", name),
+            definition: definition.into(),
+            columns: columns.iter().map(|(n, t)| ViewColumn { name: (*n).into(), type_name: (*t).into(), type_ref: None }).collect(),
+            comment: None,
+            options: ViewOptions::default(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    fn matview(name: &str, definition: &str, populated: bool) -> MaterializedView {
+        MaterializedView {
+            name: QualName::new("public", name),
+            definition: definition.into(),
+            columns: vec![ViewColumn { name: "id".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            populated,
+            reloptions: Vec::new(),
+            indexes: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn view_body_changes_replace_when_columns_are_kept_and_appended_and_recreate_otherwise() {
+        let mut a = Model::empty_database();
+        let old = view("v", " SELECT id, name\n   FROM public.t;", &[("id", "integer"), ("name", "text")]);
+        a.views.insert(old.name.clone(), old.clone());
+        let mut b = a.clone();
+        let same_cols = view("v", " SELECT id, name\n   FROM public.t\n  WHERE (id > 0);", &[("id", "integer"), ("name", "text")]);
+        b.views.insert(same_cols.name.clone(), same_cols.clone());
+        assert_eq!(diff(&a, &b), vec![Change::ReplaceView { from: old.clone(), to: same_cols }]);
+
+        let appended =
+            view("v", " SELECT id, name, 1 AS extra\n   FROM public.t;", &[("id", "integer"), ("name", "text"), ("extra", "integer")]);
+        b.views.insert(appended.name.clone(), appended.clone());
+        assert_eq!(diff(&a, &b), vec![Change::ReplaceView { from: old.clone(), to: appended }]);
+
+        let retyped = view("v", " SELECT id, id::text AS label\n   FROM public.t;", &[("id", "integer"), ("label", "text")]);
+        b.views.insert(retyped.name.clone(), retyped.clone());
+        assert_eq!(diff(&a, &b), vec![Change::DropView(old.clone()), Change::CreateView(retyped.clone())]);
+        // A matching comment is set again on the recreated view (the drop loses it).
+        let mut old_c = old.clone();
+        old_c.comment = Some("c".into());
+        a.views.insert(old_c.name.clone(), old_c);
+        let mut new_c = view("v", " SELECT id\n   FROM public.t;", &[("id", "integer")]);
+        new_c.comment = Some("c".into());
+        b.views.insert(new_c.name.clone(), new_c.clone());
+        assert_eq!(
+            diff(&a, &b),
+            vec![
+                Change::DropView(a.views[&old.name].clone()),
+                Change::CreateView(new_c),
+                Change::SetComment { target: CommentTarget::View(old.name.clone()), comment: Some("c".into()) }
+            ]
+        );
+    }
+
+    #[test]
+    fn view_options_diff_into_set_and_reset_and_drop_views_are_emitted() {
+        let mut a = Model::empty_database();
+        let plain = view("v", " SELECT 1 AS id;", &[("id", "integer")]);
+        a.views.insert(plain.name.clone(), plain.clone());
+        let mut b = a.clone();
+        let mut opts = plain.clone();
+        opts.options = ViewOptions { security_barrier: true, security_invoker: true, check_option: Some(pgmig_model::CheckOption::Local) };
+        b.views.insert(opts.name.clone(), opts.clone());
+        assert_eq!(
+            diff(&a, &b),
+            vec![Change::AlterViewOptions {
+                view: plain.name.clone(),
+                set: vec!["security_barrier=true".into(), "security_invoker=true".into(), "check_option=local".into()],
+                reset: vec![],
+            }]
+        );
+        assert_eq!(
+            diff(&b, &a),
+            vec![Change::AlterViewOptions {
+                view: plain.name.clone(),
+                set: vec![],
+                reset: vec!["security_barrier".into(), "security_invoker".into(), "check_option".into()],
+            }]
+        );
+        // A changed check option is SET to the new value; a body change carries options with it.
+        let mut other_check = opts.clone();
+        other_check.options.check_option = Some(pgmig_model::CheckOption::Cascaded);
+        b.views.insert(other_check.name.clone(), other_check.clone());
+        let mut a_opts = a.clone();
+        a_opts.views.insert(opts.name.clone(), opts.clone());
+        assert_eq!(
+            diff(&a_opts, &b),
+            vec![Change::AlterViewOptions { view: plain.name.clone(), set: vec!["check_option=cascaded".into()], reset: vec![] }]
+        );
+        other_check.definition = " SELECT 2 AS id;".into();
+        b.views.insert(other_check.name.clone(), other_check.clone());
+        assert_eq!(diff(&a_opts, &b), vec![Change::ReplaceView { from: opts, to: other_check }]);
+        // Dropping all views drops them; comments on dropped views are not set.
+        let c = Model::empty_database();
+        assert_eq!(diff(&a, &c), vec![Change::DropView(plain)]);
+    }
+
+    #[test]
+    fn materialized_view_changes_recreate_indexes_and_ignore_populated_state() {
+        let mut a = Model::empty_database();
+        let old = matview("mv", " SELECT id\n   FROM public.t;", false);
+        a.materialized_views.insert(old.name.clone(), old.clone());
+        let mut b = a.clone();
+        // Same definition/options with a different populated state is not a schema change.
+        let mut populated = old.clone();
+        populated.populated = true;
+        b.materialized_views.insert(old.name.clone(), populated);
+        assert!(diff(&a, &b).is_empty());
+
+        // Indices on a kept view: create, redefine, comment, drop.
+        let index = |def: &str| Index {
+            name: "mv_id_idx".into(),
+            definition: def.into(),
+            unique: false,
+            columns: vec!["id".into()],
+            comment: None,
+            on_partitioned_table: false,
+        };
+        let mut with_index = old.clone();
+        with_index.indexes = vec![index("CREATE INDEX mv_id_idx ON public.mv USING btree (id)")];
+        b.materialized_views.insert(old.name.clone(), with_index.clone());
+        assert_eq!(
+            diff(&a, &b),
+            vec![Change::CreateIndex { table: old.name.clone(), index: with_index.indexes[0].clone(), partitions: vec![] }]
+        );
+        let mut redefined = with_index.clone();
+        redefined.indexes[0].definition = "CREATE UNIQUE INDEX mv_id_idx ON public.mv USING btree (id)".into();
+        redefined.indexes[0].unique = true;
+        b.materialized_views.insert(old.name.clone(), redefined.clone());
+        a.materialized_views.insert(old.name.clone(), with_index.clone());
+        assert_eq!(
+            diff(&a, &b),
+            vec![
+                Change::DropIndex { table: old.name.clone(), index: with_index.indexes[0].clone() },
+                Change::CreateIndex { table: old.name.clone(), index: redefined.indexes[0].clone(), partitions: vec![] },
+            ]
+        );
+        // A body or storage-option change drops the indexes, drops the view, creates both again.
+        let mut new_body = redefined.clone();
+        new_body.definition = " SELECT id + 1 AS id\n   FROM public.t;".into();
+        new_body.populated = true;
+        new_body.indexes[0].comment = Some("by id".into());
+        b.materialized_views.insert(old.name.clone(), new_body.clone());
+        let changes = diff(&a, &b);
+        assert!(
+            matches!(&changes[0], Change::DropIndex { table, index } if table == &old.name && index.name == "mv_id_idx"),
+            "{changes:?}"
+        );
+        assert!(matches!(&changes[1], Change::DropMaterializedView(m) if m.definition == old.definition), "{changes:?}");
+        assert!(
+            matches!(&changes[2], Change::CreateMaterializedView(m) if m.definition == new_body.definition && m.populated),
+            "{changes:?}"
+        );
+        assert!(
+            matches!(&changes[3], Change::CreateIndex { table, index, .. } if table == &old.name && index.name == "mv_id_idx"),
+            "{changes:?}"
+        );
+        assert!(
+            matches!(&changes[4], Change::SetComment { target: CommentTarget::Index { name, .. }, comment: Some(c) } if name == "mv_id_idx" && c == "by id"),
+            "{changes:?}"
+        );
+        // Removing the view drops it (indexes go with it), with no comment change.
+        let mut gone = b.clone();
+        gone.materialized_views.clear();
+        assert_eq!(diff(&b, &gone), vec![Change::DropMaterializedView(new_body)]);
     }
 }

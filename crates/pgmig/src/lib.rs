@@ -248,7 +248,7 @@ pub enum Error {
     #[error(
         "verification could not start: recreating the current state in the shadow database failed at: {statement}\n{source}\n\
          the copy is rebuilt from what pgmig models (tables, enums, sequences, domains, composite types, constraints, indexes, \
-         comments); objects outside that (extensions, functions, views, ...) are not copied, so a statement that needs one fails\n\
+         comments); objects outside that (extensions, functions, ...) are not copied, so a statement that needs one fails\n\
          the target was not changed"
     )]
     VerifySetup { statement: String, source: pgmig_conn::Error },
@@ -257,7 +257,7 @@ pub enum Error {
     #[error(
         "a rename hint applies, but the current schema could not be copied and renamed in the shadow database: {statement}\n{source}\n\
          the copy is rebuilt from what pgmig models (tables, enums, sequences, domains, composite types, constraints, indexes, \
-         comments); objects outside that (extensions, functions, views, ...) are not copied, so a statement that needs one fails\n\
+         comments); objects outside that (extensions, functions, ...) are not copied, so a statement that needs one fails\n\
          remove the hint, or rename the object some other way; nothing was changed"
     )]
     RenameSetup { statement: String, source: pgmig_conn::Error },
@@ -579,6 +579,7 @@ impl Options {
             cascade: self.cascade,
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
+            matview_no_data: false,
         }
     }
 
@@ -590,6 +591,7 @@ impl Options {
             cascade: self.cascade,
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
+            matview_no_data: false,
             ..PlanOptions::default()
         }
     }

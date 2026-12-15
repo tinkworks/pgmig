@@ -27,6 +27,10 @@ use pgmig_model::QualName;
 pub enum Object {
     Schema(String),
     Table(QualName),
+    /// A view (`pg_class.relkind = 'v'`).
+    View(QualName),
+    /// A materialized view (`pg_class.relkind = 'm'`).
+    MaterializedView(QualName),
     /// A type by its `pg_type` name. Creating a table creates its row type of the same name.
     Type(QualName),
     Column(QualName, String),
@@ -57,8 +61,9 @@ pub enum Object {
     /// and keys, the parent's checks and foreign keys), which Postgres refuses on a partition,
     /// require it.
     Detached(QualName),
-    /// A relation name (`pg_class`): tables, sequences and indexes share one namespace per schema.
-    /// A step creating or dropping a [`Object::Table`], [`Object::Sequence`] or [`Object::Index`]
+    /// A relation name (`pg_class`): tables, views, materialized views, sequences and indexes share
+    /// one namespace per schema. A step creating or dropping a [`Object::Table`],
+    /// [`Object::View`], [`Object::MaterializedView`], [`Object::Sequence`] or [`Object::Index`]
     /// creates or drops the relation of its name too, so dropping index `foo` runs before creating
     /// table `foo`.
     Relation(QualName),

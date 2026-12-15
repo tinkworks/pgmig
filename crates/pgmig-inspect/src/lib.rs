@@ -7,9 +7,10 @@ use pgmig_conn::{Conn, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Attribute, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
-    Generated, GeneratedColumn, GeneratedKind, Identity, Index, Model, OwnedBy, PartitionOf, QualName, References, ReplicaIdentity, Schema,
-    Sequence, SequenceOptions, StorageMode, Table, inherited_constraint, inherited_index, partition_column_differs, quote_literal,
+    Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
+    DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
+    PartitionOf, QualName, References, ReplicaIdentity, Schema, Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn,
+    ViewOptions, inherited_constraint, inherited_index, partition_column_differs, quote_literal,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -368,10 +369,193 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         t.inherited.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     }
 
+    inspect_views(conn, &mut model, &mut attnames)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
 
     Ok(model)
+}
+
+/// Views and materialized views: their definitions, options, columns, comments and dependencies
+/// (`pg_rewrite`/`pg_depend`).
+///
+/// `attnames` gains the views' and materialized views' columns, so indexes on materialized views
+/// resolve their columns like tables' indexes.
+fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(QualName, String), String>) -> Result<()> {
+    let what = "views";
+    let owned = not_owned_by_extension("pg_class", "c.oid");
+    let views = format!(
+        "SELECT n.nspname, c.relname, pg_get_viewdef(c.oid, true), c.reloptions, obj_description(c.oid, 'pg_class') \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind = 'v' AND {USER_SCHEMA} AND {owned} ORDER BY 1, 2"
+    );
+    for row in run(conn, what, &views)? {
+        let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let options = view_options(row.get(3).cloned().flatten().as_deref());
+        let view = View {
+            name: name.clone(),
+            definition: text(&row, 2, what)?,
+            columns: Vec::new(),
+            comment: row.get(4).cloned().flatten(),
+            options,
+            dependencies: Vec::new(),
+        };
+        model.views.insert(name, view);
+    }
+
+    // tinkworks/pgmem#372: pg_get_viewdef returns NULL for a materialized view on pgmem; its
+    // pg_matviews.definition prints the same pretty form as pg_get_viewdef(c.oid, true).
+    // tinkworks/pgmem#373: pg_class.relispopulated is always true for pgmem materialized views;
+    // pg_matviews.ispopulated reads the state correctly on both backends.
+    let what = "materialized views";
+    let matviews = format!(
+        "SELECT n.nspname, c.relname, COALESCE(pg_get_viewdef(c.oid, true), mv.definition), mv.ispopulated, \
+                c.reloptions, obj_description(c.oid, 'pg_class') \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_matviews mv ON mv.schemaname = n.nspname AND mv.matviewname = c.relname \
+         WHERE c.relkind = 'm' AND {USER_SCHEMA} AND {owned} ORDER BY 1, 2"
+    );
+    for row in run(conn, what, &matviews)? {
+        let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let mut reloptions = row.get(4).cloned().flatten().map(|printed| text_array(&printed)).unwrap_or_default();
+        reloptions.sort();
+        let mv = MaterializedView {
+            name: name.clone(),
+            definition: text(&row, 2, what)?,
+            columns: Vec::new(),
+            comment: row.get(5).cloned().flatten(),
+            // pg_matviews.ispopulated (tinkworks/pgmem#373).
+            populated: row.get(3).cloned().flatten().as_deref() == Some("t"),
+            reloptions,
+            indexes: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        model.materialized_views.insert(name, mv);
+    }
+
+    let what = "view columns";
+    let columns = format!(
+        "SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), tn.nspname, COALESCE(e.typname, t.typname), a.attnum \
+         FROM pg_attribute a \
+         JOIN pg_class c ON c.oid = a.attrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_type t ON t.oid = a.atttypid \
+         LEFT JOIN pg_type e ON e.typarray = a.atttypid \
+         LEFT JOIN pg_namespace tn ON tn.oid = COALESCE(e.typnamespace, t.typnamespace) \
+         WHERE c.relkind IN ('v', 'm') AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} AND {owned} \
+         ORDER BY 1, 2, a.attnum"
+    );
+    for row in run(conn, what, &columns)? {
+        let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let column = ViewColumn { name: text(&row, 2, what)?, type_name: text(&row, 3, what)?, type_ref: user_type(&row, 4, 5) };
+        attnames.insert((name.clone(), text(&row, 6, what)?), column.name.clone());
+        if let Some(v) = model.views.get_mut(&name) {
+            v.columns.push(column);
+        } else if let Some(mv) = model.materialized_views.get_mut(&name) {
+            mv.columns.push(column);
+        }
+    }
+
+    let rels = format!(
+        "SELECT n.nspname, c.relname, rn.nspname, rc.relname, d.refobjsubid, a.attname \
+         FROM pg_rewrite r \
+         JOIN pg_class c ON c.oid = r.ev_class \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+         JOIN pg_class rc ON d.refclassid = 'pg_class'::regclass AND rc.oid = d.refobjid \
+         JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+         LEFT JOIN pg_attribute a ON a.attrelid = rc.oid AND a.attnum = d.refobjsubid \
+         WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} AND rc.relkind IN ('r', 'p', 'v', 'm', 'S') \
+           AND rc.oid <> c.oid /* PostgreSQL 15 records a normal dependency of a view's rule on itself */ \
+           AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(rn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 2, 4, 5"
+    );
+    for row in run(conn, "view dependencies", &rels)? {
+        let view = QualName::new(text(&row, 0, "view dependencies")?, text(&row, 1, "view dependencies")?);
+        let dep = QualName::new(text(&row, 2, "view dependencies")?, text(&row, 3, "view dependencies")?);
+        let column = row.get(5).cloned().flatten();
+        add_dependency(model, &view, dep, column);
+    }
+    let types = format!(
+        "SELECT n.nspname, c.relname, tn.nspname, t.typname \
+         FROM pg_rewrite r \
+         JOIN pg_class c ON c.oid = r.ev_class \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+         JOIN pg_type t ON d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid \
+         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+         WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} \
+           AND tn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(tn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 2, 4"
+    );
+    for row in run(conn, "view type dependencies", &types)? {
+        let view = QualName::new(text(&row, 0, "view type dependencies")?, text(&row, 1, "view type dependencies")?);
+        let dep = QualName::new(text(&row, 2, "view type dependencies")?, text(&row, 3, "view type dependencies")?);
+        add_dependency(model, &view, dep, None);
+    }
+    // Column types the query outputs are dependencies too (views of user-defined types).
+    let mut extra = Vec::new();
+    for v in model.views.values() {
+        for c in &v.columns {
+            if let Some(t) = &c.type_ref {
+                extra.push((v.name.clone(), t.clone()));
+            }
+        }
+    }
+    for m in model.materialized_views.values() {
+        for c in &m.columns {
+            if let Some(t) = &c.type_ref {
+                extra.push((m.name.clone(), t.clone()));
+            }
+        }
+    }
+    for (view, dep) in extra {
+        add_dependency(model, &view, dep, None);
+    }
+    for v in model.views.values_mut() {
+        v.dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    for m in model.materialized_views.values_mut() {
+        m.dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(())
+}
+
+/// Adds `dep` (and a referenced column, when known) to `view`'s dependencies, merging columns of
+/// the same dependency name.
+fn add_dependency(model: &mut Model, view: &QualName, dep: QualName, column: Option<String>) {
+    let dependencies = match model.views.get_mut(view) {
+        Some(v) => &mut v.dependencies,
+        None => match model.materialized_views.get_mut(view) {
+            Some(m) => &mut m.dependencies,
+            None => return,
+        },
+    };
+    if let Some(existing) = dependencies.iter_mut().find(|d| d.name == dep) {
+        if let Some(column) = column
+            && !existing.columns.contains(&column)
+        {
+            existing.columns.push(column);
+        }
+    } else {
+        dependencies.push(Dependency { name: dep, columns: column.into_iter().collect() });
+    }
+}
+
+/// Parses a view's `reloptions` into [`ViewOptions`].
+fn view_options(reloptions: Option<&str>) -> ViewOptions {
+    let mut options = ViewOptions::default();
+    for entry in reloptions.map(text_array).unwrap_or_default() {
+        let Some((name, value)) = entry.split_once('=') else { continue };
+        match (name, value) {
+            ("security_barrier", v) => options.security_barrier = v == "true",
+            ("security_invoker", v) => options.security_invoker = v == "true",
+            ("check_option", "local") => options.check_option = Some(CheckOption::Local),
+            ("check_option", "cascaded") => options.check_option = Some(CheckOption::Cascaded),
+            _ => {}
+        }
+    }
+    options
 }
 
 /// Leaves each partition with only what is its own (see [`Table::partition_of`]).
@@ -432,13 +616,13 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
          JOIN pg_class i ON i.oid = x.indexrelid \
          JOIN pg_class t ON t.oid = x.indrelid \
          JOIN pg_namespace n ON n.oid = t.relnamespace \
-         WHERE t.relkind IN ('r', 'p') AND {USER_SCHEMA} \
+         WHERE t.relkind IN ('r', 'p', 'm') AND {USER_SCHEMA} \
            AND NOT EXISTS (SELECT 1 FROM pg_constraint co WHERE co.conindid = x.indexrelid AND co.contype IN ('p', 'u', 'x')) \
            AND {owned_index} \
          ORDER BY 1, 2, 3",
         owned_index = not_owned_by_extension("pg_class", "i.oid")
     );
-    let mut by_oid: BTreeMap<String, (QualName, bool, usize)> = BTreeMap::new();
+    let mut by_oid: BTreeMap<String, IndexOwner> = BTreeMap::new();
     for row in run(conn, what, &indexes)? {
         let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
         let mut columns: Vec<String> = Vec::new();
@@ -457,11 +641,17 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             comment: row.get(6).cloned().flatten(),
             on_partitioned_table: text(&row, 8, what)? == "t",
         };
+        let oid = text(&row, 7, what)?;
         if let Some(t) = model.tables.get_mut(&table) {
             let inherited = text(&row, 9, what)? == "t";
             let list = if inherited { &mut t.inherited.indexes } else { &mut t.indexes };
-            by_oid.insert(text(&row, 7, what)?, (table, inherited, list.len()));
+            let at = list.len();
+            by_oid.insert(oid, IndexOwner::Table { table, inherited, at });
             list.push(index);
+        } else if let Some(mv) = model.materialized_views.get_mut(&table) {
+            let at = mv.indexes.len();
+            by_oid.insert(oid, IndexOwner::Matview { table, at });
+            mv.indexes.push(index);
         }
     }
     // The columns expressions and predicates use, which `indkey` records as 0.
@@ -469,12 +659,17 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
                 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = x.indrelid \
                   AND d.refobjsubid > 0 ORDER BY 1, 2";
     for row in run(conn, what, used)? {
-        let Some((table, inherited, at)) = by_oid.get(&text(&row, 0, what)?) else { continue };
+        let Some(owner) = by_oid.get(&text(&row, 0, what)?) else { continue };
+        let (table, index) = match owner {
+            IndexOwner::Table { table, inherited, at } => (
+                table,
+                model.tables.get_mut(table).and_then(|t| if *inherited { &mut t.inherited.indexes } else { &mut t.indexes }.get_mut(*at)),
+            ),
+            IndexOwner::Matview { table, at } => (table, model.materialized_views.get_mut(table).and_then(|m| m.indexes.get_mut(*at))),
+        };
+        let Some(index) = index else { continue };
         let Some(name) = attnames.get(&(table.clone(), text(&row, 1, what)?)) else { continue };
-        if let Some(index) =
-            model.tables.get_mut(table).and_then(|t| if *inherited { &mut t.inherited.indexes } else { &mut t.indexes }.get_mut(*at))
-            && !index.columns.contains(name)
-        {
+        if !index.columns.contains(name) {
             index.columns.push(name.clone());
         }
     }
@@ -482,7 +677,16 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
         t.indexes.sort_by(|x, y| x.name.cmp(&y.name));
         t.inherited.indexes.sort_by(|x, y| x.name.cmp(&y.name));
     }
+    for m in model.materialized_views.values_mut() {
+        m.indexes.sort_by(|x, y| x.name.cmp(&y.name));
+    }
     Ok(())
+}
+
+/// Which relation an index inspected from `pg_index` belongs to.
+enum IndexOwner {
+    Table { table: QualName, inherited: bool, at: usize },
+    Matview { table: QualName, at: usize },
 }
 
 /// Domains and their check constraints.
@@ -812,7 +1016,21 @@ fn text(row: &Row, column: usize, what: &'static str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{int_array, int_vector, is_unqualified, nextval_arguments, text_array};
+    use super::{CheckOption, ViewOptions, int_array, int_vector, is_unqualified, nextval_arguments, text_array, view_options};
+
+    #[test]
+    fn view_options_are_read_from_reloptions() {
+        assert_eq!(view_options(None), ViewOptions::default());
+        assert_eq!(
+            view_options(Some("{security_barrier=true,security_invoker=true,check_option=local}")),
+            ViewOptions { security_barrier: true, security_invoker: true, check_option: Some(CheckOption::Local) }
+        );
+        assert_eq!(
+            view_options(Some("{security_barrier=false,check_option=cascaded}")),
+            ViewOptions { security_barrier: false, security_invoker: false, check_option: Some(CheckOption::Cascaded) }
+        );
+        assert_eq!(view_options(Some("{unknown=x}")), ViewOptions::default());
+    }
 
     #[test]
     fn qualified_names_are_told_apart() {

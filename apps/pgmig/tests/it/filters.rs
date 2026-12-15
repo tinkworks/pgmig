@@ -21,7 +21,7 @@ fn inspect_and_diff_take_filters_and_a_schema() {
     let diff = stdout(&[&args[..], &["--include", "table:public.tmp_?"]].concat());
     assert_eq!(diff, "CREATE TABLE public.tmp_b (\n    id integer\n);\nDROP TABLE public.tmp_a;\n");
 
-    let bad = pgmig(&[&args[..], &["--include", "view:public.v"]].concat());
+    let bad = pgmig(&[&args[..], &["--include", "policy:public.v"]].concat());
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid filter pattern \"view:public.v\""));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid filter pattern \"policy:public.v\""));
 }
