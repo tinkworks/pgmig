@@ -1,0 +1,26 @@
+[package]
+name = "pgmig-ffi"
+description = "pgmig over a C ABI: JSON request in, JSON response out, for Go and other language packages."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+exclude = ["tests/"]
+
+[lib]
+# The dynamic and static libraries other languages link, plus the rlib Rust tests link.
+crate-type = ["cdylib", "staticlib", "rlib"]
+# Doctests compile and link one binary per example; unit tests cover the same ground far faster.
+doctest = false
+
+[dependencies]
+pgmig = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
