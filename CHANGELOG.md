@@ -8,6 +8,21 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Extensions are managed: inspection reads `pg_extension` (name, schema, version; `plpgsql`,
+  present in every database, is not managed), and objects an extension owns
+  (`pg_depend.deptype = 'e'`) never enter the model, so a schema using `citext` or `pgcrypto`
+  diffs empty against itself and their types and functions are never planned. Plans create
+  extensions (with their schema) before the objects that use them, move them with
+  `ALTER EXTENSION ... SET SCHEMA` when their schema drifts, and drop them after those
+  objects. Extension *versions* are recorded for visibility but are neither diffed nor
+  fingerprinted: a version read from a shadow replay is that shadow's default, which a
+  target on another Postgres version may have no upgrade path to, so version drift is never
+  planned. An extension follows the schema it is installed in under filters and in
+  single-schema mode — excluding that schema unmanages it (no drop is planned for it) — with
+  one exception: extensions installed in `pg_catalog` are always managed, since any managed
+  schema may use what they provide.
+
+
 - The `pgmig-ffi` crate: pgmig over a C ABI (`pgmig_version`, `pgmig_call`, `pgmig_free`,
   JSON request/response envelopes around the library's `api` commands), building static and
   dynamic libraries with a checked-in `pgmig.h`, for the Go package and other language

@@ -38,6 +38,31 @@ pub struct Model {
     /// older JSON: none.
     #[serde(default, with = "as_list")]
     pub composites: BTreeMap<QualName, Composite>,
+    /// Installed extensions (`pg_extension`), by name. Objects an extension owns are not in the
+    /// model (see `pgmig_inspect`): no table, type or sequence of one appears here, so a schema
+    /// using `citext` keeps its columns but not the `citext` type. `plpgsql`, installed in every
+    /// database, is not here either. Absent from older JSON: none.
+    #[serde(default, with = "as_list")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// An installed extension (`pg_extension`). Its name is its identity (unique in a database,
+/// unlike a qualified name); [`Extension::schema`] is where its objects live (`extnamespace`:
+/// the schema named when it was created, movable with `SET SCHEMA` only while relocatable),
+/// and [`Extension::version`] is `extversion`.
+///
+/// The version is recorded for visibility (inspection, JSON) but is **not** compared by the
+/// diff or the fingerprint, and never planned: a desired model comes from replaying SQL in a
+/// shadow database, so an unversioned `CREATE EXTENSION` records the *shadow's* default
+/// version, and planning `UPDATE TO` that version against a target whose server offers a
+/// different default (and no upgrade path to the shadow's) fails or loops. Managing versions
+/// across backends would need the desired SQL's explicit `VERSION` to survive replay, which
+/// the catalog does not record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extension {
+    pub name: String,
+    pub schema: String,
+    pub version: String,
 }
 
 impl Model {
@@ -796,6 +821,13 @@ macro_rules! keyed_by_qualname {
 }
 keyed_by_qualname!(Table, Enum, Sequence, Domain, Composite);
 
+impl Keyed for Extension {
+    type Key = String;
+    fn key(&self) -> String {
+        self.name.clone()
+    }
+}
+
 /// A `BTreeMap` of [`Keyed`] objects as a list of them in key order; a list naming one object twice
 /// is refused.
 mod as_list {
@@ -1200,7 +1232,8 @@ mod tests {
   "enums": [],
   "sequences": [],
   "domains": [],
-  "composites": []
+  "composites": [],
+  "extensions": []
 }"#;
         assert_eq!(serde_json::to_string_pretty(&m).expect("serialize"), want);
     }

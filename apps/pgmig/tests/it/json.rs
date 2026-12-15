@@ -69,7 +69,8 @@ fn inspect_prints_the_model() {
     "enums": [],
     "sequences": [],
     "domains": [],
-    "composites": []
+    "composites": [],
+    "extensions": []
   },
   "sql": "CREATE TABLE public.t (\n    id integer NOT NULL\n);\n"
 }

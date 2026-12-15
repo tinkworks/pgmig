@@ -7,8 +7,8 @@ use pgmig_conn::{Conn, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Generated, Identity, Index, Model, OwnedBy,
-    PartitionOf, QualName, References, Schema, Sequence, SequenceOptions, Table, inherited_constraint, inherited_index,
+    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Generated, Identity, Index, Model,
+    OwnedBy, PartitionOf, QualName, References, Schema, Sequence, SequenceOptions, Table, inherited_constraint, inherited_index,
     partition_column_differs, quote_literal,
 };
 
@@ -25,6 +25,17 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 const USER_SCHEMA: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_'";
+
+/// `NOT EXISTS` a `pg_depend` row with `deptype = 'e'` for the object `oid` of catalog `class`:
+/// objects an extension owns (its tables, types, functions, ...) are not the schema's, so no
+/// object query admits them. Functions and views are not modeled yet; the exclusion that
+/// matters today is over `pg_class` relations and `pg_type` types (and constraints, in case an
+/// extension adds one to a table of the schema).
+fn not_owned_by_extension(class: &str, oid: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM pg_depend depe WHERE depe.deptype = 'e' AND depe.classid = '{class}'::regclass AND depe.objid = {oid})"
+    )
+}
 
 /// The model of the database `conn` is connected to.
 ///
@@ -80,7 +91,26 @@ fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
 fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     let mut model = Model::default();
 
-    let schemas = format!("SELECT n.nspname, obj_description(n.oid, 'pg_namespace') FROM pg_namespace n WHERE {USER_SCHEMA} ORDER BY 1");
+    // `plpgsql` is installed in every database (Postgres and pgmem alike) and is not managed:
+    // admitting it would plan its creation from an empty model onto a database that has it.
+    let extensions = "SELECT e.extname, e.extversion, n.nspname FROM pg_extension e \
+                      JOIN pg_namespace n ON n.oid = e.extnamespace \
+                      WHERE e.extname <> 'plpgsql' ORDER BY 1";
+    for row in run(conn, "extensions", extensions)? {
+        let name = text(&row, 0, "extensions")?;
+        let ext = Extension { name: name.clone(), version: text(&row, 1, "extensions")?, schema: text(&row, 2, "extensions")? };
+        model.extensions.insert(name, ext);
+    }
+
+    // Note: an extension-owned schema is excluded here, but user objects created in such a
+    // schema still enter the model (the object queries key on the namespace name, and only
+    // the objects' own extension dependencies exclude them). Extensions do not create
+    // schemas in practice; if one does, its schema simply is not managed while its
+    // non-owned objects are.
+    let owned_namespace = not_owned_by_extension("pg_namespace", "n.oid");
+    let schemas = format!(
+        "SELECT n.nspname, obj_description(n.oid, 'pg_namespace') FROM pg_namespace n WHERE {USER_SCHEMA} AND {owned_namespace} ORDER BY 1"
+    );
     for row in run(conn, "schemas", &schemas)? {
         let name = text(&row, 0, "schemas")?;
         model.schemas.insert(name.clone(), Schema { name, comment: row.get(1).cloned().flatten() });
@@ -95,7 +125,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_inherits h ON c.relispartition AND h.inhrelid = c.oid \
          LEFT JOIN pg_class pc ON pc.oid = h.inhparent \
          LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
-         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} ORDER BY 1, 2"
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {owned_class} ORDER BY 1, 2",
+        owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
     for row in run(conn, "tables", &tables)? {
         let what = "tables";
@@ -123,7 +154,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         "SELECT n.nspname, t.typname, obj_description(t.oid, 'pg_type'), e.enumlabel \
          FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
          LEFT JOIN pg_enum e ON e.enumtypid = t.oid \
-         WHERE t.typtype = 'e' AND {USER_SCHEMA} ORDER BY 1, 2, e.enumsortorder"
+         WHERE t.typtype = 'e' AND {USER_SCHEMA} AND {owned_type} ORDER BY 1, 2, e.enumsortorder",
+        owned_type = not_owned_by_extension("pg_type", "t.oid")
     );
     for row in run(conn, "enums", &enums)? {
         let name = QualName::new(text(&row, 0, "enums")?, text(&row, 1, "enums")?);
@@ -150,7 +182,8 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_class dt ON dt.oid = dep.refobjid \
          LEFT JOIN pg_namespace dn ON dn.oid = dt.relnamespace \
          LEFT JOIN pg_attribute da ON da.attrelid = dep.refobjid AND da.attnum = dep.refobjsubid \
-         WHERE {USER_SCHEMA} ORDER BY 1, 2"
+         WHERE {USER_SCHEMA} AND {owned_class} ORDER BY 1, 2",
+        owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
     let mut identities: BTreeMap<(QualName, String), (SequenceOptions, QualName)> = BTreeMap::new();
     for row in run(conn, "sequences", &sequences)? {
@@ -196,8 +229,9 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_type t ON t.oid = a.atttypid \
          LEFT JOIN pg_type e ON e.typarray = a.atttypid \
          LEFT JOIN pg_namespace tn ON tn.oid = COALESCE(e.typnamespace, t.typnamespace) \
-         WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} \
-         ORDER BY 1, 2, a.attnum"
+         WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} AND {owned_class} \
+         ORDER BY 1, 2, a.attnum",
+        owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
     let mut resolved: BTreeMap<String, Option<QualName>> = BTreeMap::new();
     let mut attnames: BTreeMap<(QualName, String), String> = BTreeMap::new();
@@ -211,6 +245,9 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             marked.insert(table.clone());
         }
         let default = row.get(5).cloned().flatten();
+        // A `nextval` default may name an extension-owned sequence: it resolves here by name
+        // (so the planner orders the default after its creation) even though the sequence
+        // itself is excluded from the model above.
         let mut default_sequences = Vec::new();
         for literal in default.as_deref().map(nextval_arguments).unwrap_or_default() {
             if let Some(seq) = resolve_cached(conn, &mut resolved, &literal)?
@@ -260,8 +297,10 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_class ci ON ci.oid = co.conindid \
          WHERE co.contype IN ('p', 'u', 'c', 'f', 'x') AND cl.relkind IN ('r', 'p') AND {USER_SCHEMA} \
            AND CASE WHEN {INHERITED} THEN co.contype IN ('p', 'u', 'x') ELSE co.conislocal END \
+           AND {owned_constraint} \
          ORDER BY 1, 2, 3",
-        INHERITED = "(cl.relispartition AND (co.coninhcount > 0 OR co.conparentid <> 0))"
+        INHERITED = "(cl.relispartition AND (co.coninhcount > 0 OR co.conparentid <> 0))",
+        owned_constraint = not_owned_by_extension("pg_constraint", "co.oid")
     );
     for row in run(conn, "constraints", &constraints)? {
         let what = "constraints";
@@ -377,7 +416,9 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
          JOIN pg_namespace n ON n.oid = t.relnamespace \
          WHERE t.relkind IN ('r', 'p') AND {USER_SCHEMA} \
            AND NOT EXISTS (SELECT 1 FROM pg_constraint co WHERE co.conindid = x.indexrelid AND co.contype IN ('p', 'u', 'x')) \
-         ORDER BY 1, 2, 3"
+           AND {owned_index} \
+         ORDER BY 1, 2, 3",
+        owned_index = not_owned_by_extension("pg_class", "i.oid")
     );
     let mut by_oid: BTreeMap<String, (QualName, bool, usize)> = BTreeMap::new();
     for row in run(conn, what, &indexes)? {
@@ -443,7 +484,8 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
          LEFT JOIN pg_namespace bn ON bn.oid = COALESCE(be.typnamespace, bt.typnamespace) \
          LEFT JOIN pg_collation cl ON cl.oid = t.typcollation AND t.typcollation <> bt.typcollation \
          LEFT JOIN pg_namespace cn ON cn.oid = cl.collnamespace \
-         WHERE t.typtype = 'd' AND {USER_SCHEMA} ORDER BY 1, 2"
+         WHERE t.typtype = 'd' AND {USER_SCHEMA} AND {owned_type} ORDER BY 1, 2",
+        owned_type = not_owned_by_extension("pg_type", "t.oid")
     );
     for row in run(conn, what, &domains)? {
         let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
@@ -466,7 +508,8 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
          FROM pg_constraint co \
          JOIN pg_type t ON t.oid = co.contypid \
          JOIN pg_namespace n ON n.oid = t.typnamespace \
-         WHERE co.contype = 'c' AND t.typtype = 'd' AND {USER_SCHEMA} ORDER BY 1, 2, 3"
+         WHERE co.contype = 'c' AND t.typtype = 'd' AND {USER_SCHEMA} AND {owned_constraint} ORDER BY 1, 2, 3",
+        owned_constraint = not_owned_by_extension("pg_constraint", "co.oid")
     );
     let what = "domain constraints";
     for row in run(conn, what, &constraints)? {
@@ -497,7 +540,8 @@ fn inspect_composites(conn: &mut Conn, model: &mut Model) -> Result<()> {
          FROM pg_type t \
          JOIN pg_namespace n ON n.oid = t.typnamespace \
          JOIN pg_class c ON c.oid = t.typrelid \
-         WHERE t.typtype = 'c' AND c.relkind = 'c' AND {USER_SCHEMA} ORDER BY 1, 2"
+         WHERE t.typtype = 'c' AND c.relkind = 'c' AND {USER_SCHEMA} AND {owned_type} ORDER BY 1, 2",
+        owned_type = not_owned_by_extension("pg_type", "t.oid")
     );
     for row in run(conn, what, &composites)? {
         let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
@@ -515,8 +559,9 @@ fn inspect_composites(conn: &mut Conn, model: &mut Model) -> Result<()> {
          LEFT JOIN pg_namespace tn ON tn.oid = COALESCE(e.typnamespace, t.typnamespace) \
          LEFT JOIN pg_collation cl ON cl.oid = a.attcollation AND a.attcollation <> t.typcollation \
          LEFT JOIN pg_namespace cn ON cn.oid = cl.collnamespace \
-         WHERE c.relkind = 'c' AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} \
-         ORDER BY 1, 2, a.attnum"
+         WHERE c.relkind = 'c' AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} AND {owned_class} \
+         ORDER BY 1, 2, a.attnum",
+        owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
     for row in run(conn, what, &attributes)? {
         let composite = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);

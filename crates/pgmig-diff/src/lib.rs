@@ -127,6 +127,18 @@
 //! with indexes or keys when the model lacks the partition's copies of them (a model read by an
 //! older pgmig) are [`Change::UnsupportedPartitionChange`], which the planner refuses.
 //!
+//! # Extensions
+//!
+//! Extensions are compared by name and schema only — never by version
+//! ([`pgmig_model::Extension::version`] says why: the version a shadow replay records is the
+//! shadow's default, not a requirement the target can be planned to). Objects an extension
+//! owns are not in either model (see `pgmig_inspect`), so nothing here drops or recreates
+//! them: creating an extension is one change, a schema change is [`Change::AlterExtension`],
+//! and removing it is [`Change::DropExtension`], which drops what it owns with it. A modeled object
+//! that uses the extension (a column of type `citext`) still names the type; the planner runs
+//! extension creates and alters before the objects and drops an extension after the objects
+//! that used it have stopped.
+//!
 //! # Type changes
 //!
 //! [`diff`] knows types only by their printed names, so it cannot tell whether Postgres converts
@@ -147,8 +159,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use pgmig_model::{
-    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Identity, Index, Model, OwnedBy, PartitionOf,
-    QualName, Sequence, Table, quote_ident,
+    Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Identity, Index, Model, OwnedBy,
+    PartitionOf, QualName, Sequence, Table, quote_ident,
 };
 
 mod partitions;
@@ -526,6 +538,17 @@ pub enum Change {
         target: CommentTarget,
         comment: Option<String>,
     },
+    /// `CREATE EXTENSION`.
+    CreateExtension(Extension),
+    /// `ALTER EXTENSION ... SET SCHEMA <schema>`: `from` and `to` have the same name and
+    /// differ in schema. A version difference alone never emits this (see
+    /// [`pgmig_model::Extension::version`]).
+    AlterExtension {
+        from: Extension,
+        to: Extension,
+    },
+    /// `DROP EXTENSION`; the extension as it was. Its objects go with it.
+    DropExtension(Extension),
 }
 
 /// Declares [`ChangeKind`] with one variant per [`Change`] variant, and its names.
@@ -617,6 +640,9 @@ change_kinds! {
     RenameCompositeType => "rename_composite_type",
     RenameIndex => "rename_index",
     SetComment => "set_comment",
+    CreateExtension => "create_extension",
+    AlterExtension => "alter_extension",
+    DropExtension => "drop_extension",
 }
 
 impl std::fmt::Display for ChangeKind {
@@ -703,6 +729,8 @@ impl Change {
             | Change::RenameCompositeType { from, .. } => from.to_string(),
             Change::RenameColumn { table, from, .. } => col(table, from),
             Change::RenameIndex { table, from, .. } => QualName::new(table.schema.clone(), from.clone()).to_string(),
+            Change::CreateExtension(e) | Change::DropExtension(e) => quote_ident(&e.name),
+            Change::AlterExtension { to, .. } => quote_ident(&to.name),
             Change::SetComment { target, .. } => match target {
                 CommentTarget::Schema(s) => format!("schema {}", quote_ident(s)),
                 CommentTarget::Table(t) => format!("table {t}"),
@@ -821,6 +849,20 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
 /// The changes between two models whose partitions have been prepared ([`partitions::prepare`]).
 fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     let mut changes = Vec::new();
+
+    // Extensions first: modeled objects may use what they provide (see the module doc).
+    for (name, ext) in &b.extensions {
+        match a.extensions.get(name) {
+            None => changes.push(Change::CreateExtension(ext.clone())),
+            // Only the schema is compared; the version is recorded in the model but never
+            // planned (see the module doc, "Extensions").
+            Some(old) if old.schema != ext.schema => changes.push(Change::AlterExtension { from: old.clone(), to: ext.clone() }),
+            _ => {}
+        }
+    }
+    for ext in a.extensions.values().filter(|e| !b.extensions.contains_key(&e.name)) {
+        changes.push(Change::DropExtension(ext.clone()));
+    }
 
     for name in b.schemas.keys().filter(|n| !a.schemas.contains_key(*n)) {
         changes.push(Change::CreateSchema(name.clone()));
@@ -1707,6 +1749,25 @@ mod tests {
         assert!(diff(&Model::empty_database(), &Model::empty_database()).is_empty());
     }
 
+    #[test]
+    fn extensions_are_created_altered_and_dropped_by_name() {
+        let ext = |schema: &str, version: &str| Extension { name: "citext".into(), schema: schema.into(), version: version.into() };
+        let mut b = Model::empty_database();
+        b.extensions.insert("citext".into(), ext("public", "1.8"));
+        assert_eq!(diff(&Model::empty_database(), &b), vec![Change::CreateExtension(ext("public", "1.8"))]);
+        assert_eq!(diff(&b, &Model::empty_database()), vec![Change::DropExtension(ext("public", "1.8"))]);
+        assert!(diff(&b, &b).is_empty());
+        // A version difference alone is no difference (see `Extension::version`).
+        let mut newer = b.clone();
+        newer.extensions.insert("citext".into(), ext("public", "1.9"));
+        assert!(diff(&b, &newer).is_empty(), "version drift is not planned: {:?}", diff(&b, &newer));
+        let mut moved = b.clone();
+        moved.extensions.insert("citext".into(), ext("ext", "1.8"));
+        assert_eq!(diff(&b, &moved), vec![Change::AlterExtension { from: ext("public", "1.8"), to: ext("ext", "1.8") }]);
+        assert_eq!(Change::CreateExtension(ext("public", "1.8")).object(), "citext");
+        assert_eq!("alter_extension".parse::<ChangeKind>(), Ok(ChangeKind::AlterExtension));
+    }
+
     fn enums(labels: &[&str]) -> Model {
         let mut m = Model::empty_database();
         let name = QualName::new("public", "mood");
@@ -2448,6 +2509,12 @@ mod tests {
             Change::RenameDomain { from: QualName::new("public", "d"), to: "e".into() },
             Change::RenameCompositeType { from: QualName::new("public", "p"), to: "q".into() },
             Change::RenameIndex { table: QualName::new("public", "t"), from: "i".into(), to: "j".into() },
+            Change::CreateExtension(Extension { name: "citext".into(), schema: "public".into(), version: "1.8".into() }),
+            Change::AlterExtension {
+                from: Extension { name: "citext".into(), schema: "public".into(), version: "1.8".into() },
+                to: Extension { name: "citext".into(), schema: "ext".into(), version: "1.9".into() },
+            },
+            Change::DropExtension(Extension { name: "citext".into(), schema: "public".into(), version: "1.8".into() }),
         ]
     }
 
@@ -2510,6 +2577,9 @@ mod tests {
             Change::RenameDomain { .. } => 53,
             Change::RenameCompositeType { .. } => 54,
             Change::RenameIndex { .. } => 55,
+            Change::CreateExtension(_) => 56,
+            Change::AlterExtension { .. } => 57,
+            Change::DropExtension(_) => 58,
         }
     }
 
@@ -2517,7 +2587,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..56).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..59).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);

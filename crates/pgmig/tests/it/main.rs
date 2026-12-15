@@ -10,6 +10,7 @@ mod drift;
 // harness's pgmem, which the `shadow` feature enables.
 #[cfg(feature = "shadow")]
 mod embedded;
+mod extensions;
 mod filters;
 mod fingerprint;
 mod import;

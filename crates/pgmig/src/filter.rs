@@ -15,7 +15,15 @@
 //!   schema and everything in it; `public.tmp_*` excludes those objects but not the schema).
 //!
 //! Filtering ([`filter_model`]) removes unmanaged objects from a model; it is applied to both sides
-//! of a diff, so unmanaged objects are never created, changed or dropped. A managed object may
+//! of a diff, so unmanaged objects are never created, changed or dropped. Extensions follow the
+//! schema they are installed in (no pattern names an extension itself): an extension is managed
+//! exactly when that schema is managed, and always when it is `pg_catalog`, whose extensions
+//! (pgcrypto on Postgres, say) provide functions any managed schema may call, so they are
+//! created and dropped with the managed side even though `pg_catalog` itself is never managed.
+//! Excluding a schema therefore unmanages the extensions installed in it on both sides of a
+//! diff — no `DROP EXTENSION` is planned for one, and a managed column using its type simply
+//! assumes it exists, like other references to unmanaged objects. Objects an extension owns
+//! never reach the filter at all, because inspection leaves them out of the model. A managed object may
 //! still refer to an unmanaged one (a foreign key to an excluded table, a column of an excluded
 //! enum type, a default using an excluded sequence): the reference is kept by name, and the plan
 //! assumes the object exists. A constraint or index on an excluded column goes with the column
@@ -196,6 +204,9 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     }
     let mut m = model.clone();
     m.schemas.retain(|name, _| filter.manages_schema(name));
+    // An extension follows its schema, except `pg_catalog`'s, which are managed always (see
+    // the module doc).
+    m.extensions.retain(|_, e| e.schema == "pg_catalog" || filter.manages_schema(&e.schema));
     m.enums.retain(|name, _| filter.manages_object(Kind::Enum, name));
     m.domains.retain(|name, _| filter.manages_object(Kind::Domain, name));
     m.composites.retain(|name, _| filter.manages_object(Kind::Composite, name));
@@ -361,11 +372,20 @@ pub fn without_schema(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema != schema);
     m.composites.retain(|n, _| n.schema != schema);
     m.sequences.retain(|n, _| n.schema != schema);
+    m.extensions.retain(|_, e| e.schema == "pg_catalog" || e.schema != schema);
     m
 }
 
 /// `model` reduced to the objects in `schema`, without the schema itself: what pgmig manages when
 /// scoped to one schema.
+///
+/// Extensions follow the same rule by the schema they are installed in, with one exception:
+/// schema mode manages an extension installed in the scoped schema (its objects are in it)
+/// and every extension installed in `pg_catalog`, whose functions and types objects in the
+/// scoped schema may use (a `public`-scoped schema calling pgcrypto's `digest()`, say).
+/// Extensions installed in any other schema are simply not managed from this scope — as in
+/// `app` scope, a `citext` installed in `public` is left alone, and a column of the scoped
+/// schema using it assumes it exists.
 pub fn scope_model(model: &Model, schema: &str) -> Model {
     let mut m = model.clone();
     m.schemas.clear();
@@ -374,6 +394,7 @@ pub fn scope_model(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema == schema);
     m.composites.retain(|n, _| n.schema == schema);
     m.sequences.retain(|n, _| n.schema == schema);
+    m.extensions.retain(|_, e| e.schema == schema || e.schema == "pg_catalog");
     m
 }
 
@@ -607,6 +628,34 @@ mod tests {
         assert_eq!(scoped.domains.keys().collect::<Vec<_>>(), [&q("public", "tmp_d")]);
         assert!(without_schema(&m, "app").domains.keys().all(|d| d.schema == "public"));
         assert_eq!(scoped.tables.len(), 2);
+    }
+
+    #[test]
+    fn extensions_follow_their_schema_unless_it_is_pg_catalog() {
+        use pgmig_model::Extension;
+        let mut m = Model::empty_database();
+        m.schemas.insert("app".into(), pgmig_model::Schema { name: "app".into(), comment: None });
+        for (name, schema) in [("citext", "public"), ("pgcrypto", "pg_catalog"), ("postgis", "app")] {
+            m.extensions.insert(name.into(), Extension { name: name.into(), schema: schema.into(), version: "1".into() });
+        }
+        fn names(m: &Model) -> Vec<&str> {
+            m.extensions.keys().map(String::as_str).collect()
+        }
+
+        // Excluding public unmanages citext (installed there) on both sides of a diff, so no
+        // DROP EXTENSION is planned for it; pgcrypto (pg_catalog) and app's postgis stay.
+        let f = Filter::parse::<&str, _>(&[], &["schema:public"]).expect("filter");
+        assert_eq!(names(&filter_model(&m, &f)), ["pgcrypto", "postgis"]);
+        // Including only app still manages pg_catalog's, whose functions app may use.
+        let f = Filter::parse::<&str, _>(&["schema:app"], &[] as &[&str]).expect("filter");
+        assert_eq!(names(&filter_model(&m, &f)), ["pgcrypto", "postgis"]);
+        assert_eq!(names(&filter_model(&m, &Filter::default())), ["citext", "pgcrypto", "postgis"]);
+
+        // Schema scope: the scoped schema's own extensions plus pg_catalog's; citext in
+        // public is not managed from app scope.
+        assert_eq!(names(&scope_model(&m, "app")), ["pgcrypto", "postgis"]);
+        assert_eq!(names(&scope_model(&m, "public")), ["citext", "pgcrypto"]);
+        assert_eq!(names(&without_schema(&m, "app")), ["citext", "pgcrypto"]);
     }
 
     /// A partition's inherited copies are its parent's: they follow the managed ancestors'

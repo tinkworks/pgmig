@@ -71,6 +71,11 @@ pub enum Object {
     /// The counterpart of [`Object::OldValues`]: the attribute type change creates it and a step
     /// starting a use of the type requires it, so the use starts after the change. Nothing drops it.
     NewValues(QualName),
+    /// An extension by its (database-wide unique) name. Creating it may make types and
+    /// functions available that modeled objects use by name only; the planner orders those
+    /// uses by phase (see `pgmig_plan`), not by this object, whose edges only tie an
+    /// extension to the schema it is installed into or moved to.
+    Extension(String),
 }
 
 /// What one step does to which objects.
