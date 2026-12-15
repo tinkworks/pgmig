@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Fixed
+
+- TLS connections now advertise the `postgresql` ALPN protocol, matching the sibling tinkworks services' clients.
+
 ### Added
 
 - `--concurrent-indexes` builds a new index on an existing partitioned table without blocking
