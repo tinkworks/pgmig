@@ -151,7 +151,8 @@ fn force_beats_nolint() {
 fn a_failing_statement_is_an_error_at_its_position() {
     let d = Dir::new(&[("1_bad.sql", "CREATE TABLE bad (id nosuchtype);\n")]);
     let err = lint_dir(d.path(), &LintConfig::default(), &rules(), "pgmem", &Options::default()).expect_err("load");
-    assert!(err.to_string().starts_with(&format!("{}:1:1: ", d.file("1_bad.sql").display())), "{err}");
+    // The server's error position (the unknown type, column 22) is reported, as on Postgres.
+    assert!(err.to_string().starts_with(&format!("{}:1:22: ", d.file("1_bad.sql").display())), "{err}");
     assert!(err.to_string().contains("42704"), "{err}");
 }
 
@@ -224,6 +225,6 @@ fn a_failing_replayed_file_aborts_before_the_linted_one() {
     // With only the last file linted, the first is replayed — and its failure is the error.
     let err =
         lint_dir(d.path(), &LintConfig::default(), &pgmig_lint::default_rules(), "pgmem", &Options { last: Some(1) }).expect_err("load");
-    assert!(err.to_string().starts_with(&format!("{}:1:1: ", d.file("1_bad.sql").display())), "{err}");
+    assert!(err.to_string().starts_with(&format!("{}:1:22: ", d.file("1_bad.sql").display())), "{err}");
     assert!(err.to_string().contains("42704"), "{err}");
 }
