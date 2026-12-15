@@ -473,22 +473,53 @@ impl From<pgmig_migrate::revisions::Error> for Failure {
 /// `migrate apply`: apply the pending files of the migration directory at `dir` to the database at
 /// `target` (see the module docs).
 pub fn migrate_apply(target: &str, dir: &Path, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
+    // Options first, before the directory is read or any connection is made.
+    check_options(opts)?;
+    let dir = MigrationDir::open(dir)?;
+    // Checked and split before connecting, as always: a bad sum file, an import or an unsplittable
+    // file is reported even when the target cannot be reached.
+    let prepared = prepare_all(&dir, opts)?;
+    let mut conn = Conn::connect(target)?;
+    apply_prepared(&mut conn, &dir, &prepared, opts)
+}
+
+/// [`migrate_apply`] on a connection the caller built ([`Conn::from_client`]): no conninfo is
+/// parsed, and the migrations are `dir` as given, on disk or embedded in memory
+/// ([`MigrationDir::embedded`]). The advisory lock is taken and released on `conn`'s session, so
+/// `conn` must be a direct session, not one a transaction-mode pooler can move between server
+/// connections (see the module docs' Connections section).
+pub(crate) fn apply_with_conn(conn: &mut Conn, dir: &MigrationDir, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
+    let prepared = prepare_all(dir, opts)?;
+    apply_prepared(conn, dir, &prepared, opts)
+}
+
+/// The options that cannot be used at all, checked before any directory read or connection.
+fn check_options(opts: &ApplyOptions) -> Result<()> {
     if opts.revisions_schema.is_empty() {
         return Err(Error::Options("revisions_schema must be a schema name, not an empty string".into()));
     }
     if opts.lock_name.as_deref() == Some("") {
         return Err(Error::Options("the lock name must not be empty".into()));
     }
-    let dir = MigrationDir::open(dir)?;
-    pgmig_migrate::validate(&dir)?;
-    crate::check_no_imports(&dir)?;
-    let prepared = dir.files().iter().map(|f| prepare(&dir, f)).collect::<Result<Vec<_>>>()?;
-    let mut conn = Conn::connect(target)?;
+    Ok(())
+}
+
+/// Everything about the run that needs no connection: the options, the sum file, imports refused,
+/// and every file split with its directives read.
+fn prepare_all<'a>(dir: &'a MigrationDir, opts: &ApplyOptions) -> Result<Vec<Prepared<'a>>> {
+    check_options(opts)?;
+    pgmig_migrate::validate(dir)?;
+    crate::check_no_imports(dir)?;
+    dir.files().iter().map(|f| prepare(dir, f)).collect()
+}
+
+/// [`apply_with_conn`] with the files already prepared by [`prepare_all`].
+fn apply_prepared(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &ApplyOptions) -> Result<MigrateApplyReport> {
     let key = history::lock_key(&opts.lock_name());
     if opts.lock {
-        lock(&mut conn, &opts.lock_name(), key, Duration::from_millis(opts.lock_timeout_ms))?;
+        lock(conn, &opts.lock_name(), key, Duration::from_millis(opts.lock_timeout_ms))?;
     }
-    let res = locked(&mut conn, &dir, &prepared, opts);
+    let res = locked(conn, dir, prepared, opts);
     if opts.lock {
         // The session's end releases it too; an error here would only hide the result.
         let _ = conn.query(&format!("SELECT pg_advisory_unlock({key})"));
