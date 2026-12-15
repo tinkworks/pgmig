@@ -104,15 +104,15 @@ fn view_and_matview_changes_apply_and_leave_nothing() {
          CREATE VIEW public.v AS SELECT id, name FROM public.t; \
          CREATE VIEW public.gone AS SELECT id FROM public.t; \
          CREATE MATERIALIZED VIEW public.mv AS SELECT id FROM public.t WITH DATA; \
-         CREATE INDEX public.mv_id_idx ON public.mv (id);",
+         CREATE INDEX mv_id_idx ON public.mv (id);",
     );
     let desired = SqlFile::new(
         "CREATE TABLE public.t (id int, name text); \
          CREATE VIEW public.v WITH (security_barrier = true, check_option = 'local') AS SELECT id, name, id + 1 AS extra FROM public.t WHERE id > 0; \
          COMMENT ON VIEW public.v IS 'changed'; \
          CREATE MATERIALIZED VIEW public.mv AS SELECT id, name FROM public.t WITH NO DATA; \
-         CREATE INDEX public.mv_id_idx ON public.mv (id, name); \
-         CREATE UNIQUE INDEX public.mv_name_idx ON public.mv (name);",
+         CREATE INDEX mv_id_idx ON public.mv (id, name); \
+         CREATE UNIQUE INDEX mv_name_idx ON public.mv (name);",
     );
     let (shadow, _shadow_db) = shadow_spec();
     let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
@@ -162,7 +162,7 @@ fn views_and_matviews_follow_filters_and_schema_scope() {
     let to = SqlFile::new(
         "CREATE TABLE public.t (id int); CREATE VIEW public.v AS SELECT id + 1 AS id FROM public.t; \
          CREATE MATERIALIZED VIEW public.mv AS SELECT id FROM public.t WITH DATA; \
-         CREATE UNIQUE INDEX public.mv_id_idx ON public.mv (id);",
+         CREATE UNIQUE INDEX mv_id_idx ON public.mv (id);",
     );
     let (shadow, _shadow_db) = shadow_spec();
     let opts = Options {
