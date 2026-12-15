@@ -7,11 +7,14 @@
 //! check and the plan's first statement another session can still change the schema: pgmig takes no
 //! lock, so the check narrows the window (it is repeated right before the apply) without closing it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use pgmig_diff::CommentTarget;
+use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApplyReport, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
+use crate::{ApplyReport, Change, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
 
 /// The version of the file layout, `format` in the file. A file with another number is refused.
 pub const FORMAT: u32 = 1;
@@ -51,6 +54,43 @@ pub struct SavedPlan {
     pub plan: Plan,
     /// `plan` as a SQL script.
     pub sql: String,
+    /// What `plan` names of a detached partition's copies of its parent's indexes and
+    /// constraints: their names are not in `from`'s fingerprint (see [`partition_copies`]), so
+    /// [`check_saved`] checks them against the target itself. Left out where there are none, and
+    /// absent (hence unchecked) in files written before it was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_copies: Vec<PartitionCopy>,
+}
+
+/// One of [`SavedPlan::partition_copies`]: a copy the plan renames, drops, alters or comments on
+/// after detaching its partition, named as the target has it while the table is still a partition
+/// ([`pgmig_model::Table::inherited`]; a check or foreign key copy under its parent's name).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PartitionCopy {
+    /// The detached partition.
+    pub table: QualName,
+    pub kind: PartitionCopyKind,
+    /// The copy's name, in `table`'s schema.
+    pub name: String,
+}
+
+/// Whether a [`PartitionCopy`] is an index or a constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionCopyKind {
+    Index,
+    Constraint,
+}
+
+impl PartitionCopy {
+    /// The copy as a reader names it, for a refusal: `index public.t_2_v_idx`,
+    /// `constraint public.t_2.t_2_pkey`.
+    fn describe(&self) -> String {
+        match self.kind {
+            PartitionCopyKind::Index => format!("index {}", QualName::new(self.table.schema.clone(), self.name.clone())),
+            PartitionCopyKind::Constraint => format!("constraint {}.{}", self.table, pgmig_model::quote_ident(&self.name)),
+        }
+    }
 }
 
 impl SavedPlan {
@@ -129,22 +169,153 @@ pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, op
         options: opts.clone(),
         sql: d.plan.to_sql(),
         plan: d.plan,
+        partition_copies: partition_copies(&d.changes),
     })
+}
+
+/// The copies `changes` name: what a partition it detaches (without attaching it again) drops,
+/// renames, alters or comments on of what it has from its parent, which a saved plan must find
+/// under the same names in the target. Derived from the changes, as the planner derives its
+/// ordering from the same lists ([`Change::DetachPartition`]'s `inherited_indexes` and
+/// `inherited_constraints`), so the copies recorded are the ones the plan's statements name.
+/// A copy is recorded under the table's name as the target has it, before any rename the plan
+/// also makes ([`Change::RenameTable`]): the changes after that rename name the table as it
+/// becomes, which the target does not have yet.
+fn partition_copies(changes: &[Change]) -> Vec<PartitionCopy> {
+    // A table's name once the plan has renamed it, by the name it has in the target.
+    let mut renames = BTreeMap::<QualName, QualName>::new();
+    for c in changes {
+        if let Change::RenameTable { from, to } = c {
+            renames.insert(QualName::new(from.schema.clone(), to.clone()), from.clone());
+        }
+    }
+    let before = |table: &QualName| {
+        let mut name = table.clone();
+        for _ in 0..renames.len() {
+            match renames.get(&name) {
+                Some(old) => name = old.clone(),
+                None => break,
+            }
+        }
+        name
+    };
+    let (mut copies, mut rebound) = (BTreeMap::<QualName, (&[String], &[String])>::new(), BTreeSet::new());
+    for c in changes {
+        match c {
+            Change::DetachPartition { table, inherited_indexes, inherited_constraints, .. } => {
+                copies.insert(before(table), (inherited_indexes, inherited_constraints));
+            }
+            Change::AttachPartition { table, .. } => {
+                rebound.insert(before(table));
+            }
+            _ => {}
+        }
+    }
+    // A partition attached again keeps its copies under its parent's say-so, and the detach that
+    // re-binds it names none.
+    for t in &rebound {
+        copies.remove(t);
+    }
+    let mut out = BTreeSet::new();
+    for c in changes {
+        let (table, name, kind) = match c {
+            Change::DropIndex { table, index } => (table, &index.name, PartitionCopyKind::Index),
+            Change::RenameIndex { table, from, .. } => (table, from, PartitionCopyKind::Index),
+            Change::DropConstraint { table, constraint } => (table, &constraint.name, PartitionCopyKind::Constraint),
+            Change::RenameConstraint { table, from, .. } => (table, from, PartitionCopyKind::Constraint),
+            Change::AlterConstraint { table, to } => (table, &to.name, PartitionCopyKind::Constraint),
+            // A kept copy whose comment changes: `COMMENT ON INDEX`/`CONSTRAINT` names it too,
+            // after the detach.
+            Change::SetComment { target: CommentTarget::Index { table, name }, .. } => (table, name, PartitionCopyKind::Index),
+            Change::SetComment { target: CommentTarget::Constraint { table, name }, .. } => (table, name, PartitionCopyKind::Constraint),
+            _ => continue,
+        };
+        let table = before(table);
+        let Some(&(indexes, constraints)) = copies.get(&table) else { continue };
+        let names = match kind {
+            PartitionCopyKind::Index => indexes,
+            PartitionCopyKind::Constraint => constraints,
+        };
+        if names.contains(name) {
+            out.insert(PartitionCopy { table, kind, name: name.clone() });
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The model of the objects `opts` manages in the database at `target`.
+fn target_managed(target: &str, opts: &Options) -> Result<pgmig_model::Model> {
+    Ok(opts.managed(&crate::load_model(&Source::Database(target.to_owned()), &ShadowSpec::default())?))
+}
+
+/// `s` as a SQL string literal.
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// The fingerprint of the objects `opts` manages in the database at `target`.
 fn target_fingerprint(target: &str, opts: &Options) -> Result<String> {
-    crate::schema_fingerprint(&Source::Database(target.to_owned()), &ShadowSpec::default(), opts)
+    Ok(pgmig_model::fingerprint(&target_managed(target, opts)?))
 }
 
 /// Refuse `saved` unless it is consistent ([`Error::SavedPlan`]) and the managed schema of `target`
-/// still has the fingerprint it was planned from ([`Error::PlanStale`]). Changes nothing.
+/// still has the fingerprint it was planned from ([`Error::PlanStale`]). A detached partition's
+/// copies the plan names ([`SavedPlan::partition_copies`]) are not in that fingerprint, so they are
+/// checked against the target too, by name ([`Error::PlanStaleCopy`]). Changes nothing.
 pub fn check_saved(target: &str, saved: &SavedPlan) -> Result<()> {
     saved.check_consistent()?;
     saved.options.validate()?;
-    let actual = target_fingerprint(target, &saved.options)?;
+    let managed = target_managed(target, &saved.options)?;
+    let actual = pgmig_model::fingerprint(&managed);
     if actual != saved.from {
         return Err(Error::PlanStale { expected: saved.from.clone(), actual, note: saved.version_note() });
+    }
+    // What the model proves: a key's or index's copy among the partition's inherited copies, and
+    // a check copy by its parent's check of the same name — the model holds a check copy only
+    // there, and the proxy is sound because a check copy cannot be renamed or dropped on the
+    // partition itself, so the parent's check under that name is the copy. A foreign key copy
+    // is in neither place (the model keeps only the parent's foreign key), yet it can be renamed
+    // on the child alone, so those are checked against the child's own rows below.
+    let in_model = |copy: &PartitionCopy| {
+        managed.tables.get(&copy.table).is_some_and(|t| match copy.kind {
+            PartitionCopyKind::Index => t.inherited.indexes.iter().any(|i| i.name == copy.name),
+            PartitionCopyKind::Constraint => {
+                t.inherited.constraints.iter().any(|c| c.name == copy.name)
+                    || managed
+                        .partition_ancestors(&copy.table)
+                        .iter()
+                        .any(|a| a.constraints.iter().any(|c| c.name == copy.name && c.kind == pgmig_model::ConstraintKind::Check))
+            }
+        })
+    };
+    let unresolved: Vec<&PartitionCopy> = saved.partition_copies.iter().filter(|c| !in_model(c)).collect();
+    // The foreign key copies among them, by the names the target's child tables have them under.
+    let mut child_fks: BTreeSet<(QualName, String)> = BTreeSet::new();
+    let fk_tables: BTreeSet<&QualName> = unresolved.iter().filter(|c| c.kind == PartitionCopyKind::Constraint).map(|c| &c.table).collect();
+    if !fk_tables.is_empty() {
+        let mut conn = crate::Conn::connect(target)?;
+        for table in fk_tables {
+            let sql = format!(
+                "SELECT c.conname FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE n.nspname = {} AND t.relname = {} AND c.contype = 'f'",
+                literal(&table.schema),
+                literal(&table.name)
+            );
+            for row in conn.query(&sql)? {
+                if let Some(Some(name)) = row.first() {
+                    child_fks.insert((table.clone(), name.clone()));
+                }
+            }
+        }
+    }
+    for copy in &saved.partition_copies {
+        let present =
+            in_model(copy) || (copy.kind == PartitionCopyKind::Constraint && child_fks.contains(&(copy.table.clone(), copy.name.clone())));
+        if !present {
+            return Err(Error::PlanStaleCopy { copy: copy.describe(), note: saved.version_note() });
+        }
     }
     Ok(())
 }
@@ -192,6 +363,7 @@ mod tests {
             options: Options::default(),
             sql: plan.to_sql(),
             plan,
+            partition_copies: Vec::new(),
         }
     }
 

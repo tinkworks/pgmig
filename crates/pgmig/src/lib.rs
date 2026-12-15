@@ -57,7 +57,7 @@ pub use pgmig_migrate::{Dir as MigrationDir, SUM_FILE, SumFile, SumLine, Validat
 pub use pgmig_model::{Model, fingerprint};
 pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
-pub use saved_plan::{SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
 #[derive(Debug, thiserror::Error)]
@@ -273,6 +273,19 @@ pub enum Error {
         actual: String,
         /// Empty, or why the fingerprint may differ without the schema changing: the plan was made
         /// by another version of pgmig.
+        note: String,
+    },
+    /// `schema apply --plan`: a copy of a detached partition's parent's index or constraint that
+    /// the plan names is no longer in the target under the name it was planned with. Its name is
+    /// not in the schema fingerprint, so [`crate::Error::PlanStale`] cannot see it.
+    #[error(
+        "the plan is stale: it names {copy}, but the target no longer has it under that name; \
+         nothing was applied; plan again to review what would change now{note}"
+    )]
+    PlanStaleCopy {
+        /// The copy as a reader names it (`index public.t_2_v_idx`, say).
+        copy: String,
+        /// Empty, or that the plan was made by another version of pgmig.
         note: String,
     },
     /// `schema apply --plan`: the plan was applied, and the target's managed schema is not the one

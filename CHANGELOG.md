@@ -8,6 +8,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `schema apply --plan` now refuses a saved plan (`plan_stale`, naming the copy) when a detached
+  partition's copy of its parent's index or constraint that the plan names (to rename, drop,
+  alter or comment on) was renamed out of band after the plan was saved. The names are recorded
+  in the plan file (`partition_copies`) and checked against the target before anything applies;
+  they are not part of the schema fingerprint, whose meaning is unchanged. Plans saved before
+  this carry no copies and are checked by fingerprint only, as before.
 - The lint engine: `pgmig migrate lint [DIR]` (also `--dir`, `--last <n>`, `--shadow`) replays a
   migration directory in the shadow database and runs lint rules over the semantic change each
   statement makes, judging the schema inspected before and after it; earlier files are replayed
