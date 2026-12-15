@@ -284,3 +284,90 @@ fn a_partition_is_detached_without_its_copies_over_an_excluded_column() {
     let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
     assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
 }
+
+/// A column excluded only under a partition's own name is not excluded under its parent's, so
+/// the parent keeps its index over it and the partition keeps the copy mirroring it: a detach
+/// counts the copies against the parent's and must not refuse. The partition's own exclusion
+/// still applies to the detached table, which loses the column and its copy.
+#[test]
+fn a_partition_detaches_when_only_its_own_name_excludes_a_parent_index_column() {
+    let parent = "
+        CREATE TABLE t (id int NOT NULL, legacy text) PARTITION BY RANGE (id);
+        CREATE INDEX t_id_idx ON t (id);
+        CREATE INDEX t_legacy_idx ON t (legacy);
+        CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);";
+    let db = TestDb::new();
+    db.connect().batch(&format!("{parent} CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);")).expect("load");
+    let (mut sh, _db) = shadow();
+    sh.load(&format!(
+        "{parent}
+         CREATE TABLE t_2 (id int NOT NULL, legacy text);
+         CREATE INDEX t_2_by_id ON t_2 (id);"
+    ))
+    .expect("load");
+    let filter = Filter::parse::<&str, _>(&[], &["public.t_2.legacy"]).expect("filter");
+    let from = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    let to = filter_model(&inspect(sh.conn()).expect("inspect"), &filter);
+    let mut copies: Vec<&str> = from.tables[&q("t_2")].inherited.indexes.iter().map(|i| i.name.as_str()).collect();
+    copies.sort();
+    assert_eq!(copies, ["t_2_id_idx", "t_2_legacy_idx"]);
+    assert_eq!(from.tables[&q("t")].indexes.len(), 2, "the parent keeps both indexes");
+    let p = plan(&diff(&from, &to)).expect("plan");
+    assert_eq!(
+        p.statements,
+        [
+            "ALTER TABLE public.t DETACH PARTITION public.t_2",
+            "DROP INDEX public.t_2_legacy_idx",
+            "ALTER INDEX public.t_2_id_idx RENAME TO t_2_by_id",
+            "ALTER TABLE public.t_2 DROP COLUMN legacy",
+        ]
+    );
+    apply(&db.conninfo, &p).expect("apply");
+    let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
+}
+
+/// Depth two: with root `t`, sub-partition `t_1` and leaf `t_1_a`, excluding `legacy` only
+/// under `t_1` still keeps `t_1`'s copies of the root's indexes (its only ancestor is `t`),
+/// so the leaf keeps its copies of those too: each copy follows the parent entry it mirrors,
+/// and detaching the leaf counts its copies against `t_1`'s.
+#[test]
+fn a_leaf_partition_detaches_when_only_its_parent_excludes_a_root_index_column() {
+    let root = "
+        CREATE TABLE t (id int NOT NULL, legacy text) PARTITION BY RANGE (id);
+        CREATE INDEX t_id_idx ON t (id);
+        CREATE INDEX t_legacy_idx ON t (legacy);
+        CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100) PARTITION BY RANGE (id);";
+    let db = TestDb::new();
+    db.connect().batch(&format!("{root} CREATE TABLE t_1_a PARTITION OF t_1 FOR VALUES FROM (1) TO (50);")).expect("load");
+    let (mut sh, _db) = shadow();
+    sh.load(&format!(
+        "{root}
+         CREATE TABLE t_1_a (id int NOT NULL, legacy text);
+         CREATE INDEX t_1_a_by_id ON t_1_a (id);
+         CREATE INDEX t_1_a_by_legacy ON t_1_a (legacy);"
+    ))
+    .expect("load");
+    let filter = Filter::parse::<&str, _>(&[], &["public.t_1.legacy"]).expect("filter");
+    let from = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    let to = filter_model(&inspect(sh.conn()).expect("inspect"), &filter);
+    let sorted = |names: Vec<&str>| -> Vec<String> { names.into_iter().map(Into::into).collect() };
+    let mut sub: Vec<String> = sorted(from.tables[&q("t_1")].inherited.indexes.iter().map(|i| i.name.as_str()).collect());
+    sub.sort();
+    assert_eq!(sub, ["t_1_id_idx", "t_1_legacy_idx"]);
+    let mut leaf: Vec<String> = sorted(from.tables[&q("t_1_a")].inherited.indexes.iter().map(|i| i.name.as_str()).collect());
+    leaf.sort();
+    assert_eq!(leaf, ["t_1_a_id_idx", "t_1_a_legacy_idx"]);
+    let p = plan(&diff(&from, &to)).expect("plan");
+    assert_eq!(
+        p.statements,
+        [
+            "ALTER TABLE public.t_1 DETACH PARTITION public.t_1_a",
+            "ALTER INDEX public.t_1_a_id_idx RENAME TO t_1_a_by_id",
+            "ALTER INDEX public.t_1_a_legacy_idx RENAME TO t_1_a_by_legacy",
+        ]
+    );
+    apply(&db.conninfo, &p).expect("apply");
+    let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
+    assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
+}
