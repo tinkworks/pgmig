@@ -482,6 +482,61 @@ fn a_detached_and_renamed_partitions_copies_are_checked_under_its_old_name() {
     assert!(err.message.contains("t_2_v_idx"), "{}", err.message);
 }
 
+/// A foreign key copy (which the model does not hold on the partition, only on its parent) that
+/// the plan drops after detaching: renaming the copy on the child out of band is invisible to the
+/// fingerprint and to the parent's own foreign key, so the check must look at the child's
+/// constraints themselves and refuse, naming the copy, before anything applies.
+#[test]
+fn a_detached_partitions_renamed_foreign_key_copy_makes_the_plan_stale_naming_it() {
+    const PARENT: &str = "
+        CREATE TABLE ref_t (id int PRIMARY KEY);
+        CREATE TABLE t (id int NOT NULL, ref int, CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_ref_fk FOREIGN KEY (ref) REFERENCES ref_t (id))
+            PARTITION BY RANGE (id);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    // t_2 stands alone without the foreign key: the plan detaches it and drops its copy.
+    let to = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, ref int, CONSTRAINT t_2_pkey PRIMARY KEY (id));"
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert!(saved.plan.statements.iter().any(|s| s.contains("DROP CONSTRAINT t_ref_fk")), "{:?}", saved.plan.statements);
+    assert!(
+        saved
+            .partition_copies
+            .iter()
+            .any(|c| c.kind == PartitionCopyKind::Constraint && c.name == "t_ref_fk" && c.table == QualName::new("public", "t_2")),
+        "{:?}",
+        saved.partition_copies
+    );
+    let done = apply(&db, &saved).expect("apply unrenamed");
+    assert_eq!(done.fingerprint, saved.to);
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    // The catalog holds the child's copy under its own row: renaming it there is the out-of-band act.
+    let names = db
+        .connect()
+        .query("SELECT conname FROM pg_constraint WHERE conrelid = 'public.t_2'::regclass::oid AND contype = 'f'")
+        .expect("query");
+    assert_eq!(names, [[Some("t_ref_fk".to_owned())]], "{names:?}");
+    db.connect().batch("ALTER TABLE public.t_2 RENAME CONSTRAINT t_ref_fk TO t_ref_fk2").expect("rename the fk copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed fk copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("t_ref_fk"), "{}", err.message);
+    // Nothing was applied: t_2 is still a partition of t.
+    let rows = db.connect().query("SELECT count(*)::text FROM pg_inherits WHERE inhrelid = 'public.t_2'::regclass").expect("query");
+    assert_eq!(rows, [[Some("1".into())]]);
+}
+
 #[test]
 fn a_result_that_is_not_the_planned_state_is_an_error_after_the_changes_are_made() {
     let db = target(FROM);

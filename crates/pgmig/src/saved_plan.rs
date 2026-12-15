@@ -248,6 +248,11 @@ fn target_managed(target: &str, opts: &Options) -> Result<pgmig_model::Model> {
     Ok(opts.managed(&crate::load_model(&Source::Database(target.to_owned()), &ShadowSpec::default())?))
 }
 
+/// `s` as a SQL string literal.
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// The fingerprint of the objects `opts` manages in the database at `target`.
 fn target_fingerprint(target: &str, opts: &Options) -> Result<String> {
     Ok(pgmig_model::fingerprint(&target_managed(target, opts)?))
@@ -265,16 +270,49 @@ pub fn check_saved(target: &str, saved: &SavedPlan) -> Result<()> {
     if actual != saved.from {
         return Err(Error::PlanStale { expected: saved.from.clone(), actual, note: saved.version_note() });
     }
-    for copy in &saved.partition_copies {
-        let present = managed.tables.get(&copy.table).is_some_and(|t| match copy.kind {
+    // What the model proves: a key's or index's copy among the partition's inherited copies, and
+    // a check copy by its parent's check of the same name — the model holds a check copy only
+    // there, and the proxy is sound because a check copy cannot be renamed or dropped on the
+    // partition itself, so the parent's check under that name is the copy. A foreign key copy
+    // is in neither place (the model keeps only the parent's foreign key), yet it can be renamed
+    // on the child alone, so those are checked against the child's own rows below.
+    let in_model = |copy: &PartitionCopy| {
+        managed.tables.get(&copy.table).is_some_and(|t| match copy.kind {
             PartitionCopyKind::Index => t.inherited.indexes.iter().any(|i| i.name == copy.name),
-            // A key's copy is among the partition's inherited constraints; a check's or foreign
-            // key's copy carries its parent's name, which the model holds on the parent.
             PartitionCopyKind::Constraint => {
                 t.inherited.constraints.iter().any(|c| c.name == copy.name)
-                    || managed.partition_ancestors(&copy.table).iter().any(|a| a.constraints.iter().any(|c| c.name == copy.name))
+                    || managed
+                        .partition_ancestors(&copy.table)
+                        .iter()
+                        .any(|a| a.constraints.iter().any(|c| c.name == copy.name && c.kind == pgmig_model::ConstraintKind::Check))
             }
-        });
+        })
+    };
+    let unresolved: Vec<&PartitionCopy> = saved.partition_copies.iter().filter(|c| !in_model(c)).collect();
+    // The foreign key copies among them, by the names the target's child tables have them under.
+    let mut child_fks: BTreeSet<(QualName, String)> = BTreeSet::new();
+    let fk_tables: BTreeSet<&QualName> = unresolved.iter().filter(|c| c.kind == PartitionCopyKind::Constraint).map(|c| &c.table).collect();
+    if !fk_tables.is_empty() {
+        let mut conn = crate::Conn::connect(target)?;
+        for table in fk_tables {
+            let sql = format!(
+                "SELECT c.conname FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE n.nspname = {} AND t.relname = {} AND c.contype = 'f'",
+                literal(&table.schema),
+                literal(&table.name)
+            );
+            for row in conn.query(&sql)? {
+                if let Some(Some(name)) = row.first() {
+                    child_fks.insert((table.clone(), name.clone()));
+                }
+            }
+        }
+    }
+    for copy in &saved.partition_copies {
+        let present =
+            in_model(copy) || (copy.kind == PartitionCopyKind::Constraint && child_fks.contains(&(copy.table.clone(), copy.name.clone())));
         if !present {
             return Err(Error::PlanStaleCopy { copy: copy.describe(), note: saved.version_note() });
         }
