@@ -1400,6 +1400,7 @@ fn lint_error(e: pgmig_lint::Error) -> ApiError {
                 }
                 pgmig_lint::MigrateDirError::NotFound { .. } => ErrorCode::MigrationNotFound,
                 pgmig_lint::MigrateDirError::Ambiguous { .. } => ErrorCode::MigrationAmbiguous,
+                pgmig_lint::MigrateDirError::InMemory { .. } => ErrorCode::Usage,
             };
         }
         pgmig_lint::Error::Shadow(_) => err.code = ErrorCode::Shadow,
