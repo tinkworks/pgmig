@@ -548,7 +548,7 @@ fn a_column_hint_renames_its_serial_sequence_so_the_next_value_carries_on() {
     .expect("plan, verified");
     let mut statements = res.plan.statements.clone();
     if backend_name() == "pgmem" {
-        // pgmem keeps the old column as the sequence's owner after RENAME COLUMN (kaeawc/pgmem#306), so
+        // pgmem keeps the old column as the sequence's owner after RENAME COLUMN (tinkworks/pgmem#306), so
         // the diff adds an OWNED BY that Postgres does not need.
         statements.retain(|s| !s.contains("OWNED BY"));
     }

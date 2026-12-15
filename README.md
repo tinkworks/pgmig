@@ -2,12 +2,17 @@
 
 Postgres schema migrations from plain SQL. Write the schema you want; pgmig works out the
 migration, checks it, and runs it. No Docker: desired-state SQL runs in
-[pgmem](https://github.com/kaeawc/pgmem), an in-memory Postgres embedded in the process, and
+[pgmem](https://github.com/tinkworks/pgmem), an in-memory Postgres embedded in the process, and
 pgmig reads the result back from the catalog, so the plan follows Postgres' own semantics.
 
-Status: early. Only tables, columns and schemas are planned so far (milestone M0 in
-[docs/ROADMAP.md](docs/ROADMAP.md)). The design is in [DESIGN.md](DESIGN.md) and the full feature list in
-[docs/FEATURES.md](docs/FEATURES.md).
+Status: core schema management is implemented: inspect, diff, plan and apply of schemas, tables,
+columns and their attributes, constraints, indexes (including concurrent and partitioned), sequences,
+enums, domains, composite types, extensions and partitions; saved plans, drift checks, versioned
+migrations, `pgmig.toml` configuration, the lint engine with its first rules, the library API and the
+`pgmig-ffi` C ABI crate. Views, functions, triggers, policies, roles and grants, the rest of the lint
+rules, language bindings and tooling are in progress: see [docs/ROADMAP.md](docs/ROADMAP.md),
+[CHANGELOG.md](CHANGELOG.md) and the full feature list in [docs/FEATURES.md](docs/FEATURES.md). The
+design is in [DESIGN.md](DESIGN.md).
 
 ## Install
 
@@ -17,7 +22,7 @@ cargo add pgmig                # the library
 ```
 
 Prebuilt binaries for Linux (glibc and static musl), macOS and Windows are attached to each
-[GitHub release](https://github.com/kaeawc/pgmig/releases).
+[GitHub release](https://github.com/tinkworks/pgmig/releases).
 
 ## Try it
 

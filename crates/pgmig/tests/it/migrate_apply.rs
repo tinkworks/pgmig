@@ -599,7 +599,7 @@ fn count_users(db: &TestDb) -> String {
 
 /// Assertions are read-only whatever the mode: a data-modifying `WITH` is refused (25006) and its
 /// delete never commits, with the run's own work intact up to the failure.
-/// Real Postgres only: pgmem does not refuse a data-modifying `WITH` in a read-only transaction (kaeawc/pgmem#299)
+/// Real Postgres only: pgmem does not refuse a data-modifying `WITH` in a read-only transaction (tinkworks/pgmem#299)
 /// (`BEGIN READ ONLY; WITH d AS (DELETE FROM t RETURNING 1) SELECT true` succeeds and deletes).
 #[test]
 fn a_writing_assertion_is_refused_in_every_mode() {
@@ -624,7 +624,7 @@ fn a_writing_assertion_is_refused_in_every_mode() {
 }
 
 /// In `--tx-mode all` the read-only savepoint is rolled back: later statements of the run write.
-/// Real Postgres only: pgmem keeps `transaction_read_only` on after `ROLLBACK TO SAVEPOINT` (kaeawc/pgmem#300)
+/// Real Postgres only: pgmem keeps `transaction_read_only` on after `ROLLBACK TO SAVEPOINT` (tinkworks/pgmem#300)
 /// (`BEGIN; SAVEPOINT s; SET TRANSACTION READ ONLY; ROLLBACK TO SAVEPOINT s; SHOW transaction_read_only`
 /// prints `on`, Postgres `off`), so the run's next write fails with 25006.
 #[test]

@@ -87,7 +87,7 @@ pgmem is a pure-Rust, in-memory, Postgres-compatible database. pgmig starts it i
 its public `pgmem::Server` API (a server on a loopback port, with its own small runtime thread) and
 connects with the same `postgres` client it uses for real servers. One client code path for both
 backends means the inspector, planner and tests never know which one they're on. When pgmem offers
-a stable embedding API without the wire layer (kaeawc/pgmem#145), `pgmig-conn` can switch to it
+a stable embedding API without the wire layer (tinkworks/pgmem#145), `pgmig-conn` can switch to it
 without changing its callers.
 
 Rules:

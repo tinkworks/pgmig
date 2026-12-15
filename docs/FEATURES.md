@@ -1,7 +1,8 @@
 # pgmig feature list
 
-What pgmig will do, grouped by area. Each feature has an ID (used in issues and the roadmap) and the
-milestone it lands in (see [ROADMAP.md](ROADMAP.md)). Nothing here is implemented yet.
+What pgmig does and will do, grouped by area. Each feature has an ID (used in issues and the roadmap)
+and the milestone it lands in (see [ROADMAP.md](ROADMAP.md)). Implemented features are recorded in
+[CHANGELOG.md](../CHANGELOG.md); this list covers both shipped and planned work.
 
 Everything is open source under Apache-2.0. Nothing needs a hosted service: anything that would
 usually live in a hosted service (plan storage, drift history, migration registries) is a file in

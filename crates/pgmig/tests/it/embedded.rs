@@ -22,7 +22,7 @@ fn caller_conn(server: &pgmem::Server) -> Conn {
     let client =
         postgres::Config::from_str(&server.conninfo()).expect("pgmem conninfo").connect(postgres::NoTls).expect("caller-made client");
     let mut conn = Conn::from_client(client);
-    // As a new Postgres database has it (kaeawc/pgmem#178).
+    // As a new Postgres database has it (tinkworks/pgmem#178).
     conn.batch(pgmig::PUBLIC_SCHEMA_COMMENT_SQL).expect("comment public");
     conn
 }

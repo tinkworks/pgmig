@@ -16,8 +16,8 @@ Milestones: [docs/ROADMAP.md](docs/ROADMAP.md).
 - Every behaviour is checked against real Postgres: tests run on pgmem by default and on real
   Postgres when `PGMIG_TEST_DSN` is set (CI job `postgres`, versions 15 and later). A test that
   passes on pgmem but fails on Postgres is a bug in the test or in pgmig.
-- When pgmem disagrees with Postgres, file an issue on kaeawc/pgmem and reference it
-  (`kaeawc/pgmem#N`) wherever pgmig works around it or skips a check. Don't write around a pgmem gap
+- When pgmem disagrees with Postgres, file an issue on tinkworks/pgmem and reference it
+  (`tinkworks/pgmem#N`) wherever pgmig works around it or skips a check. Don't write around a pgmem gap
   silently.
 - Never parse desired-state SQL into the model in pgmig: execute it in the shadow database and
   inspect the catalog. Model fields hold what the server prints (`format_type`, `pg_get_expr`, ...).
