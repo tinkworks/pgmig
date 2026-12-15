@@ -68,8 +68,7 @@ fn validate_reports_diagnostics_with_their_position() {
     assert_eq!(d.code, ErrorCode::Load);
     assert_eq!(d.sqlstate.as_deref(), Some("42704"));
     assert_eq!(d.file.as_deref(), Some(file.0.as_path()));
-    // pgmem reports no error position (kaeawc/pgmem#166): the statement start stands in.
-    let want = if postgres_dsn().is_some() { (4, 8) } else { (3, 1) };
+    let want = (4, 8);
     assert_eq!((d.line, d.col), (Some(want.0), Some(want.1)), "{d}");
 
     let good = File::new("CREATE TABLE a (id int);\n");

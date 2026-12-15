@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use pgmig::{Options, ShadowSpec, Source};
 
-use crate::support::{TestDb, postgres_dsn, shadow};
+use crate::support::{TestDb, shadow};
 
 /// `other` holds namesakes of `public`'s `b` and `mood`: under `search_path = other, public` the
 /// server would print `public.b` and `public.mood` qualified, under the default unqualified.
@@ -16,8 +16,7 @@ const SCHEMA: &str = "CREATE SCHEMA other; \
      CREATE TABLE public.t (id serial, b int REFERENCES public.b, m public.mood DEFAULT 'a', ms public.mood[]);";
 
 /// A connection to `db` whose session `search_path` is `other, public`, as a role setting would
-/// make it. pgmem ignores startup options and `ALTER ROLE ... SET` (kaeawc/pgmem#227), so the
-/// session sets it itself.
+/// make it.
 fn connect_with_search_path(db: &TestDb) -> pgmig::Conn {
     let mut conn = db.connect();
     conn.batch("SET search_path = other, public").expect("set search_path");
@@ -38,12 +37,9 @@ fn a_target_with_another_search_path_has_no_changes() {
     assert!(changes.is_empty(), "{changes:?}");
 }
 
-/// On Postgres, through the library with the setting in the connection string, as a role's would be.
+/// Through the library with the setting in the connection string, as a role's would be.
 #[test]
 fn a_target_connection_with_another_search_path_plans_nothing() {
-    if postgres_dsn().is_none() {
-        return; // kaeawc/pgmem#227
-    }
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let file = std::env::temp_dir().join(format!("pgmig-search-path-{}-{}.sql", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&file, SCHEMA).expect("write sql");
@@ -81,7 +77,6 @@ fn inspect_prints_names_qualified_and_leaves_the_session_alone() {
     assert_eq!(t.column("ms").expect("ms").type_name, "public.mood[]");
     let id = t.column("id").expect("id");
     assert_eq!(id.default_sequences, [pgmig_model::QualName::new("public", "t_id_seq")]);
-    // pgmem prints `nextval('t_id_seq'::regclass)` (kaeawc/pgmem#226); inspection qualifies it.
     assert_eq!(id.default.as_deref(), Some("nextval('public.t_id_seq'::regclass)"));
 
     // Inspection opens no transaction: a statement that fails now does not leave one open.

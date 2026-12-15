@@ -276,17 +276,12 @@ fn replay_runs_a_file_in_one_transaction_split_at_commit_points() {
     let t2 = Tmp::new();
     let two = replay_files(&t2, &[("1_mood.sql", ENUM), ("2_use.sql", split)], &spec);
     two.expect("a commit point lets the new value be used");
-    if postgres_dsn().is_some() {
-        match one.expect_err("55P04 in one transaction") {
-            Error::Load { path, source, .. } => {
-                assert!(path.ends_with("2_use.sql"), "{path:?}");
-                assert_eq!(source.code.as_deref(), Some("55P04"), "{source}");
-            }
-            e => panic!("{e}"),
+    match one.expect_err("55P04 in one transaction") {
+        Error::Load { path, source, .. } => {
+            assert!(path.ends_with("2_use.sql"), "{path:?}");
+            assert_eq!(source.code.as_deref(), Some("55P04"), "{source}");
         }
-    } else {
-        // pgmem allows using a value added in the same transaction (kaeawc/pgmem#181).
-        one.expect("pgmem does not raise 55P04");
+        e => panic!("{e}"),
     }
 }
 

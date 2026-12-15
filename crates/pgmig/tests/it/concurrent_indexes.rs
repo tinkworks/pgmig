@@ -212,12 +212,9 @@ fn a_failed_concurrent_build_commits_nothing_and_says_how_to_remove_the_invalid_
     // The first unit stays applied.
     let columns = db.connect().query("SELECT count(*) FROM information_schema.columns WHERE table_name = 't'").expect("query");
     assert_eq!(columns, vec![vec![Some("3".to_owned())]]);
-    // Postgres leaves the failed build behind, INVALID; the statement in the message removes it.
-    // pgmem leaves nothing behind (kaeawc/pgmem#279), so there is nothing to check or drop there.
-    if postgres_dsn().is_some() {
-        assert_eq!(indexes(&db), [("t_a_idx".into(), false)]);
-        db.connect().batch("DROP INDEX CONCURRENTLY public.t_a_idx").expect("the suggested statement");
-    }
+    // The failed build is left behind, INVALID; the statement in the message removes it.
+    assert_eq!(indexes(&db), [("t_a_idx".into(), false)]);
+    db.connect().batch("DROP INDEX CONCURRENTLY public.t_a_idx").expect("the suggested statement");
     assert!(indexes(&db).is_empty());
 
     let json = serde_json::to_value(api::ApiError::from(&err)).expect("serialize");
@@ -272,9 +269,8 @@ fn verify_runs_statements_outside_a_transaction() {
         shadow: spec,
         options: concurrent(),
     });
-    // The plan's first statement is a DROP INDEX CONCURRENTLY, which Postgres refuses inside a
-    // transaction; pgmem accepts that one (kaeawc/pgmem#280) and refuses the CREATE INDEX
-    // CONCURRENTLY after it with the same SQLSTATE, so the check holds on both.
+    // The plan's first statement is a DROP INDEX CONCURRENTLY, which the server refuses inside a
+    // transaction.
     let err = err.expect_err("CONCURRENTLY inside a transaction");
     assert_eq!(err.code, ErrorCode::VerifyFailed, "{err}");
     assert_eq!(err.sqlstate.as_deref(), Some("25001"), "{err}");
@@ -577,11 +573,9 @@ fn a_failed_key_build_says_how_to_remove_the_invalid_index_and_leaves_the_constr
     let msg = err.to_string();
     assert!(msg.contains("INVALID index") && msg.contains("DROP INDEX CONCURRENTLY public.t_a_key"), "{msg}");
     assert!(key_indexes(&db).is_empty());
-    // Postgres leaves the failed build behind, INVALID (pgmem leaves nothing, kaeawc/pgmem#279).
-    if postgres_dsn().is_some() {
-        assert_eq!(indexes(&db), [("t_a_key".into(), false)]);
-        db.connect().batch("DROP INDEX CONCURRENTLY public.t_a_key").expect("the suggested statement");
-    }
+    // The failed build is left behind, INVALID.
+    assert_eq!(indexes(&db), [("t_a_key".into(), false)]);
+    db.connect().batch("DROP INDEX CONCURRENTLY public.t_a_key").expect("the suggested statement");
     assert!(indexes(&db).is_empty());
 }
 
