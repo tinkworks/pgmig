@@ -158,6 +158,21 @@ fn removing_a_value_behind_a_foreign_key_between_enum_columns_applies() {
 }
 
 #[test]
+fn removing_a_value_behind_a_composite_foreign_key_over_a_retyped_column_applies() {
+    // The composite key's definition does not change, but x is retyped on both sides, so the diff
+    // drops and adds the key itself around the type changes; the recreation must not carry it.
+    applies_and_round_trips(
+        "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \
+         CREATE TABLE public.o (m public.mood, x integer, UNIQUE (m, x)); \
+         CREATE TABLE public.c (m public.mood, x integer, FOREIGN KEY (m, x) REFERENCES public.o(m, x)); \
+         INSERT INTO public.o VALUES ('sad', 1), ('happy', 2); INSERT INTO public.c VALUES ('sad', 1), ('happy', 2);",
+        "CREATE TYPE public.mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE public.o (m public.mood, x bigint, UNIQUE (m, x)); \
+         CREATE TABLE public.c (m public.mood, x bigint, FOREIGN KEY (m, x) REFERENCES public.o(m, x));",
+    );
+}
+
+#[test]
 fn removing_a_value_behind_a_self_referencing_foreign_key_applies() {
     applies_and_round_trips(
         "CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy'); \

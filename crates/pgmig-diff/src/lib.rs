@@ -1063,14 +1063,18 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
 
 /// Constraint changes: the constraints of new tables not created with them, and those of tables
 /// both models have (see the module doc).
-fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
-    let target = |t: &QualName, c: &Constraint| CommentTarget::Constraint { table: t.clone(), name: c.name.clone() };
+/// The constraint steps of the tables both models have, with a keep or alter promoted to a
+/// replace where the key uses a removed referenced unique/index or a retyped column (see
+/// [`diff_constraints`]). Shared with the enum recreation's enumeration, which may carry only
+/// the constraints this leaves standing (keep, alter, rename): carrying a replaced one too
+/// would drop it twice.
+fn promoted_steps<'a>(a: &'a Model, b: &'a Model) -> Vec<(&'a QualName, Vec<Step<'a>>)> {
     let kept: Vec<(&Table, &Table)> = b.tables.values().filter_map(|t| Some((a.tables.get(&t.name)?, t))).collect();
-    let steps: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new))).collect();
+    let raw: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new))).collect();
     // Constraints and indexes of `a` that stop existing under their name: a foreign key using one
     // must go too.
     let mut removed = removed_indexes(a, b);
-    for (table, steps) in &steps {
+    for (table, steps) in &raw {
         for step in steps {
             if let Step::Replace(o, _) | Step::Drop(o) = step {
                 removed.insert(((*table).clone(), o.name.clone()));
@@ -1091,6 +1095,25 @@ fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
             && (o.columns.iter().any(|c| retyped(table, c))
                 || o.references.as_ref().is_some_and(|r| r.columns.iter().any(|c| retyped(&r.table, c))))
     };
+    raw.into_iter()
+        .map(|(table, steps)| {
+            (
+                table,
+                steps
+                    .into_iter()
+                    .map(|step| match step {
+                        Step::Keep(o, c) | Step::Alter(o, c) if uses_removed(o) || uses_retyped(table, o) => Step::Replace(o, c),
+                        other => other,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    let target = |t: &QualName, c: &Constraint| CommentTarget::Constraint { table: t.clone(), name: c.name.clone() };
+    let steps = promoted_steps(a, b);
 
     for (name, table) in &b.tables {
         if a.tables.contains_key(name) {
@@ -1105,10 +1128,6 @@ fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     }
     for (table, steps) in steps {
         for step in steps {
-            let step = match step {
-                Step::Keep(o, c) | Step::Alter(o, c) if uses_removed(o) || uses_retyped(table, o) => Step::Replace(o, c),
-                other => other,
-            };
             match step {
                 Step::Keep(o, c) => set_comment(target(table, c), o.comment.as_ref(), c.comment.as_ref(), changes),
                 Step::Alter(o, c) => {
@@ -1253,38 +1272,32 @@ fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, change
     // Constraints and indexes dropped before the conversion and added again after it: those the
     // server prints casting to the type, and the foreign keys touching a converted column on
     // either side (a foreign key never casts, but Postgres refuses the column's type change while
-    // the two sides disagree). Only ones the diff itself leaves standing are carried — a keep
-    // (same name, same definition), a foreign key that only changes deferrability under the same
-    // name (its alter follows), or a rename (its name is the one constraint, of its kind and full
-    // definition, that the diff renames; re-adding under the old name leaves the rename to
-    // follow). Anything else is its own drop and add (or drop alone), ordered around the
-    // conversion by the planner: carrying it too would drop it twice. Matching another
-    // constraint's definition by name-blind comparison would carry exactly those.
+    // the two sides disagree). Only constraints the diff itself leaves standing are carried —
+    // the keep, alter and rename of [`promoted_steps`], promotion included: a replaced one is
+    // the diff's own drop and add, ordered around the conversion by the planner, and carrying it
+    // too would drop it twice. An index is carried only where the diff leaves it standing too:
+    // the same name with the same definition (a renamed or replaced index is its own drop and
+    // create, and indexes have no promotion of their own).
+    let standing: BTreeSet<(QualName, String)> = promoted_steps(a_model, b_model)
+        .iter()
+        .flat_map(|(table, steps)| {
+            steps.iter().filter_map(|step| match step {
+                Step::Keep(o, _) | Step::Alter(o, _) | Step::Rename(o, _) => Some(((*table).clone(), o.name.clone())),
+                _ => None,
+            })
+        })
+        .collect();
     for (tname, new_table) in &b_model.tables {
         let Some(old_table) = a_model.tables.get(tname) else { continue };
-        let gone: Vec<&Constraint> =
-            old_table.constraints.iter().filter(|o| !new_table.constraints.iter().any(|n| n.name == o.name)).collect();
-        let added: Vec<&Constraint> =
-            new_table.constraints.iter().filter(|n| !old_table.constraints.iter().any(|o| o.name == n.name)).collect();
-        let renamed = match (&gone[..], &added[..]) {
-            ([o], [n]) if o.kind == n.kind && o.definition == n.definition => Some(o.name.as_str()),
-            _ => None,
-        };
         for c in &old_table.constraints {
-            let standing = renamed == Some(c.name.as_str())
-                || new_table.constraints.iter().any(|n| {
-                    n.name == c.name
-                        && n.kind == c.kind
-                        && (n.definition == c.definition
-                            || (c.kind == ConstraintKind::ForeignKey
-                                && n.definition_without_deferrability() == c.definition_without_deferrability()))
-                });
-            if standing && (casts_to(&c.definition, &b.name) || fk_touches_converted(c, tname, a_model, b_model, &b.name)) {
+            if standing.contains(&(tname.clone(), c.name.clone()))
+                && (casts_to(&c.definition, &b.name) || fk_touches_converted(c, tname, a_model, b_model, &b.name))
+            {
                 constraints.push(EnumConstraintUse { table: tname.clone(), constraint: c.clone() });
             }
         }
         for i in &old_table.indexes {
-            if casts_to(&i.definition, &b.name) && new_table.indexes.iter().any(|n| n.definition == i.definition) {
+            if casts_to(&i.definition, &b.name) && new_table.index(&i.name).is_some_and(|n| n.definition == i.definition) {
                 indexes.push(EnumIndexUse { table: tname.clone(), index: i.clone() });
             }
         }
@@ -2155,13 +2168,25 @@ mod tests {
                 constraint: fkey("c_m_fkey", "FOREIGN KEY (m) REFERENCES public.o(m)", "m", &o, "m")
             }]
         );
-        // Only the referenced side converts (the referencing column is another type): still carried.
-        let mut referencing_only = enums(&["a", "b"]);
-        referencing_only.tables.insert(o.clone(), table_with(&o, vec![enum_column("m", "public.mood", None)]));
-        referencing_only.tables.insert(c.clone(), table_with(&c, vec![col("m", "integer")]));
-        referencing_only.tables.get_mut(&c).expect("c").constraints =
-            vec![fkey("c_m_fkey", "FOREIGN KEY (m) REFERENCES public.o(m)", "m", &o, "m")];
-        assert_eq!(recreated(&referencing_only).len(), 1);
+        // Only the referenced side converts (the referencing column keeps another type in both
+        // models): still carried.
+        let referencing_only = |labels: &[&str]| {
+            let mut m = enums(labels);
+            m.tables.insert(o.clone(), table_with(&o, vec![enum_column("m", "public.mood", None)]));
+            let mut referencing = table_with(&c, vec![col("m", "integer")]);
+            referencing.constraints = vec![fkey("c_m_fkey", "FOREIGN KEY (m) REFERENCES public.o(m)", "m", &o, "m")];
+            m.tables.insert(c.clone(), referencing);
+            m
+        };
+        let standing = diff(&referencing_only(&["a", "b"]), &referencing_only(&["a"]));
+        assert_eq!(
+            standing.iter().find_map(|change| match change {
+                Change::RecreateEnum { constraints, .. } => Some(constraints.len()),
+                _ => None,
+            }),
+            Some(1),
+            "{standing:?}"
+        );
         // A changed key is its own drop and add, not carried (no double drop).
         let changed = with_fk(&["a", "b"], "FOREIGN KEY (m) REFERENCES public.o(m) ON DELETE CASCADE");
         assert!(recreated(&changed).is_empty(), "{:?}", diff(&changed, &with_fk(&["a"], "FOREIGN KEY (m) REFERENCES public.o(m)")));
@@ -2221,6 +2246,85 @@ mod tests {
         let a = model(&["a", "b"], vec![plain("c_m_fkey"), plain("c_m_fkey_twin")]);
         let b = model(&["a"], vec![plain("c_m_fkey_twin")]);
         assert_eq!(names(&carried(&a, &b)), ["c_m_fkey_twin".to_owned()]);
+    }
+
+    #[test]
+    fn a_foreign_key_promoted_to_replace_is_not_carried_by_the_recreation() {
+        // The diff promotes a keep/alter to its own drop+add when the key uses a retyped column
+        // or a replaced referenced unique; carrying such a key would drop it twice.
+        let o = QualName::new("public", "o");
+        let c = QualName::new("public", "c");
+        let constraint = |name: &str, kind: ConstraintKind, definition: &str, columns: &[&str]| Constraint {
+            name: name.into(),
+            kind,
+            definition: definition.into(),
+            columns: columns.iter().map(|s| s.to_string()).collect(),
+            references: None,
+            deferrable: false,
+            deferred: false,
+            validated: true,
+            comment: None,
+            index_definition: None,
+            on_partitioned_table: false,
+        };
+        let carried = |a: &Model, b: &Model| {
+            diff(a, b)
+                .into_iter()
+                .find_map(|change| match change {
+                    Change::RecreateEnum { constraints, .. } => Some(constraints),
+                    _ => None,
+                })
+                .expect("a recreation")
+        };
+        let own_drop_add = |a: &Model, b: &Model, name: &str| {
+            let changes = diff(a, b);
+            changes.iter().any(|ch| matches!(ch, Change::DropConstraint { constraint, .. } if constraint.name == name))
+                && changes.iter().any(|ch| matches!(ch, Change::AddConstraint { constraint, .. } if constraint.name == name))
+        };
+
+        // Composite key over (mood, x), x retyped int -> bigint on both sides: the key's
+        // definition does not change (a raw keep), but the diff replaces it.
+        let model = |labels: &[&str], x_type: &str| {
+            let mut m = enums(labels);
+            let unique = constraint("o_m_x_key", ConstraintKind::Unique, "UNIQUE (m, x)", &["m", "x"]);
+            let mut referenced = table_with(&o, vec![enum_column("m", "public.mood", None), col("x", x_type)]);
+            referenced.constraints = vec![unique];
+            m.tables.insert(o.clone(), referenced);
+            let mut fk = constraint("c_m_x_fkey", ConstraintKind::ForeignKey, "FOREIGN KEY (m, x) REFERENCES public.o(m, x)", &["m", "x"]);
+            fk.references = Some(pgmig_model::References {
+                table: o.clone(),
+                columns: vec!["m".into(), "x".into()],
+                constraint: Some("o_m_x_key".into()),
+            });
+            let mut referencing = table_with(&c, vec![enum_column("m", "public.mood", None), col("x", x_type)]);
+            referencing.constraints = vec![fk];
+            m.tables.insert(c.clone(), referencing);
+            m
+        };
+        let a = model(&["a", "b"], "integer");
+        let b = model(&["a"], "bigint");
+        assert!(carried(&a, &b).is_empty(), "{:?}", diff(&a, &b));
+        assert!(own_drop_add(&a, &b, "c_m_x_fkey"));
+
+        // The referenced unique is replaced (its definition changes): a key using it is promoted
+        // the same way, though nothing it uses is retyped.
+        let model = |labels: &[&str], unique_definition: &str| {
+            let mut m = enums(labels);
+            let mut referenced = table_with(&o, vec![enum_column("m", "public.mood", None)]);
+            referenced.constraints = vec![constraint("o_m_key", ConstraintKind::Unique, unique_definition, &["m"])];
+            m.tables.insert(o.clone(), referenced);
+            let mut fk = constraint("c_m_fkey", ConstraintKind::ForeignKey, "FOREIGN KEY (m) REFERENCES public.o(m)", &["m"]);
+            fk.references =
+                Some(pgmig_model::References { table: o.clone(), columns: vec!["m".into()], constraint: Some("o_m_key".into()) });
+            let mut referencing = table_with(&c, vec![enum_column("m", "public.mood", None)]);
+            referencing.constraints = vec![fk];
+            m.tables.insert(c.clone(), referencing);
+            m
+        };
+        let a = model(&["a", "b"], "UNIQUE (m)");
+        let b = model(&["a"], "UNIQUE (m) NULLS NOT DISTINCT");
+        assert!(carried(&a, &b).is_empty(), "{:?}", diff(&a, &b));
+        assert!(own_drop_add(&a, &b, "c_m_fkey"));
     }
 
     #[test]
