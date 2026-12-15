@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pgmig::api::{self, ApplySavedRequest, ErrorCode, SchemaPlanRequest};
-use pgmig::{ChangeKind, Filter, Options, SavedPlan, ShadowSpec, Source};
+use pgmig::{ChangeKind, Filter, Options, PartitionCopy, PartitionCopyKind, SavedPlan, ShadowSpec, Source};
+use pgmig_model::QualName;
 
 use crate::support::{TestDb, postgres_dsn};
 
@@ -275,6 +276,265 @@ fn a_policy_that_skips_changes_does_not_expect_the_desired_fingerprint() {
     assert!(!done.compared);
     assert_ne!(done.fingerprint, saved.to);
     assert_eq!(column_count(&db, "t"), "2");
+}
+
+/// A plan that detaches a partition names the partition's copies of its parent's key and index
+/// (their names are not in the fingerprint); renaming one out of band makes the plan stale,
+/// under that copy's name, before anything is applied. Unrenamed, the plan applies as before.
+#[test]
+fn a_detached_partitions_renamed_copy_makes_the_plan_stale_naming_it() {
+    const PARENT: &str = "
+        CREATE TABLE t (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''))
+            PARTITION BY RANGE (id);
+        CREATE INDEX t_v_idx ON t (v);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    let to = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_2_id PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''));
+         CREATE INDEX t_2_by_v ON t_2 (v);"
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+
+    // Unrenamed: the plan detaches t_2 and renames its copies, and it applies.
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert_eq!(
+        saved.plan.statements,
+        [
+            "ALTER TABLE public.t DETACH PARTITION public.t_2",
+            "ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_id",
+            "ALTER INDEX public.t_2_v_idx RENAME TO t_2_by_v",
+        ]
+    );
+    let t2 = QualName::new("public", "t_2");
+    assert_eq!(
+        saved.partition_copies,
+        [
+            PartitionCopy { table: t2.clone(), kind: PartitionCopyKind::Index, name: "t_2_v_idx".into() },
+            PartitionCopy { table: t2, kind: PartitionCopyKind::Constraint, name: "t_2_pkey".into() },
+        ]
+    );
+    // And the file carries them, to be checked against the target at apply.
+    assert_eq!(SavedPlan::parse(&saved.to_json()).expect("parse"), saved);
+    let done = apply(&db, &saved).expect("apply unrenamed");
+    assert_eq!(done.fingerprint, saved.to);
+
+    // The index copy renamed out of band: the fingerprint cannot see it, so the copy check refuses.
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    db.connect().batch("ALTER INDEX public.t_2_v_idx RENAME TO t_2_other").expect("rename the copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("t_2_v_idx"), "{}", err.message);
+    assert_eq!(
+        api::schema_check_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: saved.clone() }).expect_err("check").code,
+        ErrorCode::PlanStale
+    );
+    // Nothing was applied: t_2 is still a partition, under the name it was renamed to.
+    let names = db.connect().query("SELECT indexname FROM pg_indexes WHERE tablename = 't_2'").expect("query");
+    assert!(names.iter().any(|r| r[0].as_deref() == Some("t_2_other")), "{names:?}");
+
+    // The key copy renamed out of band refuses the same way, naming the constraint.
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    db.connect().batch("ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_other").expect("rename the key copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed key copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("t_2_pkey"), "{}", err.message);
+
+    // A plan with no detached-partition copies carries none.
+    let db = target(FROM);
+    let plain = plan(&db, &t.sql(TO), &spec, Options::default());
+    let file: serde_json::Value = serde_json::from_str(&plain.to_json()).expect("json");
+    assert!(file.get("partition_copies").is_none(), "{file}");
+}
+
+/// A kept copy whose comment changes is named by the plan (`COMMENT ON INDEX`), so it is recorded
+/// like a renamed one: renaming it out of band after saving is `plan_stale`, naming it, before
+/// anything applies.
+#[test]
+fn a_comment_on_a_detached_partitions_kept_copy_makes_the_plan_name_it() {
+    const PARENT: &str = "
+        CREATE TABLE t (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''))
+            PARTITION BY RANGE (id);
+        CREATE INDEX t_v_idx ON t (v);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    let to = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_2_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''));
+         CREATE INDEX t_2_v_idx ON t_2 (v);
+         COMMENT ON INDEX t_2_v_idx IS 'by v';"
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert_eq!(saved.plan.statements, ["ALTER TABLE public.t DETACH PARTITION public.t_2", "COMMENT ON INDEX public.t_2_v_idx IS 'by v'"]);
+    assert_eq!(
+        saved.partition_copies,
+        [PartitionCopy { table: QualName::new("public", "t_2"), kind: PartitionCopyKind::Index, name: "t_2_v_idx".into() }]
+    );
+    let done = apply(&db, &saved).expect("apply unrenamed");
+    assert_eq!(done.fingerprint, saved.to);
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    db.connect().batch("ALTER INDEX public.t_2_v_idx RENAME TO t_2_other").expect("rename the copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("index public.t_2_v_idx"), "{}", err.message);
+    // Nothing was applied: the detach never ran, so t_2 is still a partition of t.
+    let rows = db.connect().query("SELECT count(*)::text FROM pg_inherits WHERE inhrelid = 'public.t_2'::regclass").expect("query");
+    assert_eq!(rows, [[Some("1".into())]]);
+}
+
+/// A comment on a check the detached partition has from its parent is named under the parent's
+/// name, which the partition's model holds on the parent, not among its inherited copies: it is
+/// recorded, and the unrenamed target still applies.
+#[test]
+fn a_comment_on_a_detached_partitions_check_from_its_parent_makes_the_plan_name_it() {
+    const PARENT: &str = "
+        CREATE TABLE t (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''))
+            PARTITION BY RANGE (id);
+        CREATE INDEX t_v_idx ON t (v);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    let to = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_2_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''));
+         CREATE INDEX t_2_v_idx ON t_2 (v);
+         COMMENT ON CONSTRAINT t_v_check ON t_2 IS 'non-empty';"
+    );
+    let (spec, _keep) = shadow();
+    let t = Tmp::new();
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert!(saved.plan.statements.iter().any(|s| s.starts_with("COMMENT ON CONSTRAINT t_v_check")), "{:?}", saved.plan.statements);
+    assert!(
+        saved.partition_copies.iter().any(|c| c.kind == PartitionCopyKind::Constraint && c.name == "t_v_check"),
+        "{:?}",
+        saved.partition_copies
+    );
+    let done = apply(&db, &saved).expect("apply unrenamed");
+    assert_eq!(done.fingerprint, saved.to);
+}
+
+/// A detached partition that the plan also renames keeps its copies recorded under the name the
+/// target has it by, before the plan runs: the unrenamed target applies, and a copy renamed out
+/// of band still refuses, naming it.
+#[test]
+fn a_detached_and_renamed_partitions_copies_are_checked_under_its_old_name() {
+    const PARENT: &str = "
+        CREATE TABLE t (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''))
+            PARTITION BY RANGE (id);
+        CREATE INDEX t_v_idx ON t (v);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    let to = format!(
+        "-- pgmig:rename table public.t_2 t_2_new\n\
+         {PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2_new (id int NOT NULL, v text DEFAULT 'x', CONSTRAINT t_2_id PRIMARY KEY (id), CONSTRAINT t_v_check CHECK (v <> ''));
+         CREATE INDEX t_2_by_v ON t_2_new (v);"
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert!(saved.plan.statements.iter().any(|s| s == "ALTER TABLE public.t_2 RENAME TO t_2_new"), "{:?}", saved.plan.statements);
+    assert!(saved.plan.statements.iter().any(|s| s.contains("DETACH PARTITION public.t_2")), "{:?}", saved.plan.statements);
+    let t2 = QualName::new("public", "t_2");
+    assert_eq!(
+        saved.partition_copies,
+        [
+            PartitionCopy { table: t2.clone(), kind: PartitionCopyKind::Index, name: "t_2_v_idx".into() },
+            PartitionCopy { table: t2, kind: PartitionCopyKind::Constraint, name: "t_2_pkey".into() },
+        ]
+    );
+    let done = apply(&db, &saved).expect("apply on the unrenamed target");
+    assert_eq!(done.fingerprint, saved.to);
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    db.connect().batch("ALTER INDEX public.t_2_v_idx RENAME TO t_2_other").expect("rename the copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("t_2_v_idx"), "{}", err.message);
+}
+
+/// A foreign key copy (which the model does not hold on the partition, only on its parent) that
+/// the plan drops after detaching: renaming the copy on the child out of band is invisible to the
+/// fingerprint and to the parent's own foreign key, so the check must look at the child's
+/// constraints themselves and refuse, naming the copy, before anything applies.
+#[test]
+fn a_detached_partitions_renamed_foreign_key_copy_makes_the_plan_stale_naming_it() {
+    const PARENT: &str = "
+        CREATE TABLE ref_t (id int PRIMARY KEY);
+        CREATE TABLE t (id int NOT NULL, ref int, CONSTRAINT t_pkey PRIMARY KEY (id), CONSTRAINT t_ref_fk FOREIGN KEY (ref) REFERENCES ref_t (id))
+            PARTITION BY RANGE (id);";
+    let from = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);"
+    );
+    // t_2 stands alone without the foreign key: the plan detaches it and drops its copy.
+    let to = format!(
+        "{PARENT}
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t_2 (id int NOT NULL, ref int, CONSTRAINT t_2_pkey PRIMARY KEY (id));"
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    assert!(saved.plan.statements.iter().any(|s| s.contains("DROP CONSTRAINT t_ref_fk")), "{:?}", saved.plan.statements);
+    assert!(
+        saved
+            .partition_copies
+            .iter()
+            .any(|c| c.kind == PartitionCopyKind::Constraint && c.name == "t_ref_fk" && c.table == QualName::new("public", "t_2")),
+        "{:?}",
+        saved.partition_copies
+    );
+    let done = apply(&db, &saved).expect("apply unrenamed");
+    assert_eq!(done.fingerprint, saved.to);
+
+    let db = target(&from);
+    let saved = plan(&db, &t.sql(&to), &spec, Options::default());
+    // The catalog holds the child's copy under its own row: renaming it there is the out-of-band act.
+    let names = db
+        .connect()
+        .query("SELECT conname FROM pg_constraint WHERE conrelid = 'public.t_2'::regclass::oid AND contype = 'f'")
+        .expect("query");
+    assert_eq!(names, [[Some("t_ref_fk".to_owned())]], "{names:?}");
+    db.connect().batch("ALTER TABLE public.t_2 RENAME CONSTRAINT t_ref_fk TO t_ref_fk2").expect("rename the fk copy by hand");
+    let err = apply(&db, &saved).expect_err("the renamed fk copy is stale");
+    assert_eq!(err.code, ErrorCode::PlanStale);
+    assert!(err.message.contains("t_ref_fk"), "{}", err.message);
+    // Nothing was applied: t_2 is still a partition of t.
+    let rows = db.connect().query("SELECT count(*)::text FROM pg_inherits WHERE inhrelid = 'public.t_2'::regclass").expect("query");
+    assert_eq!(rows, [[Some("1".into())]]);
 }
 
 #[test]
