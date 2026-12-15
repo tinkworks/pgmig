@@ -677,6 +677,7 @@ dependencies = [
  "clap",
  "pgmem",
  "pgmig",
+ "pgmig-lint",
  "serde",
  "serde_json",
 ]
@@ -718,6 +719,21 @@ version = "0.1.0"
 dependencies = [
  "pgmig-conn",
  "pgmig-model",
+ "thiserror",
+]
+
+[[package]]
+name = "pgmig-lint"
+version = "0.1.0"
+dependencies = [
+ "pgmig-conn",
+ "pgmig-inspect",
+ "pgmig-migrate",
+ "pgmig-model",
+ "pgmig-shadow",
+ "pgmig-sql",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

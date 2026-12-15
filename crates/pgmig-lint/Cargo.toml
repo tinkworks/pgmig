@@ -1,0 +1,29 @@
+[package]
+name = "pgmig-lint"
+description = "pgmig's lint engine: rules over the semantic change each migration statement makes, with configuration, suppression and reporters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lib]
+# Doctests compile and link one binary per example; unit tests cover the same ground far faster.
+doctest = false
+
+[dependencies]
+pgmig-conn = { workspace = true }
+pgmig-inspect = { workspace = true }
+pgmig-migrate = { workspace = true }
+pgmig-model = { workspace = true }
+pgmig-shadow = { workspace = true }
+pgmig-sql = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

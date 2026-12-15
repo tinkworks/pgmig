@@ -11,7 +11,8 @@ use serde::Serialize;
 const AFTER_HELP: &str = "\
 Exit codes:
   0  success
-  1  error (also: `schema validate` or `migrate validate` found errors)
+  1  error (also: `schema validate` or `migrate validate` found errors; `migrate lint`
+     reported an error-level finding)
   2  usage error (unknown flag, missing argument)
   3  `--exit-code` was given and the plan is not empty (`migrate status`: the database is not up
      to date: files pending, or problems); `drift check` (always): the database drifted
@@ -34,7 +35,10 @@ diff`), `include`, `exclude`, `schema`,
 `lock_name`, `lock_timeout`, `before_sql`, `after_sql`. `[migrations] revisions_schema` (default
 `pgmig`) names the schema of the revisions table; pgmig never manages that schema. `[diff] skip`
 is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true` is --concurrent-indexes, `[diff] if_exists = true` is --if-exists,
-`[diff] cascade = true` is --cascade. `[env.NAME]` sections, selected with --env NAME,
+`[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint`: each key is a
+lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
+(`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true }` (`force` means
+`-- pgmig:nolint` cannot suppress the rule). `[env.NAME]` sections, selected with --env NAME,
 override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
@@ -359,6 +363,26 @@ enum MigrateCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Lint the migration files: replay them in the shadow database and run the lint rules
+    /// over the semantic change each statement makes. Findings print as
+    /// `file:line:col: level [rule]: message` (text), one JSON document, or GitHub
+    /// annotations (`--format github`). Rule levels and `force` come from `[lint.rules]` in
+    /// the config file; `-- pgmig:nolint [rule...]` on a file or a statement suppresses a
+    /// rule there unless it is forced. Exits 1 when an error-level finding is reported.
+    Lint {
+        /// The migration directory (config: `[migrations] dir`).
+        #[arg(conflicts_with = "dir")]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        dir: DirArg,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        /// Lint only the last N migration files; earlier files are replayed only.
+        #[arg(long, value_name = "N")]
+        last: Option<usize>,
+        #[command(flatten)]
+        format: LintFormatArg,
+    },
 }
 
 #[derive(clap::Args)]
@@ -580,6 +604,22 @@ struct FormatArg {
     /// Output format: `text` (the default), or `json` (one JSON document on stdout; errors too).
     #[arg(long, value_enum)]
     format: Option<Format>,
+}
+
+/// `migrate lint` alone also prints GitHub workflow annotations.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LintFormat {
+    Text,
+    Json,
+    Github,
+}
+
+#[derive(clap::Args)]
+struct LintFormatArg {
+    /// Output format: `text` (the default), `json` (one JSON document on stdout), or
+    /// `github` (one `::error`/`::warning` annotation per finding on stdout).
+    #[arg(long, value_enum)]
+    format: Option<LintFormat>,
 }
 
 #[derive(clap::Args)]
@@ -866,6 +906,13 @@ impl Cli {
             )
             | Command::Drift(DriftCommand::Check { format, .. })
             | Command::Config(ConfigCommand::Validate { format }) => format.format,
+            // Only lint's json is the shared json (its errors print as JSON too); github
+            // annotations and text both report failures as text.
+            Command::Migrate(MigrateCommand::Lint { format, .. }) => match format.format {
+                Some(LintFormat::Json) => Some(Format::Json),
+                Some(_) => Some(Format::Text),
+                None => None,
+            },
         }
     }
 }
@@ -1245,6 +1292,25 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 Format::Json => print_json(&res)?,
             }
         }
+        MigrateCommand::Lint { path, dir: d, shadow, last, format: lf } => {
+            // The lint flag wins; without it, the shared format (a config `format = "json"`
+            // included) decides between text and json.
+            let lint_format = lf.format.unwrap_or(match format {
+                Format::Json => LintFormat::Json,
+                Format::Text => LintFormat::Text,
+            });
+            let dir = need(path.or(d.dir), s.migrations_dir.clone().map(PathBuf::from), "DIR", "migrations.dir")?;
+            let shadow = shadow.shadow.or_else(|| s.shadow.clone()).unwrap_or_else(|| "pgmem".to_owned());
+            let report = pgmig_lint::lint_dir(&dir, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &pgmig_lint::Options { last })
+                .map_err(lint_error)?;
+            match lint_format {
+                LintFormat::Text => print!("{}", report.to_text()),
+                LintFormat::Github => print!("{}", report.to_github()),
+                LintFormat::Json => print_json(&report)?,
+            }
+            std::io::stdout().flush()?;
+            return Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+        }
         // Handled by `run`, which knows where `url` came from.
         MigrateCommand::Apply { .. } | MigrateCommand::Status { .. } | MigrateCommand::Set { .. } => {
             unreachable!("migrate apply, status and set are run by `run`")
@@ -1268,6 +1334,82 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `[lint.rules]` as the lint engine reads it: levels were checked when the config file was
+/// read, so a bad one here is a usage error.
+fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
+    let mut config = pgmig_lint::LintConfig::default();
+    for (name, entry) in s.lint_rules.iter().flatten() {
+        let level = entry
+            .level
+            .as_deref()
+            .map(str::parse::<pgmig_lint::Level>)
+            .transpose()
+            .map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
+        config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false) });
+    }
+    Ok(config)
+}
+
+/// A lint engine failure as the CLI reports it: the same codes the library's own errors get.
+fn lint_error(e: pgmig_lint::Error) -> ApiError {
+    use api::ErrorCode;
+    let mut err = ApiError {
+        code: ErrorCode::Usage,
+        message: e.to_string(),
+        sqlstate: None,
+        file: None,
+        line: None,
+        col: None,
+        apply: None,
+        migration: None,
+        verify: None,
+    };
+    match &e {
+        pgmig_lint::Error::Io { path, .. } | pgmig_lint::Error::Utf8 { path, .. } => {
+            err.code = ErrorCode::Io;
+            err.file = Some(path.clone());
+        }
+        pgmig_lint::Error::Split { path, source } => {
+            err.code = ErrorCode::Split;
+            err.file = Some(path.clone());
+            err.line = Some(source.pos.line);
+            err.col = Some(source.pos.col);
+        }
+        pgmig_lint::Error::Load { path, pos, source } => {
+            err.code = ErrorCode::Load;
+            err.file = Some(path.clone());
+            err.line = Some(pos.line);
+            err.col = Some(pos.col);
+            err.sqlstate = source.code.clone();
+        }
+        pgmig_lint::Error::Migrate(m) => {
+            err.code = match m {
+                pgmig_lint::MigrateDirError::Io { path, .. } => {
+                    err.file = Some(path.clone());
+                    ErrorCode::Io
+                }
+                pgmig_lint::MigrateDirError::Name { path, .. } | pgmig_lint::MigrateDirError::Exists { path } => {
+                    err.file = Some(path.clone());
+                    ErrorCode::MigrationName
+                }
+                pgmig_lint::MigrateDirError::DuplicateVersion { second, .. } => {
+                    err.file = Some(second.clone());
+                    ErrorCode::MigrationName
+                }
+                pgmig_lint::MigrateDirError::NotFound { .. } => ErrorCode::MigrationNotFound,
+                pgmig_lint::MigrateDirError::Ambiguous { .. } => ErrorCode::MigrationAmbiguous,
+                pgmig_lint::MigrateDirError::InMemory { .. } => ErrorCode::Usage,
+            };
+        }
+        pgmig_lint::Error::Shadow(_) => err.code = ErrorCode::Shadow,
+        pgmig_lint::Error::Inspect(_) => err.code = ErrorCode::Inspect,
+        pgmig_lint::Error::Json(_) | pgmig_lint::Error::UnknownRule { .. } | pgmig_lint::Error::DuplicateRule { .. } => {
+            err.code = ErrorCode::Usage;
+        }
+    }
+    err
 }
 
 /// `migrate diff`: what was skipped, verified and written on stderr, or the response as JSON.
