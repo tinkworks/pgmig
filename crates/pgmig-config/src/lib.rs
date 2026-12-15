@@ -26,13 +26,13 @@
 //! | `diff.concurrent_indexes` | `--concurrent-indexes` | boolean |
 //! | `diff.if_exists` | `--if-exists` | boolean |
 //! | `diff.cascade` | `--cascade` | boolean |
-//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ... }` |
+//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }` |
 //!
 //! Lint rules are configured under `[lint.rules]`, one key per rule name or pattern
 //! (`"destructive/drop-table"`, `"lock/*"`, a bare `"destructive"`, `"*"`): a string is the
 //! rule's level, and a table may give `level` (the same three strings; absent keeps the rule's
-//! own level) and `force`
-//! (a boolean: the rule cannot be suppressed with `-- pgmig:nolint`). An environment's
+//! own level), `force` (a boolean: the rule cannot be suppressed with `-- pgmig:nolint`) and
+//! `pattern` (a string: the name glob for `naming/*` rules, consumed by `pgmig-lint`). An environment's
 //! `[lint.rules]` overrides the top level rule by rule; rules it does not name keep the top
 //! level's setting. Whether a configured name matches a rule is checked when linting runs
 //! (the catalogue lives in `pgmig-lint`), not here.
@@ -100,11 +100,13 @@ pub struct Settings {
 }
 
 /// One `[lint.rules]` entry: a level (`"error"`, `"warn"` or `"off"`; checked when parsed and
-/// again once interpolated) and whether the rule cannot be suppressed (`force`).
+/// again once interpolated), whether the rule cannot be suppressed (`force`), and the rule's
+/// `pattern` option (a `naming/*` name glob, opaque to this crate).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LintRuleSetting {
     pub level: Option<String>,
     pub force: Option<bool>,
+    pub pattern: Option<String>,
 }
 
 impl fmt::Debug for Settings {
@@ -445,73 +447,95 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
                 }
                 _ => problems.push(Problem::key(&path, "expected a table")),
             },
-            "lint" => match value {
-                toml::Value::Table(l) => {
-                    for (k, v) in l {
-                        let path = join(&path, k);
-                        if k != "rules" {
-                            problems.push(Problem::key(&path, "unknown key (expected `rules`)"));
-                            continue;
-                        }
-                        let toml::Value::Table(rules) = v else {
-                            problems.push(Problem::key(&path, "expected a table ([lint.rules])"));
-                            continue;
-                        };
-                        let mut map = BTreeMap::new();
-                        for (rule, rv) in rules {
-                            let path = join(&path, rule);
-                            if !valid_rule_pattern(rule) {
-                                problems.push(Problem::key(&path, "invalid lint rule name (expected category/name)"));
-                                continue;
-                            }
-                            match rv {
-                                toml::Value::String(v) => {
-                                    if let Err(p) = interpolate(v, &path, &|_| Some(String::new())) {
-                                        problems.push(p);
-                                    }
-                                    // A value with a placeholder is checked once interpolated.
-                                    if !v.contains('$') && check_lint_level(v).is_some() {
-                                        problems.push(Problem::key(&path, "expected \"error\", \"warn\" or \"off\""));
-                                        continue;
-                                    }
-                                    map.insert(rule.clone(), LintRuleSetting { level: Some(v.clone()), force: None });
-                                }
-                                toml::Value::Table(t) => {
-                                    let mut setting = LintRuleSetting::default();
-                                    for (tk, tv) in t {
-                                        let tpath = join(&path, tk);
-                                        match (tk.as_str(), tv) {
-                                            ("level", toml::Value::String(v)) => {
-                                                if let Err(p) = interpolate(v, &tpath, &|_| Some(String::new())) {
-                                                    problems.push(p);
-                                                }
-                                                if !v.contains('$') && check_lint_level(v).is_some() {
-                                                    problems.push(Problem::key(&tpath, "expected \"error\", \"warn\" or \"off\""));
-                                                } else {
-                                                    setting.level = Some(v.clone());
-                                                }
-                                            }
-                                            ("level", _) => problems.push(Problem::key(&tpath, "expected a string")),
-                                            ("force", toml::Value::Boolean(b)) => setting.force = Some(*b),
-                                            ("force", _) => problems.push(Problem::key(&tpath, "expected a boolean")),
-                                            _ => problems.push(Problem::key(&tpath, "unknown key (expected `level` or `force`)")),
-                                        }
-                                    }
-                                    map.insert(rule.clone(), setting);
-                                }
-                                _ => problems.push(Problem::key(&path, "expected a string or a table")),
-                            }
-                        }
-                        s.lint_rules = Some(map);
-                    }
-                }
-                _ => problems.push(Problem::key(&path, "expected a table")),
-            },
+            "lint" => s.lint_rules = lint_settings(value, &path, problems),
             "env" if prefix.is_empty() => {} // handled by the caller
             _ => problems.push(Problem::key(&path, unknown_key_message(prefix.is_empty()))),
         }
     }
     s
+}
+
+/// Parses `[lint]`: only `rules` is known, a table of rule name/pattern entries.
+fn lint_settings(value: &toml::Value, base: &str, problems: &mut Vec<Problem>) -> Option<BTreeMap<String, LintRuleSetting>> {
+    let toml::Value::Table(l) = value else {
+        problems.push(Problem::key(base, "expected a table"));
+        return None;
+    };
+    for (k, v) in l {
+        let path = join(base, k);
+        if k != "rules" {
+            problems.push(Problem::key(&path, "unknown key (expected `rules`)"));
+            continue;
+        }
+        let toml::Value::Table(rules) = v else {
+            problems.push(Problem::key(&path, "expected a table ([lint.rules])"));
+            continue;
+        };
+        let mut map = BTreeMap::new();
+        for (rule, rv) in rules {
+            let path = join(&path, rule);
+            if !valid_rule_pattern(rule) {
+                problems.push(Problem::key(&path, "invalid lint rule name (expected category/name)"));
+                continue;
+            }
+            if let Some(setting) = lint_rule_setting(rv, &path, problems) {
+                map.insert(rule.clone(), setting);
+            }
+        }
+        return Some(map);
+    }
+    Some(BTreeMap::new())
+}
+
+/// Parses one `[lint.rules]` entry: a level string, or a table of `level`, `force` and `pattern`.
+fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) -> Option<LintRuleSetting> {
+    match rv {
+        toml::Value::String(v) => {
+            if let Err(p) = interpolate(v, path, &|_| Some(String::new())) {
+                problems.push(p);
+            }
+            // A value with a placeholder is checked once interpolated.
+            if !v.contains('$') && check_lint_level(v).is_some() {
+                problems.push(Problem::key(path, "expected \"error\", \"warn\" or \"off\""));
+                return None;
+            }
+            Some(LintRuleSetting { level: Some(v.clone()), force: None, pattern: None })
+        }
+        toml::Value::Table(t) => {
+            let mut setting = LintRuleSetting::default();
+            for (tk, tv) in t {
+                let tpath = join(path, tk);
+                match (tk.as_str(), tv) {
+                    ("level", toml::Value::String(v)) => {
+                        if let Err(p) = interpolate(v, &tpath, &|_| Some(String::new())) {
+                            problems.push(p);
+                        }
+                        if !v.contains('$') && check_lint_level(v).is_some() {
+                            problems.push(Problem::key(&tpath, "expected \"error\", \"warn\" or \"off\""));
+                        } else {
+                            setting.level = Some(v.clone());
+                        }
+                    }
+                    ("level", _) => problems.push(Problem::key(&tpath, "expected a string")),
+                    ("force", toml::Value::Boolean(b)) => setting.force = Some(*b),
+                    ("force", _) => problems.push(Problem::key(&tpath, "expected a boolean")),
+                    ("pattern", toml::Value::String(v)) => {
+                        if let Err(p) = interpolate(v, &tpath, &|_| Some(String::new())) {
+                            problems.push(p);
+                        }
+                        setting.pattern = Some(v.clone());
+                    }
+                    ("pattern", _) => problems.push(Problem::key(&tpath, "expected a string")),
+                    _ => problems.push(Problem::key(&tpath, "unknown key (expected `level`, `force` or `pattern`)")),
+                }
+            }
+            Some(setting)
+        }
+        _ => {
+            problems.push(Problem::key(path, "expected a string or a table"));
+            None
+        }
+    }
 }
 
 /// The keys of `[migrations]`.
@@ -760,7 +784,17 @@ impl Config {
                     }
                 }
             });
-            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force });
+            let pattern = entry.pattern.as_deref().and_then(|v| {
+                let path = format!("{path}.pattern");
+                match interpolate(v, &path, &lookup) {
+                    Ok(v) => Some(v),
+                    Err(p) => {
+                        problems.push(p);
+                        None
+                    }
+                }
+            });
+            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern });
         }
         let lint_rules = lint_present.then_some(lint_rules);
         if !problems.is_empty() {
@@ -1021,9 +1055,9 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
             diff_cascade: Some(true),
             lint_rules: Some(
                 [
-                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), force: None }),
-                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true) }),
-                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true) }),
+                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), force: None, pattern: None }),
+                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None }),
+                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true), pattern: None }),
                 ]
                 .into(),
             ),
@@ -1165,7 +1199,9 @@ skip = true
         );
         assert!(got.iter().any(|p| p.starts_with("lint.rules.\"lock/index-not-concurrent\".force: expected a boolean")), "{got:?}");
         assert!(
-            got.iter().any(|p| p.starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level` or `force`)")),
+            got.iter()
+                .any(|p| p
+                    .starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level`, `force` or `pattern`)")),
             "{got:?}"
         );
         assert!(got.iter().any(|p| p.starts_with("lint.rules.\"Not A Rule\": invalid lint rule name")), "{got:?}");
@@ -1185,7 +1221,7 @@ skip = true
         assert_eq!(rules["destructive/drop-table"].level.as_deref(), Some("off"));
         assert_eq!(rules["scan/set-not-null"].level.as_deref(), Some("warn"));
         // Untouched by the environment.
-        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true) });
+        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None });
         let got = resolve_err(&c, Some("dev"), &vars(&[("LEVEL", "warning")]));
         assert_eq!(got, ["env.dev.lint.rules.\"scan/set-not-null\".level: expected \"error\", \"warn\" or \"off\""], "{got:?}");
         assert_eq!(parse("").resolve(None, &vars(&[])).expect("empty").lint_rules, None);
@@ -1207,6 +1243,29 @@ skip = true
         assert_eq!(
             resolve_err(&c, Some("dev"), &vars(&[("LEVEL", "warning")])),
             ["env.dev.lint.rules.\"destructive/drop-table\".level: expected \"error\", \"warn\" or \"off\""]
+        );
+    }
+
+    #[test]
+    fn lint_rule_pattern_is_a_string_and_interpolated() {
+        let c = parse(
+            "[lint.rules]\n\"naming/table\" = { pattern = \"${PREFIX}*\", level = \"error\" }\n[env.dev.lint.rules]\n\"naming/column\" = { pattern = \"[a-z]*\" }\n",
+        );
+        let top = c.resolve(None, &vars(&[("PREFIX", "t_")])).expect("top");
+        let rules = top.lint_rules.expect("rules");
+        assert_eq!(rules["naming/table"].pattern.as_deref(), Some("t_*"));
+        assert_eq!(rules["naming/table"].level.as_deref(), Some("error"));
+        let dev = c.resolve(Some("dev"), &vars(&[("PREFIX", "t_")])).expect("dev");
+        let rules = dev.lint_rules.expect("rules");
+        assert_eq!(rules["naming/table"].pattern.as_deref(), Some("t_*"));
+        assert_eq!(rules["naming/column"].pattern.as_deref(), Some("[a-z]*"));
+        assert_eq!(
+            problems("[lint.rules]\n\"naming/table\" = { pattern = 1 }\n"),
+            ["lint.rules.\"naming/table\".pattern: expected a string"]
+        );
+        assert_eq!(
+            resolve_err(&c, None, &vars(&[])),
+            ["lint.rules.\"naming/table\".pattern: undefined variable `PREFIX` (set it in the environment or pass --var PREFIX=...)"]
         );
     }
 

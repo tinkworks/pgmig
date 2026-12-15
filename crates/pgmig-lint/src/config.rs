@@ -1,4 +1,5 @@
-//! Rule configuration: level and force, per rule name or pattern.
+//! Rule configuration: level, force and per-rule options (such as a `naming/*` pattern), per
+//! rule name or pattern.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,21 +48,28 @@ impl FromStr for Level {
     }
 }
 
-/// One rule's configured level (`None` keeps the rule's own default) and whether
-/// `-- pgmig:nolint` may suppress it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// One rule's configured level (`None` keeps the rule's own default), whether
+/// `-- pgmig:nolint` may suppress it, and its `pattern` option (the name glob for `naming/*`
+/// rules; unused by other rules).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleConfig {
     pub level: Option<Level>,
     pub force: bool,
+    pub pattern: Option<String>,
 }
 
 impl RuleConfig {
     pub fn new(level: Level) -> RuleConfig {
-        RuleConfig { level: Some(level), force: false }
+        RuleConfig { level: Some(level), force: false, pattern: None }
     }
 
     pub fn forced(mut self) -> RuleConfig {
         self.force = true;
+        self
+    }
+
+    pub fn with_pattern(mut self, pattern: impl Into<String>) -> RuleConfig {
+        self.pattern = Some(pattern.into());
         self
     }
 }
@@ -97,19 +105,24 @@ impl LintConfig {
     /// the bare category (its shorthand, so it ranks just below it), `*/name`, `*/*` and
     /// `*`; absent that, the rule's default level and no force. A configured entry with no
     /// level keeps the default level.
-    pub(crate) fn effective(&self, rule: &str, default: Level) -> Effective {
+    pub(crate) fn effective(&self, rule: &str, default: Level) -> Effective<'_> {
         let (category, name) = rule.split_once('/').unwrap_or((rule, ""));
         let candidates =
             [rule.to_owned(), format!("{category}/*"), category.to_owned(), format!("*/{name}"), "*/*".to_owned(), "*".to_owned()];
         let config = candidates.iter().find_map(|key| self.rules.get(key));
-        Effective { level: config.and_then(|c| c.level).unwrap_or(default), force: config.is_some_and(|c| c.force) }
+        Effective {
+            level: config.and_then(|c| c.level).unwrap_or(default),
+            force: config.is_some_and(|c| c.force),
+            pattern: config.and_then(|c| c.pattern.as_deref()),
+        }
     }
 }
 
-/// A rule's level and force once the config file has had its say.
-pub(crate) struct Effective {
+/// A rule's level, force and pattern option once the config file has had its say.
+pub(crate) struct Effective<'a> {
     pub level: Level,
     pub force: bool,
+    pub pattern: Option<&'a str>,
 }
 
 /// Whether `pattern` names `rule` (`category/name`): exact, `*` for a whole part
@@ -159,11 +172,12 @@ mod tests {
         assert_eq!((e.level, e.force), (Level::Warn, true));
         let e = config.effective("z/b", Level::Error);
         assert_eq!((e.level, e.force), (Level::Off, false));
-        let e = LintConfig::default().effective("z/b", Level::Warn);
+        let empty = LintConfig::default();
+        let e = empty.effective("z/b", Level::Warn);
         assert_eq!((e.level, e.force), (Level::Warn, false));
         // A force-only entry keeps the rule's default level.
         let mut config = LintConfig::default();
-        config.set("a/b", RuleConfig { level: None, force: true });
+        config.set("a/b", RuleConfig { level: None, force: true, pattern: None });
         let e = config.effective("a/b", Level::Error);
         assert_eq!((e.level, e.force), (Level::Error, true));
     }
@@ -182,9 +196,22 @@ mod tests {
         assert_eq!(config.effective("a/b", Level::Warn).level, Level::Warn);
         // Force comes from the winning entry alone.
         let mut config = LintConfig::default();
-        config.set("a", RuleConfig { level: None, force: true });
+        config.set("a", RuleConfig { level: None, force: true, pattern: None });
         let e = config.effective("a/b", Level::Error);
         assert_eq!((e.level, e.force), (Level::Error, true));
+    }
+
+    #[test]
+    fn the_pattern_comes_from_the_winning_entry() {
+        let mut config = LintConfig::default();
+        config.set("naming/*", RuleConfig::new(Level::Warn).with_pattern("*_*"));
+        config.set("naming/table", RuleConfig::new(Level::Error).with_pattern("[a-z][a-z0-9_]*"));
+        assert_eq!(config.effective("naming/table", Level::Warn).pattern, Some("[a-z][a-z0-9_]*"));
+        assert_eq!(config.effective("naming/column", Level::Warn).pattern, Some("*_*"));
+        assert_eq!(config.effective("destructive/drop-table", Level::Error).pattern, None);
+        let mut config = LintConfig::default();
+        config.set("naming/table", RuleConfig { level: None, force: true, pattern: None });
+        assert_eq!(config.effective("naming/table", Level::Warn).pattern, None);
     }
 
     #[test]

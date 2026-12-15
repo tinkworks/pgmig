@@ -78,7 +78,8 @@ fn linting_the_last_file_replays_the_earlier_ones() {
     assert_eq!(all.findings.len(), 3, "{all:?}");
     // With last = 1, file 1 only replayed: the drop is judged against the schema it made,
     // so table-changed fires (and table-created does not invent a creation).
-    let last = lint_dir(d.path(), &LintConfig::default(), &rules(), "pgmem", &Options { last: Some(1) }).expect("lint");
+    let last =
+        lint_dir(d.path(), &LintConfig::default(), &rules(), "pgmem", &Options { last: Some(1), ..Options::default() }).expect("lint");
     assert_eq!(last.findings.len(), 1, "{last:?}");
     assert_eq!(last.findings[0].rule, "sample/table-changed");
     assert_eq!(last.findings[0].file, d.file("2_drop.sql"));
@@ -183,7 +184,7 @@ fn a_bare_category_in_the_config_covers_every_rule_in_it() {
     // Forced by bare category, a nolint cannot suppress it (here the default level is kept).
     let d = Dir::new(&[("1_users.sql", CREATE_USERS), ("2_drop.sql", "-- pgmig:nolint destructive/drop-table\nDROP TABLE users;\n")]);
     let mut config = LintConfig::default();
-    config.set("destructive", RuleConfig { level: None, force: true });
+    config.set("destructive", RuleConfig { level: None, force: true, pattern: None });
     let report = lint_dir(d.path(), &config, &pgmig_lint::default_rules(), "pgmem", &Options::default()).expect("lint");
     assert_eq!(report.findings.len(), 1, "{report:?}");
     assert_eq!(report.findings[0].level, Level::Error);
@@ -202,7 +203,8 @@ fn a_bare_category_in_the_config_covers_every_rule_in_it() {
 fn last_zero_and_an_empty_directory_lint_nothing() {
     let d = Dir::new(&[("1_users.sql", CREATE_USERS), ("2_drop.sql", "DROP TABLE users;\n")]);
     let report =
-        lint_dir(d.path(), &LintConfig::default(), &pgmig_lint::default_rules(), "pgmem", &Options { last: Some(0) }).expect("lint");
+        lint_dir(d.path(), &LintConfig::default(), &pgmig_lint::default_rules(), "pgmem", &Options { last: Some(0), ..Options::default() })
+            .expect("lint");
     assert!(report.findings.is_empty(), "{report:?}");
 
     let d = Dir::new(&[]);
@@ -224,7 +226,8 @@ fn a_failing_replayed_file_aborts_before_the_linted_one() {
     let d = Dir::new(&[("1_bad.sql", "CREATE TABLE bad (id nosuchtype);\n"), ("2_users.sql", CREATE_USERS)]);
     // With only the last file linted, the first is replayed — and its failure is the error.
     let err =
-        lint_dir(d.path(), &LintConfig::default(), &pgmig_lint::default_rules(), "pgmem", &Options { last: Some(1) }).expect_err("load");
+        lint_dir(d.path(), &LintConfig::default(), &pgmig_lint::default_rules(), "pgmem", &Options { last: Some(1), ..Options::default() })
+            .expect_err("load");
     assert!(err.to_string().starts_with(&format!("{}:1:22: ", d.file("1_bad.sql").display())), "{err}");
     assert!(err.to_string().contains("42704"), "{err}");
 }

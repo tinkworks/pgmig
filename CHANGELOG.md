@@ -8,6 +8,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Lint naming rules and migration history checks: `naming/schema`, `naming/table`,
+  `naming/column`, `naming/index`, `naming/foreign-key` and `naming/check` flag the names of
+  objects each statement creates that do not match the rule's configured `pattern` option in
+  `[lint.rules]` (a case-sensitive glob: `*`, `?`, `[...]` character classes, `\` escapes; a rule
+  with no pattern does nothing). `history/non-linear` (error by default) and
+  `migrate lint --git-base <ref>` compare the migration directory with a git commit: only new
+  migration files are linted, new files whose version sorts before an already-merged migration
+  are flagged, edits to already-merged files are flagged, and old files' findings are skipped.
+  A missing repository or unknown ref is a usage error.
+
 - `Shadow::fork` copies a loaded shadow database instead of replaying its DDL: pgmem shares the
   committed state copy-on-write, and a real Postgres shadow runs `CREATE DATABASE ... TEMPLATE` on
   the same server and drops the copy when it is dropped. The original and any fork are independent
