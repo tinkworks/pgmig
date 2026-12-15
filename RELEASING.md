@@ -34,6 +34,9 @@ request raises it to the next patch version. A pull request that breaks somethin
 a flag, an exit code) raises the middle number itself, in the same pull request; the bump keeps a version that is
 already higher.
 
+`CHANGELOG.md` is kept by hand: the bump pull request does not write it. Move the entries under `## [Unreleased]`
+to the new version's heading before dispatching the release.
+
 ## What a release does
 
 1. **It picks C.** C is the newest commit of `main` whose own CI run, the `ci.yml` run of the push that made it,

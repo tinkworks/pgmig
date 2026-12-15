@@ -35,28 +35,46 @@ Milestones: [docs/ROADMAP.md](docs/ROADMAP.md).
 - Never name other migration products in code, docs, issues or pull requests; describe features
   on their own terms.
 
-## Build & validate
+## Validate
 
 ```bash
 cargo c                             # check --all-targets
 cargo t                             # nextest run (or: cargo test)
 cargo lint                          # clippy --all-targets -D warnings
-cargo fmt --all
+cargo fmt --all --check
 cargo deny check
 make bless                          # rewrite corpus plan.sql files
 PGMIG_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo t   # against real Postgres
 ```
 
-After any change: `cargo c && cargo lint && cargo t`.
+After any change: `cargo fmt --all --check && cargo c && cargo lint && cargo t`, and the two CI clippy gates:
+`cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` and
+`cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity`.
+
+CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
+actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. `ci.yml` can run one job at a commit:
+`gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'`.
 
 ## Releasing
 
-Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. A release is dispatched by hand from `main`
-(`gh workflow run release.yml`): it picks the newest green `main` commit, builds the seven CLI archives,
-packages and publishes the workspace crates with `scripts/publish.sh`, tags the commit and opens a bump pull
-request that raises the workspace version, the internal `=X.Y.Z` pins and `Cargo.lock` to the next patch. See
-`RELEASING.md` for the limits, locks, owner setup and what each failure means. Run the workflow by hand for a dry
-run on a branch.
+Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. `CHANGELOG.md` is kept by hand: the bump
+pull request does not write it, so move the Unreleased entries under the new version's heading before dispatching
+a release. A release is dispatched by hand from `main` (`gh workflow run release.yml`): it picks the newest green
+`main` commit, builds the seven CLI archives, packages and publishes the workspace crates with
+`scripts/publish.sh`, tags the commit and opens a bump pull request that raises the workspace version, the
+internal `=X.Y.Z` pins and `Cargo.lock` to the next patch. See `RELEASING.md` for the limits, locks, owner setup
+and what each failure means. Run the workflow by hand for a dry run on a branch.
+
+## Main is red
+
+A red `main` is fixed forward by one lane while every other green pull request keeps merging: the release workflow
+picks the newest `main` commit whose own `ci.yml` push run is green, so a red tip does not block a release from a
+green commit. The `ci` job's `ci-verdict/red-main` step lists the commands that find the merge to blame. Run the
+failed test alone at a commit in that range until you find the one that broke it, then fix forward:
+
+```bash
+gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
+```
 
 ## Map
 
