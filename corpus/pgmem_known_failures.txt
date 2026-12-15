@@ -1,23 +1,6 @@
 # Corpus cases that fail on pgmem but pass on Postgres, one per line: `<area>/<case>  # <pgmem issue>`.
 # CI fails when this list is out of date in either direction.
-sequences/drop_owner_of_shared_sequence  # kaeawc/pgmem#203
-constraints/check_no_inherit  # kaeawc/pgmem#215
-constraints/unique_nulls_not_distinct_include  # kaeawc/pgmem#214
-constraints/concurrent_unique_include  # kaeawc/pgmem#214
-indexes/access_methods  # kaeawc/pgmem#192
-indexes/covering  # kaeawc/pgmem#148
-indexes/key_options  # kaeawc/pgmem#248
-indexes/storage_parameters  # kaeawc/pgmem#152
-composites/alter_attribute_type  # kaeawc/pgmem#263
-composites/alter_attribute_type_drop_user  # kaeawc/pgmem#263
-composites/alter_attribute_type_new_user  # kaeawc/pgmem#263
-composites/alter_attribute_type_through_domain  # kaeawc/pgmem#263
-composites/attribute_comments  # kaeawc/pgmem#264
-composites/collation  # kaeawc/pgmem#262, kaeawc/pgmem#263
-domains/collation  # kaeawc/pgmem#262
-domains/comments  # kaeawc/pgmem#264
-domains/over_enum  # kaeawc/pgmem#269
+domains/over_enum  # tinkworks/pgmem#333
 renames/enum  # kaeawc/pgmem#303
 renames/column_with_serial  # kaeawc/pgmem#306
 partitions/detach_expression_index_copy  # kaeawc/pgmem#309
-partitions/new_partition_with_column_options  # kaeawc/pgmem#310

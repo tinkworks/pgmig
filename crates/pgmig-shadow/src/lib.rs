@@ -29,9 +29,7 @@ impl Shadow {
     /// A fresh embedded pgmem instance.
     pub fn pgmem() -> Result<Shadow> {
         let server = pgmem::Server::start().map_err(|e| Error::Pgmem(e.to_string()))?;
-        let mut conn = Conn::connect(&server.conninfo())?;
-        // pgmem's `public` has no comment (kaeawc/pgmem#178); give it the one Postgres does.
-        conn.batch(PUBLIC_COMMENT)?;
+        let conn = Conn::connect(&server.conninfo())?;
         Ok(Shadow { conn, backend: Backend::Pgmem { _server: server } })
     }
 
