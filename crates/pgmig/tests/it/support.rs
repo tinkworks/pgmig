@@ -19,16 +19,33 @@ pub struct TestDb {
 }
 
 enum Keep {
-    Pgmem { _server: pgmem::Server },
-    Postgres { admin: String, name: String },
+    #[cfg(feature = "shadow")]
+    Pgmem {
+        _server: pgmem::Server,
+    },
+    Postgres {
+        admin: String,
+        name: String,
+    },
+}
+
+/// No database to use: neither `PGMIG_TEST_DSN` nor the pgmem test harness (the `shadow` feature).
+#[cfg(not(feature = "shadow"))]
+fn no_database() -> ! {
+    panic!("no test database: set PGMIG_TEST_DSN or build the tests with --features shadow")
 }
 
 impl TestDb {
     pub fn new() -> TestDb {
         match postgres_dsn() {
             None => {
-                let server = pgmem::Server::start().expect("start pgmem");
-                TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { _server: server } }
+                #[cfg(feature = "shadow")]
+                {
+                    let server = pgmem::Server::start().expect("start pgmem");
+                    TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { _server: server } }
+                }
+                #[cfg(not(feature = "shadow"))]
+                no_database()
             }
             Some(admin) => {
                 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -57,7 +74,10 @@ impl Drop for TestDb {
 /// A shadow database on the test backend. Keep the `TestDb` alive as long as the shadow.
 pub fn shadow() -> (Shadow, Option<TestDb>) {
     if postgres_dsn().is_none() {
+        #[cfg(feature = "shadow")]
         return (Shadow::pgmem().expect("pgmem shadow"), None);
+        #[cfg(not(feature = "shadow"))]
+        no_database()
     }
     let db = TestDb::new();
     (Shadow::postgres(&db.conninfo).expect("postgres shadow"), Some(db))
