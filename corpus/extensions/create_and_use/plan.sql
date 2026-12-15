@@ -1,5 +1,5 @@
-CREATE EXTENSION citext WITH SCHEMA public;
-CREATE EXTENSION pgcrypto WITH SCHEMA public;
+CREATE EXTENSION citext;
+CREATE EXTENSION pgcrypto;
 CREATE TABLE public.users (
     id integer NOT NULL,
     email citext NOT NULL,

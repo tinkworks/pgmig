@@ -16,12 +16,21 @@
 //!
 //! Filtering ([`filter_model`]) removes unmanaged objects from a model; it is applied to both sides
 //! of a diff, so unmanaged objects are never created, changed or dropped. Extensions follow the
-//! schema they are installed in (no pattern names an extension itself): an extension is managed
-//! exactly when that schema is managed, and always when it is `pg_catalog`, whose extensions
-//! (pgcrypto on Postgres, say) provide functions any managed schema may call, so they are
-//! created and dropped with the managed side even though `pg_catalog` itself is never managed —
-//! unless `pg_catalog` is explicitly excluded (`--exclude schema:pg_catalog`), which is the
-//! only opt-out (merely not including it is not one).
+//! canonical schema they are installed in (no pattern names an extension itself; see
+//! [`extension_schema_key`]): retention is decided by that key, never by the raw recorded
+//! namespace, so an extension recorded in `public` by one backend and in `pg_catalog` by
+//! another is retained identically on both sides of a diff. The resulting rule:
+//!
+//! - an extension in a backend-default schema (key = the default: recorded `public` or
+//!   `pg_catalog`, citext/pgcrypto at their defaults) is managed unless a backend-default
+//!   schema is explicitly excluded — neither `--exclude schema:pg_catalog` nor
+//!   `--exclude schema:public` (nor both) can leave its two recordings apart, and merely
+//!   not including either (include-only-`app`, say) still manages it, since any managed
+//!   schema may use what it provides;
+//! - an extension in any other schema (`ext`, say) is managed exactly when that schema is
+//!   managed: include-only-`app` leaves it unmanaged, and excluding `pg_catalog`, `public`
+//!   or both leaves it managed.
+//!
 //! Excluding a schema therefore unmanages the extensions installed in it on both sides of a
 //! diff — no `DROP EXTENSION` is planned for one, and a managed column using its type simply
 //! assumes it exists, like other references to unmanaged objects. Objects an extension owns
@@ -45,7 +54,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use pgmig_model::{Model, QualName, inherited_constraint, inherited_index};
+use pgmig_model::{Model, QualName, extension_schema_key, inherited_constraint, inherited_index, is_default_extension_schema};
 use serde::{Deserialize, Serialize};
 
 /// A pattern that is not `[kind:]glob` with one to three non-empty parts.
@@ -215,11 +224,13 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     }
     let mut m = model.clone();
     m.schemas.retain(|name, _| filter.manages_schema(name));
-    // An extension follows its schema, except `pg_catalog`'s, which are managed unless
-    // `pg_catalog` is explicitly excluded (see the module doc): merely not including it does
-    // not unmanage them, but `--exclude schema:pg_catalog` does — it is the only opt-out,
-    // since no pattern names an extension itself.
-    m.extensions.retain(|_, e| (e.schema == "pg_catalog" && !filter.excludes_schema("pg_catalog")) || filter.manages_schema(&e.schema));
+    // An extension follows its canonical schema (see the module doc for the matrix): a
+    // default-key extension is managed unless either backend-default name is explicitly
+    // excluded; any other extension exactly when its (canonical) schema is managed.
+    let default_excluded = filter.excludes_schema("pg_catalog") || filter.excludes_schema("public");
+    m.extensions.retain(|_, e| {
+        if is_default_extension_schema(&e.schema) { !default_excluded } else { filter.manages_schema(extension_schema_key(&e.schema)) }
+    });
     m.enums.retain(|name, _| filter.manages_object(Kind::Enum, name));
     m.domains.retain(|name, _| filter.manages_object(Kind::Domain, name));
     m.composites.retain(|name, _| filter.manages_object(Kind::Composite, name));
@@ -385,23 +396,23 @@ pub fn without_schema(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema != schema);
     m.composites.retain(|n, _| n.schema != schema);
     m.sequences.retain(|n, _| n.schema != schema);
-    // The `pg_catalog` exception (see `filter_model`) applies only when a *different* schema
-    // is removed; removing `pg_catalog` itself removes its extensions too, as it removes
-    // everything else in the schema.
-    m.extensions.retain(|_, e| e.schema != schema || (e.schema == "pg_catalog" && schema != "pg_catalog"));
+    // Extensions follow their canonical schema: removing either backend-default name
+    // (`public` or `pg_catalog`, whose keys are one) removes both recordings of a
+    // default-installed extension; removing any other schema keeps them.
+    m.extensions.retain(|_, e| extension_schema_key(&e.schema) != extension_schema_key(schema));
     m
 }
 
 /// `model` reduced to the objects in `schema`, without the schema itself: what pgmig manages when
 /// scoped to one schema.
 ///
-/// Extensions follow the same rule by the schema they are installed in, with one exception:
-/// schema mode manages an extension installed in the scoped schema (its objects are in it)
-/// and every extension installed in `pg_catalog`, whose functions and types objects in the
-/// scoped schema may use (a `public`-scoped schema calling pgcrypto's `digest()`, say).
-/// Extensions installed in any other schema are simply not managed from this scope — as in
-/// `app` scope, a `citext` installed in `public` is left alone, and a column of the scoped
-/// schema using it assumes it exists.
+/// Extensions follow the same rule by canonical schema ([`extension_schema_key`]), with the
+/// default exception: schema mode manages every default-key extension (recorded in `public`
+/// or in `pg_catalog` — the two recordings are retained alike from any scope, so a public-
+/// scoped schema calling pgcrypto's `digest()` still plans its creation, whichever backend
+/// recorded the desired model) and an extension in any other schema exactly when that schema
+/// is the scoped one. Extensions in other non-default schemas are simply not managed from
+/// this scope, and a column of the scoped schema using one assumes it exists.
 pub fn scope_model(model: &Model, schema: &str) -> Model {
     let mut m = model.clone();
     m.schemas.clear();
@@ -410,7 +421,7 @@ pub fn scope_model(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema == schema);
     m.composites.retain(|n, _| n.schema == schema);
     m.sequences.retain(|n, _| n.schema == schema);
-    m.extensions.retain(|_, e| e.schema == schema || e.schema == "pg_catalog");
+    m.extensions.retain(|_, e| is_default_extension_schema(&e.schema) || extension_schema_key(&e.schema) == schema);
     m
 }
 
@@ -658,31 +669,91 @@ mod tests {
             m.extensions.keys().map(String::as_str).collect()
         }
 
-        // Excluding public unmanages citext (installed there) on both sides of a diff, so no
-        // DROP EXTENSION is planned for it; pgcrypto (pg_catalog) and app's postgis stay.
-        let f = Filter::parse::<&str, _>(&[], &["schema:public"]).expect("filter");
-        assert_eq!(names(&filter_model(&m, &f)), ["pgcrypto", "postgis"]);
-        // Including only app still manages pg_catalog's, whose functions app may use.
+        // Excluding either backend-default name unmanages every default-key extension on
+        // both sides of a diff (citext recorded in public and pgcrypto in pg_catalog alike),
+        // so no DROP EXTENSION is planned for either; app's postgis stays. (Cross-recorded
+        // retention is pinned by `extension_retention_depends_only_on_the_canonical_schema`.)
+        for excl in [&["schema:public"][..], &["schema:pg_catalog"][..]] {
+            let f = Filter::parse::<&str, _>(&[] as &[&str], excl).expect("filter");
+            assert_eq!(names(&filter_model(&m, &f)), ["postgis"], "exclude {excl:?}");
+        }
+        // Including only app still manages the default-key extensions, whose functions app
+        // may use; postgis (in app) is managed by the include.
         let f = Filter::parse::<&str, _>(&["schema:app"], &[] as &[&str]).expect("filter");
-        assert_eq!(names(&filter_model(&m, &f)), ["pgcrypto", "postgis"]);
+        assert_eq!(names(&filter_model(&m, &f)), ["citext", "pgcrypto", "postgis"]);
         assert_eq!(names(&filter_model(&m, &Filter::default())), ["citext", "pgcrypto", "postgis"]);
-        // An explicit exclude of pg_catalog is the opt-out: with it, including only app no
-        // longer manages pgcrypto (so no DROP EXTENSION is planned for it); without it, the
-        // include-only-app filter above still does.
+        // An explicit exclude of a backend-default name is the opt-out: with it, including
+        // only app no longer manages the defaults (so no DROP EXTENSION is planned for
+        // them); without it, the include-only-app filter above still does.
         let f = Filter::parse::<&str, _>(&["schema:app"], &["schema:pg_catalog"]).expect("filter");
         assert!(f.excludes_schema("pg_catalog") && !f.excludes_schema("app"));
         assert_eq!(names(&filter_model(&m, &f)), ["postgis"]);
-        let f = Filter::parse::<&str, _>(&[], &["schema:pg_catalog"]).expect("filter");
-        assert_eq!(names(&filter_model(&m, &f)), ["citext", "postgis"]);
 
-        // Schema scope: the scoped schema's own extensions plus pg_catalog's; citext in
-        // public is not managed from app scope.
-        assert_eq!(names(&scope_model(&m, "app")), ["pgcrypto", "postgis"]);
+        // Schema scope: the scoped schema's own extensions plus every default-key one,
+        // whichever default namespace recorded them.
+        assert_eq!(names(&scope_model(&m, "app")), ["citext", "pgcrypto", "postgis"]);
         assert_eq!(names(&scope_model(&m, "public")), ["citext", "pgcrypto"]);
         assert_eq!(names(&without_schema(&m, "app")), ["citext", "pgcrypto"]);
-        // Removing pg_catalog itself removes its extensions too (the exception above applies
-        // only when a different schema is removed).
-        assert_eq!(names(&without_schema(&m, "pg_catalog")), ["citext", "postgis"]);
+        // Removing either backend-default name removes every default-key extension (both
+        // recordings share one canonical schema); removing app removes only postgis.
+        assert_eq!(names(&without_schema(&m, "pg_catalog")), ["postgis"]);
+        assert_eq!(names(&without_schema(&m, "public")), ["postgis"]);
+    }
+
+    /// Retention of an extension depends only on its canonical schema
+    /// (`extension_schema_key`), never on which backend-default namespace (`public` or
+    /// `pg_catalog`) a backend happened to record: the same extension recorded with either
+    /// default is retained identically under the same filter/scope/removal, so no spurious
+    /// CREATE/DROP EXTENSION is planned between a pgmem-recorded desired model and a
+    /// Postgres-recorded target (or the reverse).
+    #[test]
+    fn extension_retention_depends_only_on_the_canonical_schema() {
+        use pgmig_model::Extension;
+        fn model(default: &str) -> Model {
+            let mut m = Model::empty_database();
+            m.schemas.insert("app".into(), pgmig_model::Schema { name: "app".into(), comment: None });
+            m.schemas.insert("ext".into(), pgmig_model::Schema { name: "ext".into(), comment: None });
+            for (name, schema) in [("citext", default), ("pgcrypto", default), ("in_ext", "ext")] {
+                m.extensions.insert(name.into(), Extension { name: name.into(), schema: schema.into(), version: "1".into() });
+            }
+            m
+        }
+        fn names(m: &Model) -> Vec<String> {
+            m.extensions.keys().cloned().collect()
+        }
+        let (public_side, catalog_side) = (model("public"), model("pg_catalog"));
+        let both = |op: &dyn Fn(&Model) -> Model| {
+            let (a, b) = (op(&public_side), op(&catalog_side));
+            assert_eq!(names(&a), names(&b), "retention differs for public- vs pg_catalog-recorded defaults");
+            names(&a)
+        };
+
+        // The matrix (default-key extensions: citext/pgcrypto; `ext` extension: in_ext):
+        // include-app-only manages the defaults (exception) but not `ext`;
+        let f = Filter::parse::<&str, _>(&["schema:app"], &[] as &[&str]).expect("filter");
+        assert_eq!(both(&|m| filter_model(m, &f)), ["citext", "pgcrypto"]);
+        // excluding either default name unmanages both recordings of the defaults, and
+        // leaves `ext` managed; excluding both is the same;
+        for excl in [&["schema:pg_catalog"][..], &["schema:public"][..], &["schema:pg_catalog", "schema:public"][..]] {
+            let f = Filter::parse::<&str, _>(&[] as &[&str], excl).expect("filter");
+            assert_eq!(both(&|m| filter_model(m, &f)), ["in_ext"], "exclude {excl:?}");
+        }
+        // excluding only `ext` leaves the defaults managed and drops `in_ext`.
+        let f = Filter::parse::<&str, _>(&[] as &[&str], &["schema:ext"]).expect("filter");
+        assert_eq!(both(&|m| filter_model(m, &f)), ["citext", "pgcrypto"]);
+
+        // Scope: defaults are managed from any scope; a non-default extension only from its
+        // own.
+        assert_eq!(both(&|m| scope_model(m, "app")), ["citext", "pgcrypto"]);
+        assert_eq!(both(&|m| scope_model(m, "ext")), ["citext", "in_ext", "pgcrypto"]);
+        assert_eq!(both(&|m| scope_model(m, "public")), ["citext", "pgcrypto"]);
+        assert_eq!(both(&|m| scope_model(m, "pg_catalog")), ["citext", "pgcrypto"]);
+        // Removal: removing either default name removes both recordings of the defaults;
+        // removing any other schema keeps them.
+        assert_eq!(both(&|m| without_schema(m, "public")), ["in_ext"]);
+        assert_eq!(both(&|m| without_schema(m, "pg_catalog")), ["in_ext"]);
+        assert_eq!(both(&|m| without_schema(m, "app")), ["citext", "in_ext", "pgcrypto"]);
+        assert_eq!(both(&|m| without_schema(m, "ext")), ["citext", "pgcrypto"]);
     }
 
     /// A partition's inherited copies are its parent's: they follow the managed ancestors'

@@ -85,10 +85,16 @@ pub struct Extension {
 /// moved objects' printed names (a `citext` column's type) still differ and surface as column
 /// changes.
 pub fn extension_schema_key(schema: &str) -> &str {
-    match schema {
-        "public" | "pg_catalog" => "pg_catalog",
-        other => other,
-    }
+    if is_default_extension_schema(schema) { "pg_catalog" } else { schema }
+}
+
+/// Whether `schema` is one of the two backend-default namespaces [`extension_schema_key`]
+/// identifies: `public` and `pg_catalog`. An extension recorded in either (pgcrypto in
+/// `pg_catalog` on Postgres, in `public` on pgmem) is a default-installed extension: where
+/// it was recorded says which backend read it, not where the schema intends it, so retention
+/// and planning key on the canonical key above, never on the raw namespace.
+pub fn is_default_extension_schema(schema: &str) -> bool {
+    matches!(schema, "public" | "pg_catalog")
 }
 
 impl Model {

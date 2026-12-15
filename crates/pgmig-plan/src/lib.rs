@@ -167,8 +167,10 @@
 //!
 //! `CREATE EXTENSION` and `ALTER EXTENSION ... SET SCHEMA` run in the phase of the other type
 //! creates, before every table, column and domain that may use what they provide, and after
-//! the schemas they install into (`WITH SCHEMA` names one, created first when the plan
-//! creates it). `DROP EXTENSION` runs with the type drops, after the tables, columns and
+//! the schemas they install into (an explicitly chosen non-default schema is named with
+//! `WITH SCHEMA`, created first when the plan creates it; a backend-default schema —
+//! recorded `public` or `pg_catalog` — is never named, so each backend installs its own
+//! default). `DROP EXTENSION` runs with the type drops, after the tables, columns and
 //! types that used it have been dropped or changed away, and before the schemas go. The
 //! graph cannot tie a use to an extension — an extension's types are not modeled, so a
 //! `citext` column names a type no change creates — so the phases carry the order, and an
@@ -207,8 +209,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition};
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, DomainConstraint, Extension, Generated, Identity, OwnedBy, QualName, SequenceOptions, quote_ident,
-    quote_literal,
+    Column, Constraint, ConstraintKind, DomainConstraint, Extension, Generated, Identity, OwnedBy, QualName, SequenceOptions,
+    extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1418,12 +1420,14 @@ fn create_index_if_not_exists(sql: &str, opts: &PlanOptions) -> String {
     sql.to_owned()
 }
 
-/// `ALTER EXTENSION ... SET SCHEMA <schema>` when the schema changed. The version is never
-/// planned (`UPDATE TO`): a desired model read from a shadow replay carries the shadow's
-/// default version, which the target's server may not offer an upgrade path to (see
-/// [`pgmig_model::Extension::version`]).
+/// `ALTER EXTENSION ... SET SCHEMA <schema>` when the canonical schema changed (the diff
+/// emits the change only then; a hand-built change between the two backend-default
+/// namespaces, `public` ↔ `pg_catalog`, plans nothing, matching the comparison). The
+/// version is never planned (`UPDATE TO`): a desired model read from a shadow replay carries
+/// the shadow's default version, which the target's server may not offer an upgrade path to
+/// (see [`pgmig_model::Extension::version`]).
 fn alter_extension_statements(from: &Extension, to: &Extension) -> Vec<String> {
-    if from.schema != to.schema {
+    if extension_schema_key(&from.schema) != extension_schema_key(&to.schema) {
         vec![format!("ALTER EXTENSION {} SET SCHEMA {}", quote_ident(&to.name), quote_ident(&to.schema))]
     } else {
         Vec::new()
@@ -1438,11 +1442,16 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
     let drop = |kind: &str, name: String| format!("DROP {kind}{ie} {name}{cascade}");
     match change {
         Change::CreateExtension(e) => {
-            // `pg_catalog` is omitted: it is where a non-relocatable extension must live, and
-            // naming it is not accepted for those. The version is not named, here or by an
-            // `UPDATE TO` later: the recorded version is the replaying shadow's default, not
-            // a requirement (see `alter_extension_statements`).
-            let schema = if e.schema == "pg_catalog" { String::new() } else { format!(" WITH SCHEMA {}", quote_ident(&e.schema)) };
+            // Both backend-default namespaces are omitted: naming either is wrong for the
+            // other backend's recording (a pgmem-recorded `public` pgcrypto would create
+            // `WITH SCHEMA public` on Postgres, and an extension whose control file pins
+            // `pg_catalog` would refuse it), and a non-relocatable extension must live in
+            // `pg_catalog` besides. Only an explicitly chosen non-default schema is named.
+            // The version is not named, here or by an `UPDATE TO` later: the recorded
+            // version is the replaying shadow's default, not a requirement (see
+            // `alter_extension_statements`).
+            let schema =
+                if is_default_extension_schema(&e.schema) { String::new() } else { format!(" WITH SCHEMA {}", quote_ident(&e.schema)) };
             format!("CREATE EXTENSION{ine} {}{schema}", quote_ident(&e.name))
         }
         Change::AlterExtension { from, to } => alter_extension_statements(from, to).join("; "),
@@ -1744,20 +1753,27 @@ mod tests {
             Change::CreateExtension(Extension { name: "pgcrypto".into(), schema: "pg_catalog".into(), version: "1.4".into() }),
         ];
         let p = plan(&changes).expect("plan");
+        // Neither backend-default recording names a schema (see `CreateExtension`); only an
+        // explicit non-default schema does.
         assert_eq!(
             p.statements,
             vec![
                 "CREATE SCHEMA ext",
-                "CREATE EXTENSION citext WITH SCHEMA public",
+                "CREATE EXTENSION citext",
                 "CREATE EXTENSION pgcrypto",
                 "CREATE TABLE public.users (\n    email citext\n)",
             ]
         );
+        let p = plan(&[Change::CreateExtension(ext("ext", "1.8"))]).expect("plan");
+        assert_eq!(p.statements, vec!["CREATE EXTENSION citext WITH SCHEMA ext"]);
         // A schema drift is `SET SCHEMA`; the version beside it is never planned.
         let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("ext", "1.9") }]).expect("plan");
         assert_eq!(p.statements, vec!["ALTER EXTENSION citext SET SCHEMA ext"]);
         let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("public", "1.9") }]).expect("plan");
         assert!(p.is_empty(), "a version-only alter plans nothing: {:?}", p.statements);
+        // Between the two backend-default namespaces there is likewise nothing to plan.
+        let p = plan(&[Change::AlterExtension { from: ext("public", "1.8"), to: ext("pg_catalog", "1.8") }]).expect("plan");
+        assert!(p.is_empty(), "a public-to-pg_catalog alter plans nothing: {:?}", p.statements);
         // Dropping runs after the column that used the type, before its schema.
         let drop_column = Change::DropColumn {
             table: QualName::new("public", "users"),
