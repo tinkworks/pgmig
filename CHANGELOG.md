@@ -17,10 +17,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   objects. Extension *versions* are recorded for visibility but are neither diffed nor
   fingerprinted: a version read from a shadow replay is that shadow's default, which a
   target on another Postgres version may have no upgrade path to, so version drift is never
-  planned. An extension follows the schema it is installed in under filters and in
-  single-schema mode — excluding that schema unmanages it (no drop is planned for it) — with
-  one exception: extensions installed in `pg_catalog` are always managed, since any managed
-  schema may use what they provide.
+  planned. The installed schema is likewise compared canonically: the backend-default
+  namespaces `public` and `pg_catalog` compare equal (each backend installs an extension's
+  objects in its own default), while an explicitly chosen schema compares normally. An
+  extension follows the schema it is installed in under filters and in single-schema mode —
+  excluding that schema unmanages it (no drop is planned for it) — with one exception:
+  extensions installed in `pg_catalog` are managed even when `pg_catalog` is merely not
+  included, since any managed schema may use what they provide; `--exclude
+  schema:pg_catalog` opts out of that.
 
 
 - The `pgmig-ffi` crate: pgmig over a C ABI (`pgmig_version`, `pgmig_call`, `pgmig_free`,

@@ -58,11 +58,37 @@ pub struct Model {
 /// different default (and no upgrade path to the shadow's) fails or loops. Managing versions
 /// across backends would need the desired SQL's explicit `VERSION` to survive replay, which
 /// the catalog does not record.
+///
+/// The schema is compared through [`extension_schema_key`], not verbatim: the two
+/// backend-default namespaces, `pg_catalog` and `public`, compare equal (see there).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extension {
     pub name: String,
     pub schema: String,
     pub version: String,
+}
+
+/// The schema an extension is compared and fingerprinted by: `public` and `pg_catalog` are the
+/// same key, every other schema is its own.
+///
+/// Where an extension's objects live by default is made by the backend, not the schema: the
+/// same unqualified `CREATE EXTENSION pgcrypto` installs into `pg_catalog` on Postgres and
+/// into `public` on pgmem, so comparing the recorded namespace verbatim would plan an unasked
+/// `SET SCHEMA` (and fingerprint drift) between a pgmem shadow and a Postgres target — the
+/// same cross-backend artifact as the version above, and for the same reason not comparable.
+/// An explicitly chosen non-default schema (`WITH SCHEMA ext`) is real desired state and
+/// compares normally, including planning `SET SCHEMA` to and from it.
+///
+/// Blind spot: a relocatable extension a user *explicitly* installs `WITH SCHEMA pg_catalog`
+/// on one side and `WITH SCHEMA public` on the other compares equal here, so that move is not
+/// planned. That is rare beside the backend-default case, and in the cases that matter the
+/// moved objects' printed names (a `citext` column's type) still differ and surface as column
+/// changes.
+pub fn extension_schema_key(schema: &str) -> &str {
+    match schema {
+        "public" | "pg_catalog" => "pg_catalog",
+        other => other,
+    }
 }
 
 impl Model {

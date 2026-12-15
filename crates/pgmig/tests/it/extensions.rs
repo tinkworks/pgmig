@@ -42,6 +42,14 @@ fn extensions_are_inspected_and_their_objects_never_enter_the_model() {
     }
     assert!(diff(&model, &other).is_empty(), "{:?}", diff(&model, &other));
     assert_eq!(pgmig::fingerprint(&model), pgmig::fingerprint(&other));
+    // The backend-default namespaces likewise: another backend recording `pg_catalog` where
+    // this one recorded `public` (pgcrypto) is no drift (see `extension_schema_key`).
+    let mut flipped = model.clone();
+    for ext in flipped.extensions.values_mut() {
+        ext.schema = if ext.schema == "pg_catalog" { "public".into() } else { "pg_catalog".into() };
+    }
+    assert!(diff(&model, &flipped).is_empty(), "{:?}", diff(&model, &flipped));
+    assert_eq!(pgmig::fingerprint(&model), pgmig::fingerprint(&flipped));
 }
 
 /// Objects carrying an extension dependency (`pg_depend.deptype = 'e'`) are left out of the model.

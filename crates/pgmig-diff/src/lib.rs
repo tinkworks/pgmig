@@ -131,7 +131,10 @@
 //!
 //! Extensions are compared by name and schema only — never by version
 //! ([`pgmig_model::Extension::version`] says why: the version a shadow replay records is the
-//! shadow's default, not a requirement the target can be planned to). Objects an extension
+//! shadow's default, not a requirement the target can be planned to). The schema compares
+//! through [`pgmig_model::extension_schema_key`]: the backend-default namespaces `public` and
+//! `pg_catalog` are equal (each backend installs defaults in its own), any other schema
+//! compares normally and a change to or from it is [`Change::AlterExtension`]. Objects an extension
 //! owns are not in either model (see `pgmig_inspect`), so nothing here drops or recreates
 //! them: creating an extension is one change, a schema change is [`Change::AlterExtension`],
 //! and removing it is [`Change::DropExtension`], which drops what it owns with it. A modeled object
@@ -160,7 +163,7 @@ use serde::{Deserialize, Serialize};
 
 use pgmig_model::{
     Attribute, Column, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension, Identity, Index, Model, OwnedBy,
-    PartitionOf, QualName, Sequence, Table, quote_ident,
+    PartitionOf, QualName, Sequence, Table, extension_schema_key, quote_ident,
 };
 
 mod partitions;
@@ -854,9 +857,12 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     for (name, ext) in &b.extensions {
         match a.extensions.get(name) {
             None => changes.push(Change::CreateExtension(ext.clone())),
-            // Only the schema is compared; the version is recorded in the model but never
-            // planned (see the module doc, "Extensions").
-            Some(old) if old.schema != ext.schema => changes.push(Change::AlterExtension { from: old.clone(), to: ext.clone() }),
+            // Only the schema is compared, through its canonical key (`public` and
+            // `pg_catalog` alike); the version is recorded in the model but never planned
+            // (see the module doc, "Extensions").
+            Some(old) if extension_schema_key(&old.schema) != extension_schema_key(&ext.schema) => {
+                changes.push(Change::AlterExtension { from: old.clone(), to: ext.clone() })
+            }
             _ => {}
         }
     }
@@ -1761,6 +1767,13 @@ mod tests {
         let mut newer = b.clone();
         newer.extensions.insert("citext".into(), ext("public", "1.9"));
         assert!(diff(&b, &newer).is_empty(), "version drift is not planned: {:?}", diff(&b, &newer));
+        // The backend-default namespaces compare equal (see `extension_schema_key`): a pgmem
+        // shadow's `public` against a Postgres target's `pg_catalog` plans no SET SCHEMA.
+        let mut catalog = b.clone();
+        catalog.extensions.insert("citext".into(), ext("pg_catalog", "1.8"));
+        assert!(diff(&b, &catalog).is_empty(), "public vs pg_catalog is no difference: {:?}", diff(&b, &catalog));
+        assert!(diff(&catalog, &b).is_empty());
+        // A non-default schema still compares normally, both ways.
         let mut moved = b.clone();
         moved.extensions.insert("citext".into(), ext("ext", "1.8"));
         assert_eq!(diff(&b, &moved), vec![Change::AlterExtension { from: ext("public", "1.8"), to: ext("ext", "1.8") }]);

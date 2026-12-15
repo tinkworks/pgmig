@@ -11,7 +11,8 @@
 //! Exactly what the diff compares, so two models have the same fingerprint when (and, up to hash
 //! collisions, only when) the diff finds nothing to change between them:
 //!
-//! - extensions: name, schema (not the version: see [`Extension::version`]);
+//! - extensions: name, schema through [`extension_schema_key`] (not the version: see
+//!   [`Extension::version`]);
 //! - schemas: name, comment;
 //! - enums: name, labels in order, comment;
 //! - domains: name, base type, collation, default, `NOT NULL`, comment; check constraints by name,
@@ -76,9 +77,11 @@ pub fn canonical(model: &Model) -> String {
     for e in extensions.values() {
         // The version is recorded in the model but says nothing about the scheme (see
         // `Extension::version`), so two models differing only in it fingerprint alike — as the
-        // diff, which ignores it too, finds nothing to change.
+        // diff, which ignores it too, finds nothing to change. The schema enters through
+        // `extension_schema_key`, as the diff compares it: `public` and `pg_catalog` (the two
+        // backend-default namespaces) fingerprint alike, any other schema as itself.
         let Extension { name, schema, version: _ } = e;
-        w.tag("extension").str(name).str(schema).end();
+        w.tag("extension").str(name).str(crate::extension_schema_key(schema)).end();
     }
     for s in schemas.values() {
         let Schema { name, comment } = s;
@@ -647,12 +650,17 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
         assert!(!canonical(&m).contains("extension"), "a model without extensions keeps its fingerprint");
         m.extensions.insert("citext".into(), ext("citext", "public", "1.8"));
         let base = fingerprint(&m);
-        assert!(canonical(&m).contains("extension 6:citext 6:public\n"), "{}", canonical(&m));
+        // `public` enters through its canonical key, `pg_catalog` (see `extension_schema_key`).
+        assert!(canonical(&m).contains("extension 6:citext 10:pg_catalog\n"), "{}", canonical(&m));
         // The version is not compared (see `Extension::version`): a version-only change keeps
         // the fingerprint, as it leaves the diff empty.
         let mut reversioned = m.clone();
         reversioned.extensions.insert("citext".into(), ext("citext", "public", "1.7"));
         assert_eq!(fingerprint(&reversioned), base, "extension version");
+        // The two backend-default namespaces compare equal, as in the diff.
+        let mut catalog = m.clone();
+        catalog.extensions.insert("citext".into(), ext("citext", "pg_catalog", "1.8"));
+        assert_eq!(fingerprint(&catalog), base, "extension schema public vs pg_catalog");
         for (what, change) in [("extension added", ext("pgcrypto", "public", "1.4")), ("extension schema", ext("citext", "ext", "1.8"))] {
             let mut other = m.clone();
             other.extensions.insert(change.name.clone(), change);

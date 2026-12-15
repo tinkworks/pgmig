@@ -19,7 +19,9 @@
 //! schema they are installed in (no pattern names an extension itself): an extension is managed
 //! exactly when that schema is managed, and always when it is `pg_catalog`, whose extensions
 //! (pgcrypto on Postgres, say) provide functions any managed schema may call, so they are
-//! created and dropped with the managed side even though `pg_catalog` itself is never managed.
+//! created and dropped with the managed side even though `pg_catalog` itself is never managed —
+//! unless `pg_catalog` is explicitly excluded (`--exclude schema:pg_catalog`), which is the
+//! only opt-out (merely not including it is not one).
 //! Excluding a schema therefore unmanages the extensions installed in it on both sides of a
 //! diff — no `DROP EXTENSION` is planned for one, and a managed column using its type simply
 //! assumes it exists, like other references to unmanaged objects. Objects an extension owns
@@ -188,6 +190,15 @@ impl Filter {
         self.manages(&Path { kind: Some(Kind::Schema), names: vec![schema] })
     }
 
+    /// Whether an exclude pattern names `schema` itself (or a glob matching it), as distinct
+    /// from the schema merely not being included: `--exclude schema:pg_catalog` is an explicit
+    /// opt-out of managing `pg_catalog`'s extensions, where including only some other schema
+    /// is not.
+    pub fn excludes_schema(&self, schema: &str) -> bool {
+        let object = Path { kind: Some(Kind::Schema), names: vec![schema] };
+        self.exclude.iter().any(|p| p.relate(&object).is_some_and(|o| o.is_le()))
+    }
+
     pub fn manages_object(&self, kind: Kind, name: &QualName) -> bool {
         self.manages(&Path { kind: Some(kind), names: vec![&name.schema, &name.name] })
     }
@@ -204,9 +215,11 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     }
     let mut m = model.clone();
     m.schemas.retain(|name, _| filter.manages_schema(name));
-    // An extension follows its schema, except `pg_catalog`'s, which are managed always (see
-    // the module doc).
-    m.extensions.retain(|_, e| e.schema == "pg_catalog" || filter.manages_schema(&e.schema));
+    // An extension follows its schema, except `pg_catalog`'s, which are managed unless
+    // `pg_catalog` is explicitly excluded (see the module doc): merely not including it does
+    // not unmanage them, but `--exclude schema:pg_catalog` does — it is the only opt-out,
+    // since no pattern names an extension itself.
+    m.extensions.retain(|_, e| (e.schema == "pg_catalog" && !filter.excludes_schema("pg_catalog")) || filter.manages_schema(&e.schema));
     m.enums.retain(|name, _| filter.manages_object(Kind::Enum, name));
     m.domains.retain(|name, _| filter.manages_object(Kind::Domain, name));
     m.composites.retain(|name, _| filter.manages_object(Kind::Composite, name));
@@ -372,7 +385,10 @@ pub fn without_schema(model: &Model, schema: &str) -> Model {
     m.domains.retain(|n, _| n.schema != schema);
     m.composites.retain(|n, _| n.schema != schema);
     m.sequences.retain(|n, _| n.schema != schema);
-    m.extensions.retain(|_, e| e.schema == "pg_catalog" || e.schema != schema);
+    // The `pg_catalog` exception (see `filter_model`) applies only when a *different* schema
+    // is removed; removing `pg_catalog` itself removes its extensions too, as it removes
+    // everything else in the schema.
+    m.extensions.retain(|_, e| e.schema != schema || (e.schema == "pg_catalog" && schema != "pg_catalog"));
     m
 }
 
@@ -650,12 +666,23 @@ mod tests {
         let f = Filter::parse::<&str, _>(&["schema:app"], &[] as &[&str]).expect("filter");
         assert_eq!(names(&filter_model(&m, &f)), ["pgcrypto", "postgis"]);
         assert_eq!(names(&filter_model(&m, &Filter::default())), ["citext", "pgcrypto", "postgis"]);
+        // An explicit exclude of pg_catalog is the opt-out: with it, including only app no
+        // longer manages pgcrypto (so no DROP EXTENSION is planned for it); without it, the
+        // include-only-app filter above still does.
+        let f = Filter::parse::<&str, _>(&["schema:app"], &["schema:pg_catalog"]).expect("filter");
+        assert!(f.excludes_schema("pg_catalog") && !f.excludes_schema("app"));
+        assert_eq!(names(&filter_model(&m, &f)), ["postgis"]);
+        let f = Filter::parse::<&str, _>(&[], &["schema:pg_catalog"]).expect("filter");
+        assert_eq!(names(&filter_model(&m, &f)), ["citext", "postgis"]);
 
         // Schema scope: the scoped schema's own extensions plus pg_catalog's; citext in
         // public is not managed from app scope.
         assert_eq!(names(&scope_model(&m, "app")), ["pgcrypto", "postgis"]);
         assert_eq!(names(&scope_model(&m, "public")), ["citext", "pgcrypto"]);
         assert_eq!(names(&without_schema(&m, "app")), ["citext", "pgcrypto"]);
+        // Removing pg_catalog itself removes its extensions too (the exception above applies
+        // only when a different schema is removed).
+        assert_eq!(names(&without_schema(&m, "pg_catalog")), ["citext", "postgis"]);
     }
 
     /// A partition's inherited copies are its parent's: they follow the managed ancestors'
