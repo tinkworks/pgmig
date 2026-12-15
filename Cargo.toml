@@ -19,6 +19,7 @@ pgmig-config = { path = "crates/pgmig-config", version = "=0.1.0" }
 pgmig-conn = { path = "crates/pgmig-conn", version = "=0.1.0" }
 pgmig-diff = { path = "crates/pgmig-diff", version = "=0.1.0" }
 pgmig-inspect = { path = "crates/pgmig-inspect", version = "=0.1.0" }
+pgmig-lint = { path = "crates/pgmig-lint", version = "=0.1.0" }
 pgmig-migrate = { path = "crates/pgmig-migrate", version = "=0.1.0" }
 pgmig-model = { path = "crates/pgmig-model", version = "=0.1.0" }
 pgmig-plan = { path = "crates/pgmig-plan", version = "=0.1.0" }

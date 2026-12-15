@@ -19,6 +19,10 @@ format = "text"                   # --format: "text" or "json"
 [migrations]
 dir = "migrations"                # --dir
 
+[lint.rules]
+"destructive/drop-table" = "error"             # level: "error", "warn" or "off"
+"lock/index-not-concurrent" = { level = "warn", force = true }  # force: -- pgmig:nolint cannot suppress it
+
 [env.local]
 url = "postgres://localhost/app"  # --url: the target database
 
@@ -27,9 +31,11 @@ url = "host=db.internal user=app password=${PGPASSWORD}"
 schema = "app"                    # --schema: manage only this schema's objects
 ```
 
-Keys: `url`, `shadow`, `from`, `to`, `include`, `exclude`, `schema`, `format`, `migrations.dir`.
+Keys: `url`, `shadow`, `from`, `to`, `include`, `exclude`, `schema`, `format`, `migrations.dir`,
+`diff.*`, `lint.rules.<rule>`.
 `include` and `exclude` are arrays of strings; the others are strings. Any other key is an
-error naming its path (`env.prod.urll`). Diff policy and lint rules will get their own sections.
+error naming its path (`env.prod.urll`). `[lint.rules]` keys are lint rule names or patterns
+(`"lock/*"`, a bare `"destructive"`); an environment's entries override the top level rule by rule.
 
 - **Precedence:** command-line flag > `[env.<name>]` > top level > built-in default.
 - **Interpolation:** `${NAME}` in a string value is replaced by `--var NAME=value`, or else by the

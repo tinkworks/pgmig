@@ -1,0 +1,214 @@
+//! The lint engine: rules over the semantic change each migration statement makes.
+//!
+//! For every linted migration file the engine replays the earlier files in the shadow
+//! database, then runs the file one statement at a time, inspecting the schema before
+//! and after each statement. A [`Rule`] sees the statement, its position and those two
+//! models (from the catalog, via `pgmig-inspect` — never a parse of the SQL), and
+//! returns a message for everything it objects to. The engine attaches the rule's
+//! configured level ([`LintConfig`]), honours `-- pgmig:nolint` suppression unless the
+//! rule is forced, and collects [`Finding`]s into a [`Report`] with text, JSON and
+//! GitHub-annotation reporters.
+//!
+//! Linting is scoped to migration files; there is no statement stream in a
+//! desired-state diff for a rule to see.
+//!
+//! Rule configuration comes from `[lint.rules]` in `pgmig.toml` (parsed by
+//! `pgmig-config` into its `Settings`); see `config` for the shape this crate consumes.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use pgmig_shadow::Shadow;
+
+pub mod config;
+pub mod report;
+pub mod rules;
+
+pub use config::{Level, LintConfig, RuleConfig};
+/// The migration-directory error an [`Error::Migrate`] wraps, re-exported so callers can
+/// classify it without depending on `pgmig-migrate` themselves.
+pub use pgmig_migrate::Error as MigrateDirError;
+pub use report::{Finding, Report};
+pub use rules::default_rules;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reading {path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{path}: not UTF-8: {source}")]
+    Utf8 { path: PathBuf, source: std::string::FromUtf8Error },
+    #[error("{path}:{source}")]
+    Split { path: PathBuf, source: pgmig_sql::Error },
+    /// A statement failed in the shadow database; `pos` is where the server located the error.
+    #[error("{path}:{pos}: {source}")]
+    Load { path: PathBuf, pos: pgmig_sql::Pos, source: pgmig_conn::Error },
+    #[error(transparent)]
+    Migrate(#[from] pgmig_migrate::Error),
+    #[error(transparent)]
+    Shadow(#[from] pgmig_shadow::Error),
+    #[error(transparent)]
+    Inspect(#[from] pgmig_inspect::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("unknown lint rule {name:?} in config (known rules: {known})")]
+    UnknownRule { name: String, known: String },
+    #[error("duplicate lint rule {name:?}")]
+    DuplicateRule { name: String },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What one statement did to the schema, as a rule sees it.
+pub struct StatementContext<'a> {
+    /// The migration file the statement is in.
+    pub file: &'a Path,
+    /// The statement as written, with its position and `-- pgmig:` directives.
+    pub statement: &'a pgmig_sql::Statement,
+    /// 0-based index of the statement in its file.
+    pub index: usize,
+    /// The schema before the statement ran.
+    pub before: &'a pgmig_model::Model,
+    /// The schema after the statement ran.
+    pub after: &'a pgmig_model::Model,
+}
+
+/// A lint rule over the semantic change one statement makes.
+pub trait Rule {
+    /// `category/name`, e.g. `destructive/drop-table`.
+    fn name(&self) -> &str;
+    /// The level when the config file does not say.
+    fn default_level(&self) -> Level {
+        Level::Warn
+    }
+    /// Messages for what this statement did wrong; empty when it is fine.
+    fn check(&self, ctx: &StatementContext<'_>) -> Vec<String>;
+}
+
+/// Which migration files to lint: all of them (the default), or only the last `n`
+/// (earlier files are replayed in the shadow database without being linted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    pub last: Option<usize>,
+}
+
+/// Lint the migration directory at `dir`: replay in the shadow database named by
+/// `shadow` (`pgmem` or the URL of an empty Postgres) and run `rules` over each
+/// statement of the linted files (see [`Options`]).
+///
+/// The directory's sum file is not checked: lint reads the files as they are on disk,
+/// so an unhashed new migration can be linted before `migrate hash`; `migrate validate`
+/// owns the checksum. A statement that fails in the shadow database aborts the run with
+/// [`Error::Load`], whether it was being linted or only replayed.
+pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow: &str, options: &Options) -> Result<Report> {
+    config.validate(rules)?;
+    let dir = pgmig_migrate::Dir::open(dir)?;
+    let start = match options.last {
+        Some(n) => dir.files().len().saturating_sub(n),
+        None => 0,
+    };
+    if start == dir.files().len() {
+        return Ok(Report::new(Vec::new()));
+    }
+    let mut sh = open_shadow(shadow)?;
+    let mut before = pgmig_inspect::inspect(sh.conn())?;
+    let mut findings = Vec::new();
+    for (file_index, file) in dir.files().iter().enumerate() {
+        let path = dir.path.join(&file.name);
+        let text = String::from_utf8(file.bytes.clone()).map_err(|source| Error::Utf8 { path: path.clone(), source })?;
+        let split = pgmig_sql::split(&text).map_err(|source| Error::Split { path: path.clone(), source })?;
+        let file_nolint = nolint_patterns(&split.directives);
+        let linted = file_index >= start;
+        for (index, statement) in split.statements.iter().enumerate() {
+            sh.conn().batch(&statement.sql).map_err(|source| Error::Load {
+                path: path.clone(),
+                pos: source.position.map_or(statement.pos, |n| statement.locate(n)),
+                source,
+            })?;
+            if !linted {
+                continue;
+            }
+            let after = pgmig_inspect::inspect(sh.conn())?;
+            let stmt_nolint = nolint_patterns(&statement.directives);
+            let ctx = StatementContext { file: &path, statement, index, before: &before, after: &after };
+            for rule in rules {
+                let effective = config.effective(rule.name(), rule.default_level());
+                if effective.level == Level::Off {
+                    continue;
+                }
+                for message in rule.check(&ctx) {
+                    if !effective.force && (file_nolint.iter().chain(&stmt_nolint).any(|p| config::rule_matches(p, rule.name()))) {
+                        continue;
+                    }
+                    findings.push(Finding {
+                        file: path.clone(),
+                        line: statement.pos.line,
+                        col: statement.pos.col,
+                        rule: rule.name().to_owned(),
+                        level: effective.level,
+                        message,
+                    });
+                }
+            }
+            before = after;
+        }
+        if !linted && file_index + 1 == start {
+            // The replayed prefix is in place; the next file's first statement is
+            // judged against it.
+            before = pgmig_inspect::inspect(sh.conn())?;
+        }
+    }
+    Ok(Report::new(findings))
+}
+
+fn open_shadow(shadow: &str) -> Result<Shadow> {
+    Ok(if shadow == "pgmem" { Shadow::pgmem()? } else { Shadow::postgres(shadow)? })
+}
+
+/// The rule patterns of the `-- pgmig:nolint [rule...]` directives among `directives`:
+/// empty arguments suppress in the caller as a pattern matching every rule.
+fn nolint_patterns(directives: &[pgmig_sql::Directive]) -> Vec<String> {
+    directives
+        .iter()
+        .filter(|d| d.name == "nolint")
+        .flat_map(|d| {
+            let mut patterns: Vec<String> = d.args.split_whitespace().map(ToOwned::to_owned).collect();
+            if patterns.is_empty() {
+                patterns.push("*".to_owned());
+            }
+            patterns
+        })
+        .collect()
+}
+
+/// The set of rule names seen twice in `names`, if any: a registry mistake.
+fn duplicate<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    names.find(|name| !seen.insert(*name)).map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nolint(text: &str) -> Vec<String> {
+        let split = pgmig_sql::split(text).expect("split");
+        let stmt = split.statements.first().map(|s| nolint_patterns(&s.directives)).unwrap_or_default();
+        let file = nolint_patterns(&split.directives);
+        stmt.into_iter().chain(file).collect()
+    }
+
+    #[test]
+    fn nolint_patterns_are_read_from_file_and_statement_directives() {
+        assert_eq!(nolint("-- pgmig:nolint sample/x\n\nSELECT 1;"), ["sample/x"]);
+        assert_eq!(nolint("-- pgmig:nolint sample/x sample/y\nSELECT 1;"), ["sample/x", "sample/y"]);
+        assert_eq!(nolint("-- pgmig:nolint\nSELECT 1;"), ["*"]);
+        assert_eq!(nolint("-- a comment\nSELECT 1;"), Vec::<String>::new());
+        assert_eq!(nolint("SELECT 1 -- pgmig:nolint sample/x\n;"), ["sample/x"]);
+    }
+
+    #[test]
+    fn duplicate_rule_names_are_found() {
+        assert_eq!(duplicate(["a/b", "c/d", "a/b"].into_iter()).as_deref(), Some("a/b"));
+        assert_eq!(duplicate(["a/b", "c/d"].into_iter()), None);
+    }
+}

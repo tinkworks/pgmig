@@ -14,6 +14,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   in the plan file (`partition_copies`) and checked against the target before anything applies;
   they are not part of the schema fingerprint, whose meaning is unchanged. Plans saved before
   this carry no copies and are checked by fingerprint only, as before.
+- The lint engine: `pgmig migrate lint [DIR]` (also `--dir`, `--last <n>`, `--shadow`) replays a
+  migration directory in the shadow database and runs lint rules over the semantic change each
+  statement makes, judging the schema inspected before and after it; earlier files are replayed
+  without being linted under `--last`. Rules are configured under `[lint.rules]` in `pgmig.toml`
+  (a level — `"error"`, `"warn"` or `"off"` — by rule name or pattern such as `"lock/*"` or a bare
+  category, or `{ level = ..., force = true }`, where `force` means the rule cannot be suppressed),
+  and `-- pgmig:nolint [rule...]` suppresses rules on a file or a statement. Output is text
+  (`file:line:col: level [rule]: message`), JSON (`--format json`), or GitHub annotations
+  (`--format github`); the command exits 1 when an error-level finding is reported. The first
+  built-in rule is `destructive/drop-table`; the rest of the rule catalogue follows on this engine.
 
 - Rename hints: `-- pgmig:rename <kind> <old> <new>` anywhere in a desired-state SQL file (`table
   <schema>.<old> <new>`, `column <schema>.<table>.<old> <new>`, `enum`, `domain`, `type` (composite),

@@ -122,6 +122,12 @@ patterns. Rules can be suppressed per file or per statement with `-- pgmig:nolin
 can be configured as error, warning or off, and can be forced so that it can't be suppressed.
 Output: text, JSON, and GitHub annotations.
 
+The engine is implemented (`migrate lint`, crate `pgmig-lint`): for migration files it replays
+each file's predecessors in the shadow database, then runs the file one statement at a time and
+judges the model before and after (`--last <n>` replays without linting all but the last `n`
+files). Levels and `force` are configured under `[lint.rules]` in `pgmig.toml`. The rule
+catalogue below lands rule by rule on top of it; `destructive/drop-table` is built in.
+
 Rules (ID = `category/name`):
 
 | Rule | Detects | Milestone |

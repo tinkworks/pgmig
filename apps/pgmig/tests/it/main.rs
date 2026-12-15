@@ -9,6 +9,7 @@ mod drift;
 mod edit;
 mod filters;
 mod json;
+mod lint;
 mod migrate;
 mod plan_options;
 mod policy;
