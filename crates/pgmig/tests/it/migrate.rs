@@ -168,8 +168,7 @@ fn failing_migration_is_reported_with_file_and_line() {
     let err = pgmig::migrate_validate(&d.0, Some(&spec)).expect_err("unknown type");
     let Error::Load { path, pos, .. } = &err else { panic!("expected a load error, got {err}") };
     assert_eq!(path, &d.0.join("20261126101500_add_orders.sql"));
-    // pgmem reports no error position (kaeawc/pgmem#166): the statement start stands in.
-    let want = if postgres_dsn().is_some() { (5, 13) } else { (3, 1) };
+    let want = (5, 13);
     assert_eq!((pos.line, pos.col), want, "{err}");
     assert!(err.to_string().ends_with("type \"nosuchtype\" does not exist (SQLSTATE 42704)"), "{err}");
 }

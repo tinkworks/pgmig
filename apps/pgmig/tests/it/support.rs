@@ -29,8 +29,6 @@ impl TestDb {
         match postgres_dsn() {
             None => {
                 let server = pgmem::Server::start().expect("start pgmem");
-                // As a new Postgres database has it (kaeawc/pgmem#178).
-                Conn::connect(&server.conninfo()).and_then(|mut c| c.batch(pgmig::PUBLIC_SCHEMA_COMMENT_SQL)).expect("comment public");
                 TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { _server: server } }
             }
             Some(admin) => {
@@ -95,9 +93,4 @@ impl Drop for SqlFile {
 /// Runs `pgmig` with `args` and stdin that is not a terminal.
 pub fn pgmig(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pgmig")).args(args).stdin(Stdio::null()).output().expect("run pgmig")
-}
-
-/// Whether tests run against real Postgres rather than pgmem.
-pub fn shadow_is_postgres() -> bool {
-    postgres_dsn().is_some()
 }

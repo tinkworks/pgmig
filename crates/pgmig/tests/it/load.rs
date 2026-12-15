@@ -69,8 +69,7 @@ fn errors_point_at_file_line_and_column() {
     assert_eq!(path, &dir.0.join("b.sql"));
     assert_eq!(source.code.as_deref(), Some("42704"), "{err}");
     assert_eq!(source.message, "type \"nosuchtype\" does not exist");
-    // pgmem reports no error position (kaeawc/pgmem#166), so pgmig falls back to the statement start.
-    let want = if postgres_dsn().is_some() { (5, 8) } else { (4, 1) };
+    let want = (5, 8);
     assert_eq!((pos.line, pos.col), want, "{err}");
     assert_eq!(err.to_string(), format!("{}:{}:{}: type \"nosuchtype\" does not exist (SQLSTATE 42704)", path.display(), want.0, want.1));
 }

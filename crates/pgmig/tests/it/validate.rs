@@ -55,8 +55,7 @@ fn invalid_second_file_names_file_and_line() {
     let err = pgmig::schema_validate(&Source::Sql(dir.0.clone()), &spec).expect_err("unknown type");
     let Error::Load { path, pos, .. } = &err else { panic!("expected a load error, got {err}") };
     assert_eq!(path, &dir.0.join("b.sql"));
-    // pgmem reports no error position (kaeawc/pgmem#166): the statement start stands in.
-    let want = if postgres_dsn().is_some() { (4, 8) } else { (3, 1) };
+    let want = (4, 8);
     assert_eq!((pos.line, pos.col), want, "{err}");
     assert!(err.to_string().ends_with("type \"nosuchtype\" does not exist (SQLSTATE 42704)"), "{err}");
 }
