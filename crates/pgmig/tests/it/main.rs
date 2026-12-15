@@ -13,6 +13,7 @@ mod embedded;
 mod extensions;
 mod filters;
 mod fingerprint;
+mod fork;
 mod import;
 mod inspect;
 mod load;

@@ -30,7 +30,7 @@
 //! (`CREATE ROLE`, `ALTER SYSTEM`, ...) in an edited plan or in a migration really run there, on
 //! the shadow's server: on a real Postgres shadow they take effect on that server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
     Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect, plan_with,
@@ -94,20 +94,58 @@ pub fn verify_migration_sql_with(
     opts: &Options,
 ) -> Result<()> {
     let path = PathBuf::from(label);
-    // Assertions are not run: the shadow has no data.
     let (file, _) = crate::migrate_apply::split_migration_text(&path, sql)?;
-    let (no_tx, commits) = crate::migrate_apply::check_directives(&path, &file)?;
-    let all: Vec<(usize, &str)> = file.statements.iter().enumerate().map(|(i, s)| (i, s.sql.as_str())).collect();
-    let units: Vec<Unit> = crate::migrate_apply::segments(no_tx, &commits, all.len())
-        .into_iter()
-        .map(|seg| Unit { statements: all[seg.range].to_vec(), transaction: seg.transaction })
-        .collect();
+    let units = migration_units(&path, &file)?;
     verify_units(current, &units, to, renames, shadow, opts)
 }
 
+fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Unit<'a>>> {
+    // Assertions are not run: the shadow has no data.
+    let (no_tx, commits) = crate::migrate_apply::check_directives(path, file)?;
+    let all: Vec<(usize, &str)> = file.statements.iter().enumerate().map(|(i, s)| (i, s.sql.as_str())).collect();
+    let units = crate::migrate_apply::segments(no_tx, &commits, all.len())
+        .into_iter()
+        .map(|seg| Unit { statements: all[seg.range].to_vec(), transaction: seg.transaction })
+        .collect();
+    Ok(units)
+}
+
 fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
+    let sh = copy(current, shadow)?;
+    verify_units_in(sh, units, to, renames, shadow, opts)
+}
+
+/// [`verify_units`] starting from a shadow that already holds the current state (a fork of it).
+pub(crate) fn verify_plan_on_loaded(
+    sh: Shadow,
+    plan: &Plan,
+    to: &Model,
+    renames: &[Rename],
+    shadow: &ShadowSpec,
+    opts: &Options,
+) -> Result<()> {
+    let units = plan_units(plan);
+    verify_units_in(sh, &units, to, renames, shadow, opts)
+}
+
+/// [`verify_migration_sql`] starting from a shadow that already holds the current state.
+pub(crate) fn verify_migration_sql_on_loaded(
+    sh: Shadow,
+    sql: &str,
+    label: &str,
+    to: &Model,
+    renames: &[Rename],
+    shadow: &ShadowSpec,
+    opts: &Options,
+) -> Result<()> {
+    let path = PathBuf::from(label);
+    let (file, _) = crate::migrate_apply::split_migration_text(&path, sql)?;
+    let units = migration_units(&path, &file)?;
+    verify_units_in(sh, &units, to, renames, shadow, opts)
+}
+
+fn verify_units_in(mut sh: Shadow, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
     // Dropped on return: the shadow is wiped whatever happens.
-    let mut sh = copy(current, shadow)?;
     let conn = sh.conn();
     for unit in units {
         run_unit(conn, unit)?;

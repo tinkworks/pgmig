@@ -8,6 +8,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `Shadow::fork` copies a loaded shadow database instead of replaying its DDL: pgmem shares the
+  committed state copy-on-write, and a real Postgres shadow runs `CREATE DATABASE ... TEMPLATE` on
+  the same server and drops the copy when it is dropped. The original and any fork are independent
+  and can be dropped in any order. `migrate diff --verify` now verifies against a fork of the
+  replayed migration directory rather than replaying it a second time.
+
 - Table and column attributes: tables compare `UNLOGGED` (`SET LOGGED` / `SET UNLOGGED`),
   storage parameters (`WITH (...)`: `SET` / `RESET`), and replica identity (`DEFAULT`,
   `NOTHING`, `FULL`, `USING INDEX`, ordered around the index's creation/drop and reset before
