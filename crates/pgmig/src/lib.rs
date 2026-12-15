@@ -460,8 +460,9 @@ impl ShadowSpec {
 
 /// What pgmig manages, how it prints names, and which changes it never plans. Serialized as
 /// `{"filter": {...}, "schema": ..., "revisions_schema": ..., "skip": [...], "concurrent_indexes":
-/// ..., "if_exists": ..., "cascade": ...}`; each may be left out, `revisions_schema` is left out
-/// when it is the default, `skip` when it is empty and the booleans when they are false.
+/// ..., "if_exists": ..., "cascade": ..., "not_valid_constraints": ..., "set_not_null_via_check":
+/// ...}`; each may be left out, `revisions_schema` is left out when it is the default, `skip` when
+/// it is empty and the booleans when they are false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
@@ -500,6 +501,16 @@ pub struct Options {
     /// where `skip` does, and is left out of the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cascade: bool,
+    /// Add `CHECK` and `FOREIGN KEY` constraints to existing tables as `NOT VALID`, then
+    /// `VALIDATE CONSTRAINT` (see [`PlanOptions::not_valid_constraints`]). Applies where `skip`
+    /// does, and is left out of the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_valid_constraints: bool,
+    /// Set `NOT NULL` via a validated temporary check constraint (see
+    /// [`PlanOptions::set_not_null_via_check`]). Applies where `skip` does, and is left out of
+    /// the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub set_not_null_via_check: bool,
 }
 
 impl Default for Options {
@@ -512,6 +523,8 @@ impl Default for Options {
             concurrent_indexes: false,
             if_exists: false,
             cascade: false,
+            not_valid_constraints: false,
+            set_not_null_via_check: false,
         }
     }
 }
@@ -562,6 +575,8 @@ impl Options {
             concurrent_indexes: self.concurrent_indexes,
             if_exists: self.if_exists,
             cascade: self.cascade,
+            not_valid_constraints: self.not_valid_constraints,
+            set_not_null_via_check: self.set_not_null_via_check,
         }
     }
 
@@ -571,6 +586,8 @@ impl Options {
             concurrent_indexes: self.concurrent_indexes,
             if_exists: self.if_exists,
             cascade: self.cascade,
+            not_valid_constraints: self.not_valid_constraints,
+            set_not_null_via_check: self.set_not_null_via_check,
             ..PlanOptions::default()
         }
     }

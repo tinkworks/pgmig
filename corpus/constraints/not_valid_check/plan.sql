@@ -1,0 +1,2 @@
+ALTER TABLE public.t ADD CONSTRAINT t_x_check CHECK ((x > 0)) NOT VALID;
+ALTER TABLE public.t VALIDATE CONSTRAINT t_x_check;

@@ -1,0 +1,4 @@
+ALTER TABLE public.t ADD CONSTRAINT pgmig_not_null_x CHECK (x IS NOT NULL) NOT VALID;
+ALTER TABLE public.t VALIDATE CONSTRAINT pgmig_not_null_x;
+ALTER TABLE public.t ALTER COLUMN x SET NOT NULL;
+ALTER TABLE public.t DROP CONSTRAINT pgmig_not_null_x;

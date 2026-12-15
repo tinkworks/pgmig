@@ -1,0 +1,4 @@
+CREATE TABLE p (id int PRIMARY KEY);
+CREATE TABLE c (id int, pid int);
+INSERT INTO p VALUES (1);
+INSERT INTO c VALUES (1, 1);

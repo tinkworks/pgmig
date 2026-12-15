@@ -144,6 +144,25 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   without. Filters, `--schema` and `--skip` work as for `schema diff`. Library: `pgmig::drift_check`
   and `api::drift_check` (`DriftCheckRequest`, `DriftCheckResponse`).
 
+- Lock-safe constraints and `NOT NULL`, off by default: `--not-valid-constraints` on `schema diff`,
+  `schema apply`, `schema plan` and `migrate diff` (and the `not_valid_constraints` fields of
+  `PlanOptions` and the options, left out of their JSON when false; `--no-not-valid-constraints`
+  overrides the flag) adds a `CHECK` or `FOREIGN KEY` constraint to a table that exists before the
+  plan as `NOT VALID` and then runs `VALIDATE CONSTRAINT`, so the validation scan runs without
+  blocking writes. `--set-not-null-via-check` (likewise `set_not_null_via_check`;
+  `--no-set-not-null-via-check` overrides) sets a column `NOT NULL` by adding a temporary
+  `CHECK (<column> IS NOT NULL)` constraint `NOT VALID` under the name
+  `pgmig_not_null_<column>`, validating it (the scan asserting no NULLs, which fails before
+  anything is set while a null is present), running `SET NOT NULL`, and dropping the check: the
+  scan proving there are no nulls no longer runs under the exclusive lock `SET NOT NULL` would
+  otherwise hold. Every step of either sequence runs in a transaction with the rest of the plan,
+  and skipping the `add_constraint`/`set_not_null` change (see `--skip`) leaves out its whole
+  sequence. Constraints that are `NOT VALID` in the desired state, primary keys, uniques and
+  exclusions, constraints on partitioned tables, and constraints on tables the plan creates or
+  drops keep the plain statement; `SET NOT NULL` on a table the plan creates or drops, and on a
+  partition's own column, keeps the plain statement too (a partitioned parent's takes the
+  sequence like any other table's).
+
 - `--concurrent-indexes` on `schema diff`, `schema apply` and `migrate diff` (or `[diff]
   concurrent_indexes = true`; `--no-concurrent-indexes` overrides): indexes are created and dropped
   `CONCURRENTLY`, each such statement in a unit of its own that runs outside a transaction. Indexes on

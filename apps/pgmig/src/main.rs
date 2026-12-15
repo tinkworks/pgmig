@@ -535,7 +535,7 @@ enum SchemaCommand {
         #[arg(
             long,
             value_name = "FILE",
-            conflicts_with_all = ["to", "shadow", "include", "exclude", "schema", "skip", "concurrent_indexes", "no_concurrent_indexes", "if_exists", "no_if_exists", "cascade", "no_cascade", "edit", "verify", "no_verify"]
+            conflicts_with_all = ["to", "shadow", "include", "exclude", "schema", "skip", "concurrent_indexes", "no_concurrent_indexes", "if_exists", "no_if_exists", "cascade", "no_cascade", "not_valid_constraints", "no_not_valid_constraints", "set_not_null_via_check", "no_set_not_null_via_check", "edit", "verify", "no_verify"]
         )]
         plan: Option<PathBuf>,
         #[command(flatten)]
@@ -667,6 +667,8 @@ impl ScopeArgs {
             concurrent_indexes: false,
             if_exists: false,
             cascade: false,
+            not_valid_constraints: false,
+            set_not_null_via_check: false,
         })
     }
 }
@@ -713,6 +715,26 @@ struct PolicyArg {
     /// No CASCADE, whatever `[diff] cascade` says.
     #[arg(long)]
     no_cascade: bool,
+    /// Add CHECK and FOREIGN KEY constraints to tables that already exist as NOT VALID, then
+    /// VALIDATE CONSTRAINT, so the validation scan does not block writes to the table. Both
+    /// statements run in a transaction with the rest of the plan. Constraints that are NOT VALID
+    /// in the desired state, primary keys, uniques and exclusions, constraints on partitioned
+    /// tables, and constraints on tables the plan creates or drops keep the plain statement.
+    #[arg(long, overrides_with = "no_not_valid_constraints")]
+    not_valid_constraints: bool,
+    /// Plain ADD CONSTRAINT, whatever --not-valid-constraints says.
+    #[arg(long)]
+    no_not_valid_constraints: bool,
+    /// Set NOT NULL on a column of an existing table via a validated temporary CHECK constraint
+    /// (add it NOT VALID, validate it — the scan that asserts no NULLs, without the exclusive
+    /// lock — then SET NOT NULL, then drop the check), so large tables are not scanned under an
+    /// exclusive lock. The whole sequence runs in a transaction. Tables the plan creates or
+    /// drops, and a partition's own column, keep the plain SET NOT NULL.
+    #[arg(long, overrides_with = "no_set_not_null_via_check")]
+    set_not_null_via_check: bool,
+    /// Plain SET NOT NULL, whatever --set-not-null-via-check says.
+    #[arg(long)]
+    no_set_not_null_via_check: bool,
 }
 
 fn parse_kind(s: &str) -> Result<ChangeKind, String> {
@@ -744,6 +766,10 @@ impl PolicyArg {
             (_, true) => false,
             _ => settings.diff_cascade.unwrap_or(false),
         };
+        // No `[diff]` config keys for these two (yet): the flags alone turn them on, and the
+        // --no- forms turn them back off.
+        options.not_valid_constraints = matches!((self.not_valid_constraints, self.no_not_valid_constraints), (true, _));
+        options.set_not_null_via_check = matches!((self.set_not_null_via_check, self.no_set_not_null_via_check), (true, _));
         Ok(options)
     }
 }
