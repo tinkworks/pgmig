@@ -1,0 +1,2 @@
+# Pinned tools (version and SHA-256 in ci/tools.sha256), read by scripts/pinned-binary.sh.
+release-plan           0.4.5     -

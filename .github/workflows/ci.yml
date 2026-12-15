@@ -134,11 +134,15 @@ jobs:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
           skip: toolchain deps
+          tools: |
+            repo-rules
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
       - run: cargo deny --locked check
+      - name: repo-rules
+        run: repo-rules check
       - run: cargo shear
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
