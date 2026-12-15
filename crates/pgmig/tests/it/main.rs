@@ -14,6 +14,7 @@ mod extensions;
 mod filters;
 mod fingerprint;
 mod fork;
+mod functions;
 mod import;
 mod inspect;
 mod load;

@@ -694,6 +694,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: Vec::new(),
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,

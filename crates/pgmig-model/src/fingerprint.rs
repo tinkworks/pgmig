@@ -28,18 +28,21 @@
 //!   a partition's parent and bound, whether the table is `UNLOGGED`, its storage parameters and
 //!   its replica identity; views: name, definition, options and comment; materialized views:
 //!   name, definition, storage options and comment, and their indexes by name with definition
-//!   and comment.
+//!   and comment; functions and procedures: name and input argument types (via the map's key),
+//!   arguments (mode, name and type), result, language, volatility, strictness, security definer,
+//!   leakproof, parallel safety, cost, rows, `SET` options, body and comment.
 //!
 //! Left out, because they are derived from what enters or are named by the server rather than by
-//! the schema: [`Column::type_ref`] and [`Column::default_sequences`] (read from the type and the
-//! default), [`Identity::sequence`] (whatever name Postgres picked), [`ColumnStorage::type_default`]
+//! the schema: [`Column::type_ref`], [`Column::default_sequences`] and
+//! [`Column::default_functions`] (read from the type and the default), [`Identity::sequence`] (whatever name Postgres picked), [`ColumnStorage::type_default`]
 //! (read from the column's type), and a constraint's flags,
 //! columns and references (which say nothing its definition doesn't; the referenced index name
 //! is the catalog's), and an index's uniqueness and columns (its definition says them) and whether its
 //! table is partitioned (the table says that), and a partition's copies of its parent's indexes and
 //! keys ([`Table::inherited`], named by the server), views' and materialized views' columns and
-//! catalog dependencies (derived from their definitions), and a materialized view's populated
-//! state (data state, read only to choose `WITH [NO] DATA` when created).
+//! catalog dependencies (derived from their definitions), a materialized view's populated
+//! state (data state, read only to choose `WITH [NO] DATA` when created), and routines'
+//! argument and result type references and catalog dependencies (derived from their types).
 //!
 //! Indexes, domains, composite types and partitioning entered the fingerprint without a new [`FORMAT`]: a model
 //! without them writes no record of them, so its fingerprint is what it was. A schema with them
@@ -60,9 +63,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain, DomainConstraint,
-    Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName,
-    ReplicaIdentity, Schema, Sequence, SequenceOptions, StorageMode, Table, View, ViewOptions,
+    ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain,
+    DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
+    ParallelSafety, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineArg, RoutineId, Schema, Sequence, SequenceOptions, StorageMode,
+    Table, View, ViewOptions, Volatility,
 };
 
 /// The first line of the canonical text. Changing what enters the fingerprint, or how it is
@@ -79,7 +83,8 @@ pub fn fingerprint(model: &Model) -> String {
 /// Every struct is destructured with all its fields named (no `..`), so a field added to the model
 /// does not compile here until it is either written or listed as excluded with the reason.
 pub fn canonical(model: &Model) -> String {
-    let Model { schemas, tables, enums, sequences, domains, composites, extensions, views, materialized_views } = model;
+    let Model { schemas, tables, enums, sequences, domains, composites, extensions, views, materialized_views, functions, procedures } =
+        model;
     let mut w = Writer(format!("{FORMAT}\n"));
     // Only written when there are extensions, so a model without them keeps its fingerprint.
     for e in extensions.values() {
@@ -195,6 +200,7 @@ pub fn canonical(model: &Model) -> String {
                 comment,
                 // Derived from the default expression.
                 default_sequences: _,
+                default_functions: _,
                 identity,
                 collation,
                 generated: generated_column,
@@ -325,7 +331,71 @@ pub fn canonical(model: &Model) -> String {
             w.tag("materialized_view_index").str(name).str(definition).opt(comment).end();
         }
     }
+    write_routines(&mut w, "function", functions);
+    write_routines(&mut w, "procedure", procedures);
     w.0
+}
+
+fn write_routines(w: &mut Writer, tag: &str, routines: &std::collections::BTreeMap<RoutineId, Routine>) {
+    for r in routines.values() {
+        let Routine {
+            name,
+            args,
+            result,
+            // Derived from the result type.
+            result_ref: _,
+            language,
+            volatility,
+            strict,
+            security_definer,
+            leakproof,
+            parallel_safety,
+            cost,
+            rows,
+            config,
+            body,
+            comment,
+            // Read from the signature types and pg_depend; the signature says what they are.
+            dependencies: _,
+        } = r;
+        w.tag(tag).name(name).str(language).raw(volatility_name(*volatility)).bool(*strict).bool(*security_definer);
+        w.bool(*leakproof).raw(parallel_name(*parallel_safety)).str(cost).str(rows);
+        match result {
+            Some(result) => w.raw("+").str(result),
+            None => w.raw("-"),
+        };
+        w.int(args.len() as i64);
+        for a in args {
+            let RoutineArg { mode, name, type_name, type_ref: _ } = a;
+            w.raw(arg_mode_name(*mode)).opt(name).str(type_name);
+        }
+        w.list(config).str(body).opt(comment).end();
+    }
+}
+
+fn volatility_name(v: Volatility) -> &'static str {
+    match v {
+        Volatility::Immutable => "immutable",
+        Volatility::Stable => "stable",
+        Volatility::Volatile => "volatile",
+    }
+}
+
+fn parallel_name(p: ParallelSafety) -> &'static str {
+    match p {
+        ParallelSafety::Safe => "safe",
+        ParallelSafety::Restricted => "restricted",
+        ParallelSafety::Unsafe => "unsafe",
+    }
+}
+
+fn arg_mode_name(m: ArgMode) -> &'static str {
+    match m {
+        ArgMode::In => "in",
+        ArgMode::Out => "out",
+        ArgMode::InOut => "in_out",
+        ArgMode::Variadic => "variadic",
+    }
 }
 
 fn generated(g: Generated) -> &'static str {
@@ -423,7 +493,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dependency, Index, References, ViewColumn};
+    use crate::{ArgMode, Dependency, Index, ParallelSafety, References, RoutineArg, RoutineId, ViewColumn, Volatility};
 
     fn column(name: &str, type_name: &str) -> Column {
         Column {
@@ -434,6 +504,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -466,6 +537,7 @@ mod tests {
             Column {
                 default: Some("nextval('app.users_n_seq'::regclass)".into()),
                 default_sequences: vec![QualName::new("app", "users_n_seq")],
+                default_functions: Vec::new(),
                 ..column("n", "integer")
             },
             Column { type_ref: Some(QualName::new("app", "mood")), comment: Some("how they feel".into()), ..column("mood", "app.mood") },
@@ -937,6 +1009,82 @@ sequence "
             },
         );
         m
+    }
+
+    fn routine(name: &str, arg: &str, result: Option<&str>) -> Routine {
+        Routine {
+            name: QualName::new("app", name),
+            args: vec![RoutineArg { mode: ArgMode::In, name: Some("a".into()), type_name: arg.into(), type_ref: None }],
+            result: result.map(str::to_owned),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: ParallelSafety::Safe,
+            cost: "5".into(),
+            rows: "0".into(),
+            config: vec!["search_path=app".into()],
+            body: "SELECT a".into(),
+            comment: Some("a routine".into()),
+            dependencies: vec![Dependency { name: t(), columns: vec![] }],
+        }
+    }
+
+    fn with_routines() -> Model {
+        let mut m = sample();
+        let f = routine("f", "integer", Some("integer"));
+        m.functions.insert(RoutineId::new(f.name.clone(), vec!["integer".into()]), f);
+        let p = routine("p", "integer", None);
+        m.procedures.insert(RoutineId::new(p.name.clone(), vec!["integer".into()]), p);
+        m
+    }
+
+    #[test]
+    fn functions_and_procedures_enter_the_fingerprint_only_when_present() {
+        let base = fingerprint(&with_routines());
+        let text = canonical(&with_routines());
+        assert!(text.contains("function 3:app 1:f 3:sql immutable t f f safe 1:5 1:0 + 7:integer 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a + 9:a routine"), "{text}");
+        assert!(text.contains("procedure 3:app 1:p 3:sql immutable t f f safe 1:5 1:0 - 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a + 9:a routine"), "{text}");
+        // A model without them writes no routine records, so its fingerprint is unchanged.
+        assert!(!canonical(&sample()).contains("function") && !canonical(&sample()).contains("procedure"));
+        let same: Vec<(&str, Edit)> = vec![
+            ("function arg type_ref", |m| m.functions.values_mut().for_each(|r| r.args[0].type_ref = Some(t()))),
+            ("function result_ref", |m| m.functions.values_mut().for_each(|r| r.result_ref = Some(t()))),
+            ("function dependencies", |m| m.functions.values_mut().for_each(|r| r.dependencies.clear())),
+            ("procedure dependencies", |m| m.procedures.values_mut().for_each(|r| r.dependencies.clear())),
+        ];
+        for (what, change) in same {
+            let mut m = with_routines();
+            change(&mut m);
+            assert_eq!(fingerprint(&m), base, "{what}");
+        }
+        let changes: Vec<(&str, Edit)> = vec![
+            ("function body", |m| m.functions.values_mut().for_each(|r| r.body = "SELECT a + 1".into())),
+            ("function language", |m| m.functions.values_mut().for_each(|r| r.language = "plpgsql".into())),
+            ("function volatility", |m| m.functions.values_mut().for_each(|r| r.volatility = Volatility::Volatile)),
+            ("function strict", |m| m.functions.values_mut().for_each(|r| r.strict = false)),
+            ("function security definer", |m| m.functions.values_mut().for_each(|r| r.security_definer = true)),
+            ("function leakproof", |m| m.functions.values_mut().for_each(|r| r.leakproof = true)),
+            ("function parallel", |m| m.functions.values_mut().for_each(|r| r.parallel_safety = ParallelSafety::Restricted)),
+            ("function cost", |m| m.functions.values_mut().for_each(|r| r.cost = "10".into())),
+            ("function rows", |m| m.functions.values_mut().for_each(|r| r.rows = "10".into())),
+            ("function config", |m| m.functions.values_mut().for_each(|r| r.config.clear())),
+            ("function comment", |m| m.functions.values_mut().for_each(|r| r.comment = None)),
+            ("function arg name", |m| m.functions.values_mut().for_each(|r| r.args[0].name = Some("b".into()))),
+            ("function arg mode", |m| m.functions.values_mut().for_each(|r| r.args[0].mode = ArgMode::Out)),
+            ("function result", |m| m.functions.values_mut().for_each(|r| r.result = Some("bigint".into()))),
+            ("procedure body", |m| m.procedures.values_mut().for_each(|r| r.body = "SELECT 2".into())),
+        ];
+        let mut seen = std::collections::BTreeSet::from([base.clone()]);
+        for (what, change) in changes {
+            let mut m = with_routines();
+            change(&mut m);
+            let fp = fingerprint(&m);
+            assert_ne!(fp, base, "{what}");
+            assert!(seen.insert(fp), "{what}: same fingerprint as another change");
+        }
     }
 
     #[test]

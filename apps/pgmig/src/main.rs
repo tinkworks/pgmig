@@ -646,7 +646,8 @@ impl ShadowArg {
 #[derive(clap::Args)]
 struct ScopeArgs {
     /// Manage only objects matching this pattern (repeatable): `[kind:]schema[.object[.column]]`,
-    /// kind one of schema, table, enum, domain, composite, sequence; `*` and `?` match unquoted names.
+    /// kind one of schema, table, enum, domain, composite, sequence, view, materialized_view,
+    /// function or procedure; `*` and `?` match unquoted names.
     #[arg(long, value_name = "PATTERN")]
     include: Vec<String>,
     /// Leave objects matching this pattern alone (repeatable; same syntax as --include).
@@ -703,8 +704,9 @@ struct PolicyArg {
     #[arg(long)]
     no_concurrent_indexes: bool,
     /// Write IF NOT EXISTS on the statements that create a schema, table, sequence, index or column
-    /// and IF EXISTS on the ones that drop a schema, table, sequence, index, type, domain, column,
-    /// constraint or composite type attribute, so a plan that was partly applied can run again.
+    /// and IF EXISTS on the ones that drop a schema, table, sequence, index, type, domain, function,
+    /// procedure, column, constraint or composite type attribute, so a plan that was partly applied
+    /// can run again.
     /// Postgres has no IF NOT EXISTS for CREATE TYPE, CREATE DOMAIN or ADD CONSTRAINT: those stay
     /// as they are (config: `[diff] if_exists`).
     #[arg(long, overrides_with = "no_if_exists")]
@@ -713,9 +715,9 @@ struct PolicyArg {
     #[arg(long)]
     no_if_exists: bool,
     /// Write CASCADE on the statements that drop a schema, table, sequence, index, type, domain,
-    /// column or constraint. WARNING: Postgres then also drops everything that depends on the
-    /// object, such as views and functions pgmig does not manage, or objects --include, --exclude
-    /// and --skip leave out, and the plan does not list them. Not written on DROP INDEX
+    /// function, procedure, column or constraint. WARNING: Postgres then also drops everything that
+    /// depends on the object, such as views and objects pgmig does not manage, or objects --include,
+    /// --exclude and --skip leave out, and the plan does not list them. Not written on DROP INDEX
     /// CONCURRENTLY, which has no CASCADE. Off by default (config: `[diff] cascade`).
     #[arg(long, overrides_with = "no_cascade")]
     cascade: bool,
@@ -789,7 +791,8 @@ struct VerifyArg {
     /// `[diff] verify`). The copy is schema only, with no rows: failures that depend on data (SET NOT
     /// NULL over NULLs, a unique index over duplicates, a USING cast) are not caught. `migrate diff`
     /// replays the directory; `schema apply` rebuilds the copy from what pgmig models (tables, types,
-    /// sequences, constraints, indexes, comments), without extensions, functions or views.
+    /// sequences, constraints, indexes, views, functions, procedures, comments), without objects
+    /// pgmig does not model.
     /// Statements outside any schema (CREATE ROLE, ALTER SYSTEM, ...) in an edited plan or a
     /// migration really run, on the shadow's server.
     #[arg(long, overrides_with = "no_verify")]

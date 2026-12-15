@@ -6,6 +6,27 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- Functions and procedures are inspected, diffed and planned. Inspection reads `pg_proc` for
+  functions (`prokind = 'f'`) and procedures (`'p'`) in user schemas, excluding extension-owned
+  routines; signatures are compared by schema, name and input argument types, so overloads are
+  distinct. The model records arguments (mode, name, type), result (`pg_get_function_result`),
+  language, volatility, strictness, security definer, leakproof, parallel safety, cost, rows,
+  `SET` options (`proconfig`), body (`prosrc`), comments and the types their signature depends on;
+  argument defaults are not modeled yet (tinkworks/pgmem#384). A body or attribute change plans
+  `CREATE OR REPLACE FUNCTION` / `CREATE OR REPLACE PROCEDURE` when the return type and argument
+  list are unchanged; a changed return type, argument name or mode, or a function becoming a
+  procedure is dropped and created again, and a changed input argument type is a new signature with
+  the old one dropped. Comments plan `COMMENT ON FUNCTION` / `COMMENT ON PROCEDURE`. Routines are
+  created after their schema and user-defined types and dropped before them, a table or column
+  default calls functions after they exist (from `pg_attrdef`'s `pg_depend`), and `schema clean`
+  and `--verify` include routines and the types they need. `--include`/`--exclude` gained
+  `function:` and `procedure:` kind prefixes. The corpus covers overloads, body and attribute
+  changes, `SET` options, rows, return-type and argument changes, procedures, comments and type
+  dependencies; pgmem omits the `IN` keyword on procedures in `pg_get_function_arguments`
+  (tinkworks/pgmem#385), so inspection reads `pg_proc`'s argument arrays directly.
+
 ## [0.2.0] - 2026-12-15
 
 ### Changed

@@ -10,8 +10,8 @@
 //! are snake_case strings (`"primary_key"`), a [`QualName`] is `{"schema": ..., "name": ...}`, and
 //! the maps of a [`Model`] are lists of their objects in key order (each object carries its own
 //! name, and a `QualName` cannot be a JSON object key). Text the server printed stays a string.
-//! `views` and `materialized_views` are left out when empty, so a model without them keeps the
-//! JSON it had; JSON without them reads as empty maps.
+//! `views`, `materialized_views`, `functions` and `procedures` are left out when empty, so a model
+//! without them keeps the JSON it had; JSON without them reads as empty maps.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,6 +54,14 @@ pub struct Model {
     /// none. Left out of JSON when empty, so a model without them keeps the JSON it had.
     #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
     pub materialized_views: BTreeMap<QualName, MaterializedView>,
+    /// Functions (`pg_proc.prokind = 'f'`), by signature (schema, name and input argument types),
+    /// so overloads are distinct. Absent from older JSON: none. Left out of JSON when empty, so a
+    /// model without them keeps the JSON it had.
+    #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
+    pub functions: BTreeMap<RoutineId, Routine>,
+    /// Procedures (`pg_proc.prokind = 'p'`), by signature, as for [`Model::functions`].
+    #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
+    pub procedures: BTreeMap<RoutineId, Routine>,
 }
 
 /// A view (`pg_class.relkind = 'v'`).
@@ -196,6 +204,201 @@ pub struct Dependency {
     /// each. Empty for type references and whole-relation references.
     #[serde(default)]
     pub columns: Vec<String>,
+}
+
+/// A function's or procedure's identity: its schema-qualified name and input argument types
+/// (IN, INOUT and VARIADIC arguments; OUT arguments do not identify a routine in Postgres), as
+/// `format_type` prints them. Overloads differ in `args`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RoutineId {
+    pub name: QualName,
+    pub args: Vec<String>,
+}
+
+impl RoutineId {
+    pub fn new(name: QualName, args: Vec<String>) -> RoutineId {
+        RoutineId { name, args }
+    }
+}
+
+impl fmt::Display for RoutineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", self.name, self.args.join(", "))
+    }
+}
+
+/// A function (`pg_proc.prokind = 'f'`) or procedure (`'p'`). Both share the shape; procedures
+/// have no return type (`result` and `result_ref` are `None`) and Postgres accepts no volatility,
+/// strictness, parallel, cost or rows attributes on them.
+///
+/// The body is `prosrc` as written (`pg_get_functiondef`'s `AS` text), compared verbatim.
+/// Argument defaults are not modeled yet: pgmem prints string defaults as `false` and does not
+/// expose `pg_get_function_arg_default` (tinkworks/pgmem#384).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Routine {
+    pub name: QualName,
+    /// Arguments in call order, with their modes, names and types.
+    pub args: Vec<RoutineArg>,
+    /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, ...; `None` for a
+    /// procedure.
+    pub result: Option<String>,
+    /// The user-defined type the result is (or is a set of), as for [`Column::type_ref`]; `None`
+    /// for system types and procedures.
+    pub result_ref: Option<QualName>,
+    /// `pg_language.lanname`.
+    pub language: String,
+    pub volatility: Volatility,
+    /// `proisstrict` (`STRICT` / `RETURNS NULL ON NULL INPUT`).
+    pub strict: bool,
+    /// `prosecdef` (`SECURITY DEFINER`).
+    pub security_definer: bool,
+    /// `proleakproof` (`LEAKPROOF`).
+    pub leakproof: bool,
+    /// `proparallel`.
+    pub parallel_safety: ParallelSafety,
+    /// `procost` as the server prints it (`100`, `5`).
+    pub cost: String,
+    /// `prorows` as the server prints it (`0`, `1000`, `10`).
+    pub rows: String,
+    /// `proconfig`, each entry as the server prints it (`search_path=public, pg_catalog`), sorted
+    /// in byte order so option order is not a difference.
+    pub config: Vec<String>,
+    /// `prosrc`: the function body text.
+    pub body: String,
+    /// `obj_description` of the routine.
+    pub comment: Option<String>,
+    /// The modeled objects the routine references in its signature (argument and result types, and
+    /// `pg_depend` entries), by name. Used to order plan statements; not compared by the diff or
+    /// the fingerprint.
+    pub dependencies: Vec<Dependency>,
+}
+
+impl Routine {
+    /// The input argument types that identify the routine: every argument except `OUT`, as
+    /// `format_type` prints them.
+    pub fn input_types(&self) -> Vec<String> {
+        self.args.iter().filter(|a| a.mode != ArgMode::Out).map(|a| a.type_name.clone()).collect()
+    }
+
+    /// The routine's identity.
+    pub fn id(&self) -> RoutineId {
+        RoutineId { name: self.name.clone(), args: self.input_types() }
+    }
+
+    /// Whether the function returns a set (`SETOF` or `TABLE`), so `ROWS` applies.
+    pub fn returns_set(&self) -> bool {
+        self.result.as_deref().is_some_and(|r| r.starts_with("SETOF ") || r.starts_with("TABLE("))
+    }
+
+    /// Whether `CREATE OR REPLACE` can change `self` into `new`: the return type and argument
+    /// list (modes, names and types) are unchanged. Postgres refuses replacing a function whose
+    /// return type or input parameter names change (`42P13`); other changes in identity (input
+    /// types) are different keys and are dropped and created instead.
+    pub fn replaceable(&self, new: &Routine) -> bool {
+        self.result == new.result && self.args == new.args
+    }
+}
+
+/// A routine argument's mode (`pg_proc.proargmodes`; `IN` when the array is NULL).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgMode {
+    #[default]
+    In,
+    Out,
+    InOut,
+    Variadic,
+}
+
+impl ArgMode {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            ArgMode::In => "",
+            ArgMode::Out => "OUT ",
+            ArgMode::InOut => "INOUT ",
+            ArgMode::Variadic => "VARIADIC ",
+        }
+    }
+
+    pub fn from_catalog(code: &str) -> Option<ArgMode> {
+        match code {
+            "i" => Some(ArgMode::In),
+            "o" => Some(ArgMode::Out),
+            "b" => Some(ArgMode::InOut),
+            "v" => Some(ArgMode::Variadic),
+            _ => None,
+        }
+    }
+}
+
+/// A routine argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineArg {
+    #[serde(default)]
+    pub mode: ArgMode,
+    pub name: Option<String>,
+    /// `format_type(oid, NULL)`.
+    pub type_name: String,
+    /// The user-defined type the argument uses, as for [`Column::type_ref`].
+    pub type_ref: Option<QualName>,
+}
+
+/// A routine's volatility (`pg_proc.provolatile`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Volatility {
+    Immutable,
+    Stable,
+    #[default]
+    Volatile,
+}
+
+impl Volatility {
+    pub fn from_catalog(code: &str) -> Option<Volatility> {
+        match code {
+            "i" => Some(Volatility::Immutable),
+            "s" => Some(Volatility::Stable),
+            "v" => Some(Volatility::Volatile),
+            _ => None,
+        }
+    }
+
+    pub fn as_sql(self) -> Option<&'static str> {
+        match self {
+            Volatility::Immutable => Some("IMMUTABLE"),
+            Volatility::Stable => Some("STABLE"),
+            Volatility::Volatile => None,
+        }
+    }
+}
+
+/// A routine's parallel safety (`pg_proc.proparallel`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParallelSafety {
+    Safe,
+    Restricted,
+    #[default]
+    Unsafe,
+}
+
+impl ParallelSafety {
+    pub fn from_catalog(code: &str) -> Option<ParallelSafety> {
+        match code {
+            "s" => Some(ParallelSafety::Safe),
+            "r" => Some(ParallelSafety::Restricted),
+            "u" => Some(ParallelSafety::Unsafe),
+            _ => None,
+        }
+    }
+
+    pub fn as_sql(self) -> Option<&'static str> {
+        match self {
+            ParallelSafety::Safe => Some("PARALLEL SAFE"),
+            ParallelSafety::Restricted => Some("PARALLEL RESTRICTED"),
+            ParallelSafety::Unsafe => None,
+        }
+    }
 }
 
 impl Model {
@@ -719,6 +922,12 @@ pub struct Column {
     /// [`Column::default`], resolved by the server), so the planner can order the default
     /// against them. Empty without a default.
     pub default_sequences: Vec<QualName>,
+    /// The functions the default calls, from `pg_attrdef`'s `pg_depend`, by signature, so the
+    /// planner can order the default after their creation and before their drop. Derived from
+    /// [`Column::default`]; not compared by the diff or the fingerprint. Absent from older JSON,
+    /// and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_functions: Vec<RoutineId>,
     /// `GENERATED ... AS IDENTITY` (`attidentity`), with its sequence's options.
     pub identity: Option<Identity>,
     /// `COLLATE`: the column's collation when it differs from its type's (`attcollation`).
@@ -1156,6 +1365,13 @@ macro_rules! keyed_by_qualname {
 }
 keyed_by_qualname!(Table, Enum, Sequence, Domain, Composite, View, MaterializedView);
 
+impl Keyed for Routine {
+    type Key = RoutineId;
+    fn key(&self) -> RoutineId {
+        self.id()
+    }
+}
+
 impl Keyed for Extension {
     type Key = String;
     fn key(&self) -> String {
@@ -1315,6 +1531,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -1336,6 +1553,7 @@ mod tests {
             Column {
                 default: Some("nextval('app.users_n_seq'::regclass)".into()),
                 default_sequences: vec![QualName::new("app", "users_n_seq")],
+                default_functions: Vec::new(),
                 not_null: true,
                 ..column("n", "integer")
             },
@@ -1469,6 +1687,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: Some(Identity {
                 generated: Generated::Always,
                 options: SequenceOptions::defaults("bigint", 1).expect("bigint"),
@@ -1671,6 +1890,85 @@ mod tests {
         assert!(!plain.contains("views"), "{plain}");
         let old: Model = serde_json::from_str(r#"{"schemas":[],"tables":[],"enums":[],"sequences":[]}"#).expect("old");
         assert!(old.views.is_empty() && old.materialized_views.is_empty());
+    }
+
+    #[test]
+    fn functions_and_procedures_round_trip_through_json() {
+        let args = vec![RoutineArg { mode: ArgMode::In, name: Some("a".into()), type_name: "integer".into(), type_ref: None }];
+        let function = Routine {
+            name: QualName::new("public", "f"),
+            args: args.clone(),
+            result: Some("integer".into()),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: ParallelSafety::Safe,
+            cost: "5".into(),
+            rows: "0".into(),
+            config: vec!["search_path=public".into()],
+            body: "SELECT a".into(),
+            comment: Some("a function".into()),
+            dependencies: vec![Dependency { name: QualName::new("public", "t"), columns: vec![] }],
+        };
+        let overload = Routine {
+            name: QualName::new("public", "f"),
+            args: vec![RoutineArg { name: Some("b".into()), type_name: "text".into(), ..args[0].clone() }],
+            result: Some("text".into()),
+            body: "SELECT b".into(),
+            comment: None,
+            ..function.clone()
+        };
+        let procedure = Routine {
+            name: QualName::new("public", "p"),
+            args: vec![RoutineArg { mode: ArgMode::InOut, name: Some("a".into()), type_name: "integer".into(), type_ref: None }],
+            result: None,
+            result_ref: None,
+            language: "sql".into(),
+            volatility: Volatility::Volatile,
+            strict: false,
+            security_definer: true,
+            leakproof: false,
+            parallel_safety: ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: vec![],
+            body: "SELECT 1".into(),
+            comment: None,
+            dependencies: vec![],
+        };
+        let mut m = Model::empty_database();
+        m.functions.insert(function.clone().id(), function.clone());
+        m.functions.insert(overload.clone().id(), overload);
+        m.procedures.insert(procedure.clone().id(), procedure);
+        let json = serde_json::to_string(&m).expect("serialize");
+        assert!(json.contains(r#""functions":[{"name""#) && json.contains(r#""procedures":[{"name""#), "{json}");
+        assert!(json.contains(r#""volatility":"immutable""#) && json.contains(r#""parallel_safety":"safe""#), "{json}");
+        assert!(json.contains(r#""mode":"in_out""#), "{json}");
+        let back: Model = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        assert_eq!(back.functions.len(), 2, "overloads are distinct");
+        // A model without routines serializes without the fields, and older JSON parses.
+        let plain = serde_json::to_string(&Model::empty_database()).expect("serialize");
+        assert!(!plain.contains("functions") && !plain.contains("procedures"), "{plain}");
+        let old: Model = serde_json::from_str(r#"{"schemas":[],"tables":[],"enums":[],"sequences":[]}"#).expect("old");
+        assert!(old.functions.is_empty() && old.procedures.is_empty());
+        // Two routines with the same signature are refused.
+        let mut dup = Model::empty_database();
+        dup.functions.insert(function.id(), function.clone());
+        let one = serde_json::to_value(&dup).expect("serialize");
+        let list = one["functions"].as_array().expect("functions list");
+        let doubled = serde_json::json!({
+            "schemas": [],
+            "tables": [],
+            "enums": [],
+            "sequences": [],
+            "functions": [list[0], list[0]],
+        });
+        let err = serde_json::from_value::<Model>(doubled).expect_err("duplicate signature");
+        assert!(err.to_string().contains("listed twice"), "{err}");
     }
 
     #[test]

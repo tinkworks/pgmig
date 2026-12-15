@@ -304,11 +304,10 @@ fn migrate_diff_verify_checks_the_edited_file_and_writes_nothing_on_failure() {
     assert_eq!(t.files().len(), 2);
 }
 
-/// `migrate diff` replays the directory for the copy: a hand-written migration's objects that pgmig
-/// does not model (a function a default calls) are there. Rebuilt from the model, as `schema apply`
-/// does, they are not, and setup says why.
+/// `migrate diff` replays the directory for the copy; `schema apply` rebuilds it from the model,
+/// which now includes functions and orders them before a table whose default calls them.
 #[test]
-fn migrate_diff_verify_copies_unmodelled_objects() {
+fn migrate_diff_verify_copies_functions_from_the_model() {
     let (spec, _keep) = shadow();
     let t = Tmp::new();
     let opts = Options::default();
@@ -323,10 +322,15 @@ fn migrate_diff_verify_copies_unmodelled_objects() {
 
     let db = TestDb::new();
     db.connect().batch(first).expect("load target");
-    let req = PlanApplyRequest { target: db.conninfo.clone(), desired: to, shadow: spec.clone(), options: opts, verify: true };
-    let err = api::schema_plan_apply(&req).expect_err("f is not copied");
-    assert_eq!(err.code, ErrorCode::VerifyFailed, "{err}");
-    assert!(err.message.contains("objects outside that (extensions, functions, ...) are not copied"), "{err}");
+    let req =
+        PlanApplyRequest { target: db.conninfo.clone(), desired: to.clone(), shadow: spec.clone(), options: opts.clone(), verify: true };
+    let res = api::schema_plan_apply(&req).expect("function and default are copied in order");
+    assert_eq!(res.plan.statements.len(), 1, "{:?}", res.plan);
+
+    // A function the filter leaves out is still copied when a managed table's default calls it.
+    let filtered = Options { filter: Filter::parse::<&str, _>(&[], &["function:public.f"]).expect("filter"), ..opts };
+    let req = PlanApplyRequest { target: db.conninfo.clone(), desired: to, shadow: spec, options: filtered, verify: true };
+    api::schema_plan_apply(&req).expect("needed function is copied");
 }
 
 #[test]

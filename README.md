@@ -7,10 +7,10 @@ pgmig reads the result back from the catalog, so the plan follows Postgres' own 
 
 Status: core schema management is implemented: inspect, diff, plan and apply of schemas, tables,
 columns and their attributes, constraints, indexes (including concurrent and partitioned), sequences,
-enums, domains, composite types, extensions, partitions, views and materialized views; saved plans,
-drift checks, versioned migrations, `pgmig.toml` configuration, the lint engine with its first rules,
-the library API and the `pgmig-ffi` C ABI crate. Functions, triggers, policies, roles and grants, the
-rest of the lint rules, language bindings and tooling are in progress: see
+enums, domains, composite types, extensions, partitions, views and materialized views, functions and
+procedures; saved plans, drift checks, versioned migrations, `pgmig.toml` configuration, the lint
+engine with its first rules, the library API and the `pgmig-ffi` C ABI crate. Triggers, policies,
+roles and grants, the rest of the lint rules, language bindings and tooling are in progress: see
 [docs/ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and the full feature list in
 [docs/FEATURES.md](docs/FEATURES.md). The design is in [DESIGN.md](DESIGN.md).
 
@@ -48,7 +48,8 @@ url = "postgres://localhost/app"
 extensions pgmem doesn't have).
 
 `--include` / `--exclude` (repeatable) limit what `diff`, `inspect`, `fingerprint` and `apply` manage, by
-`[kind:]schema[.object[.column]]` globs (`*`, `?`; kind `schema`, `table`, `enum` or `sequence`):
+`[kind:]schema[.object[.column]]` globs (`*`, `?`; kind `schema`, `table`, `enum`, `domain`,
+`composite`, `sequence`, `view`, `materialized_view`, `function` or `procedure`):
 `--exclude 'public.tmp_*'` leaves those objects alone on both sides. A managed object may reference
 an unmanaged one (a foreign key to an excluded table); the plan assumes it exists. `--schema <name>`
 manages one schema's objects (not the schema itself); `inspect` and `diff` print their names
@@ -104,16 +105,17 @@ config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` 
 override the config) change the statements a plan writes, and are off by default. With
 `--if-exists`, `CREATE SCHEMA`, `CREATE TABLE` (also `PARTITION OF`), `CREATE SEQUENCE`, `CREATE
 INDEX` (also `CONCURRENTLY`) and `ALTER TABLE ... ADD COLUMN` get `IF NOT EXISTS`, and `DROP
-SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `ALTER TABLE ... DROP COLUMN`, `DROP CONSTRAINT`
-and `ALTER TYPE ... DROP ATTRIBUTE` get `IF EXISTS`, so a plan that was partly applied can run again.
+SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`/`FUNCTION`/`PROCEDURE`, `ALTER TABLE ... DROP
+COLUMN`, `DROP CONSTRAINT` and `ALTER TYPE ... DROP ATTRIBUTE` get `IF EXISTS`, so a plan that was
+partly applied can run again.
 Postgres has no `IF NOT EXISTS` for `CREATE TYPE` (enums and composite types), `CREATE DOMAIN` or `ADD
 CONSTRAINT`, so those stay as they are, and so does every statement whose effect does not depend on
 whether the object exists. Note that `IF NOT EXISTS` skips an object that exists with a different
 definition (including an `INVALID` index a failed `CONCURRENTLY` build left), without comparing
 them. With `--cascade`, `DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `DROP COLUMN` and
-`DROP CONSTRAINT` get `CASCADE`. **`CASCADE` makes Postgres drop everything that depends on the
-object, including views, functions and other objects pgmig does not manage or that `--include`,
-`--exclude` and `--skip` leave out, and the plan does not list them.** Use it only when that is what
+`DROP CONSTRAINT` and `DROP FUNCTION`/`PROCEDURE` get `CASCADE`. **`CASCADE` makes Postgres drop
+everything that depends on the object, including views and other objects pgmig does not manage or
+that `--include`, `--exclude` and `--skip` leave out, and the plan does not list them.** Use it only when that is what
 you want. `DROP INDEX CONCURRENTLY` has no `CASCADE` form and keeps the plain statement.
 
 `--edit` (on `schema apply` and `migrate diff`) opens the planned SQL in `$VISUAL`, else `$EDITOR`,

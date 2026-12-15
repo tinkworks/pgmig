@@ -153,6 +153,19 @@
 //! fingerprint. Comments plan `COMMENT ON VIEW` / `COMMENT ON MATERIALIZED VIEW`; materialized
 //! view comments fail on pgmem (tinkworks/pgmem#374).
 //!
+//! # Functions and procedures
+//!
+//! Routines are compared by signature (schema, name and input argument types), so overloads are
+//! distinct objects. A function and a procedure with the same signature share that identity in
+//! Postgres' `pg_proc`, so one becoming the other is a drop and create. A changed body, attribute
+//! (language, volatility, strictness, security definer, leakproof, parallel safety, cost, rows,
+//! `SET` options) or comment of a routine whose return type and argument list (modes and names)
+//! are unchanged is [`Change::ReplaceFunction`] / [`Change::ReplaceProcedure`] (`CREATE OR
+//! REPLACE`). When the return type, argument names or modes change, `CREATE OR REPLACE` is
+//! refused by Postgres, so the routine is dropped and created again; a changed input argument type
+//! is another signature, so the old one is dropped and the new one created. Comments plan
+//! `COMMENT ON FUNCTION` / `COMMENT ON PROCEDURE`.
+//!
 //! # Extensions
 //!
 //! Extensions are compared by name and schema only — never by version
@@ -215,8 +228,8 @@ use serde::{Deserialize, Serialize};
 
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
-    GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Sequence, StorageMode,
-    Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
+    Sequence, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
 };
 
 mod partitions;
@@ -262,6 +275,10 @@ pub enum CommentTarget {
     View(QualName),
     /// A materialized view by its name.
     MaterializedView(QualName),
+    /// A function by its signature.
+    Function(RoutineId),
+    /// A procedure by its signature.
+    Procedure(RoutineId),
 }
 
 /// Where [`Change::AddEnumValue`] puts the new value.
@@ -358,6 +375,26 @@ pub enum Change {
     CreateMaterializedView(MaterializedView),
     /// `DROP MATERIALIZED VIEW`; the materialized view as it was, with its indexes.
     DropMaterializedView(MaterializedView),
+    /// `CREATE FUNCTION` with its arguments, return type, attributes, `SET` options and body.
+    CreateFunction(Routine),
+    /// `DROP FUNCTION name(argtypes)`; the function as it was.
+    DropFunction(Routine),
+    /// `CREATE OR REPLACE FUNCTION` for a body, attribute or comment change when the return type
+    /// and argument list are unchanged; `from` is the function as it was, for its dependencies.
+    ReplaceFunction {
+        from: Routine,
+        to: Routine,
+    },
+    /// `CREATE PROCEDURE` with its arguments, attributes, `SET` options and body.
+    CreateProcedure(Routine),
+    /// `DROP PROCEDURE name(argtypes)`; the procedure as it was.
+    DropProcedure(Routine),
+    /// `CREATE OR REPLACE PROCEDURE` for a body, attribute or comment change when the argument
+    /// list is unchanged.
+    ReplaceProcedure {
+        from: Routine,
+        to: Routine,
+    },
     AddColumn {
         table: QualName,
         column: Column,
@@ -411,6 +448,10 @@ pub enum Change {
         default: String,
         sequences: Vec<QualName>,
         old_sequences: Vec<QualName>,
+        /// The functions the new default calls ([`Column::default_functions`]); absent from older
+        /// JSON, and left out of it when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
@@ -796,6 +837,12 @@ change_kinds! {
     AlterViewOptions => "alter_view_options",
     CreateMaterializedView => "create_materialized_view",
     DropMaterializedView => "drop_materialized_view",
+    CreateFunction => "create_function",
+    DropFunction => "drop_function",
+    ReplaceFunction => "replace_function",
+    CreateProcedure => "create_procedure",
+    DropProcedure => "drop_procedure",
+    ReplaceProcedure => "replace_procedure",
     AddColumn => "add_column",
     DropColumn => "drop_column",
     AlterColumnType => "alter_column_type",
@@ -900,6 +947,10 @@ impl Change {
             Change::ReplaceView { to, .. } => to.name.to_string(),
             Change::AlterViewOptions { view, .. } => view.to_string(),
             Change::CreateMaterializedView(m) | Change::DropMaterializedView(m) => m.name.to_string(),
+            Change::CreateFunction(r) | Change::DropFunction(r) | Change::CreateProcedure(r) | Change::DropProcedure(r) => {
+                r.id().to_string()
+            }
+            Change::ReplaceFunction { to, .. } | Change::ReplaceProcedure { to, .. } => to.id().to_string(),
             Change::SetTablePersistence { table, .. }
             | Change::AlterTableOptions { table, .. }
             | Change::AlterReplicaIdentity { table, .. } => table.to_string(),
@@ -969,6 +1020,8 @@ impl Change {
                 CommentTarget::Attribute { composite, attribute } => format!("attribute {}", col(composite, attribute)),
                 CommentTarget::View(v) => format!("view {v}"),
                 CommentTarget::MaterializedView(m) => format!("materialized view {m}"),
+                CommentTarget::Function(f) => format!("function {f}"),
+                CommentTarget::Procedure(p) => format!("procedure {p}"),
             },
         }
     }
@@ -1024,6 +1077,7 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
                 sequences: new.default_sequences.clone(),
                 // Released by the drop above.
                 old_sequences: Vec::new(),
+                functions: new.default_functions.clone(),
                 ancestors: vec![],
             });
         }
@@ -1060,6 +1114,7 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
                 default,
                 sequences: own.default_sequences,
                 old_sequences: Vec::new(),
+                functions: own.default_functions,
                 ancestors,
             },
             None => Change::DropDefault { table: t.name.clone(), column: column.to_owned(), sequences: Vec::new(), ancestors },
@@ -1274,6 +1329,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
 
     diff_views(a, b, &mut changes);
     diff_materialized_views(a, b, &mut changes);
+    diff_routines(a, b, &mut changes);
     diff_constraints(a, b, &mut changes);
     changes
 }
@@ -1391,6 +1447,71 @@ fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     for old in a.materialized_views.values().filter(|m| !b.materialized_views.contains_key(&m.name)) {
         changes.push(Change::DropMaterializedView(old.clone()));
     }
+}
+
+/// Function and procedure changes: create and drop; a body or attribute change is
+/// `CREATE OR REPLACE` when the return type and arguments are unchanged ([`Routine::replaceable`])
+/// and a drop and create otherwise. Overloads are distinct signatures in the maps.
+fn diff_routines(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    diff_routine_map(&a.functions, &b.functions, true, changes);
+    diff_routine_map(&a.procedures, &b.procedures, false, changes);
+}
+
+fn diff_routine_map(
+    a: &std::collections::BTreeMap<RoutineId, Routine>,
+    b: &std::collections::BTreeMap<RoutineId, Routine>,
+    function: bool,
+    changes: &mut Vec<Change>,
+) {
+    let target = |id: &RoutineId| {
+        if function { CommentTarget::Function(id.clone()) } else { CommentTarget::Procedure(id.clone()) }
+    };
+    let create = |r: Routine| if function { Change::CreateFunction(r) } else { Change::CreateProcedure(r) };
+    let drop = |r: Routine| if function { Change::DropFunction(r) } else { Change::DropProcedure(r) };
+    let replace = |from: Routine, to: Routine| {
+        if function { Change::ReplaceFunction { from, to } } else { Change::ReplaceProcedure { from, to } }
+    };
+    for (id, routine) in b {
+        match a.get(id) {
+            None => {
+                changes.push(create(routine.clone()));
+                set_comment(target(id), None, routine.comment.as_ref(), changes);
+            }
+            Some(old) => {
+                let changed = old.result_ref != routine.result_ref || routine_changed(old, routine);
+                if !changed {
+                    set_comment(target(id), old.comment.as_ref(), routine.comment.as_ref(), changes);
+                } else if old.replaceable(routine) {
+                    changes.push(replace(old.clone(), routine.clone()));
+                    set_comment(target(id), old.comment.as_ref(), routine.comment.as_ref(), changes);
+                } else {
+                    changes.push(drop(old.clone()));
+                    changes.push(create(routine.clone()));
+                    set_comment(target(id), None, routine.comment.as_ref(), changes);
+                }
+            }
+        }
+    }
+    for old in a.values().filter(|r| !b.contains_key(&r.id())) {
+        changes.push(drop(old.clone()));
+    }
+}
+
+/// Whether a routine's body or printed attributes differ (argument list and result type are
+/// compared separately, through [`Routine::replaceable`]).
+fn routine_changed(old: &Routine, new: &Routine) -> bool {
+    old.args != new.args
+        || old.result != new.result
+        || old.language != new.language
+        || old.volatility != new.volatility
+        || old.strict != new.strict
+        || old.security_definer != new.security_definer
+        || old.leakproof != new.leakproof
+        || old.parallel_safety != new.parallel_safety
+        || old.cost != new.cost
+        || old.rows != new.rows
+        || old.config != new.config
+        || old.body != new.body
 }
 
 /// Whether a new table's constraint is written in its `CREATE TABLE` (see the module doc).
@@ -2113,6 +2234,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                     default: new.clone(),
                     sequences: col.default_sequences.clone(),
                     old_sequences: old.default_sequences.clone(),
+                    functions: col.default_functions.clone(),
                     ancestors: vec![],
                 });
             }
@@ -2264,6 +2386,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: Vec::new(),
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -2350,6 +2473,7 @@ mod tests {
             sequences: vec![],
             old_sequences: vec![],
             ancestors: vec![],
+            functions: Vec::new(),
         };
         let drop = |column: &str| Change::DropDefault { table: t.clone(), column: column.into(), sequences: vec![], ancestors: vec![] };
         assert_eq!(
@@ -2587,6 +2711,7 @@ mod tests {
             default: default.map(Into::into),
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -3102,7 +3227,8 @@ mod tests {
                 default: "nextval('s'::regclass)".into(),
                 sequences: vec![s],
                 old_sequences: vec![],
-                ancestors: vec![]
+                ancestors: vec![],
+                functions: Vec::new(),
             }]
         );
     }
@@ -3517,6 +3643,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![s.clone()],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], ancestors: vec![] },
             Change::AddIdentity { table: t.clone(), column: id(), type_name: "integer".into(), identity: identity.clone() },
@@ -3585,6 +3712,8 @@ mod tests {
         let p = QualName::new("public", "p");
         let (view, matview) = sample_views();
         let vname = view.name.clone();
+        let (function, procedure) = sample_routines();
+        let fid = function.id();
         let check = domain_check("d_check", "CHECK ((VALUE > 0)) NOT VALID", false);
         let domain = posint();
         let comp = pair();
@@ -3682,8 +3811,66 @@ mod tests {
             Change::CreateMaterializedView(matview.clone()),
             Change::DropMaterializedView(matview),
             Change::SetComment { target: CommentTarget::View(vname.clone()), comment: Some("v".into()) },
-            Change::SetComment { target: CommentTarget::MaterializedView(vname), comment: Some("m".into()) },
+            Change::SetComment { target: CommentTarget::MaterializedView(vname.clone()), comment: Some("m".into()) },
+            Change::CreateFunction(function.clone()),
+            Change::DropFunction(function.clone()),
+            Change::ReplaceFunction { from: function.clone(), to: function },
+            Change::CreateProcedure(procedure.clone()),
+            Change::DropProcedure(procedure.clone()),
+            Change::ReplaceProcedure { from: procedure.clone(), to: procedure },
+            Change::SetComment { target: CommentTarget::Function(fid), comment: Some("f".into()) },
+            Change::SetComment {
+                target: CommentTarget::Procedure(RoutineId::new(QualName::new("public", "p"), vec!["integer".into()])),
+                comment: None,
+            },
         ]
+    }
+
+    fn sample_routines() -> (Routine, Routine) {
+        let name = QualName::new("public", "f");
+        let args = vec![pgmig_model::RoutineArg {
+            mode: pgmig_model::ArgMode::In,
+            name: Some("a".into()),
+            type_name: "integer".into(),
+            type_ref: None,
+        }];
+        let function = Routine {
+            name: name.clone(),
+            args: args.clone(),
+            result: Some("integer".into()),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: pgmig_model::Volatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: pgmig_model::ParallelSafety::Safe,
+            cost: "5".into(),
+            rows: "0".into(),
+            config: vec!["search_path=public".into()],
+            body: "SELECT a".into(),
+            comment: Some("a function".into()),
+            dependencies: Vec::new(),
+        };
+        let procedure = Routine {
+            name: QualName::new("public", "p"),
+            args,
+            result: None,
+            result_ref: None,
+            language: "sql".into(),
+            volatility: pgmig_model::Volatility::Volatile,
+            strict: false,
+            security_definer: true,
+            leakproof: false,
+            parallel_safety: pgmig_model::ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: Vec::new(),
+            body: "SELECT 1".into(),
+            comment: None,
+            dependencies: Vec::new(),
+        };
+        (function, procedure)
     }
 
     fn sample_views() -> (View, MaterializedView) {
@@ -3786,6 +3973,12 @@ mod tests {
             Change::AlterViewOptions { .. } => 69,
             Change::CreateMaterializedView(_) => 70,
             Change::DropMaterializedView(_) => 71,
+            Change::CreateFunction(_) => 72,
+            Change::DropFunction(_) => 73,
+            Change::ReplaceFunction { .. } => 74,
+            Change::CreateProcedure(_) => 75,
+            Change::DropProcedure(_) => 76,
+            Change::ReplaceProcedure { .. } => 77,
         }
     }
 
@@ -3793,7 +3986,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..72).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..78).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4381,6 +4574,7 @@ mod tests {
             sequences: vec![],
             old_sequences: vec![],
             ancestors: vec![p.clone()],
+            functions: Vec::new(),
         };
         let set_parent = |d: &str| Change::SetDefault {
             table: p.clone(),
@@ -4389,6 +4583,7 @@ mod tests {
             sequences: vec![],
             old_sequences: vec![],
             ancestors: vec![],
+            functions: Vec::new(),
         };
 
         // A new partition: created with its parent's columns, then given its own default.

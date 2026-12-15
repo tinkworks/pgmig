@@ -14,7 +14,7 @@
 //! naming the table) is what the server prints and not something pgmig patches. That schema is
 //! made by running the renames on a copy of the current model in a shadow database, built the way
 //! `--verify` builds its copy ([`crate::verify::Current::Model`]): objects pgmig does not model
-//! (extensions, functions, ...) are not in it, and a statement that needs one fails with
+//! (policies, triggers, ...) are not in it, and a statement that needs one fails with
 //! [`Error::RenameSetup`]. Without a hint that applies nothing is copied and the diff is as without
 //! hints.
 

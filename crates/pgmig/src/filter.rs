@@ -1,13 +1,14 @@
 //! Which objects pgmig manages: `--include` / `--exclude` patterns over `schema.object[.column]`.
 //!
 //! A pattern is `[kind:]glob`, where `kind` is `schema`, `table`, `enum`, `domain`, `composite` (a
-//! composite type), `sequence`, `view` or `materialized_view` (no prefix matches any kind) and
-//! `glob` has one part per level separated by `.`: `schema`, `schema.object` or
-//! `schema.table.column`. Each part matches an unquoted name with `*` (any run of characters) and
-//! `?` (one character); everything else matches itself. Names containing `.` cannot be named.
-//! Views and materialized views are objects of their own kind (a pattern without a kind matches
-//! them too, and a schema includes them); a materialized view's indexes are part of it and follow
-//! the materialized view. Only tables have column patterns.
+//! composite type), `sequence`, `view`, `materialized_view`, `function` or `procedure` (no prefix
+//! matches any kind) and `glob` has one part per level separated by `.`: `schema`, `schema.object`
+//! or `schema.table.column`. Each part matches an unquoted name with `*` (any run of characters)
+//! and `?` (one character); everything else matches itself. Names containing `.` cannot be named.
+//! Views, materialized views, functions and procedures are objects of their own kind (a pattern
+//! without a kind matches them too, and a schema includes them); a materialized view's indexes are
+//! part of it and follow the materialized view. Only tables have column patterns. A routine's
+//! pattern names its schema and name (all its overloads follow it).
 //!
 //! An object is managed when it is included and not excluded:
 //!
@@ -81,6 +82,8 @@ pub enum Kind {
     Composite,
     View,
     MaterializedView,
+    Function,
+    Procedure,
 }
 
 /// One `--include` or `--exclude` pattern. Serialized as its string.
@@ -106,8 +109,12 @@ impl Pattern {
                     "composite" => Kind::Composite,
                     "view" => Kind::View,
                     "materialized_view" => Kind::MaterializedView,
+                    "function" => Kind::Function,
+                    "procedure" => Kind::Procedure,
                     _ => {
-                        return Err(err("the kind must be schema, table, enum, domain, composite, sequence, view or materialized_view"));
+                        return Err(err(
+                            "the kind must be schema, table, enum, domain, composite, sequence, view, materialized_view, function or procedure",
+                        ));
                     }
                 };
                 (Some(kind), rest)
@@ -120,12 +127,33 @@ impl Pattern {
         }
         match (kind, parts.len()) {
             (Some(Kind::Schema), n) if n != 1 => Err(err("a schema pattern has one part")),
-            (Some(Kind::Table | Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite | Kind::View | Kind::MaterializedView), 1) => {
-                Err(err("an object pattern needs schema.object"))
-            }
-            (Some(Kind::Enum | Kind::Sequence | Kind::Domain | Kind::Composite | Kind::View | Kind::MaterializedView), 3) => {
-                Err(err("only tables have columns"))
-            }
+            (
+                Some(
+                    Kind::Table
+                    | Kind::Enum
+                    | Kind::Sequence
+                    | Kind::Domain
+                    | Kind::Composite
+                    | Kind::View
+                    | Kind::MaterializedView
+                    | Kind::Function
+                    | Kind::Procedure,
+                ),
+                1,
+            ) => Err(err("an object pattern needs schema.object")),
+            (
+                Some(
+                    Kind::Enum
+                    | Kind::Sequence
+                    | Kind::Domain
+                    | Kind::Composite
+                    | Kind::View
+                    | Kind::MaterializedView
+                    | Kind::Function
+                    | Kind::Procedure,
+                ),
+                3,
+            ) => Err(err("only tables have columns")),
             _ => Ok(Pattern { kind, parts }),
         }
     }
@@ -157,6 +185,8 @@ impl fmt::Display for Pattern {
             Some(Kind::Composite) => "composite:",
             Some(Kind::View) => "view:",
             Some(Kind::MaterializedView) => "materialized_view:",
+            Some(Kind::Function) => "function:",
+            Some(Kind::Procedure) => "procedure:",
         };
         write!(f, "{kind}{}", self.parts.join("."))
     }
@@ -250,6 +280,8 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
     m.composites.retain(|name, _| filter.manages_object(Kind::Composite, name));
     m.views.retain(|name, _| filter.manages_object(Kind::View, name));
     m.materialized_views.retain(|name, _| filter.manages_object(Kind::MaterializedView, name));
+    m.functions.retain(|id, _| filter.manages_object(Kind::Function, &id.name));
+    m.procedures.retain(|id, _| filter.manages_object(Kind::Procedure, &id.name));
     // A sequence `OWNED BY` a column follows that column: it is created and dropped with it.
     m.sequences.retain(|name, seq| match &seq.owned_by {
         Some(o) => filter.manages_object(Kind::Table, &o.table) && filter.manages_column(&o.table, &o.column),
@@ -414,6 +446,8 @@ pub fn without_schema(model: &Model, schema: &str) -> Model {
     m.sequences.retain(|n, _| n.schema != schema);
     m.views.retain(|n, _| n.schema != schema);
     m.materialized_views.retain(|n, _| n.schema != schema);
+    m.functions.retain(|id, _| id.name.schema != schema);
+    m.procedures.retain(|id, _| id.name.schema != schema);
     // Extensions follow their canonical schema: removing either backend-default name
     // (`public` or `pg_catalog`, whose keys are one) removes both recordings of a
     // default-installed extension; removing any other schema keeps them.
@@ -441,6 +475,8 @@ pub fn scope_model(model: &Model, schema: &str) -> Model {
     m.sequences.retain(|n, _| n.schema == schema);
     m.views.retain(|n, _| n.schema == schema);
     m.materialized_views.retain(|n, _| n.schema == schema);
+    m.functions.retain(|id, _| id.name.schema == schema);
+    m.procedures.retain(|id, _| id.name.schema == schema);
     m.extensions.retain(|_, e| is_default_extension_schema(&e.schema) || extension_schema_key(&e.schema) == schema);
     m
 }
@@ -544,11 +580,14 @@ mod tests {
         }
         assert_eq!(
             Pattern::parse("policy:a.b").expect_err("bad").to_string(),
-            "invalid filter pattern \"policy:a.b\": the kind must be schema, table, enum, domain, composite, sequence, view or materialized_view"
+            "invalid filter pattern \"policy:a.b\": the kind must be schema, table, enum, domain, composite, sequence, view, materialized_view, function or procedure"
         );
         assert_eq!(Pattern::parse("view:x.v").expect("view").kind, Some(Kind::View));
         assert_eq!(Pattern::parse("materialized_view:x.m").expect("matview").kind, Some(Kind::MaterializedView));
         assert_eq!(Pattern::parse("materialized_view:x.m").expect("matview").to_string(), "materialized_view:x.m");
+        assert_eq!(Pattern::parse("function:x.f").expect("function").kind, Some(Kind::Function));
+        assert_eq!(Pattern::parse("procedure:x.p").expect("procedure").kind, Some(Kind::Procedure));
+        assert_eq!(Pattern::parse("procedure:x.p").expect("procedure").to_string(), "procedure:x.p");
     }
 
     fn q(s: &str, n: &str) -> QualName {
@@ -640,6 +679,56 @@ mod tests {
     }
 
     #[test]
+    fn functions_and_procedures_filter_by_kind_and_schema() {
+        use pgmig_model::{ArgMode, ParallelSafety, Routine, RoutineArg, RoutineId, Volatility};
+        let q = |s: &str, n: &str| QualName::new(s, n);
+        let routine = |schema: &str, name: &str| Routine {
+            name: q(schema, name),
+            args: vec![RoutineArg { mode: ArgMode::In, name: Some("a".into()), type_name: "integer".into(), type_ref: None }],
+            result: Some("integer".into()),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: Volatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: vec![],
+            body: "SELECT a".into(),
+            comment: None,
+            dependencies: vec![],
+        };
+        let id = |schema: &str, name: &str| RoutineId::new(q(schema, name), vec!["integer".into()]);
+        let mut m = Model::empty_database();
+        m.schemas.insert("app".into(), Schema { name: "app".into(), comment: None });
+        for (schema, name) in [("public", "f"), ("public", "tmp_f"), ("app", "af")] {
+            let r = routine(schema, name);
+            m.functions.insert(id(schema, name), r);
+        }
+        for (schema, name) in [("public", "p"), ("app", "ap")] {
+            let mut r = routine(schema, name);
+            r.result = None;
+            m.procedures.insert(id(schema, name), r);
+        }
+        // A kind limits a pattern to it; a pattern without a kind covers routines too.
+        let f = Filter::parse::<&str, _>(&[], &["function:public.*", "procedure:public.*"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(out.functions.keys().cloned().collect::<Vec<_>>(), [id("app", "af")]);
+        assert_eq!(out.procedures.keys().cloned().collect::<Vec<_>>(), [id("app", "ap")]);
+        let f = Filter::parse::<&str, _>(&[], &["public.tmp_*"]).expect("filter");
+        let out = filter_model(&m, &f);
+        assert_eq!(out.functions.len(), 2);
+        assert!(!out.functions.contains_key(&id("public", "tmp_f")));
+        // Scope and without_schema drop routines outside the schema.
+        assert_eq!(scope_model(&m, "public").functions.keys().cloned().collect::<Vec<_>>(), [id("public", "f"), id("public", "tmp_f")]);
+        assert_eq!(scope_model(&m, "public").procedures.keys().cloned().collect::<Vec<_>>(), [id("public", "p")]);
+        assert_eq!(without_schema(&m, "app").functions.keys().cloned().collect::<Vec<_>>(), [id("public", "f"), id("public", "tmp_f")]);
+        assert_eq!(without_schema(&m, "app").procedures.keys().cloned().collect::<Vec<_>>(), [id("public", "p")]);
+    }
+
+    #[test]
     fn column_patterns_include_their_table_and_exclude_only_the_column() {
         let f = Filter::parse(&["public.t.a"], &[] as &[&str]).expect("filter");
         assert!(f.manages_object(Kind::Table, &q("public", "t")));
@@ -662,6 +751,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
