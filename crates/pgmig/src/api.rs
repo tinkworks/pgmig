@@ -964,7 +964,7 @@ impl From<&Error> for ApiError {
             }
             Error::RenameSetup { source, .. } => err(ErrorCode::RenameHint).sqlstate(source),
             Error::SavedPlan(_) => err(ErrorCode::SavedPlan),
-            Error::PlanStale { .. } => err(ErrorCode::PlanStale),
+            Error::PlanStale { .. } | Error::PlanStaleCopy { .. } => err(ErrorCode::PlanStale),
             Error::PlanDiverged { .. } => err(ErrorCode::PlanDiverged),
             Error::Checksum(c) => {
                 let code = match c {
@@ -1177,6 +1177,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::RenameSetup { .. }
         | Error::SavedPlan(_)
         | Error::PlanStale { .. }
+        | Error::PlanStaleCopy { .. }
         | Error::PlanDiverged { .. } => false,
     }
 }
