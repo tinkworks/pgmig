@@ -1253,19 +1253,33 @@ fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, change
     // Constraints and indexes dropped before the conversion and added again after it: those the
     // server prints casting to the type, and the foreign keys touching a converted column on
     // either side (a foreign key never casts, but Postgres refuses the column's type change while
-    // the two sides disagree). Only ones that do not change are carried: a changed constraint or
-    // foreign key is its own drop and add, ordered around the conversion by the planner, and a
-    // foreign key that only changes deferrability counts as unchanged (its own change follows).
+    // the two sides disagree). Only ones the diff itself leaves standing are carried — a keep
+    // (same name, same definition), a foreign key that only changes deferrability under the same
+    // name (its alter follows), or a rename (its name is the one constraint, of its kind and full
+    // definition, that the diff renames; re-adding under the old name leaves the rename to
+    // follow). Anything else is its own drop and add (or drop alone), ordered around the
+    // conversion by the planner: carrying it too would drop it twice. Matching another
+    // constraint's definition by name-blind comparison would carry exactly those.
     for (tname, new_table) in &b_model.tables {
         let Some(old_table) = a_model.tables.get(tname) else { continue };
+        let gone: Vec<&Constraint> =
+            old_table.constraints.iter().filter(|o| !new_table.constraints.iter().any(|n| n.name == o.name)).collect();
+        let added: Vec<&Constraint> =
+            new_table.constraints.iter().filter(|n| !old_table.constraints.iter().any(|o| o.name == n.name)).collect();
+        let renamed = match (&gone[..], &added[..]) {
+            ([o], [n]) if o.kind == n.kind && o.definition == n.definition => Some(o.name.as_str()),
+            _ => None,
+        };
         for c in &old_table.constraints {
-            let unchanged = new_table.constraints.iter().any(|n| {
-                n.definition == c.definition
-                    || (n.kind == c.kind
-                        && c.kind == ConstraintKind::ForeignKey
-                        && n.definition_without_deferrability() == c.definition_without_deferrability())
-            });
-            if unchanged && (casts_to(&c.definition, &b.name) || fk_touches_converted(c, tname, a_model, b_model, &b.name)) {
+            let standing = renamed == Some(c.name.as_str())
+                || new_table.constraints.iter().any(|n| {
+                    n.name == c.name
+                        && n.kind == c.kind
+                        && (n.definition == c.definition
+                            || (c.kind == ConstraintKind::ForeignKey
+                                && n.definition_without_deferrability() == c.definition_without_deferrability()))
+                });
+            if standing && (casts_to(&c.definition, &b.name) || fk_touches_converted(c, tname, a_model, b_model, &b.name)) {
                 constraints.push(EnumConstraintUse { table: tname.clone(), constraint: c.clone() });
             }
         }
@@ -2151,6 +2165,62 @@ mod tests {
         // A changed key is its own drop and add, not carried (no double drop).
         let changed = with_fk(&["a", "b"], "FOREIGN KEY (m) REFERENCES public.o(m) ON DELETE CASCADE");
         assert!(recreated(&changed).is_empty(), "{:?}", diff(&changed, &with_fk(&["a"], "FOREIGN KEY (m) REFERENCES public.o(m)")));
+    }
+
+    #[test]
+    fn a_renamed_foreign_key_changing_deferrability_is_not_carried_by_the_recreation() {
+        // `carried` must mirror what `diff` does with the key itself (keep, alter, rename, or its
+        // own drop and add): carrying a key the diff drops and adds again would drop it twice.
+        let o = QualName::new("public", "o");
+        let c = QualName::new("public", "c");
+        const PLAIN: &str = "FOREIGN KEY (m) REFERENCES public.o(m)";
+        let model = |labels: &[&str], fks: Vec<Constraint>| {
+            let mut m = enums(labels);
+            m.tables.insert(o.clone(), table_with(&o, vec![enum_column("m", "public.mood", None)]));
+            let mut referencing = table_with(&c, vec![enum_column("m", "public.mood", None)]);
+            referencing.constraints = fks;
+            m.tables.insert(c.clone(), referencing);
+            m
+        };
+        let plain = |name: &str| fkey(name, PLAIN, "m", &o, "m");
+        let deferrable = |name: &str| Constraint { deferrable: true, ..fkey(name, &format!("{PLAIN} DEFERRABLE"), "m", &o, "m") };
+        let carried = |a: &Model, b: &Model| {
+            diff(a, b)
+                .into_iter()
+                .find_map(|change| match change {
+                    Change::RecreateEnum { constraints, .. } => Some(constraints),
+                    _ => None,
+                })
+                .expect("a recreation")
+        };
+        let names = |uses: &[EnumConstraintUse]| uses.iter().map(|u| u.constraint.name.clone()).collect::<Vec<_>>();
+
+        // Renamed and deferrability changed: the diff drops and adds it (no rename, no alter), so
+        // the recreation must not carry it — its own drop runs first, and a carried drop of the
+        // old name would then fail.
+        let a = model(&["a", "b"], vec![plain("c_m_fkey")]);
+        let b = model(&["a"], vec![deferrable("c_m_fk2")]);
+        assert!(carried(&a, &b).is_empty(), "{:?}", diff(&a, &b));
+        let changes = diff(&a, &b);
+        assert!(changes.iter().any(|ch| matches!(ch, Change::DropConstraint { constraint, .. } if constraint.name == "c_m_fkey")));
+        assert!(changes.iter().any(|ch| matches!(ch, Change::AddConstraint { constraint, .. } if constraint.name == "c_m_fk2")));
+
+        // Renamed only (full definition identical): carried under its old name, and the diff's
+        // rename follows the re-add.
+        let b = model(&["a"], vec![plain("c_m_fk2")]);
+        assert_eq!(carried(&a, &b), vec![EnumConstraintUse { table: c.clone(), constraint: plain("c_m_fkey") }]);
+        assert!(diff(&a, &b).iter().any(|ch| matches!(ch, Change::RenameConstraint { from, .. } if from == "c_m_fkey")));
+
+        // Same name, deferrability only: carried, and the diff's alter follows.
+        let b = model(&["a"], vec![deferrable("c_m_fkey")]);
+        assert_eq!(carried(&a, &b), vec![EnumConstraintUse { table: c.clone(), constraint: plain("c_m_fkey") }]);
+        assert!(diff(&a, &b).iter().any(|ch| matches!(ch, Change::AlterConstraint { .. })));
+
+        // A dropped key whose definition duplicates a surviving twin's is not carried via the
+        // twin; the twin itself is.
+        let a = model(&["a", "b"], vec![plain("c_m_fkey"), plain("c_m_fkey_twin")]);
+        let b = model(&["a"], vec![plain("c_m_fkey_twin")]);
+        assert_eq!(names(&carried(&a, &b)), ["c_m_fkey_twin".to_owned()]);
     }
 
     #[test]
