@@ -1,0 +1,11 @@
+CREATE TABLE public.t (id int NOT NULL, a int NOT NULL, b int NOT NULL);
+CREATE UNIQUE INDEX t_a_idx ON public.t (a);
+CREATE UNIQUE INDEX t_b_idx ON public.t (b);
+ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_a_idx;
+CREATE TABLE public.u (id int NOT NULL);
+CREATE TABLE public.v (id int NOT NULL, a int NOT NULL);
+CREATE UNIQUE INDEX v_a_idx ON public.v (a);
+ALTER TABLE public.v REPLICA IDENTITY USING INDEX v_a_idx;
+CREATE TABLE public.x (id int NOT NULL, a int NOT NULL);
+CREATE UNIQUE INDEX x_a_idx ON public.x (a) WITH (fillfactor = 70);
+ALTER TABLE public.x REPLICA IDENTITY USING INDEX x_a_idx;

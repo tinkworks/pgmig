@@ -90,3 +90,36 @@ fn indexes_inspect_without_those_constraints_own() {
     let fk = &model.tables[&QualName::new("app", "lines")].constraints[0];
     assert_eq!(fk.references.as_ref().and_then(|r| r.constraint.as_deref()), Some("items_n_idx"));
 }
+
+#[test]
+fn table_and_column_attributes_inspect() {
+    use pgmig_model::{ColumnCompression, ColumnStorage, GeneratedColumn, GeneratedKind, QualName, ReplicaIdentity, StorageMode};
+
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch(
+        "CREATE UNLOGGED TABLE public.t ( \
+             id int NOT NULL, a int NOT NULL, label text COLLATE \"C\", \
+             b int GENERATED ALWAYS AS (a * 2) STORED \
+         ) WITH (fillfactor = 70, autovacuum_enabled = false); \
+         CREATE UNIQUE INDEX t_a_idx ON public.t (a); \
+         ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_a_idx; \
+         ALTER TABLE public.t ALTER COLUMN label SET STORAGE EXTERNAL; \
+         ALTER TABLE public.t ALTER COLUMN label SET COMPRESSION pglz;",
+    )
+    .expect("load");
+    let model = pgmig::inspect(&mut conn).expect("inspect");
+    let t = &model.tables[&QualName::new("public", "t")];
+    assert!(t.unlogged);
+    assert_eq!(t.reloptions, ["autovacuum_enabled=false", "fillfactor=70"]);
+    assert_eq!(t.replica_identity, ReplicaIdentity::Index("t_a_idx".into()));
+    let label = t.column("label").expect("label");
+    assert_eq!(label.collation, Some(QualName::new("pg_catalog", "C")));
+    assert_eq!(label.storage, Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Extended }));
+    assert_eq!(label.compression, Some(ColumnCompression::Pglz));
+    let b = t.column("b").expect("b");
+    assert_eq!(b.generated, Some(GeneratedColumn { expression: "(a * 2)".into(), kind: GeneratedKind::Stored }));
+    assert_eq!(b.default, None);
+    let id = t.column("id").expect("id");
+    assert_eq!((id.storage, id.compression, &id.collation), (None, None, &None));
+}

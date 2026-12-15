@@ -16,9 +16,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyOptions, ApplyReport, Change, ChecksumError, DriftCheck, Error, Expected, Guard, Kept, MigrateApplyReport, MigrateEdit, MigrateLs,
-    MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
-    SetOptions, ShadowSpec, Skipped, Source, Suggestion, SumFile, UnusedHint, filter::PatternError,
+    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DriftCheck, Error, Expected, Guard, Kept, MigrateApplyReport,
+    MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan,
+    SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source, Suggestion, SumFile, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -50,6 +50,10 @@ pub struct DiffResponse {
     /// renamed, or is not there): reported, not an error.
     #[serde(default)]
     pub unused_hints: Vec<UnusedHint>,
+    /// Tables whose desired column order differs from the order Postgres can give them (columns
+    /// cannot be reordered, so no change is planned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ColumnOrderWarning>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -148,6 +152,10 @@ pub struct PlanApplyResponse {
     /// renamed, or is not there): reported, not an error.
     #[serde(default)]
     pub unused_hints: Vec<UnusedHint>,
+    /// Tables whose desired column order differs from the order Postgres can give them (columns
+    /// cannot be reordered, so no change is planned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ColumnOrderWarning>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -375,6 +383,10 @@ pub struct MigrateDiffResponse {
     /// renamed, or is not there): reported, not an error.
     #[serde(default)]
     pub unused_hints: Vec<UnusedHint>,
+    /// Tables whose desired column order differs from the order Postgres can give them (columns
+    /// cannot be reordered, so no change is planned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ColumnOrderWarning>,
     /// The new file's contents: `plan` rendered as a SQL script ([`Plan::to_sql`]), or with
     /// `editor`, what the editor saved. With several files, the plan as one script; the files hold
     /// its units.
@@ -1198,6 +1210,7 @@ pub fn schema_diff(req: &DiffRequest) -> Result<DiffResponse, ApiError> {
         skipped: d.skipped,
         hints: d.suggestions,
         unused_hints: d.unused_hints,
+        warnings: d.warnings,
     })
 }
 
@@ -1252,6 +1265,7 @@ pub fn migrate_diff(req: &MigrateDiffRequest) -> Result<MigrateDiffResponse, Api
         skipped: res.skipped,
         hints: res.hints,
         unused_hints: res.unused_hints,
+        warnings: res.warnings,
         edited: res.edited,
     })
 }
@@ -1334,6 +1348,7 @@ pub fn schema_plan_apply(req: &PlanApplyRequest) -> Result<PlanApplyResponse, Ap
         skipped: d.skipped,
         hints: d.suggestions,
         unused_hints: d.unused_hints,
+        warnings: d.warnings,
     })
 }
 
@@ -1530,6 +1545,7 @@ mod tests {
             skipped: skipped.clone(),
             hints: hints.clone(),
             unused_hints: unused_hints.clone(),
+            warnings: vec![],
         });
         assert!(
             json.contains(r#""hints":[{"directive":"-- pgmig:rename column public.t.a b","message":"column public.t.a is dropped"#)
@@ -1543,7 +1559,7 @@ mod tests {
         round_trip(&InspectResponse { plan: plan(), sql: plan().to_sql(), model: Model::empty_database() });
         let fp = FingerprintResponse { fingerprint: crate::fingerprint(&Model::empty_database()) };
         assert_eq!(round_trip(&fp), format!(r#"{{"fingerprint":"{}"}}"#, fp.fingerprint));
-        round_trip(&PlanApplyResponse { plan: plan(), sql: plan().to_sql(), changes, skipped, hints, unused_hints });
+        round_trip(&PlanApplyResponse { plan: plan(), sql: plan().to_sql(), changes, skipped, hints, unused_hints, warnings: vec![] });
         round_trip(&ApplyReport { batches: 2, statements: 5, non_transactional: 1 });
         round_trip(&MigrateDiffResponse {
             file: Some("m/1_a.sql".into()),
@@ -1555,6 +1571,7 @@ mod tests {
             skipped: vec![],
             hints: vec![],
             unused_hints: vec![],
+            warnings: vec![],
             edited: true,
         });
         round_trip(&EditPlanResponse { plan: plan(), sql: plan().to_sql() });
@@ -1798,6 +1815,7 @@ mod tests {
             skipped: vec![],
             hints: vec![],
             unused_hints: vec![],
+            warnings: vec![],
         })
         .expect("serialize");
         assert_eq!(json["sql"], "CREATE SCHEMA app;\n");

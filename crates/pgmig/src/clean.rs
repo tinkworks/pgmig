@@ -354,6 +354,12 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -375,6 +381,10 @@ mod tests {
                     partition_key: None,
                     partition_of: None,
                     inherited: Default::default(),
+
+                    reloptions: Vec::new(),
+                    replica_identity: Default::default(),
+                    unlogged: false,
                 },
             );
         }

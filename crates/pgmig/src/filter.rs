@@ -571,6 +571,12 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         }
     }
 
@@ -608,6 +614,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -619,6 +629,10 @@ mod tests {
             partition_key: None,
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });
@@ -779,6 +793,10 @@ mod tests {
             partition_key: Some("RANGE (id)".into()),
             partition_of: None,
             inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         m.tables.insert(parent.name.clone(), parent);
         let partition = Table {
@@ -793,6 +811,10 @@ mod tests {
                 constraints: vec![],
                 indexes: vec![index("t_2", "t_2_id_idx", "id"), index("t_2", "t_2_legacy_idx", "legacy")],
             },
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         m.tables.insert(partition.name.clone(), partition);
 
@@ -862,6 +884,10 @@ mod tests {
             partition_key: partition_key.map(Into::into),
             partition_of: partition_of.map(|parent| PartitionOf { parent, bound: "FOR VALUES FROM (1) TO (100)".into() }),
             inherited,
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
         };
         let mut m = Model::empty_database();
         let root = table(

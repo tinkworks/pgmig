@@ -14,7 +14,7 @@ use pgmig_diff::CommentTarget;
 use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApplyReport, Change, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
+use crate::{ApplyReport, Change, ColumnOrderWarning, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
 
 /// The version of the file layout, `format` in the file. A file with another number is refused.
 pub const FORMAT: u32 = 1;
@@ -48,6 +48,10 @@ pub struct SavedPlan {
     /// `-- pgmig:rename` hints of the desired state that did not apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unused_hints: Vec<UnusedHint>,
+    /// Tables whose desired column order differs from the target's (Postgres cannot reorder
+    /// columns, so no change is planned for them). Notes for the reader.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ColumnOrderWarning>,
     /// What is managed and how: the plan and both fingerprints are relative to these options.
     pub options: Options,
     /// The statements to run, schema-qualified, with their transaction units.
@@ -166,6 +170,7 @@ pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, op
         skipped: d.skipped,
         hints: d.suggestions,
         unused_hints: d.unused_hints,
+        warnings: d.warnings,
         options: opts.clone(),
         sql: d.plan.to_sql(),
         plan: d.plan,
@@ -360,6 +365,7 @@ mod tests {
             skipped: Vec::new(),
             hints: Vec::new(),
             unused_hints: Vec::new(),
+            warnings: Vec::new(),
             options: Options::default(),
             sql: plan.to_sql(),
             plan,

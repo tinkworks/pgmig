@@ -167,6 +167,37 @@ pub struct Table {
     /// table that is not a partition. Absent from older JSON, and left out of it when empty.
     #[serde(default, skip_serializing_if = "Inherited::is_empty")]
     pub inherited: Inherited,
+    /// `UNLOGGED` (`relpersistence = 'u'`). Absent from older JSON, and left out of it when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlogged: bool,
+    /// `WITH (...)`: `pg_class.reloptions`, each entry as the server prints it (`fillfactor=70`),
+    /// sorted in byte order so option order is not a difference. Absent from older JSON, and left
+    /// out of it when empty. A partitioned table has none (Postgres stores storage parameters only
+    /// on tables with storage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reloptions: Vec<String>,
+    /// `relreplident`: the table's replica identity. Absent from older JSON: [`ReplicaIdentity::Default`].
+    #[serde(default, skip_serializing_if = "ReplicaIdentity::is_default")]
+    pub replica_identity: ReplicaIdentity,
+}
+
+/// A table's replica identity (`pg_class.relreplident` and, for `Index`, the index marked
+/// `pg_index.indisreplident`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaIdentity {
+    #[default]
+    Default,
+    Nothing,
+    Full,
+    /// `USING INDEX <name>`; the index is in the table's schema.
+    Index(String),
+}
+
+impl ReplicaIdentity {
+    pub fn is_default(&self) -> bool {
+        matches!(self, ReplicaIdentity::Default)
+    }
 }
 
 /// A partition's copies of its parent's indexes and of its parent's primary key, unique and
@@ -528,6 +559,116 @@ pub struct Column {
     pub default_sequences: Vec<QualName>,
     /// `GENERATED ... AS IDENTITY` (`attidentity`), with its sequence's options.
     pub identity: Option<Identity>,
+    /// `COLLATE`: the column's collation when it differs from its type's (`attcollation`).
+    /// Absent from older JSON, and left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<QualName>,
+    /// `GENERATED ALWAYS AS (...) STORED | VIRTUAL` (`attgenerated`). Absent from older JSON, and
+    /// left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<GeneratedColumn>,
+    /// The column's storage mode (`attstorage`) when it differs from its type's default
+    /// (`pg_type.typstorage`); the default is left out to avoid noise on every column. Absent from
+    /// older JSON, and left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<ColumnStorage>,
+    /// The column's compression method (`attcompression`) when not the server default. Absent from
+    /// older JSON, and left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<ColumnCompression>,
+}
+
+/// A generated column's expression and kind (`pg_attribute.attgenerated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedColumn {
+    /// `pg_get_expr(adbin, adrelid)`.
+    pub expression: String,
+    pub kind: GeneratedKind,
+}
+
+/// How a generated column is computed (`pg_attribute.attgenerated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedKind {
+    /// `GENERATED ALWAYS AS (...) STORED` (`s`).
+    Stored,
+    /// `GENERATED ALWAYS AS (...) VIRTUAL` (`v`, Postgres 18).
+    Virtual,
+}
+
+/// A column's storage mode (`pg_attribute.attstorage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMode {
+    /// `PLAIN` (`p`).
+    Plain,
+    /// `EXTERNAL` (`e`).
+    External,
+    /// `EXTENDED` (`x`).
+    Extended,
+    /// `MAIN` (`m`).
+    Main,
+}
+
+impl StorageMode {
+    /// The SQL keyword of the mode (`PLAIN`, `EXTERNAL`, `EXTENDED`, `MAIN`).
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            StorageMode::Plain => "PLAIN",
+            StorageMode::External => "EXTERNAL",
+            StorageMode::Extended => "EXTENDED",
+            StorageMode::Main => "MAIN",
+        }
+    }
+
+    /// Parse the catalog char (`p`, `e`, `x`, `m`).
+    pub fn from_catalog(c: char) -> Option<StorageMode> {
+        match c {
+            'p' => Some(StorageMode::Plain),
+            'e' => Some(StorageMode::External),
+            'x' => Some(StorageMode::Extended),
+            'm' => Some(StorageMode::Main),
+            _ => None,
+        }
+    }
+}
+
+/// A column's explicit storage mode and its type's default storage (`pg_type.typstorage`), which
+/// is what Postgres 15 needs to reset an explicit storage mode (`SET STORAGE DEFAULT` is
+/// Postgres 16 and later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnStorage {
+    pub mode: StorageMode,
+    pub type_default: StorageMode,
+}
+
+/// A column's compression method (`pg_attribute.attcompression`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnCompression {
+    /// `pglz` (`p`).
+    Pglz,
+    /// `lz4` (`l`).
+    Lz4,
+}
+
+impl ColumnCompression {
+    /// The method as `SET COMPRESSION` writes it (`pglz`, `lz4`).
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            ColumnCompression::Pglz => "pglz",
+            ColumnCompression::Lz4 => "lz4",
+        }
+    }
+
+    /// Parse the catalog char (`p` or `l`).
+    pub fn from_catalog(c: char) -> Option<ColumnCompression> {
+        match c {
+            'p' => Some(ColumnCompression::Pglz),
+            'l' => Some(ColumnCompression::Lz4),
+            _ => None,
+        }
+    }
 }
 
 /// How an identity column takes values (`pg_attribute.attidentity`).
@@ -1013,6 +1154,12 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             identity: None,
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         };
         let columns = vec![
             Column {
@@ -1052,6 +1199,10 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1161,6 +1312,12 @@ mod tests {
                 options: SequenceOptions::defaults("bigint", 1).expect("bigint"),
                 sequence: None,
             }),
+
+            collation: None,
+            compression: None,
+            generated: None,
+
+            storage: None,
         };
         let check = Constraint {
             name: "t_id_check".into(),
@@ -1194,6 +1351,10 @@ mod tests {
                 partition_key: None,
                 partition_of: None,
                 inherited: Default::default(),
+
+                reloptions: Vec::new(),
+                replica_identity: Default::default(),
+                unlogged: false,
             },
         );
         let want = r#"{
@@ -1268,5 +1429,35 @@ mod tests {
   "extensions": []
 }"#;
         assert_eq!(serde_json::to_string_pretty(&m).expect("serialize"), want);
+    }
+    #[test]
+    fn table_and_column_attributes_round_trip_through_json() {
+        let mut m = sample();
+        let t = QualName::new("app", "users");
+        {
+            let table = m.tables.get_mut(&t).expect("users");
+            table.unlogged = true;
+            table.reloptions = vec!["autovacuum_enabled=false".into(), "fillfactor=70".into()];
+            table.replica_identity = ReplicaIdentity::Index("users_lower_idx".into());
+            let team = table.columns.iter_mut().find(|c| c.name == "team").expect("team");
+            team.collation = Some(QualName::new("pg_catalog", "C"));
+            team.generated = Some(GeneratedColumn { expression: "(id + 1)".into(), kind: GeneratedKind::Stored });
+            team.storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Plain });
+            team.compression = Some(ColumnCompression::Lz4);
+        }
+        let json = serde_json::to_string(&m).expect("serialize");
+        let back: Model = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        for needle in [
+            r#""unlogged":true"#,
+            r#""reloptions":["autovacuum_enabled=false","fillfactor=70"]"#,
+            r#""replica_identity":{"index":"users_lower_idx"}"#,
+            r#""collation":{"schema":"pg_catalog","name":"C"}"#,
+            r#""generated":{"expression":"(id + 1)","kind":"stored"}"#,
+            r#""storage":{"mode":"external","type_default":"plain"}"#,
+            r#""compression":"lz4""#,
+        ] {
+            assert!(json.contains(needle), "missing {needle} in {json}");
+        }
     }
 }
