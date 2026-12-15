@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `--concurrent-indexes` builds a new index on an existing partitioned table without blocking
+  writes: `CREATE [UNIQUE] INDEX ... ON ONLY` on the parent and any partitioned partition,
+  `CREATE [UNIQUE] INDEX CONCURRENTLY` on each existing leaf partition (plain for a partition the
+  plan creates), and `ALTER INDEX ... ATTACH PARTITION` bottom-up, so the parent index becomes
+  valid after the last attach. `Change::CreateIndex` carries the partitions' index copies in
+  `partitions` (left out when empty).
+
 - Lint naming rules and migration history checks: `naming/schema`, `naming/table`,
   `naming/column`, `naming/index`, `naming/foreign-key` and `naming/check` flag the names of
   objects each statement creates that do not match the rule's configured `pattern` option in

@@ -461,6 +461,117 @@ fn indexes_on_a_partitioned_table_are_inspected_and_stay_plain() {
 }
 
 #[test]
+fn schema_apply_builds_a_partitioned_index_on_only_then_per_partition_and_attaches_it() {
+    let db = target(
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100); \
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100); \
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200); \
+         CREATE INDEX t_v_idx ON t (v);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    assert_eq!(
+        plan.statements,
+        [
+            "CREATE INDEX t_v_idx ON ONLY public.t USING btree (v)",
+            "CREATE INDEX CONCURRENTLY t_1_v_idx ON public.t_1 USING btree (v)",
+            "CREATE INDEX CONCURRENTLY t_2_v_idx ON public.t_2 USING btree (v)",
+            "ALTER INDEX public.t_v_idx ATTACH PARTITION public.t_1_v_idx",
+            "ALTER INDEX public.t_v_idx ATTACH PARTITION public.t_2_v_idx",
+        ]
+    );
+    assert_eq!(
+        statements_outside(&plan),
+        [
+            "CREATE INDEX CONCURRENTLY t_1_v_idx ON public.t_1 USING btree (v)",
+            "CREATE INDEX CONCURRENTLY t_2_v_idx ON public.t_2 USING btree (v)",
+        ]
+    );
+    assert_eq!(plan.units().iter().map(|u| u.transactional).collect::<Vec<_>>(), [true, false, false, true]);
+
+    let report = apply(&db.conninfo, &plan).expect("apply");
+    assert_eq!((report.statements, report.batches, report.non_transactional), (5, 2, 2));
+    // The parent index becomes valid once the last partition is attached.
+    assert_eq!(indexes(&db), [("t_1_v_idx".into(), true), ("t_2_v_idx".into(), true), ("t_v_idx".into(), true)]);
+    let again = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}
+
+#[test]
+fn schema_apply_attaches_subpartition_indexes_bottom_up() {
+    let db = target(
+        "CREATE TABLE t (id int NOT NULL, k int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100) PARTITION BY RANGE (k); \
+         CREATE TABLE t_1_a PARTITION OF t_1 FOR VALUES FROM (1) TO (10);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE t (id int NOT NULL, k int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100) PARTITION BY RANGE (k); \
+         CREATE TABLE t_1_a PARTITION OF t_1 FOR VALUES FROM (1) TO (10); \
+         CREATE INDEX t_v_idx ON t (v);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    assert_eq!(
+        plan.statements,
+        [
+            "CREATE INDEX t_v_idx ON ONLY public.t USING btree (v)",
+            "CREATE INDEX t_1_v_idx ON ONLY public.t_1 USING btree (v)",
+            "CREATE INDEX CONCURRENTLY t_1_a_v_idx ON public.t_1_a USING btree (v)",
+            "ALTER INDEX public.t_1_v_idx ATTACH PARTITION public.t_1_a_v_idx",
+            "ALTER INDEX public.t_v_idx ATTACH PARTITION public.t_1_v_idx",
+        ]
+    );
+    assert_eq!(plan.non_transactional, [2]);
+    apply(&db.conninfo, &plan).expect("apply");
+    assert_eq!(indexes(&db), [("t_1_a_v_idx".into(), true), ("t_1_v_idx".into(), true), ("t_v_idx".into(), true)]);
+    assert!(schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("again").is_empty());
+}
+
+#[test]
+fn a_partitioned_index_on_a_new_table_or_new_partition_keeps_its_plain_create() {
+    // The parent is new: the plain CREATE INDEX builds every partition's index.
+    let db = TestDb::new();
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE p (id int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (1) TO (100); \
+         CREATE INDEX p_v_idx ON p (v);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    assert!(plan.non_transactional.is_empty(), "{}", plan.to_sql());
+    assert!(plan.statements.iter().any(|s| s == "CREATE INDEX p_v_idx ON public.p USING btree (v)"), "{}", plan.to_sql());
+    apply(&db.conninfo, &plan).expect("apply");
+    assert_eq!(indexes(&db), [("p_1_v_idx".into(), true), ("p_v_idx".into(), true)]);
+
+    // A new partition and a new index on the existing parent: the new partition's index is plain,
+    // the existing partition's is concurrent, and both are attached.
+    let db = target(
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100);",
+    );
+    let desired = t.sql(
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id); \
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (100); \
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200); \
+         CREATE INDEX t_v_idx ON t (v);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    assert_eq!(plan.non_transactional.len(), 1, "{}", plan.to_sql());
+    assert!(plan.statements.iter().any(|s| s == "CREATE INDEX t_2_v_idx ON public.t_2 USING btree (v)"), "{}", plan.to_sql());
+    apply(&db.conninfo, &plan).expect("apply");
+    assert_eq!(indexes(&db), [("t_1_v_idx".into(), true), ("t_2_v_idx".into(), true), ("t_v_idx".into(), true)]);
+}
+
+#[test]
 fn a_saved_plan_is_refused_as_a_migration_and_the_error_says_what_to_do() {
     let db = target(FROM);
     let t = Tmp::new();

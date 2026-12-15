@@ -78,8 +78,13 @@ CONCURRENTLY` and `DROP INDEX CONCURRENTLY`, so writes to the table are not bloc
 these statements inside a transaction, so a plan becomes an ordered list of *units*: runs of statements
 that share a transaction, and each concurrent statement on its own outside one (the plan's
 `non_transactional` JSON field lists their statement indexes; the text of a plan marks each with
-`-- pgmig:notx`). Indexes on a table the plan creates or drops, indexes a constraint owns and indexes
-on partitioned tables keep the plain statement. `schema apply` commits each unit before the next, so a
+`-- pgmig:notx`). Indexes on a table the plan creates or drops, indexes a constraint owns and
+`DROP INDEX` on a partitioned table keep the plain statement; a new index on an existing partitioned
+table is built without blocking writes: `CREATE [UNIQUE] INDEX ... ON ONLY` on the parent (and any
+partitioned partition), `CREATE [UNIQUE] INDEX CONCURRENTLY` on each existing leaf partition (plain
+for a partition the plan creates), and `ALTER INDEX ... ATTACH PARTITION` bottom-up, so the parent
+index becomes valid after the last attach (the plain statement is kept when the plan attaches or
+drops a partition). `schema apply` commits each unit before the next, so a
 failure leaves the earlier units applied; a failed `CONCURRENTLY` build can leave an `INVALID` index,
 and the error names it and says to remove it with `DROP INDEX CONCURRENTLY`. `migrate diff` writes a
 plan with such statements as one file per unit with consecutive versions (`<name>.sql`,
