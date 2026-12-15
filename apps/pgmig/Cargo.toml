@@ -20,6 +20,7 @@ doctest = false
 anyhow = { workspace = true }
 clap = { workspace = true }
 pgmig = { workspace = true }
+pgmig-lint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
