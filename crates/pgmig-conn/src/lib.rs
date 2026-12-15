@@ -4,10 +4,17 @@
 //! the inspector compares.
 //!
 //! TLS follows the conninfo's `sslmode` and `sslrootcert` (the `tls` module lists the modes), on rustls.
+//! A caller that builds its own [`postgres::Client`] (its own TLS, CA and `sslmode`) hands it to
+//! [`Conn::from_client`] instead, and no conninfo is parsed on that path.
 
 use std::fmt;
 
 mod tls;
+
+/// The `postgres` crate this connection wraps, re-exported so a caller building a client for
+/// [`Conn::from_client`] names the same `Client`/`Config` version pgmig compiles against, instead
+/// of pinning a matching `postgres` version independently.
+pub use postgres;
 
 #[derive(Debug, thiserror::Error)]
 pub struct Error {
@@ -102,6 +109,26 @@ impl Conn {
             None => config.connect(postgres::NoTls)?,
         };
         Ok(Conn { client })
+    }
+
+    /// Wrap a client the caller built itself: pgmig parses no conninfo, and the caller's TLS
+    /// connector, CA bundle and `sslmode` are the ones in effect, exactly as the service configured
+    /// them for the rest of its database access.
+    ///
+    /// The client is one session, and pgmig relies on that: `migrate apply` holds its advisory lock
+    /// on the session, and a file without a transaction runs in it. Use a direct connection, or one
+    /// a pooler pins to a single server session (session mode): a transaction-mode pooler (for
+    /// example Neon's, which wants its own direct URL for this) can run each transaction on another
+    /// server connection, so the lock would not exclude other runs.
+    ///
+    /// Take the client back with [`Conn::into_client`].
+    pub fn from_client(client: postgres::Client) -> Conn {
+        Conn { client }
+    }
+
+    /// The client this connection wraps, as [`Conn::from_client`] was given it.
+    pub fn into_client(self) -> postgres::Client {
+        self.client
     }
 
     /// Whether `conninfo` names only servers on this machine: Unix sockets, `localhost` (or a name

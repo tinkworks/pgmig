@@ -111,15 +111,24 @@ pub fn migrate_status(target: &str, dir: &Path, revisions_schema: &str) -> Resul
 /// [`migrate_status`], with the directory as read (not checked against its sum file) and the
 /// revisions table's rows, hand-edited ones included: what `drift check` replays.
 pub(crate) fn read_status(target: &str, dir: &Path, revisions_schema: &str) -> Result<(MigrateStatus, MigrationDir, Vec<Stored>)> {
+    let d = MigrationDir::open(dir)?;
+    let mut conn = Conn::connect(target)?;
+    let (status, rows) = status_with_conn(&mut conn, &d, revisions_schema)?;
+    Ok((status, d, rows))
+}
+
+/// [`migrate_status`] on a connection the caller built ([`Conn::from_client`]), against `d` as
+/// given, on disk or embedded in memory ([`MigrationDir::embedded`]): no conninfo is parsed, and
+/// a sum mismatch is reported in the status, as for a directory. Only reads; takes no lock.
+pub(crate) fn status_with_conn(conn: &mut Conn, d: &MigrationDir, revisions_schema: &str) -> Result<(MigrateStatus, Vec<Stored>)> {
     if revisions_schema.is_empty() {
         return Err(Error::Options("revisions_schema must be a schema name, not an empty string".into()));
     }
-    let d = MigrationDir::open(dir)?;
     let mut issues = Vec::new();
     // A directory with no migrations and no sum file has nothing to check.
     let checked = match d.read_sum() {
         Ok(None) if d.files().is_empty() => Ok(()),
-        Ok(_) => pgmig_migrate::validate(&d),
+        Ok(_) => pgmig_migrate::validate(d),
         Err(e) => Err(e),
     };
     if let Err(e) = checked {
@@ -130,13 +139,11 @@ pub(crate) fn read_status(target: &str, dir: &Path, revisions_schema: &str) -> R
             hint: "`migrate apply` refuses the directory: undo the change, or run `pgmig migrate hash` if it is intended".into(),
         });
     }
-    let mut conn = Conn::connect(target)?;
-    let table = Table::open(&mut conn, revisions_schema)?;
+    let table = Table::open(conn, revisions_schema)?;
     let rows = match &table {
-        Some(t) => t.read_unchecked(&mut conn)?,
+        Some(t) => t.read_unchecked(conn)?,
         None => Vec::new(),
     };
-    drop(conn);
     let current = rows
         .iter()
         .filter(|s| !s.edited && s.revision.is_complete())
@@ -242,7 +249,7 @@ pub(crate) fn read_status(target: &str, dir: &Path, revisions_schema: &str) -> R
     }
     let last_error = rows.iter().rev().filter(|s| !s.revision.is_complete()).find_map(|s| s.revision.error.clone());
     let status = MigrateStatus {
-        dir: dir.to_owned(),
+        dir: d.path.clone(),
         revisions_table: table.map(|t| t.name()),
         current,
         files,
@@ -251,7 +258,7 @@ pub(crate) fn read_status(target: &str, dir: &Path, revisions_schema: &str) -> R
         missing,
         issues,
     };
-    Ok((status, d, rows))
+    Ok((status, rows))
 }
 
 /// How [`migrate_set`] runs. Every field may be left out of its JSON.
