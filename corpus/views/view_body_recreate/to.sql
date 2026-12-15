@@ -1,2 +1,2 @@
 CREATE TABLE public.t (id int, name text);
-CREATE VIEW public.v AS SELECT id, id::text AS label FROM public.t;
+CREATE VIEW public.v AS SELECT 1 AS id2 FROM public.t;

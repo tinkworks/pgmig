@@ -466,7 +466,7 @@ fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(Qu
          JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
          LEFT JOIN pg_attribute a ON a.attrelid = rc.oid AND a.attnum = d.refobjsubid \
          WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} AND rc.relkind IN ('r', 'p', 'v', 'm', 'S') \
-           AND NOT (d.deptype = 'i' AND d.refobjid = c.oid) \
+           AND rc.oid <> c.oid /* PostgreSQL 15 records a normal dependency of a view's rule on itself */ \
            AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(rn.nspname, 3) <> 'pg_' \
          ORDER BY 1, 2, 4, 5"
     );
