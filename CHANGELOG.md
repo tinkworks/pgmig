@@ -17,10 +17,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - `migrate import --from golang-migrate --dir <dir>` converts the up/down pair layout in place:
   each `<version>_<name>.up.sql` becomes `<version>_<name>.sql` with the version digits unchanged,
-  `.down.sql` files stay untouched, and `pgmig.sum` is written. Invalid names, duplicate versions
-  and occupied target files are refused before any change. `--dry-run` and `--format json` are
-  supported; library API `migrate_import`, `ImportLayout` and `api::migrate_import`. The fixture
-  from the sibling service's migration directory is covered by integration tests.
+  `.down.sql` files stay untouched, and `pgmig.sum` is written. `migrate import --from prefixed`
+  converts single-file migrations with an all-digit version prefix and a `_` or `-` separator
+  (`1_init.sql`, `0001-add.sql`, `20240101_x.sql`) to `<version>_<name>.sql`; `_` files keep their
+  names and `-` files are renamed. Invalid names, duplicate versions and occupied target files are
+  refused before any change. `--dry-run` and `--format json` are supported; library API
+  `migrate_import`, `ImportLayout` (`GolangMigrate`/`Prefixed`) and `api::migrate_import`. The
+  fixture from the sibling service's migration directory is covered by integration tests.
 
 - `schema_migrations(version bigint, dirty boolean)` compatibility: inspection excludes that table
   from the managed schema (and an otherwise empty schema holding only it), so `schema diff`,

@@ -13,21 +13,21 @@ use std::path::Path;
 
 use crate::{Dir, Error, File, Result, SUM_FILE, SumFile};
 
-/// One up file renamed by an import.
+/// One file renamed by an import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Renamed {
-    /// The original path, `<version>_<description>.up.sql`.
+    /// The original path (a `.up.sql` file, or a `-`-separated prefixed file).
     pub from: std::path::PathBuf,
-    /// The new path, `<version>_<description>.sql`.
+    /// The new path (`<version>_<description>.sql`).
     pub to: std::path::PathBuf,
     pub version: String,
     pub description: String,
 }
 
-/// What [`up_down`] found and, unless `dry_run`, changed.
+/// What an import found and, unless `dry_run`, changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
-    /// The up files renamed, in version order.
+    /// The files renamed, in version order.
     pub renamed: Vec<Renamed>,
     /// The `.down.sql` files left untouched, in name order.
     pub down_files: Vec<std::path::PathBuf>,
@@ -45,8 +45,14 @@ struct Scan {
     down_files: Vec<std::path::PathBuf>,
 }
 
-/// Scan `dir` and validate every file name, target and version without changing anything.
-fn scan(dir: &Path) -> Result<Scan> {
+/// The layout an import is scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    UpDown,
+    Prefixed,
+}
+
+fn scan_entries(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let io = |source| Error::Io { path: dir.to_owned(), source };
     let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(io)? {
@@ -63,16 +69,56 @@ fn scan(dir: &Path) -> Result<Scan> {
         entries.push((name.to_owned(), p));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
 
+/// Scan `dir` and validate every file name, target and version without changing anything.
+fn scan(dir: &Path, mode: Mode) -> Result<Scan> {
     let mut files: Vec<File> = Vec::new();
     let mut up: Vec<Renamed> = Vec::new();
     let mut down_files: Vec<std::path::PathBuf> = Vec::new();
-    for (name, path) in entries {
+    for (name, path) in scan_entries(dir)? {
         if crate::is_down_file(&name) {
             down_files.push(path);
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
+        if mode == Mode::Prefixed {
+            // Single-file prefixed migrations: `<digits>_<description>.sql` or
+            // `<digits>-<description>.sql`, normalized to the former on import.
+            if name.ends_with(".up.sql") {
+                return Err(Error::Name { path: path.clone(), reason: crate::NameError::NoVersion });
+            }
+            let bad = |reason| Error::Name { path: path.clone(), reason };
+            if name.chars().any(char::is_control) {
+                return Err(bad(crate::NameError::NoVersion));
+            }
+            let stem = name.strip_suffix(".sql").unwrap_or(&name);
+            let digits = stem.bytes().take_while(u8::is_ascii_digit).count();
+            let (version, rest) = stem.split_at(digits);
+            if version.is_empty() || rest.is_empty() {
+                return Err(bad(crate::NameError::NoVersion));
+            }
+            let sep = rest.as_bytes()[0];
+            if sep != b'_' && sep != b'-' {
+                return Err(bad(crate::NameError::NoVersion));
+            }
+            let description = &rest[1..];
+            if description.is_empty() {
+                return Err(bad(crate::NameError::NoDescription));
+            }
+            let target_name = format!("{version}_{description}.sql");
+            let target = dir.join(&target_name);
+            let file = File::new(&target_name, bytes).map_err(|reason| Error::Name { path: path.clone(), reason })?;
+            if sep == b'-' {
+                if target.exists() {
+                    return Err(Error::ImportTargetExists { from: path, to: target });
+                }
+                up.push(Renamed { from: path, to: target, version: file.version.clone(), description: file.description.clone() });
+            }
+            files.push(file);
+            continue;
+        }
         if let Some(stem) = name.strip_suffix(".up.sql") {
             let target_name = format!("{stem}.sql");
             let target = dir.join(&target_name);
@@ -93,18 +139,19 @@ fn scan(dir: &Path) -> Result<Scan> {
     Ok(Scan { files: ordered.files().to_vec(), up, down_files })
 }
 
-/// Convert the up/down pair layout in `dir` to pgmig's files in place (or only report what would
-/// change with `dry_run`). Nothing changes when a target file exists, a file name is not a
-/// migration name, two migrations share a version, or the directory holds no up files.
-pub fn up_down(dir: &Path, dry_run: bool) -> Result<Imported> {
+fn run_import(dir: &Path, mode: Mode, dry_run: bool) -> Result<Imported> {
     if !dir.is_dir() {
         let source = std::fs::read_dir(dir).err().unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
         return Err(Error::Io { path: dir.to_owned(), source });
     }
+    let empty = |scan: &Scan| match mode {
+        Mode::UpDown => scan.up.is_empty(),
+        Mode::Prefixed => scan.files.is_empty(),
+    };
     // Validate completely before taking the directory lock, so a refused import leaves the
     // directory exactly as it was (not even a lock file).
-    let first = scan(dir)?;
-    if first.up.is_empty() {
+    let first = scan(dir, mode)?;
+    if empty(&first) {
         return Err(Error::NoImports { dir: dir.to_owned() });
     }
     if dry_run {
@@ -116,8 +163,8 @@ pub fn up_down(dir: &Path, dry_run: bool) -> Result<Imported> {
 
     // Hold the directory lock across the re-check, renaming and hashing.
     let _lock = crate::DirLock::acquire(dir)?;
-    let scan = scan(dir)?;
-    if scan.up.is_empty() {
+    let scan = scan(dir, mode)?;
+    if empty(&scan) {
         return Err(Error::NoImports { dir: dir.to_owned() });
     }
     let ordered = Dir::from_files(dir, scan.files)?;
@@ -146,6 +193,20 @@ pub fn up_down(dir: &Path, dry_run: bool) -> Result<Imported> {
             Err(e)
         }
     }
+}
+
+/// Convert the up/down pair layout in `dir` to pgmig's files in place (or only report what would
+/// change with `dry_run`). Nothing changes when a target file exists, a file name is not a
+/// migration name, two migrations share a version, or the directory holds no up files.
+pub fn up_down(dir: &Path, dry_run: bool) -> Result<Imported> {
+    run_import(dir, Mode::UpDown, dry_run)
+}
+
+/// Convert single-file migrations whose version is an all-digit prefix followed by `_` or `-`
+/// (`1_init.sql`, `0001-add.sql`, `20240101_x.sql`) to `<version>_<description>.sql` in place,
+/// writing `pgmig.sum`. Files already using `_` keep their names; `-` files are renamed.
+pub fn prefixed(dir: &Path, dry_run: bool) -> Result<Imported> {
+    run_import(dir, Mode::Prefixed, dry_run)
 }
 
 /// Move the renamed files back after a later step failed, best effort: the original error is the
@@ -284,5 +345,49 @@ mod tests {
         up_down(&t.0, false).expect("import mixed");
         assert_eq!(t.names(), ["000001_users.sql", "000002_jobs.down.sql", "000002_jobs.sql", "pgmig.sum"]);
         validate(&Dir::open(&t.0).expect("open")).expect("valid");
+    }
+
+    #[test]
+    fn prefixed_files_normalize_dash_and_keep_underscore() {
+        let t = TempDir::new(&[
+            ("1_init.sql", b"CREATE TABLE init (id int);"),
+            ("0002-add_jobs.sql", b"CREATE TABLE jobs (id int);"),
+            ("20240101_extra.sql", b"CREATE TABLE extra (id int);"),
+        ]);
+        let dry = prefixed(&t.0, true).expect("dry run");
+        assert_eq!(dry.renamed.len(), 1);
+        assert_eq!(dry.renamed[0].version, "0002");
+        assert_eq!(dry.renamed[0].description, "add_jobs");
+        assert!(!dry.sum_written);
+        assert_eq!(t.names(), ["0002-add_jobs.sql", "1_init.sql", "20240101_extra.sql"]);
+
+        let res = prefixed(&t.0, false).expect("import");
+        assert!(res.sum_written);
+        assert_eq!(res.renamed.len(), 1);
+        assert_eq!(t.names(), ["0002_add_jobs.sql", "1_init.sql", "20240101_extra.sql", "pgmig.sum"]);
+        let sum = std::fs::read_to_string(t.0.join(SUM_FILE)).expect("sum");
+        assert!(sum.contains("0002_add_jobs.sql h1:") && sum.contains("1_init.sql h1:") && sum.contains("20240101_extra.sql h1:"), "{sum}");
+        let d = Dir::open(&t.0).expect("open");
+        validate(&d).expect("valid");
+        assert_eq!(
+            d.files().iter().map(|f| (f.version.as_str(), f.description.as_str())).collect::<Vec<_>>(),
+            [("1", "init"), ("0002", "add_jobs"), ("20240101", "extra")]
+        );
+    }
+
+    #[test]
+    fn prefixed_import_refuses_existing_target_and_bad_names() {
+        let t = TempDir::new(&[("0001-add.sql", b"new"), ("0001_add.sql", b"old")]);
+        let err = prefixed(&t.0, false).expect_err("target exists");
+        assert!(matches!(err, Error::ImportTargetExists { .. }), "{err}");
+        assert_eq!(t.names(), ["0001-add.sql", "0001_add.sql"]);
+
+        let t = TempDir::new(&[("1-init.sql", b"A"), ("notes.sql", b"x")]);
+        let err = prefixed(&t.0, false).expect_err("bad name");
+        assert!(matches!(err, Error::Name { .. }), "{err}");
+        assert_eq!(t.names(), ["1-init.sql", "notes.sql"]);
+
+        let t = TempDir::new(&[("--x.sql", b"A")]);
+        assert!(matches!(prefixed(&t.0, false).expect_err("bad"), Error::Name { .. }));
     }
 }

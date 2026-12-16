@@ -700,12 +700,18 @@ pub enum ImportLayout {
     /// Each up file is renamed to `<version>_<description>.sql`; down files stay untouched.
     #[serde(rename = "golang-migrate")]
     GolangMigrate,
+    /// Single-file migrations with an all-digit version prefix and a `_` or `-` separator
+    /// (`1_init.sql`, `0001-add.sql`, `20240101_x.sql`), normalized to
+    /// `<version>_<description>.sql`.
+    #[serde(rename = "prefixed")]
+    Prefixed,
 }
 
 impl ImportLayout {
     pub fn parse(s: &str) -> Option<ImportLayout> {
         match s {
             "golang-migrate" => Some(ImportLayout::GolangMigrate),
+            "prefixed" => Some(ImportLayout::Prefixed),
             _ => None,
         }
     }
@@ -713,6 +719,7 @@ impl ImportLayout {
     pub fn as_str(self) -> &'static str {
         match self {
             ImportLayout::GolangMigrate => "golang-migrate",
+            ImportLayout::Prefixed => "prefixed",
         }
     }
 }
@@ -720,7 +727,7 @@ impl ImportLayout {
 /// One migration renamed by [`migrate_import`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedMigration {
-    /// The original `.up.sql` path.
+    /// The original `.up.sql` or `-`-separated path.
     pub from: PathBuf,
     /// The new `.sql` path.
     pub to: PathBuf,
@@ -734,7 +741,7 @@ pub struct MigrateImport {
     pub dir: PathBuf,
     pub from: ImportLayout,
     pub dry_run: bool,
-    /// The up files renamed (or to rename), in version order.
+    /// The files renamed (or to rename), in version order.
     pub renamed: Vec<ImportedMigration>,
     /// The `.down.sql` files left untouched.
     pub down_files: Vec<PathBuf>,
@@ -749,24 +756,23 @@ pub struct MigrateImport {
 /// file exists, a file name is invalid, or two migrations share a version. With `dry_run`, only
 /// report the renames and sum file that would be made.
 pub fn migrate_import(dir: &Path, layout: ImportLayout, dry_run: bool) -> Result<MigrateImport> {
-    match layout {
-        ImportLayout::GolangMigrate => {
-            let imported = pgmig_migrate::import::up_down(dir, dry_run)?;
-            Ok(MigrateImport {
-                dir: dir.to_owned(),
-                from: layout,
-                dry_run,
-                renamed: imported
-                    .renamed
-                    .into_iter()
-                    .map(|r| ImportedMigration { from: r.from, to: r.to, version: r.version, description: r.description })
-                    .collect(),
-                down_files: imported.down_files,
-                sum_file: dir.join(SUM_FILE),
-                sum_written: imported.sum_written,
-            })
-        }
-    }
+    let imported = match layout {
+        ImportLayout::GolangMigrate => pgmig_migrate::import::up_down(dir, dry_run)?,
+        ImportLayout::Prefixed => pgmig_migrate::import::prefixed(dir, dry_run)?,
+    };
+    Ok(MigrateImport {
+        dir: dir.to_owned(),
+        from: layout,
+        dry_run,
+        renamed: imported
+            .renamed
+            .into_iter()
+            .map(|r| ImportedMigration { from: r.from, to: r.to, version: r.version, description: r.description })
+            .collect(),
+        down_files: imported.down_files,
+        sum_file: dir.join(SUM_FILE),
+        sum_written: imported.sum_written,
+    })
 }
 
 /// `migrate hash`: write the sum file of the migration directory at `dir`. Returns it, and whether

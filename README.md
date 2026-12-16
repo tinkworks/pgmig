@@ -280,12 +280,18 @@ mixed as long as no two migrations share a version; other `.sql` files are still
 `pgmig migrate import --from golang-migrate --dir <dir>` converts that up/down pair layout to
 pgmig's format in place: each `<version>_<name>.up.sql` is renamed to `<version>_<name>.sql` (the
 version digits stay as written, so `000001_users.up.sql` becomes `000001_users.sql`), `.down.sql`
-files stay untouched, and `pgmig.sum` is written over the resulting migrations. Nothing changes if a
-target file already exists, a file name is invalid, or two migrations share a version; invalid names
-and duplicate versions are refused before any rename. `--dry-run` only reports what would change and
-`--format json` prints `dir`, `from`, `dry_run`, `renamed` (`from`, `to`, `version`,
-`description`), `down_files`, `sum_file` and `sum_written`. Library: `pgmig::migrate_import`,
-`ImportLayout`, `api::migrate_import`.
+files stay untouched, and `pgmig.sum` is written over the resulting migrations.
+
+`pgmig migrate import --from prefixed --dir <dir>` converts single-file migrations whose version is an
+all-digit prefix followed by `_` or `-`, at any zero-padding width (`1_init.sql`, `0001-add.sql`,
+`20240101_x.sql`), to `<version>_<name>.sql` and writes `pgmig.sum`; files using `_` keep their
+names and `-` files are renamed.
+
+Nothing changes if a target file already exists, a file name is invalid, or two migrations share a
+version; invalid names and duplicate versions are refused before any rename. `--dry-run` only
+reports what would change and `--format json` prints `dir`, `from`, `dry_run`, `renamed` (`from`,
+`to`, `version`, `description`), `down_files`, `sum_file` and `sum_written`. Library:
+`pgmig::migrate_import`, `ImportLayout` (`GolangMigrate`/`Prefixed`), `api::migrate_import`.
 
 ### `schema_migrations` history and `--lock-mode`
 
