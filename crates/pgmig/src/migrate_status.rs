@@ -274,6 +274,8 @@ pub struct SetOptions {
     pub lock: bool,
     /// The lock's name; `None` is `pgmig:<revisions_schema>`, as for `migrate apply`.
     pub lock_name: Option<String>,
+    /// Which advisory lock key to take, as for `migrate apply`.
+    pub lock_mode: crate::LockMode,
     /// How long to wait for the lock; 0 tries once.
     pub lock_timeout_ms: u64,
     pub revisions_schema: String,
@@ -286,6 +288,7 @@ impl Default for SetOptions {
             dry_run: false,
             lock: true,
             lock_name: None,
+            lock_mode: crate::LockMode::Pgmig,
             lock_timeout_ms: crate::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS,
             revisions_schema: pgmig_migrate::revisions::DEFAULT_SCHEMA.to_owned(),
         }
@@ -344,6 +347,17 @@ pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -
     if opts.lock_name.as_deref() == Some("") {
         return Err(Error::Options("the lock name must not be empty".into()));
     }
+    if opts.lock_mode == crate::LockMode::GolangMigrate {
+        if opts.lock_name.is_some() {
+            return Err(Error::Options(
+                "lock_mode golang-migrate derives its advisory lock key from schema_migrations and cannot be combined with lock_name"
+                    .into(),
+            ));
+        }
+        if !opts.lock {
+            return Err(Error::Options("lock_mode golang-migrate takes its advisory lock and cannot be combined with no_lock".into()));
+        }
+    }
     let d = MigrationDir::open(dir)?;
     pgmig_migrate::validate(&d)?;
     let upto = match crate::exact_file(&d, version) {
@@ -358,12 +372,16 @@ pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -
         }
     }
     let mut conn = Conn::connect(target)?;
-    let key = pgmig_migrate::history::lock_key(&opts.lock_name());
-    if opts.lock {
-        crate::migrate_apply::lock(&mut conn, &opts.lock_name(), key, Duration::from_millis(opts.lock_timeout_ms))?;
+    let identity = if opts.lock {
+        Some(crate::migrate_apply::lock_identity(&mut conn, opts.lock_mode, opts.lock_name.as_deref(), &opts.revisions_schema)?)
+    } else {
+        None
+    };
+    if let Some((name, key)) = &identity {
+        crate::migrate_apply::lock(&mut conn, name, *key, Duration::from_millis(opts.lock_timeout_ms))?;
     }
     let res = set_locked(&mut conn, &d, &wanted, version, opts);
-    if opts.lock {
+    if let Some((_, key)) = identity {
         let _ = conn.query(&format!("SELECT pg_advisory_unlock({key})"));
     }
     let changes = res?;

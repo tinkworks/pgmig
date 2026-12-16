@@ -8,6 +8,38 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Up/down pair migration directories: `<version>_<description>.up.sql` files are read as
+  migrations (version and description without the `.up` suffix, original file name kept in
+  `pgmig.sum` and reports), while `.down.sql` files are left on disk and ignored by
+  `Dir::open`, `Migrator::embedded`, `migrate hash/apply/diff/validate/lint/ls/show/edit/rm`,
+  and the shadow replay. Plain `<version>_<description>.sql` files keep working and mixed
+  directories are allowed when no version duplicates. Other `.sql` files remain name errors.
+
+- `migrate import --from golang-migrate --dir <dir>` converts the up/down pair layout in place:
+  each `<version>_<name>.up.sql` becomes `<version>_<name>.sql` with the version digits unchanged,
+  `.down.sql` files stay untouched, and `pgmig.sum` is written. Invalid names, duplicate versions
+  and occupied target files are refused before any change. `--dry-run` and `--format json` are
+  supported; library API `migrate_import`, `ImportLayout` and `api::migrate_import`. The fixture
+  from the sibling service's migration directory is covered by integration tests.
+
+- `schema_migrations(version bigint, dirty boolean)` compatibility: inspection excludes that table
+  from the managed schema (and an otherwise empty schema holding only it), so `schema diff`,
+  fingerprints, `schema clean`, `--verify` and `migrate apply` adoption never see or drop it. When
+  the table exists in a target, `migrate apply` refuses a dirty row naming its version, refuses a
+  clean version with no matching directory file or a conflicting/ahead `pgmig_revisions` history,
+  baselines every file up to that numeric version as `Kind::Baseline` (trusted even without other
+  objects), and applies later files. After each successfully applied file it updates the single
+  row to that file's numeric version with `dirty = false` (in the file transaction where there is
+  one), leaving the previous version on failure. `--dry-run` never writes.
+
+- `--lock-mode golang-migrate` on `migrate apply` and `migrate set`, `[migrations] lock_mode` in
+  `pgmig.toml`, and `ApplyOptions::lock_mode` / `SetOptions::lock_mode` (`pgmig::LockMode`): use
+  the `schema_migrations` layout's advisory lock key
+  `crc32_ieee("<current_schema>\0schema_migrations\0<current_database>") * 1486364155` in
+  wrapping `u32` as `i64` instead of pgmig's SHA-256 lock name. Conflicts with `--lock-name` and
+  `--no-lock`. The CRC-32 implementation is tableless (no new dependency) and tested against known
+  values.
+
 - Service TLS connections: `Conn::connect_with_tls` connects with a caller-built `postgres::Config`
   and an optional caller-built `rustls::ClientConfig`, so a service reuses its own CA, roots,
   verifier, ALPN and `ssl_mode` without pgmig parsing a conninfo or adding roots. The config's
@@ -466,6 +498,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   leaves the type (and the conversions) out as one change.
 
 ### Changed
+
+- Breaking library changes: `ApplyOptions` and `SetOptions` gained `lock_mode: LockMode` (use
+  `..Default::default()` in struct literals), `pgmig_migrate::Error` gained `DownFile`/name errors,
+  `ImportTargetExists` and `NoImports`, `pgmig::Error` gained `SchemaMigrationsDirty`,
+  `SchemaMigrationsMissingVersion`, `SchemaMigrationsConflict` and `SchemaMigrationsVersion`,
+  and `api::ErrorCode` gained `NoMigrations`, `SchemaMigrationsDirty`, `SchemaMigrationsMissing`,
+  `SchemaMigrationsConflict` and `SchemaMigrationsVersion`.
 
 - The embedded pgmem shadow is now behind the `shadow` feature of the `pgmig` library crate, and off
   by default there: `pgmig` without default features no longer depends on pgmem (or sqlparser through

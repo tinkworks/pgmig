@@ -32,8 +32,9 @@ pgmig.toml (or the file given to --config), under the flag's name: `url`, `shado
 (also the SOURCE of `schema inspect`, `schema fingerprint` and `schema validate`, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
 `format`, and the `migrate apply` flags under `[migrations]`: `dir`, `tx_mode`, `exec_order`,
-`lock_name`, `lock_timeout`, `before_sql`, `after_sql`. `[migrations] revisions_schema` (default
-`pgmig`) names the schema of the revisions table; pgmig never manages that schema. `[diff] skip`
+`lock_name`, `lock_mode` (`\"pgmig\"` or `\"golang-migrate\"`), `lock_timeout`, `before_sql`, `after_sql`.
+`[migrations] revisions_schema`
+(default `pgmig`) names the schema of the revisions table; pgmig never manages that schema. `[diff] skip`
 is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true` is --concurrent-indexes, `[diff] if_exists = true` is --if-exists,
 `[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint`: each key is a
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
@@ -64,7 +65,7 @@ enum Command {
     /// Work with schema states (SQL files or live databases).
     #[command(subcommand)]
     Schema(SchemaCommand),
-    /// Work with a migration directory (`<version>_<description>.sql` files and pgmig.sum).
+    /// Work with a migration directory (`<version>_<description>.sql` or `.up.sql` files and pgmig.sum).
     #[command(subcommand)]
     Migrate(MigrateCommand),
     /// Compare a live database with what it should be.
@@ -182,6 +183,23 @@ enum MigrateCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Convert an existing migration directory layout to pgmig's `<version>_<description>.sql`
+    /// files and pgmig.sum in place. Nothing changes when a target file already exists, a file
+    /// name is invalid or two migrations share a version.
+    Import {
+        /// The layout to convert from: `golang-migrate` (up/down pairs): each
+        /// `<version>_<name>.up.sql` becomes `<version>_<name>.sql`, `.down.sql` files stay
+        /// untouched, and pgmig.sum is written.
+        #[arg(long, value_enum)]
+        from: ImportLayoutArg,
+        #[command(flatten)]
+        dir: DirArg,
+        /// Show the renames and sum file that would be made, changing nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        format: FormatArg,
+    },
     /// Apply the pending migrations to a database, in version order. Refuses when the directory
     /// does not match pgmig.sum or the database's revisions table does not match the directory (an
     /// applied file edited or deleted, a row edited by hand, an older pending file under the
@@ -210,6 +228,11 @@ enum MigrateCommand {
         /// The advisory lock's name (default `pgmig:<revisions schema>`).
         #[arg(long, value_name = "NAME")]
         lock_name: Option<String>,
+        /// Which advisory lock key to take: `pgmig` (default: SHA-256 of the lock name) or
+        /// `golang-migrate` (the schema_migrations table lock key of current_schema() and
+        /// current_database()).
+        #[arg(long, value_enum, conflicts_with_all = ["lock_name", "no_lock"])]
+        lock_mode: Option<LockModeArg>,
         /// How long to wait for the lock: `500ms`, `10s` (default), `2m`; `0` tries once.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         lock_timeout: Option<u64>,
@@ -281,6 +304,9 @@ enum MigrateCommand {
         /// The advisory lock's name (default `pgmig:<revisions schema>`).
         #[arg(long, value_name = "NAME")]
         lock_name: Option<String>,
+        /// Which advisory lock key to take, as for `migrate apply`.
+        #[arg(long, value_enum, conflicts_with_all = ["lock_name", "no_lock"])]
+        lock_mode: Option<LockModeArg>,
         /// How long to wait for the lock: `500ms`, `10s` (default), `2m`; `0` tries once.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         lock_timeout: Option<u64>,
@@ -443,6 +469,19 @@ enum ExecOrderArg {
     Linear,
     LinearSkip,
     NonLinear,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LockModeArg {
+    Pgmig,
+    #[value(name = "golang-migrate")]
+    GolangMigrate,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ImportLayoutArg {
+    #[value(name = "golang-migrate")]
+    GolangMigrate,
 }
 
 fn parse_duration(s: &str) -> Result<u64, String> {
@@ -936,6 +975,7 @@ impl Cli {
                 MigrateCommand::Hash { format, .. }
                 | MigrateCommand::Diff { format, .. }
                 | MigrateCommand::New { format, .. }
+                | MigrateCommand::Import { format, .. }
                 | MigrateCommand::Baseline { format, .. }
                 | MigrateCommand::Apply { format, .. }
                 | MigrateCommand::Status { format, .. }
@@ -981,6 +1021,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             tx_mode,
             exec_order,
             lock_name,
+            lock_mode,
             lock_timeout,
             no_lock,
             before_sql,
@@ -1008,6 +1049,11 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let lock_timeout_ms = lock_timeout
                 .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
                 .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS);
+            let lock_mode = match lock_mode {
+                Some(LockModeArg::Pgmig) => pgmig::LockMode::Pgmig,
+                Some(LockModeArg::GolangMigrate) => pgmig::LockMode::GolangMigrate,
+                None => s.migrations_lock_mode.as_deref().and_then(pgmig::LockMode::parse).unwrap_or_default(),
+            };
             let req = api::MigrateApplyRequest {
                 target,
                 dir: need(dir.dir, s.migrations_dir.clone().map(PathBuf::from), "--dir", "migrations.dir")?,
@@ -1016,6 +1062,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     exec_order,
                     lock: !no_lock,
                     lock_name: lock_name.or_else(|| s.migrations_lock_name.clone()),
+                    lock_mode,
                     lock_timeout_ms,
                     before_sql: before_sql.or_else(|| s.migrations_before_sql.clone()),
                     after_sql: after_sql.or_else(|| s.migrations_after_sql.clone()),
@@ -1037,9 +1084,25 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             };
             return migrate_status(&req, &shown, format, exit_code);
         }
-        Command::Migrate(MigrateCommand::Set { version, url, dir, force, lock_name, lock_timeout, no_lock, dry_run, format: _ }) => {
+        Command::Migrate(MigrateCommand::Set {
+            version,
+            url,
+            dir,
+            force,
+            lock_name,
+            lock_mode,
+            lock_timeout,
+            no_lock,
+            dry_run,
+            format: _,
+        }) => {
             let s = settings;
             let (target, shown) = target(url, loaded)?;
+            let lock_mode = match lock_mode {
+                Some(LockModeArg::Pgmig) => pgmig::LockMode::Pgmig,
+                Some(LockModeArg::GolangMigrate) => pgmig::LockMode::GolangMigrate,
+                None => s.migrations_lock_mode.as_deref().and_then(pgmig::LockMode::parse).unwrap_or_default(),
+            };
             let req = api::MigrateSetRequest {
                 target,
                 dir: need(dir.dir, s.migrations_dir.clone().map(PathBuf::from), "--dir", "migrations.dir")?,
@@ -1049,6 +1112,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     dry_run,
                     lock: !no_lock,
                     lock_name: lock_name.or_else(|| s.migrations_lock_name.clone()),
+                    lock_mode,
                     lock_timeout_ms: lock_timeout
                         .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
                         .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS),
@@ -1264,6 +1328,9 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 Format::Json => print_json(&res)?,
             }
         }
+        MigrateCommand::Import { from, dir: d, dry_run, format: _ } => {
+            migrate_import_command(from, dir(d)?, dry_run, format)?;
+        }
         MigrateCommand::Ls { dir: d, url, format: _ } => {
             let req = api::MigrateLsRequest { dir: dir(d)?, target: url, revisions_schema: revisions_schema(s) };
             let res = api::migrate_ls(&req)?;
@@ -1381,6 +1448,36 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
     Ok(ExitCode::SUCCESS)
 }
 
+/// `migrate import`: the renames and sum file on stderr, or the response as JSON.
+fn migrate_import_command(from: ImportLayoutArg, dir: PathBuf, dry_run: bool, format: Format) -> anyhow::Result<()> {
+    let from = match from {
+        ImportLayoutArg::GolangMigrate => pgmig::ImportLayout::GolangMigrate,
+    };
+    let res = api::migrate_import(&api::MigrateImportRequest { dir, from, dry_run })?;
+    match format {
+        Format::Json => print_json(&res)?,
+        Format::Text if dry_run => {
+            for r in &res.renamed {
+                eprintln!("would rename {} -> {}", r.from.display(), r.to.display());
+            }
+            let n = res.renamed.len();
+            eprintln!("would write {} ({n} file{})", res.sum_file.display(), if n == 1 { "" } else { "s" });
+        }
+        Format::Text => {
+            for r in &res.renamed {
+                eprintln!("renamed {} -> {}", r.from.display(), r.to.display());
+            }
+            let n = res.renamed.len();
+            if res.sum_written {
+                eprintln!("wrote {} ({n} file{})", res.sum_file.display(), if n == 1 { "" } else { "s" });
+            } else {
+                eprintln!("{} is up to date", res.sum_file.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `[lint.rules]` as the lint engine reads it: levels were checked when the config file was
 /// read, so a bad one here is a usage error.
 fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
@@ -1445,6 +1542,11 @@ fn lint_error(e: pgmig_lint::Error) -> ApiError {
                 }
                 pgmig_lint::MigrateDirError::NotFound { .. } => ErrorCode::MigrationNotFound,
                 pgmig_lint::MigrateDirError::Ambiguous { .. } => ErrorCode::MigrationAmbiguous,
+                pgmig_lint::MigrateDirError::ImportTargetExists { to, .. } => {
+                    err.file = Some(to.clone());
+                    ErrorCode::MigrationName
+                }
+                pgmig_lint::MigrateDirError::NoImports { .. } => ErrorCode::NoMigrations,
                 pgmig_lint::MigrateDirError::InMemory { .. } => ErrorCode::Usage,
             };
         }

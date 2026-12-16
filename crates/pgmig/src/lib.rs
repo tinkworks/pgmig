@@ -22,6 +22,7 @@ pub mod migrate_apply;
 pub mod migrate_maintain;
 pub mod migrate_status;
 pub mod saved_plan;
+mod schema_migrations;
 pub mod verify;
 
 pub use clean::{Kept, SchemaClean, clean_confirmed, clean_desired, schema_plan_clean};
@@ -30,8 +31,8 @@ pub use edit::{EDITED_PLAN, edit_sql, plan_from_sql};
 pub use filter::{Filter, Pattern, PatternError, filter_model, scope_model, without_schema};
 pub use hints::{UnusedHint, rename_hints, renamed_copy};
 pub use migrate_apply::{
-    ApplyOptions, ExecOrder, FailedAssertion, FileReport, FileStatus, MigrateApplyReport, MigrationOutcome, StatementTiming, TxMode,
-    migrate_apply,
+    ApplyOptions, ExecOrder, FailedAssertion, FileReport, FileStatus, LockMode, MigrateApplyReport, MigrationOutcome, StatementTiming,
+    TxMode, migrate_apply,
 };
 pub use migrate_maintain::{
     Guard, ListedMigration, MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateShow, MissingRevision, RebasedFile, RevisionStatus,
@@ -225,6 +226,24 @@ pub enum Error {
         /// The first few, as `table public.users`.
         objects: Vec<String>,
     },
+    /// A `schema_migrations(version bigint, dirty boolean)` table records a dirty version; nothing
+    /// was applied.
+    #[error(
+        "schema_migrations records dirty version {version}; fix the failed migration or repair its history before pgmig applies anything (nothing was applied)"
+    )]
+    SchemaMigrationsDirty { version: i64 },
+    /// A `schema_migrations` table records a version no file in the directory has; nothing was
+    /// applied.
+    #[error(
+        "schema_migrations records version {version}, but no migration file in {dir} has that version; restore the file or correct schema_migrations (nothing was applied)"
+    )]
+    SchemaMigrationsMissingVersion { version: i64, dir: PathBuf },
+    /// A `schema_migrations` table and pgmig's revisions table disagree; nothing was applied.
+    #[error("schema_migrations records version {version}, but pgmig's revisions table {table} {reason} (nothing was applied)")]
+    SchemaMigrationsConflict { version: i64, table: String, reason: String },
+    /// A migration version's digits do not fit the `bigint` of a `schema_migrations` table.
+    #[error("{path}: migration version {version} does not fit the bigint of schema_migrations")]
+    SchemaMigrationsVersion { path: PathBuf, version: String },
     /// `migrate set` would drop or overwrite history that records a complete migration.
     #[error("{table}: `migrate set {version}` would {}; pass --force to do it anyway", .reasons.join("; "))]
     NeedsForce { table: String, version: String, reasons: Vec<String> },
@@ -673,6 +692,83 @@ fn exec_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> Result<()>
     Ok(())
 }
 
+/// The migration directory layout `migrate import` converts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportLayout {
+    /// Up/down pairs: `<version>_<description>.up.sql` and `<version>_<description>.down.sql`.
+    /// Each up file is renamed to `<version>_<description>.sql`; down files stay untouched.
+    #[serde(rename = "golang-migrate")]
+    GolangMigrate,
+}
+
+impl ImportLayout {
+    pub fn parse(s: &str) -> Option<ImportLayout> {
+        match s {
+            "golang-migrate" => Some(ImportLayout::GolangMigrate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportLayout::GolangMigrate => "golang-migrate",
+        }
+    }
+}
+
+/// One migration renamed by [`migrate_import`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedMigration {
+    /// The original `.up.sql` path.
+    pub from: PathBuf,
+    /// The new `.sql` path.
+    pub to: PathBuf,
+    pub version: String,
+    pub description: String,
+}
+
+/// What [`migrate_import`] did, or with `dry_run` would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateImport {
+    pub dir: PathBuf,
+    pub from: ImportLayout,
+    pub dry_run: bool,
+    /// The up files renamed (or to rename), in version order.
+    pub renamed: Vec<ImportedMigration>,
+    /// The `.down.sql` files left untouched.
+    pub down_files: Vec<PathBuf>,
+    /// The sum file over the resulting migrations.
+    pub sum_file: PathBuf,
+    /// Whether `sum_file` was written; false on a dry run or when it already matched.
+    pub sum_written: bool,
+}
+
+/// `migrate import`: convert the migration directory at `dir` from `layout` to pgmig's
+/// `<version>_<description>.sql` files and `pgmig.sum`, in place. Nothing changes when a target
+/// file exists, a file name is invalid, or two migrations share a version. With `dry_run`, only
+/// report the renames and sum file that would be made.
+pub fn migrate_import(dir: &Path, layout: ImportLayout, dry_run: bool) -> Result<MigrateImport> {
+    match layout {
+        ImportLayout::GolangMigrate => {
+            let imported = pgmig_migrate::import::up_down(dir, dry_run)?;
+            Ok(MigrateImport {
+                dir: dir.to_owned(),
+                from: layout,
+                dry_run,
+                renamed: imported
+                    .renamed
+                    .into_iter()
+                    .map(|r| ImportedMigration { from: r.from, to: r.to, version: r.version, description: r.description })
+                    .collect(),
+                down_files: imported.down_files,
+                sum_file: dir.join(SUM_FILE),
+                sum_written: imported.sum_written,
+            })
+        }
+    }
+}
+
 /// `migrate hash`: write the sum file of the migration directory at `dir`. Returns it, and whether
 /// the file changed (it is left alone when it already matches).
 pub fn migrate_hash(dir: &Path) -> Result<(SumFile, bool)> {
@@ -750,7 +846,9 @@ impl Migrator {
     ///
     /// A malformed sum file, a bad file name and two files with one version are refused here; a
     /// sum file that does not match the files is refused by [`Migrator::apply`] and reported by
-    /// [`Migrator::status`], as a directory's is.
+    /// [`Migrator::status`], as a directory's is. Down files of the up/down pair layout
+    /// (`<version>_<description>.down.sql`) are ignored, as [`pgmig_migrate::Dir::open`] ignores
+    /// them: pass only the up files, or pairs; the sum file covers the up files under their names.
     pub fn embedded<N, B>(files: impl IntoIterator<Item = (N, B)>, sum: Option<&[u8]>, conn: Conn) -> Result<Migrator>
     where
         N: AsRef<str>,
@@ -759,6 +857,9 @@ impl Migrator {
         let mut parsed = Vec::new();
         for (name, bytes) in files {
             let name = name.as_ref();
+            if pgmig_migrate::is_down_file(name) {
+                continue;
+            }
             let file = pgmig_migrate::File::new(name, bytes.as_ref())
                 .map_err(|reason| pgmig_migrate::Error::Name { path: PathBuf::from(name), reason })?;
             parsed.push(file);

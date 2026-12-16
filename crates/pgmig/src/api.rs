@@ -16,9 +16,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DriftCheck, Error, Expected, Guard, Kept, MigrateApplyReport,
-    MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan,
-    SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source, Suggestion, SumFile, UnusedHint, filter::PatternError,
+    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DriftCheck, Error, Expected, Guard, ImportLayout,
+    ImportedMigration, Kept, MigrateApplyReport, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet, MigrateShow,
+    MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source, Suggestion,
+    SumFile, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -413,6 +414,44 @@ pub struct MigrateNewResponse {
     pub version: String,
 }
 
+/// `migrate import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateImportRequest {
+    /// The migration directory, converted in place.
+    pub dir: PathBuf,
+    /// The layout to convert from: `golang-migrate` (up/down pairs).
+    pub from: ImportLayout,
+    /// Report the renames and sum file only; change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateImportResponse {
+    pub dir: PathBuf,
+    pub from: ImportLayout,
+    pub dry_run: bool,
+    pub renamed: Vec<ImportedMigration>,
+    pub down_files: Vec<PathBuf>,
+    pub sum_file: PathBuf,
+    pub sum_written: bool,
+}
+
+impl From<MigrateImport> for MigrateImportResponse {
+    fn from(r: MigrateImport) -> MigrateImportResponse {
+        MigrateImportResponse {
+            dir: r.dir,
+            from: r.from,
+            dry_run: r.dry_run,
+            renamed: r.renamed,
+            down_files: r.down_files,
+            sum_file: r.sum_file,
+            sum_written: r.sum_written,
+        }
+    }
+}
+
 /// `migrate apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -657,6 +696,8 @@ pub enum ErrorCode {
     /// A `.sql` file in a migration directory is not named `<version>_<description>.sql`, or two
     /// files have the same version.
     MigrationName,
+    /// `migrate import` found no files of the layout it was asked to convert.
+    NoMigrations,
     /// The migration directory has no sum file.
     SumMissing,
     /// The sum file cannot be parsed.
@@ -713,6 +754,14 @@ pub enum ErrorCode {
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
+    /// A `schema_migrations` table records a dirty version; nothing was applied.
+    SchemaMigrationsDirty,
+    /// A `schema_migrations` table records a version with no migration file.
+    SchemaMigrationsMissing,
+    /// A `schema_migrations` table and pgmig's revisions table disagree.
+    SchemaMigrationsConflict,
+    /// A migration version does not fit the `bigint` of a `schema_migrations` table.
+    SchemaMigrationsVersion,
     /// `migrate set` would drop or overwrite a complete migration's history without `force`.
     NeedsForce,
     /// `verify`: the plan, applied in a shadow database to a copy of the current state, failed or
@@ -751,6 +800,7 @@ impl ErrorCode {
             ErrorCode::Pattern => "pattern",
             ErrorCode::Usage => "usage",
             ErrorCode::MigrationName => "migration_name",
+            ErrorCode::NoMigrations => "no_migrations",
             ErrorCode::SumMissing => "sum_missing",
             ErrorCode::SumMalformed => "sum_malformed",
             ErrorCode::SumEdited => "sum_edited",
@@ -777,6 +827,10 @@ impl ErrorCode {
             ErrorCode::MigrationApplied => "migration_applied",
             ErrorCode::Editor => "editor",
             ErrorCode::DirtyDatabase => "dirty_database",
+            ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
+            ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
+            ErrorCode::SchemaMigrationsConflict => "schema_migrations_conflict",
+            ErrorCode::SchemaMigrationsVersion => "schema_migrations_version",
             ErrorCode::NeedsForce => "needs_force",
             ErrorCode::VerifyFailed => "verify_failed",
             ErrorCode::SavedPlan => "saved_plan",
@@ -948,11 +1002,17 @@ impl From<&Error> for ApiError {
                 pgmig_migrate::Error::NotFound { .. } => err(ErrorCode::MigrationNotFound),
                 pgmig_migrate::Error::Ambiguous { .. } => err(ErrorCode::MigrationAmbiguous),
                 pgmig_migrate::Error::Exists { path } => err(ErrorCode::MigrationName).at(path, None),
+                pgmig_migrate::Error::ImportTargetExists { to, .. } => err(ErrorCode::MigrationName).at(to, None),
+                pgmig_migrate::Error::NoImports { .. } => err(ErrorCode::NoMigrations),
                 pgmig_migrate::Error::InMemory { .. } => err(ErrorCode::Usage),
             },
             Error::MigrationApplied { path, .. } => err(ErrorCode::MigrationApplied).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
+            Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
+            Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
+            Error::SchemaMigrationsConflict { .. } => err(ErrorCode::SchemaMigrationsConflict),
+            Error::SchemaMigrationsVersion { path, .. } => err(ErrorCode::SchemaMigrationsVersion).at(path, None),
             Error::NeedsForce { .. } => err(ErrorCode::NeedsForce),
             Error::VerifyFailed { remaining } => {
                 let mut e = err(ErrorCode::VerifyFailed);
@@ -1188,6 +1248,10 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationApplied { .. }
         | Error::Editor { .. }
         | Error::DirtyDatabase { .. }
+        | Error::SchemaMigrationsDirty { .. }
+        | Error::SchemaMigrationsMissingVersion { .. }
+        | Error::SchemaMigrationsConflict { .. }
+        | Error::SchemaMigrationsVersion { .. }
         | Error::NeedsForce { .. }
         | Error::VerifyFailed { .. }
         | Error::VerifyStatement { .. }
@@ -1274,6 +1338,11 @@ pub fn migrate_diff(req: &MigrateDiffRequest) -> Result<MigrateDiffResponse, Api
 pub fn migrate_new(req: &MigrateNewRequest) -> Result<MigrateNewResponse, ApiError> {
     let new = crate::migrate_new(&req.dir, &req.name)?;
     Ok(MigrateNewResponse { file: new.path, version: new.version })
+}
+
+/// [`crate::migrate_import`].
+pub fn migrate_import(req: &MigrateImportRequest) -> Result<MigrateImportResponse, ApiError> {
+    Ok(crate::migrate_import(&req.dir, req.from, req.dry_run)?.into())
 }
 
 /// [`crate::migrate_apply`].
@@ -1649,6 +1718,7 @@ mod tests {
             Pattern,
             Usage,
             MigrationName,
+            NoMigrations,
             SumMissing,
             SumMalformed,
             SumEdited,
@@ -1675,6 +1745,10 @@ mod tests {
             MigrationApplied,
             Editor,
             DirtyDatabase,
+            SchemaMigrationsDirty,
+            SchemaMigrationsMissing,
+            SchemaMigrationsConflict,
+            SchemaMigrationsVersion,
             NeedsForce,
         ] {
             assert_eq!(serde_json::to_string(&code).expect("serialize"), format!("\"{}\"", code.as_str()));
