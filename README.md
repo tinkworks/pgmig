@@ -340,7 +340,8 @@ impl PgMigrator {
     //   status -> self.run(|m| m.status(pgmig::revisions::DEFAULT_SCHEMA)).await
     //   up_all -> self.run(|m| m.apply(&ApplyOptions::default())).await
     //   up_one -> self.run(|m| m.apply(&ApplyOptions { limit: Some(1), ..Default::default() })).await
-    //   force  -> self.run(|m| m.apply(&ApplyOptions { allow_dirty: true, ..Default::default() })).await
+    // `force` (set the recorded version) has no `Migrator::embedded` method yet; `migrate_set`
+    // works on a migration directory.
 }
 ```
 
