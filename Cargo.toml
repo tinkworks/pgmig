@@ -30,7 +30,7 @@ pgmig-sql = { path = "crates/pgmig-sql", version = "=0.2.1" }
 pgmem = { version = "0.2.0", default-features = false, features = ["server"] }
 
 anyhow = { version = "1", default-features = false, features = ["std"] }
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 postgres = { version = "0.19", default-features = false }
 # TLS: rustls on the `ring` provider only (no aws-lc).

@@ -106,6 +106,7 @@ fn caller_config(e: &Env, ssl_mode: postgres::config::SslMode) -> postgres::Conf
 }
 
 /// A caller-built rustls config: bundled webpki roots plus a CA PEM, and the `postgresql` ALPN.
+#[allow(deprecated)] // ring provider only (no aws-lc); rustls 0.23.48 deprecates it in favor of post-quantum
 fn caller_tls_config(root_pem: &str) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
