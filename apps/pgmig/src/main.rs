@@ -187,9 +187,10 @@ enum MigrateCommand {
     /// files and pgmig.sum in place. Nothing changes when a target file already exists, a file
     /// name is invalid or two migrations share a version.
     Import {
-        /// The layout to convert from: `golang-migrate` (up/down pairs): each
+        /// The layout to convert from: `golang-migrate` (up/down pairs: each
         /// `<version>_<name>.up.sql` becomes `<version>_<name>.sql`, `.down.sql` files stay
-        /// untouched, and pgmig.sum is written.
+        /// untouched) or `prefixed` (single files `<digits>_<name>.sql` / `<digits>-<name>.sql`,
+        /// the latter renamed to `<digits>_<name>.sql`); pgmig.sum is written.
         #[arg(long, value_enum)]
         from: ImportLayoutArg,
         #[command(flatten)]
@@ -482,6 +483,8 @@ enum LockModeArg {
 enum ImportLayoutArg {
     #[value(name = "golang-migrate")]
     GolangMigrate,
+    #[value(name = "prefixed")]
+    Prefixed,
 }
 
 fn parse_duration(s: &str) -> Result<u64, String> {
@@ -1452,6 +1455,7 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
 fn migrate_import_command(from: ImportLayoutArg, dir: PathBuf, dry_run: bool, format: Format) -> anyhow::Result<()> {
     let from = match from {
         ImportLayoutArg::GolangMigrate => pgmig::ImportLayout::GolangMigrate,
+        ImportLayoutArg::Prefixed => pgmig::ImportLayout::Prefixed,
     };
     let res = api::migrate_import(&api::MigrateImportRequest { dir, from, dry_run })?;
     match format {

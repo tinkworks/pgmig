@@ -244,3 +244,38 @@ fn api_import_request_round_trips_and_runs() {
     let round = serde_json::to_string(&res).expect("json");
     assert!(round.contains(r#""sum_file""#) && round.contains(r#""down_files""#), "{round}");
 }
+
+#[test]
+fn prefixed_import_normalizes_separators_without_changing_version_width() {
+    let d = Dir::new(&[("1_init.sql", USERS_UP), ("0002-add_jobs.sql", JOBS_UP), ("20240101_extra.sql", "CREATE TABLE extra (id int);\n")]);
+    let dry = migrate_import(&d.0, ImportLayout::Prefixed, true).expect("dry run");
+    assert_eq!(dry.renamed.len(), 1);
+    assert_eq!(d.names(), ["0002-add_jobs.sql", "1_init.sql", "20240101_extra.sql"]);
+
+    let res = migrate_import(&d.0, ImportLayout::Prefixed, false).expect("import");
+    assert!(res.sum_written);
+    assert_eq!(
+        res.renamed
+            .iter()
+            .map(|r| (
+                r.version.as_str(),
+                r.description.as_str(),
+                r.to.file_name().expect("target file name").to_string_lossy().into_owned()
+            ))
+            .collect::<Vec<_>>(),
+        [("0002", "add_jobs", "0002_add_jobs.sql".to_owned())]
+    );
+    assert_eq!(d.names(), ["0002_add_jobs.sql", "1_init.sql", "20240101_extra.sql", "pgmig.sum"]);
+    let dir = pgmig::MigrationDir::open(&d.0).expect("open");
+    assert_eq!(
+        dir.files().iter().map(|f| (f.version.as_str(), f.description.as_str())).collect::<Vec<_>>(),
+        [("1", "init"), ("0002", "add_jobs"), ("20240101", "extra")]
+    );
+    pgmig::migrate_validate(&d.0, None).expect("valid sum");
+
+    // Both layouts serialize and parse through the request type.
+    let req = api::MigrateImportRequest { dir: d.0.clone(), from: ImportLayout::Prefixed, dry_run: true };
+    let json = serde_json::to_string(&req).expect("json");
+    assert!(json.contains(r#""from":"prefixed""#), "{json}");
+    assert_eq!(serde_json::from_str::<api::MigrateImportRequest>(&json).expect("parse"), req);
+}

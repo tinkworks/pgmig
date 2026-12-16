@@ -556,3 +556,27 @@ fn migrate_apply_refuses_dirty_schema_migrations_with_json_code() {
     assert_eq!(v["code"], "schema_migrations_dirty");
     assert!(v["message"].as_str().is_some_and(|m| m.contains("dirty version 1")), "{v}");
 }
+
+#[test]
+fn import_converts_prefixed_single_file_layout() {
+    let d = Dir::new(&[
+        ("1_init.sql", "CREATE TABLE init (id int);\n"),
+        ("0002-add_jobs.sql", "CREATE TABLE jobs (id int);\n"),
+        ("20240101_extra.sql", "CREATE TABLE extra (id int);\n"),
+    ]);
+    let out = pgmig(&["migrate", "import", "--from", "prefixed", "--dir", &d.arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("0002-add_jobs.sql") && err.contains("0002_add_jobs.sql") && err.contains("wrote"), "{err}");
+    assert!(d.0.join("0002_add_jobs.sql").is_file() && d.0.join("1_init.sql").is_file() && d.0.join("20240101_extra.sql").is_file());
+    assert!(!d.0.join("0002-add_jobs.sql").exists());
+    assert!(d.0.join("pgmig.sum").is_file());
+    let (shadow, _keep) = shadow_arg();
+    let out = pgmig(&["migrate", "validate", "--dir", &d.arg(), "--shadow", &shadow]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = pgmig(&["migrate", "ls", "--dir", &d.arg(), "--format", "json"]);
+    let v = parse(&out);
+    assert_eq!(v["files"][0]["version"], "1");
+    assert_eq!(v["files"][1]["description"], "add_jobs");
+    assert_eq!(v["files"][2]["version"], "20240101");
+}
