@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/pgmig"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -14,17 +14,17 @@ categories = ["database", "development-tools", "command-line-utilities"]
 # Every crate inherits deps from here, so each dependency is built with one feature set no matter
 # which `-p` subset you build. New deps: `default-features = false` plus only the features used.
 [workspace.dependencies]
-pgmig = { path = "crates/pgmig", version = "=0.2.1" }
-pgmig-config = { path = "crates/pgmig-config", version = "=0.2.1" }
-pgmig-conn = { path = "crates/pgmig-conn", version = "=0.2.1" }
-pgmig-diff = { path = "crates/pgmig-diff", version = "=0.2.1" }
-pgmig-inspect = { path = "crates/pgmig-inspect", version = "=0.2.1" }
-pgmig-lint = { path = "crates/pgmig-lint", version = "=0.2.1" }
-pgmig-migrate = { path = "crates/pgmig-migrate", version = "=0.2.1" }
-pgmig-model = { path = "crates/pgmig-model", version = "=0.2.1" }
-pgmig-plan = { path = "crates/pgmig-plan", version = "=0.2.1" }
-pgmig-shadow = { path = "crates/pgmig-shadow", version = "=0.2.1" }
-pgmig-sql = { path = "crates/pgmig-sql", version = "=0.2.1" }
+pgmig = { path = "crates/pgmig", version = "=0.2.2" }
+pgmig-config = { path = "crates/pgmig-config", version = "=0.2.2" }
+pgmig-conn = { path = "crates/pgmig-conn", version = "=0.2.2" }
+pgmig-diff = { path = "crates/pgmig-diff", version = "=0.2.2" }
+pgmig-inspect = { path = "crates/pgmig-inspect", version = "=0.2.2" }
+pgmig-lint = { path = "crates/pgmig-lint", version = "=0.2.2" }
+pgmig-migrate = { path = "crates/pgmig-migrate", version = "=0.2.2" }
+pgmig-model = { path = "crates/pgmig-model", version = "=0.2.2" }
+pgmig-plan = { path = "crates/pgmig-plan", version = "=0.2.2" }
+pgmig-shadow = { path = "crates/pgmig-shadow", version = "=0.2.2" }
+pgmig-sql = { path = "crates/pgmig-sql", version = "=0.2.2" }
 
 # Versions of shared dependencies (postgres, tokio) must match pgmem's or `cargo deny` fails on duplicates.
 pgmem = { version = "0.2.0", default-features = false, features = ["server"] }
