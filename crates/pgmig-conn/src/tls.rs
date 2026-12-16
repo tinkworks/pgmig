@@ -347,8 +347,27 @@ pub(crate) fn hosts_from_hostaddrs(config: &mut postgres::Config) {
 
 /// As libpq, `prefer` (only) falls back to plaintext when the TLS handshake fails; a server error
 /// (authentication, unknown database, ...) is not retried, and stricter modes never fall back.
-pub(crate) fn retry_without_tls(mode: SslMode, handshake_failed: bool, server_error: bool) -> bool {
-    mode == SslMode::Prefer && handshake_failed && !server_error
+pub(crate) fn retry_without_tls(mode: postgres::config::SslMode, handshake_failed: bool, server_error: bool) -> bool {
+    mode == postgres::config::SslMode::Prefer && handshake_failed && !server_error
+}
+
+/// Connects with the caller's [`postgres::Config`] (its `ssl_mode` decides TLS) and, when given,
+/// the caller's rustls configuration used verbatim. A `Config` given only `hostaddr`s gets each
+/// address as its TLS server name, as in [`Conn::connect`](crate::Conn::connect).
+pub(crate) fn connect(config: &mut postgres::Config, rustls: Option<ClientConfig>) -> Result<postgres::Client, Error> {
+    hosts_from_hostaddrs(config);
+    let Some(rustls) = rustls else {
+        return Ok(config.connect(postgres::NoTls)?);
+    };
+    let make = MakeRustls::new(rustls);
+    match config.connect(make.clone()) {
+        Ok(client) => Ok(client),
+        Err(e) if retry_without_tls(config.get_ssl_mode(), make.handshake_failed(), e.as_db_error().is_some()) => {
+            config.ssl_mode(postgres::config::SslMode::Disable);
+            Ok(config.connect(postgres::NoTls)?)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `sslmode=require` (and `prefer`) without a root certificate: encrypt, but trust whatever
@@ -824,10 +843,11 @@ mod tests {
 
     #[test]
     fn only_prefer_retries_without_tls_after_a_failed_handshake() {
-        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+        use postgres::config::SslMode as Pg;
+        for mode in [Pg::Disable, Pg::Prefer, Pg::Require] {
             for handshake_failed in [false, true] {
                 for server_error in [false, true] {
-                    let want = mode == SslMode::Prefer && handshake_failed && !server_error;
+                    let want = mode == Pg::Prefer && handshake_failed && !server_error;
                     assert_eq!(retry_without_tls(mode, handshake_failed, server_error), want, "{mode:?} {handshake_failed} {server_error}");
                 }
             }

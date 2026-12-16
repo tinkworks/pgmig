@@ -297,6 +297,59 @@ Exit codes: `0` success; `1` error (including `validate` finding errors); `2` us
 do not count: a diff with only skipped changes exits `0`), and from `drift check` (always) when the
 database drifted.
 
+## Library for services
+
+`pgmig` is synchronous. A service can keep the `postgres::Config` and rustls `ClientConfig` it
+already builds (its CA plus bundled roots, verifier, ALPN `postgresql` and `sslmode`) and hand
+them to `Conn::connect_with_tls`: pgmig parses no conninfo, adds no roots and uses the TLS config
+verbatim. `postgres` and `rustls` are re-exported (`pgmig::postgres`, `pgmig::rustls`) so the
+service names the same versions. Embedded migrations go through `Migrator::embedded`:
+
+```rust
+use pgmig::{ApplyOptions, Conn, Migrator, postgres, rustls};
+
+const MIGRATIONS: [(&str, &str); 1] = [(
+    "20260101000000_create_users.sql",
+    include_str!("migrations/20260101000000_create_users.sql"),
+)];
+const SUM: &[u8] = include_bytes!("migrations/pgmig.sum");
+
+struct PgMigrator {
+    config: postgres::Config,  // host, port, user, dbname and ssl_mode built in code
+    tls: rustls::ClientConfig, // webpki roots + CA PEM, verifier, ALPN `postgresql`
+}
+
+impl PgMigrator {
+    /// Run one synchronous pgmig call on a blocking thread, with its own session.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Migrator) -> pgmig::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let config = self.config.clone();
+        let tls = self.tls.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let conn = Conn::connect_with_tls(&config, Some(tls))?;
+            let mut migrator = Migrator::embedded(MIGRATIONS, Some(SUM), conn)?;
+            f(&mut migrator)
+        })
+        .await?; // JoinError
+        Ok(result?)
+    }
+
+    // The service's PgMigrator trait methods wrap `run`, for example:
+    //   status -> self.run(|m| m.status(pgmig::revisions::DEFAULT_SCHEMA)).await
+    //   up_all -> self.run(|m| m.apply(&ApplyOptions::default())).await
+    //   up_one -> self.run(|m| m.apply(&ApplyOptions { limit: Some(1), ..Default::default() })).await
+    //   force  -> self.run(|m| m.apply(&ApplyOptions { allow_dirty: true, ..Default::default() })).await
+}
+```
+
+Every call should open a direct connection (or a pooler session pinned to one backend): pgmig's
+advisory lock and inspection's session `search_path` need one session, so never hand it a
+transaction-mode pooler. For plaintext pass `None` for the TLS config with
+`ssl_mode(SslMode::Disable)`; `SslMode::Require` needs `Some(tls)` and `SslMode::Prefer` uses TLS
+when offered, falling back to plaintext after a failed handshake as `Conn::connect` does.
+
 ## Layout
 
 | Path | What |

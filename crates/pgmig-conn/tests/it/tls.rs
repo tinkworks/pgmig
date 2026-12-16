@@ -5,7 +5,11 @@
 //! - `PGMIG_TEST_TLS_ROOT`: PEM file of the CA that signed the server certificate.
 //! - `PGMIG_TEST_TLS_WRONG_ROOT`: PEM file of an unrelated CA.
 
-use pgmig_conn::Conn;
+use std::sync::Arc;
+
+use pgmig_conn::rustls::pki_types::CertificateDer;
+use pgmig_conn::rustls::pki_types::pem::PemObject;
+use pgmig_conn::{Conn, postgres, rustls};
 
 struct Env {
     dsn: String,
@@ -86,4 +90,79 @@ fn disable_connects_in_plaintext() {
     let Some(e) = env() else { return };
     let mut conn = Conn::connect(&format!("host=localhost {} sslmode=disable", e.dsn)).expect("plaintext");
     assert_eq!(ssl_in_use(&mut conn), "false");
+}
+
+fn setting<'a>(e: &'a Env, key: &str) -> Option<&'a str> {
+    e.dsn.split_whitespace().find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+}
+
+/// A caller-built config: host, port, user, dbname and ssl_mode in code, no conninfo parsing.
+fn caller_config(e: &Env, ssl_mode: postgres::config::SslMode) -> postgres::Config {
+    let port: u16 = setting(e, "port").unwrap_or("5432").parse().expect("port in PGMIG_TEST_TLS_DSN");
+    let user = setting(e, "user").unwrap_or("postgres");
+    let mut config = postgres::Config::new();
+    config.host("localhost").port(port).user(user).dbname("postgres").ssl_mode(ssl_mode);
+    config
+}
+
+/// A caller-built rustls config: bundled webpki roots plus a CA PEM, and the `postgresql` ALPN.
+fn caller_tls_config(root_pem: &str) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in CertificateDer::pem_file_iter(root_pem).expect("open root CA") {
+        roots.add(cert.expect("parse root CA")).expect("add root CA");
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"postgresql".to_vec()];
+    tls
+}
+
+#[test]
+fn caller_config_and_rustls_config_connect_over_tls() {
+    let Some(e) = env() else { return };
+    let config = caller_config(&e, postgres::config::SslMode::Require);
+    let mut conn = Conn::connect_with_tls(&config, Some(caller_tls_config(&e.root))).expect("caller TLS config connects");
+    assert_eq!(ssl_in_use(&mut conn), "true");
+}
+
+#[test]
+fn caller_rustls_config_with_a_wrong_root_fails() {
+    let Some(e) = env() else { return };
+    let config = caller_config(&e, postgres::config::SslMode::Require);
+    let err =
+        Conn::connect_with_tls(&config, Some(caller_tls_config(&e.wrong_root))).err().expect("a certificate from another CA is refused");
+    assert!(err.message.contains("certificate"), "{err}");
+}
+
+#[test]
+fn caller_config_prefer_uses_tls_when_the_server_offers_it() {
+    let Some(e) = env() else { return };
+    let config = caller_config(&e, postgres::config::SslMode::Prefer);
+    let mut conn = Conn::connect_with_tls(&config, Some(caller_tls_config(&e.root))).expect("prefer connects with TLS");
+    assert_eq!(ssl_in_use(&mut conn), "true");
+}
+
+#[test]
+fn caller_config_ssl_disable_connects_in_plaintext() {
+    let Some(e) = env() else { return };
+    let config = caller_config(&e, postgres::config::SslMode::Disable);
+    let mut conn = Conn::connect_with_tls(&config, Some(caller_tls_config(&e.root))).expect("disable ignores the TLS config");
+    assert_eq!(ssl_in_use(&mut conn), "false");
+    let mut conn = Conn::connect_with_tls(&config, None).expect("disable without a TLS config");
+    assert_eq!(ssl_in_use(&mut conn), "false");
+}
+
+#[test]
+fn caller_config_without_a_tls_config_prefers_plaintext_and_requires_tls_fails() {
+    let Some(e) = env() else { return };
+    let prefer = caller_config(&e, postgres::config::SslMode::Prefer);
+    let mut conn = Conn::connect_with_tls(&prefer, None).expect("prefer without TLS config connects in plaintext");
+    assert_eq!(ssl_in_use(&mut conn), "false");
+    let require = caller_config(&e, postgres::config::SslMode::Require);
+    assert!(Conn::connect_with_tls(&require, None).is_err(), "require without a TLS config fails");
 }
