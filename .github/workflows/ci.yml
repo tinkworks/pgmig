@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       job:
@@ -137,6 +138,10 @@ jobs:
           tools: |
             lock-rules
             repo-rules
+      # The tool's own check that the required check always reports: merge_group, an unfiltered pull_request, and
+      # every job it needs.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
+      - run: ci-verdict workflows
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
@@ -351,11 +356,8 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - run: scripts/ci-result.sh
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
+      - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
@@ -366,4 +368,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # Adds the commands that find the merge to blame. ci-verdict is only downloaded then.
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
+        uses: tinkworks/ci-verdict/red-main@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
