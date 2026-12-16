@@ -28,7 +28,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   materialized views wait for the functions they call (from their `_RETURN` rule's `pg_depend`) and
   drop before them, and `schema clean` and `--verify` include routines and the types they need.
   Plans qualify unqualified function calls in view definitions for pgmem (tinkworks/pgmem#282), so
-  a view using a function round-trips on both backends. `--include`/`--exclude` gained `function:`
+  a view using a function round-trips on both backends; cross-backend drift between pgmem and
+  PostgreSQL view definitions remains #204. `--include`/`--exclude` gained `function:`
   and `procedure:` kind prefixes. The corpus covers overloads, body and attribute changes, `SET`
   options, rows, return-type and argument changes, procedures, comments, type and view/function
   dependencies; pgmem omits the `IN` keyword on procedures in `pg_get_function_arguments`

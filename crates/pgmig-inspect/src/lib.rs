@@ -688,7 +688,7 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
          WHERE d.refclassid = 'pg_proc'::regclass AND c.relkind IN ('v', 'm') \
-           AND {USER_SCHEMA} AND {owned_view} AND c.oid <> d.refobjid \
+           AND {USER_SCHEMA} AND {owned_view} \
          ORDER BY 1, 2, 3",
         owned_view = not_owned_by_extension("pg_class", "c.oid")
     );
