@@ -112,11 +112,12 @@ Postgres has no `IF NOT EXISTS` for `CREATE TYPE` (enums and composite types), `
 CONSTRAINT`, so those stay as they are, and so does every statement whose effect does not depend on
 whether the object exists. Note that `IF NOT EXISTS` skips an object that exists with a different
 definition (including an `INVALID` index a failed `CONCURRENTLY` build left), without comparing
-them. With `--cascade`, `DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `DROP COLUMN` and
-`DROP CONSTRAINT` and `DROP FUNCTION`/`PROCEDURE` get `CASCADE`. **`CASCADE` makes Postgres drop
+them. With `--cascade`, `DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`/`FUNCTION`/
+`PROCEDURE`, `DROP COLUMN` and `DROP CONSTRAINT` get `CASCADE`. **`CASCADE` makes Postgres drop
 everything that depends on the object, including views and other objects pgmig does not manage or
-that `--include`, `--exclude` and `--skip` leave out, and the plan does not list them.** Use it only when that is what
-you want. `DROP INDEX CONCURRENTLY` has no `CASCADE` form and keeps the plain statement.
+that `--include`, `--exclude` and `--skip` leave out, and the plan does not list them.** Use it only
+when that is what you want. `DROP INDEX CONCURRENTLY` has no `CASCADE` form and keeps the plain
+statement.
 
 `--edit` (on `schema apply` and `migrate diff`) opens the planned SQL in `$VISUAL`, else `$EDITOR`,
 else `vi` (split on whitespace, run without a shell) on a private temp file, removed afterwards.

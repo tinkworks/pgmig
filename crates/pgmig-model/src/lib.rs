@@ -84,6 +84,12 @@ pub struct View {
     /// (`pg_rewrite`), by name with the referenced columns. Used to order plan statements; not
     /// compared by the diff or the fingerprint.
     pub dependencies: Vec<Dependency>,
+    /// The functions and procedures the view's query calls, from `pg_depend` for its `_RETURN`
+    /// rule (`pg_rewrite`, `refclassid = 'pg_proc'`), by signature. Used to order plan statements;
+    /// derived from the definition, so not compared by the diff or the fingerprint. Absent from
+    /// older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routine_dependencies: Vec<RoutineId>,
 }
 
 /// A view's or materialized view's column.
@@ -183,6 +189,10 @@ pub struct MaterializedView {
     pub indexes: Vec<Index>,
     /// The modeled objects the view's query references, as for [`View::dependencies`].
     pub dependencies: Vec<Dependency>,
+    /// The functions and procedures the view's query calls, as for
+    /// [`View::routine_dependencies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routine_dependencies: Vec<RoutineId>,
 }
 
 impl MaterializedView {
@@ -231,7 +241,10 @@ impl fmt::Display for RoutineId {
 /// have no return type (`result` and `result_ref` are `None`) and Postgres accepts no volatility,
 /// strictness, parallel, cost or rows attributes on them.
 ///
-/// The body is `prosrc` as written (`pg_get_functiondef`'s `AS` text), compared verbatim.
+/// The body is `prosrc` as written (`pg_get_functiondef`'s `AS` text), compared verbatim, or the
+/// SQL-standard `BEGIN ATOMIC ... END` body from `pg_get_function_sqlbody` when [`Routine::sql_body`]
+/// is true. pgmem flattens `BEGIN ATOMIC` into `prosrc` and lacks `pg_get_function_sqlbody`
+/// (tinkworks/pgmem#387), so there it is modeled as a string body.
 /// Argument defaults are not modeled yet: pgmem prints string defaults as `false` and does not
 /// expose `pg_get_function_arg_default` (tinkworks/pgmem#384).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,8 +276,13 @@ pub struct Routine {
     /// `proconfig`, each entry as the server prints it (`search_path=public, pg_catalog`), sorted
     /// in byte order so option order is not a difference.
     pub config: Vec<String>,
-    /// `prosrc`: the function body text.
+    /// `prosrc`, or `pg_get_function_sqlbody` for a SQL-standard `BEGIN ATOMIC` body: the
+    /// function body text.
     pub body: String,
+    /// The body is a SQL-standard `BEGIN ATOMIC ... END` body (`prosqlbody IS NOT NULL`), emitted
+    /// without `AS $tag$...$tag$`. Absent from older JSON, and left out of it when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sql_body: bool,
     /// `obj_description` of the routine.
     pub comment: Option<String>,
     /// The modeled objects the routine references in its signature (argument and result types, and
@@ -1856,6 +1874,7 @@ mod tests {
                 comment: Some("a view".into()),
                 options: ViewOptions { security_barrier: true, security_invoker: true, check_option: Some(CheckOption::Cascaded) },
                 dependencies: vec![Dependency { name: QualName::new("public", "t"), columns: vec!["id".into()] }],
+                routine_dependencies: vec![RoutineId::new(QualName::new("public", "fn"), vec!["integer".into()])],
             },
         );
         let mvname = QualName::new("public", "mv");
@@ -1877,11 +1896,13 @@ mod tests {
                     on_partitioned_table: false,
                 }],
                 dependencies: vec![],
+                routine_dependencies: Vec::new(),
             },
         );
         let json = serde_json::to_string(&m).expect("serialize");
         assert!(json.contains(r#""views":[{"name""#) && json.contains(r#""materialized_views":[{"name""#), "{json}");
         assert!(json.contains(r#""options":{"security_barrier":true,"security_invoker":true,"check_option":"cascaded"}"#), "{json}");
+        assert!(json.contains(r#""routine_dependencies":[{"name":{"schema":"public","name":"fn"},"args":["integer"]}]"#), "{json}");
         let back: Model = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, m);
         // A model without views or materialized views serializes without the new fields, and
@@ -1910,6 +1931,7 @@ mod tests {
             rows: "0".into(),
             config: vec!["search_path=public".into()],
             body: "SELECT a".into(),
+            sql_body: false,
             comment: Some("a function".into()),
             dependencies: vec![Dependency { name: QualName::new("public", "t"), columns: vec![] }],
         };
@@ -1935,7 +1957,8 @@ mod tests {
             cost: "100".into(),
             rows: "0".into(),
             config: vec![],
-            body: "SELECT 1".into(),
+            body: "BEGIN ATOMIC\n SELECT 1;\nEND".into(),
+            sql_body: true,
             comment: None,
             dependencies: vec![],
         };
@@ -1947,6 +1970,9 @@ mod tests {
         assert!(json.contains(r#""functions":[{"name""#) && json.contains(r#""procedures":[{"name""#), "{json}");
         assert!(json.contains(r#""volatility":"immutable""#) && json.contains(r#""parallel_safety":"safe""#), "{json}");
         assert!(json.contains(r#""mode":"in_out""#), "{json}");
+        assert!(json.contains(r#""sql_body":true"#), "{json}");
+        // A string body leaves `sql_body` out (serde default false).
+        assert_eq!(json.matches(r#""sql_body""#).count(), 1, "{json}");
         let back: Model = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, m);
         assert_eq!(back.functions.len(), 2, "overloads are distinct");

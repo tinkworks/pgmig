@@ -1113,7 +1113,7 @@ fn object_deps(change: &Change) -> Deps {
             let mut creates = vec![Object::MaterializedView(mv.name.clone())];
             creates.extend(view_column_objects(&mv.name, &mv.columns));
             let mut requires = vec![Object::Schema(mv.name.schema.clone())];
-            requires.extend(view_requires(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            requires.extend(view_requires(&mv.name, &mv.columns, &mv.definition, &mv.dependencies, &mv.routine_dependencies));
             Deps { creates, requires, ..Deps::default() }
         }
         Change::DropMaterializedView(mv) => {
@@ -1121,7 +1121,7 @@ fn object_deps(change: &Change) -> Deps {
             drops.extend(view_column_objects(&mv.name, &mv.columns));
             drops.extend(mv.indexes.iter().map(|i| index_object(&mv.name, &i.name)));
             let mut releases = vec![Object::Schema(mv.name.schema.clone())];
-            releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies, &mv.routine_dependencies));
             Deps { drops, releases, ..Deps::default() }
         }
         Change::CreateFunction(r) | Change::CreateProcedure(r) => routine_create_deps(r),
@@ -1573,10 +1573,18 @@ fn dependency_objects(dependencies: &[Dependency]) -> Vec<Object> {
     out
 }
 
-/// What creating or replacing a view with `definition`, `columns` and `dependencies` needs to
-/// exist: its dependencies, its column types and the new values of the types its body casts to.
-fn view_requires(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+/// What creating or replacing a view with `definition`, `columns`, `dependencies` and called
+/// routines needs to exist: its dependencies, called routines, its column types and the new values
+/// of the types its body casts to.
+fn view_requires(
+    view: &QualName,
+    columns: &[ViewColumn],
+    definition: &str,
+    dependencies: &[Dependency],
+    routine_dependencies: &[RoutineId],
+) -> Vec<Object> {
     let mut out = dependency_objects(dependencies);
+    out.extend(routine_objects(routine_dependencies));
     out.extend(types(columns.iter().map(|c| &c.type_ref)));
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
@@ -1584,10 +1592,17 @@ fn view_requires(view: &QualName, columns: &[ViewColumn], definition: &str, depe
     out
 }
 
-/// What dropping or replacing a view stops using: its old dependencies, column types and the old
-/// values of the types its body casts to.
-fn view_releases(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+/// What dropping or replacing a view stops using: its old dependencies, called routines, column
+/// types and the old values of the types its body casts to.
+fn view_releases(
+    view: &QualName,
+    columns: &[ViewColumn],
+    definition: &str,
+    dependencies: &[Dependency],
+    routine_dependencies: &[RoutineId],
+) -> Vec<Object> {
     let mut out = dependency_objects(dependencies);
+    out.extend(routine_objects(routine_dependencies));
     out.extend(types(columns.iter().map(|c| &c.type_ref)));
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
@@ -1599,7 +1614,7 @@ fn view_create_deps(v: &View) -> Deps {
     let mut creates = vec![Object::View(v.name.clone())];
     creates.extend(view_column_objects(&v.name, &v.columns));
     let mut requires = vec![Object::Schema(v.name.schema.clone())];
-    requires.extend(view_requires(&v.name, &v.columns, &v.definition, &v.dependencies));
+    requires.extend(view_requires(&v.name, &v.columns, &v.definition, &v.dependencies, &v.routine_dependencies));
     Deps { creates, requires, ..Deps::default() }
 }
 
@@ -1607,14 +1622,14 @@ fn view_drop_deps(v: &View) -> Deps {
     let mut drops = vec![Object::View(v.name.clone())];
     drops.extend(view_column_objects(&v.name, &v.columns));
     let mut releases = vec![Object::Schema(v.name.schema.clone())];
-    releases.extend(view_releases(&v.name, &v.columns, &v.definition, &v.dependencies));
+    releases.extend(view_releases(&v.name, &v.columns, &v.definition, &v.dependencies, &v.routine_dependencies));
     Deps { drops, releases, ..Deps::default() }
 }
 
 fn view_replace_deps(from: &View, to: &View) -> Deps {
     let creates = view_column_objects(&to.name, &to.columns);
-    let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies);
-    let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies);
+    let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies, &to.routine_dependencies);
+    let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies, &from.routine_dependencies);
     Deps { creates, alters: vec![Object::View(to.name.clone())], requires, releases, ..Deps::default() }
 }
 
@@ -1846,6 +1861,157 @@ fn definition_sql(definition: &str) -> &str {
     s.trim_end()
 }
 
+/// A view or materialized view definition with its called routines schema-qualified. The server
+/// already prints them qualified on Postgres under inspection's `search_path`; pgmem's view
+/// deparser leaves function names unqualified (tinkworks/pgmem#282), which also makes pgmem infer
+/// `text` for an unqualified function call in a view column when the view is created again. The
+/// routine dependencies are catalog-derived, so qualifying only those calls named by their
+/// routines leaves everything else as printed.
+fn view_definition_sql(definition: &str, routines: &[RoutineId]) -> String {
+    let sql = definition_sql(definition);
+    if routines.is_empty() {
+        return sql.to_owned();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == '$' {
+            let end = dollar_tag_end(&chars, i);
+            if let Some((tag_end, tag)) = end {
+                let close: Vec<char> = format!("${tag}$").chars().collect();
+                let mut found = None;
+                let mut j = tag_end;
+                while j + close.len() <= chars.len() {
+                    if chars[j..j + close.len()] == close[..] {
+                        found = Some(j + close.len());
+                        break;
+                    }
+                    j += 1;
+                }
+                let stop = found.unwrap_or(chars.len());
+                out.extend(chars[i..stop].iter());
+                i = stop;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        } else if c == '"' {
+            let (value, end) = quoted_ident(&chars, i);
+            if call_after(&chars, end)
+                && !preceded_by_dot(&out)
+                && let Some(schema) = unique_routine_schema(routines, &value)
+            {
+                out.push_str(&format!("{}.{}", quote_ident(&schema), quote_ident(&value)));
+            } else {
+                out.extend(chars[i..end].iter());
+            }
+            i = end;
+        } else if c.is_alphabetic() || c == '_' {
+            let mut end = i + 1;
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let value: String = chars[i..end].iter().collect();
+            if call_after(&chars, end)
+                && !preceded_by_dot(&out)
+                && let Some(schema) = unique_routine_schema(routines, &value)
+            {
+                out.push_str(&format!("{}.{}", quote_ident(&schema), quote_ident(&value)));
+            } else {
+                out.extend(chars[i..end].iter());
+            }
+            i = end;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The end of a dollar-quote tag at `start` and the tag between the dollars, if it is a valid tag.
+fn dollar_tag_end(chars: &[char], start: usize) -> Option<(usize, String)> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    if chars.get(start + 1) == Some(&'$') {
+        return Some((start + 2, String::new()));
+    }
+    let mut end = start + 1;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if end == start + 1 || chars.get(end) != Some(&'$') || chars[start + 1].is_ascii_digit() {
+        return None;
+    }
+    Some((end + 1, chars[start + 1..end].iter().collect()))
+}
+
+/// A quoted identifier at `start`, its unquoted value and the index just past it.
+fn quoted_ident(chars: &[char], start: usize) -> (String, usize) {
+    let mut value = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            if i + 1 < chars.len() && chars[i + 1] == '"' {
+                value.push('"');
+                i += 2;
+                continue;
+            }
+            return (value, i + 1);
+        }
+        value.push(chars[i]);
+        i += 1;
+    }
+    (value, i)
+}
+
+/// Whether the next non-space character at or after `from` is `(`.
+fn call_after(chars: &[char], from: usize) -> bool {
+    let mut i = from;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    chars.get(i) == Some(&'(')
+}
+
+/// Whether the last non-space thing written is `.` (the name is already qualified).
+fn preceded_by_dot(out: &str) -> bool {
+    out.trim_end().ends_with('.')
+}
+
+/// The schema of the routines named `name`, when they all share one schema.
+fn unique_routine_schema(routines: &[RoutineId], name: &str) -> Option<String> {
+    let mut schema: Option<&str> = None;
+    for r in routines.iter().filter(|r| r.name.name == name) {
+        match schema {
+            None => schema = Some(&r.name.schema),
+            Some(s) if s != r.name.schema => return None,
+            _ => {}
+        }
+    }
+    schema.map(str::to_owned)
+}
+
 /// ` WITH (...)` for a view's non-default options, or nothing.
 fn view_options_clause(options: &ViewOptions) -> String {
     let entries = options.entries();
@@ -1906,14 +2072,18 @@ fn routine_definition(r: &Routine, function: bool, replace: bool, opts: &PlanOpt
     for entry in &r.config {
         s.push_str(&format!("\n SET {}", routine_config(entry)));
     }
-    let tag = if function { "function" } else { "procedure" };
-    let mut dollar = tag.to_owned();
-    let mut n = 0;
-    while r.body.contains(&format!("${dollar}$")) {
-        n += 1;
-        dollar = format!("{tag}_{n}");
+    if r.sql_body {
+        s.push_str(&format!("\n{}", r.body));
+    } else {
+        let tag = if function { "function" } else { "procedure" };
+        let mut dollar = tag.to_owned();
+        let mut n = 0;
+        while r.body.contains(&format!("${dollar}$")) {
+            n += 1;
+            dollar = format!("{tag}_{n}");
+        }
+        s.push_str(&format!("\nAS ${dollar}${}${dollar}$", r.body));
     }
-    s.push_str(&format!("\nAS ${dollar}${}${dollar}$", r.body));
     s
 }
 
@@ -2151,11 +2321,21 @@ fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
     let cascade = if opts.cascade { " CASCADE" } else { "" };
     Some(match change {
         Change::CreateView(v) => {
-            format!("CREATE VIEW {}{} AS {}", n(&v.name), view_options_clause(&v.options), definition_sql(&v.definition))
+            format!(
+                "CREATE VIEW {}{} AS {}",
+                n(&v.name),
+                view_options_clause(&v.options),
+                view_definition_sql(&v.definition, &v.routine_dependencies)
+            )
         }
         Change::DropView(v) => format!("DROP VIEW{ie} {}{cascade}", n(&v.name)),
         Change::ReplaceView { to, .. } => {
-            format!("CREATE OR REPLACE VIEW {}{} AS {}", n(&to.name), view_options_clause(&to.options), definition_sql(&to.definition))
+            format!(
+                "CREATE OR REPLACE VIEW {}{} AS {}",
+                n(&to.name),
+                view_options_clause(&to.options),
+                view_definition_sql(&to.definition, &to.routine_dependencies)
+            )
         }
         Change::AlterViewOptions { view, set, reset } => {
             let mut actions = Vec::new();
@@ -2170,7 +2350,13 @@ fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
         Change::CreateMaterializedView(mv) => {
             let options = if mv.reloptions.is_empty() { String::new() } else { format!(" WITH ({})", mv.reloptions.join(", ")) };
             let data = if opts.matview_no_data || !mv.populated { "WITH NO DATA" } else { "WITH DATA" };
-            format!("CREATE MATERIALIZED VIEW {}{} AS {} {}", n(&mv.name), options, definition_sql(&mv.definition), data)
+            format!(
+                "CREATE MATERIALIZED VIEW {}{} AS {} {}",
+                n(&mv.name),
+                options,
+                view_definition_sql(&mv.definition, &mv.routine_dependencies),
+                data
+            )
         }
         Change::DropMaterializedView(mv) => format!("DROP MATERIALIZED VIEW{ie} {}{cascade}", n(&mv.name)),
         Change::CreateFunction(r) => routine_definition(r, true, false, opts),
@@ -5232,6 +5418,7 @@ mod tests {
                 .iter()
                 .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
                 .collect(),
+            routine_dependencies: Vec::new(),
         }
     }
 
@@ -5245,6 +5432,7 @@ mod tests {
             reloptions: Vec::new(),
             indexes,
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 

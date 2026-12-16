@@ -244,11 +244,17 @@ fn needs(full: &Model, d: &Model) -> Vec<(Need, String)> {
         let what = format!("view {}", v.name);
         out.push((Need::Schema(v.name.schema.clone()), format!("{what} is in it")));
         push_dependency_needs(full, &v.dependencies, &what, &mut out);
+        for r in &v.routine_dependencies {
+            out.push((Need::Routine(r.clone()), format!("{what} calls it")));
+        }
     }
     for m in d.materialized_views.values() {
         let what = format!("materialized view {}", m.name);
         out.push((Need::Schema(m.name.schema.clone()), format!("{what} is in it")));
         push_dependency_needs(full, &m.dependencies, &what, &mut out);
+        for r in &m.routine_dependencies {
+            out.push((Need::Routine(r.clone()), format!("{what} calls it")));
+        }
     }
     for r in d.functions.values() {
         push_routine_needs(full, r, "function", &mut out);
@@ -627,6 +633,7 @@ mod tests {
             rows: "0".into(),
             config: vec![],
             body: "SELECT m".into(),
+            sql_body: false,
             comment: None,
             dependencies: vec![Dependency { name: app.clone(), columns: vec![] }],
         };
@@ -661,6 +668,7 @@ mod tests {
                 comment: None,
                 options: ViewOptions::default(),
                 dependencies: vec![Dependency { name: QualName::new("public", "gone"), columns: vec!["id".into()] }],
+                routine_dependencies: Vec::new(),
             },
         );
         // Managed views go with the rest.

@@ -849,6 +849,7 @@ mod tests {
                 .iter()
                 .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
                 .collect(),
+            routine_dependencies: Vec::new(),
         }
     }
 
@@ -870,6 +871,7 @@ mod tests {
                 on_partitioned_table: false,
             }],
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 

@@ -644,6 +644,7 @@ mod tests {
             comment: None,
             options: ViewOptions::default(),
             dependencies: vec![],
+            routine_dependencies: Vec::new(),
         };
         for name in ["v", "tmp_v"] {
             m.views.insert(q("public", name), view(name));
@@ -658,6 +659,7 @@ mod tests {
             reloptions: vec![],
             indexes: vec![],
             dependencies: vec![],
+            routine_dependencies: Vec::new(),
         };
         m.materialized_views.insert(mv.name.clone(), mv.clone());
         m.materialized_views.insert(q("app", "amv"), MaterializedView { name: q("app", "amv"), ..mv });
@@ -699,6 +701,7 @@ mod tests {
             body: "SELECT a".into(),
             comment: None,
             dependencies: vec![],
+            sql_body: false,
         };
         let id = |schema: &str, name: &str| RoutineId::new(q(schema, name), vec!["integer".into()]);
         let mut m = Model::empty_database();

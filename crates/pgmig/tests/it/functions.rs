@@ -282,3 +282,106 @@ fn routines_depend_on_their_types() {
     let enum_at = sql.find("DROP TYPE app.mood").expect("enum drop");
     assert!(func_at < enum_at, "{sql}");
 }
+
+/// Real Postgres only: pgmem rejects `CREATE AGGREGATE` (0A000, tinkworks/pgmem#117).
+#[test]
+fn aggregates_are_not_modeled_as_functions() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem rejects CREATE AGGREGATE");
+        return;
+    }
+    let db = target(
+        "CREATE FUNCTION public.agg_sfunc(integer, integer) RETURNS integer LANGUAGE sql AS 'SELECT $1 + $2'; \
+         CREATE AGGREGATE public.agg(integer) (SFUNC = public.agg_sfunc, STYPE = integer); \
+         CREATE FUNCTION public.win(integer) RETURNS integer LANGUAGE sql WINDOW AS 'SELECT 1';",
+    );
+    let mut conn = db.connect();
+    let model = inspect(&mut conn).expect("inspect");
+    assert!(model.functions.contains_key(&function_id(QualName::new("public", "agg_sfunc"), &["integer", "integer"])));
+    assert!(!model.functions.contains_key(&function_id(QualName::new("public", "agg"), &["integer"])));
+    assert!(!model.procedures.contains_key(&function_id(QualName::new("public", "agg"), &["integer"])));
+    assert!(!model.functions.contains_key(&function_id(QualName::new("public", "win"), &["integer"])));
+    let desired = SqlFile::new("");
+    let (shadow, _shadow_db) = shadow_spec();
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    let sql = plan.to_sql();
+    assert!(!sql.contains("DROP FUNCTION public.agg(integer)"), "{sql}");
+    assert!(sql.contains("DROP FUNCTION public.agg_sfunc(integer, integer)"), "{sql}");
+}
+
+#[test]
+fn sql_body_functions_and_procedures_round_trip() {
+    let db = target(
+        "CREATE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT a + 1; END; \
+         CREATE PROCEDURE public.p(a integer) LANGUAGE sql BEGIN ATOMIC SELECT 1; END;",
+    );
+    let desired = SqlFile::new(
+        "CREATE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT a * 2; END; \
+         CREATE PROCEDURE public.p(a integer) LANGUAGE sql BEGIN ATOMIC SELECT 2; END;",
+    );
+    let (shadow, _shadow_db) = shadow_spec();
+    let on_postgres = postgres_dsn().is_some();
+    let model = load_model(&desired.source(), &shadow).expect("desired model");
+    let f = &model.functions[&function_id(QualName::new("public", "f"), &["integer"])];
+    let p = &model.procedures[&function_id(QualName::new("public", "p"), &["integer"])];
+    if on_postgres {
+        assert!(f.sql_body && p.sql_body, "sql_body flag");
+        assert!(f.body.contains("BEGIN ATOMIC") && f.body.contains("a * 2"), "{}", f.body);
+        assert!(p.body.contains("BEGIN ATOMIC") && p.body.contains("SELECT 2"), "{}", p.body);
+    } else {
+        assert!(!f.sql_body && !p.sql_body, "pgmem has no sql_body (#387)");
+        assert!(!f.body.contains("BEGIN ATOMIC"), "{}", f.body);
+    }
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    let sql = plan.to_sql();
+    if on_postgres {
+        assert!(sql.contains("BEGIN ATOMIC") && sql.contains("SELECT (a * 2)"), "{sql}");
+        assert!(!sql.contains("AS $function$") && !sql.contains("AS $procedure$"), "{sql}");
+    } else {
+        assert!(!sql.contains("BEGIN ATOMIC"), "{sql}");
+        assert!(sql.contains("AS $function$") && sql.contains("AS $procedure$"), "{sql}");
+    }
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+    let mut conn = db.connect();
+    let model = inspect(&mut conn).expect("inspect");
+    let f = &model.functions[&function_id(QualName::new("public", "f"), &["integer"])];
+    let p = &model.procedures[&function_id(QualName::new("public", "p"), &["integer"])];
+    assert_eq!(f.sql_body, on_postgres, "{}", f.body);
+    assert_eq!(p.sql_body, on_postgres, "{}", p.body);
+    assert!(f.body.contains("a * 2"), "{}", f.body);
+    assert!(p.body.contains("SELECT 2"), "{}", p.body);
+}
+
+#[test]
+fn views_and_matviews_using_functions_are_ordered_around_them() {
+    let db = target("CREATE TABLE public.t (id integer);");
+    let desired = SqlFile::new(
+        "CREATE TABLE public.t (id integer); \
+         CREATE FUNCTION public.fn(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1'; \
+         CREATE VIEW public.v AS SELECT public.fn(id) AS id FROM public.t; \
+         CREATE MATERIALIZED VIEW public.mv AS SELECT public.fn(id) AS id FROM public.t WITH NO DATA;",
+    );
+    let fn_id = function_id(QualName::new("public", "fn"), &["integer"]);
+    let (shadow, _shadow_db) = shadow_spec();
+    let model = load_model(&desired.source(), &shadow).expect("model");
+    assert_eq!(model.views[&QualName::new("public", "v")].routine_dependencies.as_slice(), std::slice::from_ref(&fn_id));
+    assert_eq!(model.materialized_views[&QualName::new("public", "mv")].routine_dependencies.as_slice(), std::slice::from_ref(&fn_id));
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    let sql = plan.to_sql();
+    let function = sql.find("CREATE FUNCTION public.fn").expect("function");
+    assert!(function < sql.find("CREATE VIEW public.v").expect("view"), "{sql}");
+    assert!(function < sql.find("CREATE MATERIALIZED VIEW public.mv").expect("matview"), "{sql}");
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+
+    let empty = SqlFile::new("");
+    let drops = schema_plan_apply(&db.conninfo, &empty.source(), &shadow, &Options::default()).expect("drop plan");
+    let sql = drops.to_sql();
+    let function = sql.find("DROP FUNCTION public.fn(integer)").expect("function drop");
+    assert!(sql.find("DROP VIEW public.v").expect("view drop") < function, "{sql}");
+    assert!(sql.find("DROP MATERIALIZED VIEW public.mv").expect("matview drop") < function, "{sql}");
+    apply(&db.conninfo, &drops).expect("drop apply");
+}

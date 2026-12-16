@@ -1512,6 +1512,7 @@ fn routine_changed(old: &Routine, new: &Routine) -> bool {
         || old.rows != new.rows
         || old.config != new.config
         || old.body != new.body
+        || old.sql_body != new.sql_body
 }
 
 /// Whether a new table's constraint is written in its `CREATE TABLE` (see the module doc).
@@ -3849,6 +3850,7 @@ mod tests {
             rows: "0".into(),
             config: vec!["search_path=public".into()],
             body: "SELECT a".into(),
+            sql_body: false,
             comment: Some("a function".into()),
             dependencies: Vec::new(),
         };
@@ -3867,6 +3869,7 @@ mod tests {
             rows: "0".into(),
             config: Vec::new(),
             body: "SELECT 1".into(),
+            sql_body: false,
             comment: None,
             dependencies: Vec::new(),
         };
@@ -3883,6 +3886,7 @@ mod tests {
             comment: Some("a view".into()),
             options: ViewOptions { security_barrier: true, ..Default::default() },
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         let matview = MaterializedView {
             name: vname,
@@ -3893,6 +3897,7 @@ mod tests {
             reloptions: vec!["fillfactor=70".into()],
             indexes: vec![idx("mv_id_idx", "(id)")],
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         (view, matview)
     }
@@ -4842,6 +4847,7 @@ mod tests {
             comment: None,
             options: ViewOptions::default(),
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 
@@ -4855,6 +4861,7 @@ mod tests {
             reloptions: Vec::new(),
             indexes: Vec::new(),
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 

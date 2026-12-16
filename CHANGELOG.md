@@ -10,20 +10,27 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - Functions and procedures are inspected, diffed and planned. Inspection reads `pg_proc` for
   functions (`prokind = 'f'`) and procedures (`'p'`) in user schemas, excluding extension-owned
-  routines; signatures are compared by schema, name and input argument types, so overloads are
-  distinct. The model records arguments (mode, name, type), result (`pg_get_function_result`),
-  language, volatility, strictness, security definer, leakproof, parallel safety, cost, rows,
-  `SET` options (`proconfig`), body (`prosrc`), comments and the types their signature depends on;
-  argument defaults are not modeled yet (tinkworks/pgmem#384). A body or attribute change plans
+  routines and ignoring aggregates (`'a'`) and window functions (`'w'`); signatures are compared by
+  schema, name and input argument types, so overloads are distinct. The model records arguments
+  (mode, name, type), result (`pg_get_function_result`), language, volatility, strictness, security
+  definer, leakproof, parallel safety, cost, rows, `SET` options (`proconfig`), body (`prosrc`, or
+  the SQL-standard `BEGIN ATOMIC ... END` body from `pg_get_function_sqlbody` with `sql_body =
+  true`), comments and the types their signature depends on; argument defaults are not modeled yet
+  (tinkworks/pgmem#384). pgmem flattens `BEGIN ATOMIC` into `prosrc` and lacks
+  `pg_get_function_sqlbody` (tinkworks/pgmem#387), so there such bodies are modeled as string
+  bodies and round-trip through `AS $function$...$function$`. A body or attribute change plans
   `CREATE OR REPLACE FUNCTION` / `CREATE OR REPLACE PROCEDURE` when the return type and argument
   list are unchanged; a changed return type, argument name or mode, or a function becoming a
   procedure is dropped and created again, and a changed input argument type is a new signature with
   the old one dropped. Comments plan `COMMENT ON FUNCTION` / `COMMENT ON PROCEDURE`. Routines are
   created after their schema and user-defined types and dropped before them, a table or column
-  default calls functions after they exist (from `pg_attrdef`'s `pg_depend`), and `schema clean`
-  and `--verify` include routines and the types they need. `--include`/`--exclude` gained
-  `function:` and `procedure:` kind prefixes. The corpus covers overloads, body and attribute
-  changes, `SET` options, rows, return-type and argument changes, procedures, comments and type
+  default calls functions after they exist (from `pg_attrdef`'s `pg_depend`), views and
+  materialized views wait for the functions they call (from their `_RETURN` rule's `pg_depend`) and
+  drop before them, and `schema clean` and `--verify` include routines and the types they need.
+  Plans qualify unqualified function calls in view definitions for pgmem (tinkworks/pgmem#282), so
+  a view using a function round-trips on both backends. `--include`/`--exclude` gained `function:`
+  and `procedure:` kind prefixes. The corpus covers overloads, body and attribute changes, `SET`
+  options, rows, return-type and argument changes, procedures, comments, type and view/function
   dependencies; pgmem omits the `IN` keyword on procedures in `pg_get_function_arguments`
   (tinkworks/pgmem#385), so inspection reads `pg_proc`'s argument arrays directly.
 

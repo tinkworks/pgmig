@@ -30,7 +30,8 @@
 //!   name, definition, storage options and comment, and their indexes by name with definition
 //!   and comment; functions and procedures: name and input argument types (via the map's key),
 //!   arguments (mode, name and type), result, language, volatility, strictness, security definer,
-//!   leakproof, parallel safety, cost, rows, `SET` options, body and comment.
+//!   leakproof, parallel safety, cost, rows, `SET` options, body (and whether it is a SQL-standard
+//!   body) and comment.
 //!
 //! Left out, because they are derived from what enters or are named by the server rather than by
 //! the schema: [`Column::type_ref`], [`Column::default_sequences`] and
@@ -42,7 +43,8 @@
 //! keys ([`Table::inherited`], named by the server), views' and materialized views' columns and
 //! catalog dependencies (derived from their definitions), a materialized view's populated
 //! state (data state, read only to choose `WITH [NO] DATA` when created), and routines'
-//! argument and result type references and catalog dependencies (derived from their types).
+//! argument and result type references and catalog dependencies (derived from their types), and
+//! views' and materialized views' routine dependencies (derived from their definitions).
 //!
 //! Indexes, domains, composite types and partitioning entered the fingerprint without a new [`FORMAT`]: a model
 //! without them writes no record of them, so its fingerprint is what it was. A schema with them
@@ -286,6 +288,7 @@ pub fn canonical(model: &Model) -> String {
             options,
             // Read from pg_depend; the definition says what the view uses.
             dependencies: _,
+            routine_dependencies: _,
         } = v;
         let ViewOptions { security_barrier, security_invoker, check_option } = options;
         w.tag("view").name(name).str(definition).opt(comment).bool(*security_barrier).bool(*security_invoker);
@@ -310,6 +313,7 @@ pub fn canonical(model: &Model) -> String {
             indexes,
             // Read from pg_depend; the definition says what the view uses.
             dependencies: _,
+            routine_dependencies: _,
         } = m;
         w.tag("materialized_view").name(name).str(definition).opt(comment).end();
         if !reloptions.is_empty() {
@@ -354,6 +358,7 @@ fn write_routines(w: &mut Writer, tag: &str, routines: &std::collections::BTreeM
             rows,
             config,
             body,
+            sql_body,
             comment,
             // Read from the signature types and pg_depend; the signature says what they are.
             dependencies: _,
@@ -369,7 +374,7 @@ fn write_routines(w: &mut Writer, tag: &str, routines: &std::collections::BTreeM
             let RoutineArg { mode, name, type_name, type_ref: _ } = a;
             w.raw(arg_mode_name(*mode)).opt(name).str(type_name);
         }
-        w.list(config).str(body).opt(comment).end();
+        w.list(config).str(body).bool(*sql_body).opt(comment).end();
     }
 }
 
@@ -985,6 +990,7 @@ sequence "
                 comment: Some("active".into()),
                 options: ViewOptions { security_invoker: true, ..Default::default() },
                 dependencies: vec![Dependency { name: t(), columns: vec!["id".into()] }],
+                routine_dependencies: Vec::new(),
             },
         );
         let mvname = QualName::new("app", "user_counts");
@@ -1006,6 +1012,7 @@ sequence "
                     on_partitioned_table: false,
                 }],
                 dependencies: vec![],
+                routine_dependencies: Vec::new(),
             },
         );
         m
@@ -1027,6 +1034,7 @@ sequence "
             rows: "0".into(),
             config: vec!["search_path=app".into()],
             body: "SELECT a".into(),
+            sql_body: false,
             comment: Some("a routine".into()),
             dependencies: vec![Dependency { name: t(), columns: vec![] }],
         }
@@ -1045,8 +1053,8 @@ sequence "
     fn functions_and_procedures_enter_the_fingerprint_only_when_present() {
         let base = fingerprint(&with_routines());
         let text = canonical(&with_routines());
-        assert!(text.contains("function 3:app 1:f 3:sql immutable t f f safe 1:5 1:0 + 7:integer 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a + 9:a routine"), "{text}");
-        assert!(text.contains("procedure 3:app 1:p 3:sql immutable t f f safe 1:5 1:0 - 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a + 9:a routine"), "{text}");
+        assert!(text.contains("function 3:app 1:f 3:sql immutable t f f safe 1:5 1:0 + 7:integer 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a f + 9:a routine"), "{text}");
+        assert!(text.contains("procedure 3:app 1:p 3:sql immutable t f f safe 1:5 1:0 - 1 in + 1:a 7:integer 1 15:search_path=app 8:SELECT a f + 9:a routine"), "{text}");
         // A model without them writes no routine records, so its fingerprint is unchanged.
         assert!(!canonical(&sample()).contains("function") && !canonical(&sample()).contains("procedure"));
         let same: Vec<(&str, Edit)> = vec![
@@ -1062,6 +1070,7 @@ sequence "
         }
         let changes: Vec<(&str, Edit)> = vec![
             ("function body", |m| m.functions.values_mut().for_each(|r| r.body = "SELECT a + 1".into())),
+            ("function sql body", |m| m.functions.values_mut().for_each(|r| r.sql_body = true)),
             ("function language", |m| m.functions.values_mut().for_each(|r| r.language = "plpgsql".into())),
             ("function volatility", |m| m.functions.values_mut().for_each(|r| r.volatility = Volatility::Volatile)),
             ("function strict", |m| m.functions.values_mut().for_each(|r| r.strict = false)),
@@ -1101,8 +1110,10 @@ sequence "
         let same: Vec<(&str, Edit)> = vec![
             ("view columns", |m| m.views.values_mut().for_each(|v| v.columns.clear())),
             ("view dependencies", |m| m.views.values_mut().for_each(|v| v.dependencies.clear())),
+            ("view routine dependencies", |m| m.views.values_mut().for_each(|v| v.routine_dependencies.clear())),
             ("matview columns", |m| m.materialized_views.values_mut().for_each(|v| v.columns.clear())),
             ("matview dependencies", |m| m.materialized_views.values_mut().for_each(|v| v.dependencies.clear())),
+            ("matview routine dependencies", |m| m.materialized_views.values_mut().for_each(|v| v.routine_dependencies.clear())),
             ("matview populated", |m| m.materialized_views.values_mut().for_each(|v| v.populated = false)),
         ];
         for (what, change) in same {
