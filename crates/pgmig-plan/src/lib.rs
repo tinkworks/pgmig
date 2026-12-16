@@ -65,7 +65,7 @@
 //! `CREATE VIEW`, `CREATE MATERIALIZED VIEW` and `ADD CONSTRAINT` have no such form and stay as they
 //! are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP ATTRIBUTE` and `DROP
 //! INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the
-//! diff (functions, policies) without listing them.
+//! diff (policies, triggers) without listing them.
 //!
 //! The policy also adds a primary key or unique constraint to a table that exists before the plan
 //! in two steps: `CREATE UNIQUE INDEX CONCURRENTLY` builds its index under the constraint's name,
@@ -192,6 +192,15 @@
 //! view or materialized view to exist (`COMMENT ON MATERIALIZED VIEW` is correct Postgres, but
 //! pgmem rejects it: tinkworks/pgmem#374).
 //!
+//! # Functions and procedures
+//!
+//! Functions and procedures are created after the schemas and user-defined types their signatures
+//! reference and before they are dropped in reverse; they share one [`Object::Routine`] identity
+//! (Postgres function and procedure signatures share `pg_proc`), so a drop and create of one
+//! signature runs drop first. `CREATE OR REPLACE` replaces a routine in place and changes what its
+//! signature references; `CREATE [OR REPLACE]` carries the routine's language, attributes and
+//! `SET` options. Comments wait for the routine to exist.
+//!
 //! # Extensions
 //!
 //! `CREATE EXTENSION` and `ALTER EXTENSION ... SET SCHEMA` run in the phase of the other type
@@ -239,8 +248,8 @@ use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
-    OwnedBy, QualName, ReplicaIdentity, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key, is_default_extension_schema,
-    quote_ident, quote_literal,
+    OwnedBy, QualName, ReplicaIdentity, Routine, RoutineId, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key,
+    is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -399,10 +408,10 @@ pub struct PlanOptions {
     /// Absent from older JSON: false.
     #[serde(default)]
     pub if_exists: bool,
-    /// `CASCADE` on `DROP SCHEMA`/`TABLE`/`VIEW`/`MATERIALIZED VIEW`/`SEQUENCE`/`INDEX`/`TYPE`/
-    /// `DOMAIN` and on `DROP COLUMN` and `DROP CONSTRAINT`: Postgres then also drops what depends
-    /// on the object (functions, policies, objects outside the diff's scope) without listing it.
-    /// Not on `DROP INDEX CONCURRENTLY`, which has no `CASCADE`. Absent from older JSON: false.
+    /// `CASCADE` on `DROP SCHEMA`/`TABLE`/`VIEW`/`MATERIALIZED VIEW`/`FUNCTION`/`PROCEDURE`/
+    /// `SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN` and on `DROP COLUMN` and `DROP CONSTRAINT`: Postgres then
+    /// also drops what depends on the object without listing it. Not on `DROP INDEX CONCURRENTLY`,
+    /// which has no `CASCADE`. Absent from older JSON: false.
     #[serde(default)]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to a table that exists before the plan as
@@ -943,6 +952,8 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         // Views and materialized views come after their schemas, tables, types and sequences
         // (the graph orders them against what their definitions reference).
         Change::CreateView(_) | Change::ReplaceView { .. } | Change::CreateMaterializedView(_) | Change::AlterViewOptions { .. } => 10,
+        // Routines come after their schemas, tables and types too.
+        Change::CreateFunction(_) | Change::CreateProcedure(_) | Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => 10,
         // A column cannot have a default and an identity at once. A constraint goes before the
         // columns it uses change (a primary key column cannot drop NOT NULL).
         Change::DropIdentity { .. }
@@ -975,7 +986,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::AddDomainConstraint { .. }
         | Change::ValidateDomainConstraint { .. } => 10,
         Change::DropColumn { .. } | Change::DropAttribute { .. } => 11,
-        Change::DropView(_) | Change::DropMaterializedView(_) => 11,
+        Change::DropView(_) | Change::DropMaterializedView(_) | Change::DropFunction(_) | Change::DropProcedure(_) => 11,
         // After the table's columns match the parent's.
         Change::DropTable { .. } | Change::AttachPartition { .. } => 12,
         Change::DropSequence(_) => 13,
@@ -1102,7 +1113,7 @@ fn object_deps(change: &Change) -> Deps {
             let mut creates = vec![Object::MaterializedView(mv.name.clone())];
             creates.extend(view_column_objects(&mv.name, &mv.columns));
             let mut requires = vec![Object::Schema(mv.name.schema.clone())];
-            requires.extend(view_requires(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            requires.extend(view_requires(&mv.name, &mv.columns, &mv.definition, &mv.dependencies, &mv.routine_dependencies));
             Deps { creates, requires, ..Deps::default() }
         }
         Change::DropMaterializedView(mv) => {
@@ -1110,13 +1121,17 @@ fn object_deps(change: &Change) -> Deps {
             drops.extend(view_column_objects(&mv.name, &mv.columns));
             drops.extend(mv.indexes.iter().map(|i| index_object(&mv.name, &i.name)));
             let mut releases = vec![Object::Schema(mv.name.schema.clone())];
-            releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies));
+            releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies, &mv.routine_dependencies));
             Deps { drops, releases, ..Deps::default() }
         }
+        Change::CreateFunction(r) | Change::CreateProcedure(r) => routine_create_deps(r),
+        Change::DropFunction(r) | Change::DropProcedure(r) => routine_drop_deps(r),
+        Change::ReplaceFunction { from, to } | Change::ReplaceProcedure { from, to } => routine_replace_deps(from, to),
         Change::CreateTable(t) => {
             let mut requires = vec![Object::Schema(t.name.schema.clone())];
             requires.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             requires.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
+            requires.extend(routine_objects(t.columns.iter().flat_map(|c| &c.default_functions)));
             requires.extend(new_values(t.columns.iter().map(|c| &c.type_ref)));
             let mut creates = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
             creates.extend(t.columns.iter().filter_map(|c| Some(identity_sequence(&t.name, &c.name, c.identity.as_ref()?))));
@@ -1132,6 +1147,7 @@ fn object_deps(change: &Change) -> Deps {
             let mut releases = vec![Object::Schema(t.name.schema.clone())];
             releases.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             releases.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
+            releases.extend(routine_objects(t.columns.iter().flat_map(|c| &c.default_functions)));
             releases.extend(old_values(t.columns.iter().map(|c| &c.type_ref)));
             // With the table go the sequences its columns own and its identity sequences.
             let mut drops = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
@@ -1323,6 +1339,7 @@ fn object_deps(change: &Change) -> Deps {
             let mut requires = vec![in_table(table)];
             requires.extend(types([&c.type_ref]));
             requires.extend(sequences(&c.default_sequences));
+            requires.extend(routine_objects(&c.default_functions));
             requires.extend(new_values([&c.type_ref]));
             let mut creates = vec![column(table, &c.name)];
             if let Some(identity) = &c.identity {
@@ -1463,12 +1480,13 @@ fn object_deps(change: &Change) -> Deps {
                 CommentTarget::Attribute { composite: t, attribute: a } => vec![Object::Type(t.clone()), column(t, a)],
                 CommentTarget::View(v) => vec![Object::View(v.clone())],
                 CommentTarget::MaterializedView(m) => vec![Object::MaterializedView(m.clone())],
+                CommentTarget::Function(f) | CommentTarget::Procedure(f) => vec![Object::Routine(f.clone())],
             };
             Deps { requires, ..Deps::default() }
         }
-        Change::SetDefault { table, column: c, sequences: used, old_sequences, ancestors, .. } => Deps {
+        Change::SetDefault { table, column: c, sequences: used, old_sequences, functions, ancestors, .. } => Deps {
             alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
-            requires: [vec![in_table(table)], sequences(used), of_ancestors(ancestors, c)].concat(),
+            requires: [vec![in_table(table)], sequences(used), routine_objects(functions), of_ancestors(ancestors, c)].concat(),
             releases: sequences(old_sequences.iter().filter(|s| !used.contains(s))),
             ..Deps::default()
         },
@@ -1505,6 +1523,33 @@ fn object_deps(change: &Change) -> Deps {
     }
 }
 
+/// What a routine's signature and catalog dependencies require: its schema and the modeled types
+/// and relations its argument types, result type and `pg_depend` entries name.
+fn routine_requires(routine: &Routine) -> Vec<Object> {
+    let mut out = vec![Object::Schema(routine.name.schema.clone())];
+    out.extend(types(routine.args.iter().map(|a| &a.type_ref)));
+    out.extend(types([&routine.result_ref]));
+    out.extend(dependency_objects(&routine.dependencies));
+    out
+}
+
+/// What a routine releases when it stops existing: the same as what it requires.
+fn routine_releases(routine: &Routine) -> Vec<Object> {
+    routine_requires(routine)
+}
+
+fn routine_create_deps(r: &Routine) -> Deps {
+    Deps { creates: vec![Object::Routine(r.id())], requires: routine_requires(r), ..Deps::default() }
+}
+
+fn routine_drop_deps(r: &Routine) -> Deps {
+    Deps { drops: vec![Object::Routine(r.id())], releases: routine_releases(r), ..Deps::default() }
+}
+
+fn routine_replace_deps(from: &Routine, to: &Routine) -> Deps {
+    Deps { alters: vec![Object::Routine(to.id())], requires: routine_requires(to), releases: routine_releases(from), ..Deps::default() }
+}
+
 /// The column objects of a view or materialized view.
 fn view_column_objects(view: &QualName, columns: &[ViewColumn]) -> Vec<Object> {
     columns.iter().map(|c| Object::Column(view.clone(), c.name.clone())).collect()
@@ -1528,10 +1573,18 @@ fn dependency_objects(dependencies: &[Dependency]) -> Vec<Object> {
     out
 }
 
-/// What creating or replacing a view with `definition`, `columns` and `dependencies` needs to
-/// exist: its dependencies, its column types and the new values of the types its body casts to.
-fn view_requires(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+/// What creating or replacing a view with `definition`, `columns`, `dependencies` and called
+/// routines needs to exist: its dependencies, called routines, its column types and the new values
+/// of the types its body casts to.
+fn view_requires(
+    view: &QualName,
+    columns: &[ViewColumn],
+    definition: &str,
+    dependencies: &[Dependency],
+    routine_dependencies: &[RoutineId],
+) -> Vec<Object> {
     let mut out = dependency_objects(dependencies);
+    out.extend(routine_objects(routine_dependencies));
     out.extend(types(columns.iter().map(|c| &c.type_ref)));
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
@@ -1539,10 +1592,17 @@ fn view_requires(view: &QualName, columns: &[ViewColumn], definition: &str, depe
     out
 }
 
-/// What dropping or replacing a view stops using: its old dependencies, column types and the old
-/// values of the types its body casts to.
-fn view_releases(view: &QualName, columns: &[ViewColumn], definition: &str, dependencies: &[Dependency]) -> Vec<Object> {
+/// What dropping or replacing a view stops using: its old dependencies, called routines, column
+/// types and the old values of the types its body casts to.
+fn view_releases(
+    view: &QualName,
+    columns: &[ViewColumn],
+    definition: &str,
+    dependencies: &[Dependency],
+    routine_dependencies: &[RoutineId],
+) -> Vec<Object> {
     let mut out = dependency_objects(dependencies);
+    out.extend(routine_objects(routine_dependencies));
     out.extend(types(columns.iter().map(|c| &c.type_ref)));
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
@@ -1554,7 +1614,7 @@ fn view_create_deps(v: &View) -> Deps {
     let mut creates = vec![Object::View(v.name.clone())];
     creates.extend(view_column_objects(&v.name, &v.columns));
     let mut requires = vec![Object::Schema(v.name.schema.clone())];
-    requires.extend(view_requires(&v.name, &v.columns, &v.definition, &v.dependencies));
+    requires.extend(view_requires(&v.name, &v.columns, &v.definition, &v.dependencies, &v.routine_dependencies));
     Deps { creates, requires, ..Deps::default() }
 }
 
@@ -1562,14 +1622,14 @@ fn view_drop_deps(v: &View) -> Deps {
     let mut drops = vec![Object::View(v.name.clone())];
     drops.extend(view_column_objects(&v.name, &v.columns));
     let mut releases = vec![Object::Schema(v.name.schema.clone())];
-    releases.extend(view_releases(&v.name, &v.columns, &v.definition, &v.dependencies));
+    releases.extend(view_releases(&v.name, &v.columns, &v.definition, &v.dependencies, &v.routine_dependencies));
     Deps { drops, releases, ..Deps::default() }
 }
 
 fn view_replace_deps(from: &View, to: &View) -> Deps {
     let creates = view_column_objects(&to.name, &to.columns);
-    let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies);
-    let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies);
+    let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies, &to.routine_dependencies);
+    let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies, &from.routine_dependencies);
     Deps { creates, alters: vec![Object::View(to.name.clone())], requires, releases, ..Deps::default() }
 }
 
@@ -1649,6 +1709,11 @@ fn old_values<'a>(refs: impl IntoIterator<Item = &'a Option<QualName>>) -> Vec<O
 /// [`Object::NewValues`]).
 fn new_values<'a>(refs: impl IntoIterator<Item = &'a Option<QualName>>) -> Vec<Object> {
     refs.into_iter().flatten().map(|t| Object::NewValues(t.clone())).collect()
+}
+
+/// The routine objects of a column default's function dependencies.
+fn routine_objects<'a>(ids: impl IntoIterator<Item = &'a RoutineId>) -> Vec<Object> {
+    ids.into_iter().cloned().map(Object::Routine).collect()
 }
 
 fn sequences<'a>(names: impl IntoIterator<Item = &'a QualName>) -> Vec<Object> {
@@ -1796,10 +1861,305 @@ fn definition_sql(definition: &str) -> &str {
     s.trim_end()
 }
 
+/// A view or materialized view definition with its called routines schema-qualified. The server
+/// already prints them qualified on Postgres under inspection's `search_path`; pgmem's view
+/// deparser leaves function names unqualified (tinkworks/pgmem#282), which also makes pgmem infer
+/// `text` for an unqualified function call in a view column when the view is created again. The
+/// routine dependencies are catalog-derived, so qualifying only those calls named by their
+/// routines leaves everything else as printed.
+fn view_definition_sql(definition: &str, routines: &[RoutineId]) -> String {
+    let sql = definition_sql(definition);
+    if routines.is_empty() {
+        return sql.to_owned();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == '$' {
+            let end = dollar_tag_end(&chars, i);
+            if let Some((tag_end, tag)) = end {
+                let close: Vec<char> = format!("${tag}$").chars().collect();
+                let mut found = None;
+                let mut j = tag_end;
+                while j + close.len() <= chars.len() {
+                    if chars[j..j + close.len()] == close[..] {
+                        found = Some(j + close.len());
+                        break;
+                    }
+                    j += 1;
+                }
+                let stop = found.unwrap_or(chars.len());
+                out.extend(chars[i..stop].iter());
+                i = stop;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        } else if c == '"' {
+            let (value, end) = quoted_ident(&chars, i);
+            if call_after(&chars, end)
+                && !preceded_by_dot(&out)
+                && let Some(schema) = unique_routine_schema(routines, &value)
+            {
+                out.push_str(&format!("{}.{}", quote_ident(&schema), quote_ident(&value)));
+            } else {
+                out.extend(chars[i..end].iter());
+            }
+            i = end;
+        } else if c.is_alphabetic() || c == '_' {
+            let mut end = i + 1;
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let value: String = chars[i..end].iter().collect();
+            if call_after(&chars, end)
+                && !preceded_by_dot(&out)
+                && let Some(schema) = unique_routine_schema(routines, &value)
+            {
+                out.push_str(&format!("{}.{}", quote_ident(&schema), quote_ident(&value)));
+            } else {
+                out.extend(chars[i..end].iter());
+            }
+            i = end;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The end of a dollar-quote tag at `start` and the tag between the dollars, if it is a valid tag.
+fn dollar_tag_end(chars: &[char], start: usize) -> Option<(usize, String)> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    if chars.get(start + 1) == Some(&'$') {
+        return Some((start + 2, String::new()));
+    }
+    let mut end = start + 1;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if end == start + 1 || chars.get(end) != Some(&'$') || chars[start + 1].is_ascii_digit() {
+        return None;
+    }
+    Some((end + 1, chars[start + 1..end].iter().collect()))
+}
+
+/// A quoted identifier at `start`, its unquoted value and the index just past it.
+fn quoted_ident(chars: &[char], start: usize) -> (String, usize) {
+    let mut value = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            if i + 1 < chars.len() && chars[i + 1] == '"' {
+                value.push('"');
+                i += 2;
+                continue;
+            }
+            return (value, i + 1);
+        }
+        value.push(chars[i]);
+        i += 1;
+    }
+    (value, i)
+}
+
+/// Whether the next non-space character at or after `from` is `(`.
+fn call_after(chars: &[char], from: usize) -> bool {
+    let mut i = from;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    chars.get(i) == Some(&'(')
+}
+
+/// Whether the last non-space thing written is `.` (the name is already qualified).
+fn preceded_by_dot(out: &str) -> bool {
+    out.trim_end().ends_with('.')
+}
+
+/// The schema of the routines named `name`, when they all share one schema.
+fn unique_routine_schema(routines: &[RoutineId], name: &str) -> Option<String> {
+    let mut schema: Option<&str> = None;
+    for r in routines.iter().filter(|r| r.name.name == name) {
+        match schema {
+            None => schema = Some(&r.name.schema),
+            Some(s) if s != r.name.schema => return None,
+            _ => {}
+        }
+    }
+    schema.map(str::to_owned)
+}
+
 /// ` WITH (...)` for a view's non-default options, or nothing.
 fn view_options_clause(options: &ViewOptions) -> String {
     let entries = options.entries();
     if entries.is_empty() { String::new() } else { format!(" WITH ({})", entries.join(", ")) }
+}
+
+/// The routine signature as DDL prints it: `name(argtype, ...)`, with the routine's name
+/// honoring [`PlanOptions::unqualified_schema`] and input argument type names as the server printed
+/// them (`format_type` under `pg_catalog`, so user types stay qualified).
+fn routine_signature(id: &RoutineId, opts: &PlanOptions) -> String {
+    format!("{}({})", opts.name(&id.name), id.args.join(", "))
+}
+
+/// `DROP FUNCTION` / `DROP PROCEDURE name(argtypes)`.
+fn drop_routine(r: &Routine, function: bool, opts: &PlanOptions) -> String {
+    let word = if function { "FUNCTION" } else { "PROCEDURE" };
+    let ie = if opts.if_exists { " IF EXISTS" } else { "" };
+    let cascade = if opts.cascade { " CASCADE" } else { "" };
+    format!("DROP {word}{ie} {}{cascade}", routine_signature(&r.id(), opts))
+}
+
+/// `CREATE [OR REPLACE] FUNCTION` / `PROCEDURE` with its arguments, result, language, attributes,
+/// `SET` options and body. Procedures omit the function-only attributes Postgres refuses on them.
+fn routine_definition(r: &Routine, function: bool, replace: bool, opts: &PlanOptions) -> String {
+    let word = if function { "FUNCTION" } else { "PROCEDURE" };
+    let mut s = format!("CREATE {}{} {}({})", if replace { "OR REPLACE " } else { "" }, word, opts.name(&r.name), routine_arguments(r));
+    if function && let Some(result) = &r.result {
+        s.push_str(&format!("\n RETURNS {result}"));
+    }
+    s.push_str(&format!("\n LANGUAGE {}", quote_ident(&r.language)));
+    let mut attrs = Vec::new();
+    if function {
+        if let Some(v) = r.volatility.as_sql() {
+            attrs.push(v.to_owned());
+        }
+        if let Some(p) = r.parallel_safety.as_sql() {
+            attrs.push(p.to_owned());
+        }
+        if r.strict {
+            attrs.push("STRICT".to_owned());
+        }
+    }
+    if r.security_definer {
+        attrs.push("SECURITY DEFINER".to_owned());
+    }
+    if function && r.leakproof {
+        attrs.push("LEAKPROOF".to_owned());
+    }
+    if function && r.cost != "100" {
+        attrs.push(format!("COST {}", r.cost));
+    }
+    if function && r.returns_set() && r.rows != "1000" {
+        attrs.push(format!("ROWS {}", r.rows));
+    }
+    if !attrs.is_empty() {
+        s.push_str(&format!("\n {}", attrs.join(" ")));
+    }
+    for entry in &r.config {
+        s.push_str(&format!("\n SET {}", routine_config(entry)));
+    }
+    if r.sql_body {
+        s.push_str(&format!("\n{}", r.body));
+    } else {
+        let tag = if function { "function" } else { "procedure" };
+        let mut dollar = tag.to_owned();
+        let mut n = 0;
+        while r.body.contains(&format!("${dollar}$")) {
+            n += 1;
+            dollar = format!("{tag}_{n}");
+        }
+        s.push_str(&format!("\nAS ${dollar}${}${dollar}$", r.body));
+    }
+    s
+}
+
+/// The argument list of a routine's `CREATE`: mode when not plain `IN`, name when present, type.
+fn routine_arguments(r: &Routine) -> String {
+    r.args
+        .iter()
+        .map(|a| {
+            let mut s = String::new();
+            let mode = a.mode.as_sql();
+            if !mode.is_empty() {
+                s.push_str(mode);
+            }
+            if let Some(name) = &a.name {
+                s.push_str(&quote_ident(name));
+                s.push(' ');
+            }
+            s.push_str(&a.type_name);
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One `SET name TO value` clause from a `proconfig` entry (`name=value`). List settings
+/// (`search_path`, `temp_tablespaces`, ...) are printed as a list of quoted literals, as
+/// `pg_get_functiondef` prints them.
+fn routine_config(entry: &str) -> String {
+    let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
+    let list = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "search_path" | "temp_tablespaces" | "session_preload_libraries" | "shared_preload_libraries" | "local_preload_libraries"
+    );
+    let shown = if list { guc_list(value).iter().map(|v| quote_literal(v)).collect::<Vec<_>>().join(", ") } else { quote_literal(value) };
+    format!("{} TO {shown}", quote_ident(name))
+}
+
+/// A `proconfig` list value (`public, pg_catalog`, with double-quoted elements escaped as in
+/// `SplitGUCList`) split into its elements.
+fn guc_list(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut cur = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' || c.is_whitespace() {
+                    break;
+                }
+                cur.push(c);
+                chars.next();
+            }
+        }
+        out.push(cur);
+    }
+    out
 }
 
 fn generated(g: Generated) -> &'static str {
@@ -1945,6 +2305,7 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
                     sequences: vec![],
                     old_sequences: vec![],
                     ancestors: vec![],
+                    functions: Vec::new(),
                 },
                 opts,
             ));
@@ -1960,11 +2321,21 @@ fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
     let cascade = if opts.cascade { " CASCADE" } else { "" };
     Some(match change {
         Change::CreateView(v) => {
-            format!("CREATE VIEW {}{} AS {}", n(&v.name), view_options_clause(&v.options), definition_sql(&v.definition))
+            format!(
+                "CREATE VIEW {}{} AS {}",
+                n(&v.name),
+                view_options_clause(&v.options),
+                view_definition_sql(&v.definition, &v.routine_dependencies)
+            )
         }
         Change::DropView(v) => format!("DROP VIEW{ie} {}{cascade}", n(&v.name)),
         Change::ReplaceView { to, .. } => {
-            format!("CREATE OR REPLACE VIEW {}{} AS {}", n(&to.name), view_options_clause(&to.options), definition_sql(&to.definition))
+            format!(
+                "CREATE OR REPLACE VIEW {}{} AS {}",
+                n(&to.name),
+                view_options_clause(&to.options),
+                view_definition_sql(&to.definition, &to.routine_dependencies)
+            )
         }
         Change::AlterViewOptions { view, set, reset } => {
             let mut actions = Vec::new();
@@ -1979,9 +2350,21 @@ fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
         Change::CreateMaterializedView(mv) => {
             let options = if mv.reloptions.is_empty() { String::new() } else { format!(" WITH ({})", mv.reloptions.join(", ")) };
             let data = if opts.matview_no_data || !mv.populated { "WITH NO DATA" } else { "WITH DATA" };
-            format!("CREATE MATERIALIZED VIEW {}{} AS {} {}", n(&mv.name), options, definition_sql(&mv.definition), data)
+            format!(
+                "CREATE MATERIALIZED VIEW {}{} AS {} {}",
+                n(&mv.name),
+                options,
+                view_definition_sql(&mv.definition, &mv.routine_dependencies),
+                data
+            )
         }
         Change::DropMaterializedView(mv) => format!("DROP MATERIALIZED VIEW{ie} {}{cascade}", n(&mv.name)),
+        Change::CreateFunction(r) => routine_definition(r, true, false, opts),
+        Change::ReplaceFunction { to, .. } => routine_definition(to, true, true, opts),
+        Change::DropFunction(r) => drop_routine(r, true, opts),
+        Change::CreateProcedure(r) => routine_definition(r, false, false, opts),
+        Change::ReplaceProcedure { to, .. } => routine_definition(to, false, true, opts),
+        Change::DropProcedure(r) => drop_routine(r, false, opts),
         Change::SetColumnStorage { table, column, storage } => {
             format!("ALTER TABLE {} ALTER COLUMN {} SET STORAGE {}", n(table), quote_ident(column), storage.as_sql())
         }
@@ -2075,7 +2458,13 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         | Change::ReplaceView { .. }
         | Change::AlterViewOptions { .. }
         | Change::CreateMaterializedView(_)
-        | Change::DropMaterializedView(_) => unreachable!("view statements are handled by attribute_statement"),
+        | Change::DropMaterializedView(_)
+        | Change::CreateFunction(_)
+        | Change::DropFunction(_)
+        | Change::ReplaceFunction { .. }
+        | Change::CreateProcedure(_)
+        | Change::DropProcedure(_)
+        | Change::ReplaceProcedure { .. } => unreachable!("view and routine statements are handled by attribute_statement"),
         Change::DetachPartition { table, parent, .. } => format!("ALTER TABLE {} DETACH PARTITION {}", n(parent), n(table)),
         Change::AttachPartition { table, partition_of: p, .. } => {
             format!("ALTER TABLE {} ATTACH PARTITION {} {}", n(&p.parent), n(table), p.bound)
@@ -2266,6 +2655,8 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
                 CommentTarget::Attribute { composite: t, attribute: a } => format!("COLUMN {}.{}", n(t), quote_ident(a)),
                 CommentTarget::View(v) => format!("VIEW {}", n(v)),
                 CommentTarget::MaterializedView(m) => format!("MATERIALIZED VIEW {}", n(m)),
+                CommentTarget::Function(f) => format!("FUNCTION {}", routine_signature(f, opts)),
+                CommentTarget::Procedure(p) => format!("PROCEDURE {}", routine_signature(p, opts)),
             };
             format!("COMMENT ON {object} IS {}", comment.as_deref().map_or("NULL".to_owned(), quote_literal))
         }
@@ -2343,6 +2734,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: Vec::new(),
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -2503,6 +2895,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -2633,6 +3026,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             add("a", EnumPosition::Before("c".into())),
             Change::CreateSchema("other".into()),
@@ -2711,6 +3105,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
         ];
         let p = plan(&changes).expect("plan");
@@ -2740,6 +3135,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::RenameEnumValue { name: QualName::new("app", "mood"), from: "it's".into(), to: "new".into() },
         ];
@@ -2814,6 +3210,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
         ];
         let p = plan(&changes).expect("plan");
@@ -2944,6 +3341,7 @@ mod tests {
         Column {
             default: Some(format!("nextval('{seq}'::regclass)")),
             default_sequences: vec![QualName::new("public", seq)],
+            default_functions: Vec::new(),
             not_null: true,
             ..col("id", None)
         }
@@ -3001,6 +3399,7 @@ mod tests {
                 sequences: vec![seq.clone()],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::SetSequenceOwner { name: seq, owned_by: Some(OwnedBy { table: t.clone(), column: "id".into() }), old: None },
             Change::DropIdentity { table: t, column: "id".into(), sequence: QualName::new("public", "t_id_seq") },
@@ -4561,6 +4960,7 @@ mod tests {
                 sequences: vec![seq.clone()],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::DropNotNull { table: p.clone(), column: "w".into(), ancestors: vec![] },
             Change::SetDefault {
@@ -4570,6 +4970,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![p.clone()],
+                functions: Vec::new(),
             },
             Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p1.clone(), p.clone()] },
             Change::SetNotNull { table: c.clone(), column: "w".into(), ancestors: vec![p1.clone(), p.clone()] },
@@ -5017,6 +5418,7 @@ mod tests {
                 .iter()
                 .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
                 .collect(),
+            routine_dependencies: Vec::new(),
         }
     }
 
@@ -5030,6 +5432,7 @@ mod tests {
             reloptions: Vec::new(),
             indexes,
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 

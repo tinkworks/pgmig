@@ -49,6 +49,9 @@
 //!   again and its comments; a skipped `create_view` or `create_materialized_view` skips dependent
 //!   views, comments and indexes waiting for it; a skipped `drop_materialized_view` also skips the
 //!   explicit `drop_index` and `create_index` changes of its recreation;
+//! - a skipped `drop_function` or `drop_procedure` keeps the types its signature releases (they are
+//!   not dropped), and skips creating or replacing the same signature again and its comments; a
+//!   skipped `create_function`/`create_procedure` skips comments waiting for it;
 //!
 //! and on one column:
 //!
@@ -344,6 +347,8 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         CreateView(v) | DropView(v) => v.dependencies.iter().map(|d| &d.name).collect(),
         ReplaceView { to, .. } => to.dependencies.iter().map(|d| &d.name).collect(),
         CreateMaterializedView(m) | DropMaterializedView(m) => m.dependencies.iter().map(|d| &d.name).collect(),
+        CreateFunction(r) | DropFunction(r) | CreateProcedure(r) | DropProcedure(r) => r.dependencies.iter().map(|d| &d.name).collect(),
+        ReplaceFunction { to, .. } | ReplaceProcedure { to, .. } => to.dependencies.iter().map(|d| &d.name).collect(),
         AlterViewOptions { .. } => vec![],
         SetComment { target, .. } => match target {
             CommentTarget::Table(table)
@@ -358,7 +363,9 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
             | CommentTarget::DomainConstraint { .. }
             | CommentTarget::Attribute { .. }
             | CommentTarget::View(_)
-            | CommentTarget::MaterializedView(_) => vec![],
+            | CommentTarget::MaterializedView(_)
+            | CommentTarget::Function(_)
+            | CommentTarget::Procedure(_) => vec![],
         },
         CreateSchema(_)
         | DropSchema(_)
@@ -432,6 +439,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: Vec::new(),
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -562,6 +570,7 @@ mod tests {
             sequences: vec![],
             old_sequences: vec![],
             ancestors: vec![],
+            functions: Vec::new(),
         };
         for rename in [
             Change::RenameEnum { from: QualName::new("public", "mood"), to: "feeling".into() },
@@ -650,6 +659,7 @@ mod tests {
                 sequences: vec![],
                 old_sequences: vec![],
                 ancestors: vec![],
+                functions: Vec::new(),
             },
             Change::DropNotNull { table: t, column: "d".into(), ancestors: vec![] },
         ];
@@ -684,6 +694,7 @@ mod tests {
             sequences: vec![],
             old_sequences: vec![],
             ancestors: vec![],
+            functions: Vec::new(),
         };
         let check = Constraint {
             name: "t_m_check".into(),
@@ -838,6 +849,7 @@ mod tests {
                 .iter()
                 .map(|(n, cols)| Dependency { name: QualName::new("public", *n), columns: cols.iter().map(|c| (*c).to_owned()).collect() })
                 .collect(),
+            routine_dependencies: Vec::new(),
         }
     }
 
@@ -859,6 +871,7 @@ mod tests {
                 on_partitioned_table: false,
             }],
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         }
     }
 

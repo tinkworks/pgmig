@@ -312,6 +312,7 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                 default: default.clone(),
                 sequences: d.default_sequences.clone(),
                 old_sequences: start.default_sequences.clone(),
+                functions: d.default_functions.clone(),
                 ancestors: ancestors.clone(),
             }),
             (Some(_), None) => changes.push(Change::DropDefault {

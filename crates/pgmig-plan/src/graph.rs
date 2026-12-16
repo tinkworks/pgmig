@@ -19,7 +19,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use pgmig_model::QualName;
+use pgmig_model::{QualName, RoutineId};
 
 /// An object a step creates, drops, alters or references. Adding a kind of object means adding a
 /// variant here and declaring it in the [`Deps`] of the steps that touch it.
@@ -31,6 +31,10 @@ pub enum Object {
     View(QualName),
     /// A materialized view (`pg_class.relkind = 'm'`).
     MaterializedView(QualName),
+    /// A function or procedure by signature (`pg_proc`): functions and procedures share one
+    /// namespace, so a drop of one and a create of the other with the same signature are ordered
+    /// against each other.
+    Routine(RoutineId),
     /// A type by its `pg_type` name. Creating a table creates its row type of the same name.
     Type(QualName),
     Column(QualName, String),

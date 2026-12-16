@@ -1,0 +1,1 @@
+CREATE FUNCTION public.series(n integer) RETURNS SETOF integer LANGUAGE sql COST 50 ROWS 25 AS 'SELECT n';

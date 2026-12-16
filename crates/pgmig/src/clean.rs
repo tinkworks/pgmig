@@ -7,18 +7,19 @@
 //! needs, or dropping it would fail (`2BP01`) or take the unmanaged object with it: the schema
 //! holding it, the enum, domain, composite type or table row type a column uses (and those a kept
 //! domain is over or a kept composite type's attributes use), the sequence a default takes values from
-//! or that owns a sequence, the table, columns and key a foreign key references, the columns a
-//! constraint or index uses, the partitioned table a partition is of. Each is reported as [`Kept`]. A table that stays keeps its unmanaged
-//! indexes; managed indexes go (with their table, or alone when the table stays).
+//! or that owns a sequence, the function a default calls, the table, columns and key a foreign key
+//! references, the columns a constraint or index uses, the partitioned table a partition is of.
+//! Each is reported as [`Kept`]. A table that stays keeps its unmanaged indexes; managed indexes go
+//! (with their table, or alone when the table stays).
 //!
 //! The revisions schema is never managed, so it stays with the migration history it records.
-//! Objects pgmig does not model (functions, policies, triggers, rules) are not dropped; one that
-//! depends on a dropped object makes the plan fail, and its transaction is rolled back. A kept
-//! view or materialized view keeps what its definition references.
+//! Objects pgmig does not model (policies, triggers, rules) are not dropped; one that depends on
+//! a dropped object makes the plan fail, and its transaction is rolled back. A kept view,
+//! materialized view, function or procedure keeps what its definition or signature references.
 
 use serde::{Deserialize, Serialize};
 
-use pgmig_model::{Column, QualName, Table};
+use pgmig_model::{Column, QualName, RoutineId, Table};
 
 use crate::{Change, Conn, Model, Options, Plan, PlanOptions, Result, diff, inspect, plan_with};
 
@@ -96,6 +97,8 @@ pub fn clean_desired(full: &Model, opts: &Options) -> (Model, Vec<Kept>) {
     d.sequences.retain(|n, _| !managed.sequences.contains_key(n));
     d.views.retain(|n, _| !managed.views.contains_key(n));
     d.materialized_views.retain(|n, _| !managed.materialized_views.contains_key(n));
+    d.functions.retain(|n, _| !managed.functions.contains_key(n));
+    d.procedures.retain(|n, _| !managed.procedures.contains_key(n));
     d.tables = full
         .tables
         .iter()
@@ -163,6 +166,7 @@ enum Need {
     Constraint(QualName, String),
     View(QualName),
     MaterializedView(QualName),
+    Routine(RoutineId),
 }
 
 /// Everything the objects of `d` need, with what needs it. `full` resolves type references.
@@ -183,6 +187,9 @@ fn needs(full: &Model, d: &Model) -> Vec<(Need, String)> {
             }
             for s in &c.default_sequences {
                 out.push((Need::Sequence(s.clone()), format!("the default of {col} uses it")));
+            }
+            for f in &c.default_functions {
+                out.push((Need::Routine(f.clone()), format!("the default of {col} calls it")));
             }
         }
         for k in &t.constraints {
@@ -237,13 +244,38 @@ fn needs(full: &Model, d: &Model) -> Vec<(Need, String)> {
         let what = format!("view {}", v.name);
         out.push((Need::Schema(v.name.schema.clone()), format!("{what} is in it")));
         push_dependency_needs(full, &v.dependencies, &what, &mut out);
+        for r in &v.routine_dependencies {
+            out.push((Need::Routine(r.clone()), format!("{what} calls it")));
+        }
     }
     for m in d.materialized_views.values() {
         let what = format!("materialized view {}", m.name);
         out.push((Need::Schema(m.name.schema.clone()), format!("{what} is in it")));
         push_dependency_needs(full, &m.dependencies, &what, &mut out);
+        for r in &m.routine_dependencies {
+            out.push((Need::Routine(r.clone()), format!("{what} calls it")));
+        }
+    }
+    for r in d.functions.values() {
+        push_routine_needs(full, r, "function", &mut out);
+    }
+    for r in d.procedures.values() {
+        push_routine_needs(full, r, "procedure", &mut out);
     }
     out
+}
+
+/// The needs of a kept routine: its schema, its signature's user-defined types and its catalog
+/// dependencies.
+fn push_routine_needs(full: &Model, r: &pgmig_model::Routine, kind: &str, out: &mut Vec<(Need, String)>) {
+    let what = format!("{kind} {}", r.id());
+    out.push((Need::Schema(r.name.schema.clone()), format!("{what} is in it")));
+    for ty in r.args.iter().filter_map(|a| a.type_ref.as_ref()).chain(r.result_ref.iter()) {
+        if let Some((need, because)) = type_need(full, ty, &what) {
+            out.push((need, because));
+        }
+    }
+    push_dependency_needs(full, &r.dependencies, &what, out);
 }
 
 /// The needs of a kept view's or materialized view's model dependencies, including the table
@@ -348,6 +380,18 @@ fn restore(full: &Model, d: &mut Model, need: &Need) -> Option<String> {
             d.materialized_views.insert(n.clone(), full.materialized_views.get(n)?.clone());
             Some(format!("materialized view {n}"))
         }
+        Need::Routine(n) => {
+            if d.functions.contains_key(n) || d.procedures.contains_key(n) {
+                return None;
+            }
+            if let Some(r) = full.functions.get(n) {
+                d.functions.insert(n.clone(), r.clone());
+                Some(format!("function {n}"))
+            } else {
+                d.procedures.insert(n.clone(), full.procedures.get(n)?.clone());
+                Some(format!("procedure {n}"))
+            }
+        }
         Need::Column(n, c) => {
             let Some(t) = d.tables.get_mut(n) else { return restore_table(full, d, n) };
             if t.column(c).is_some() {
@@ -413,6 +457,7 @@ mod tests {
             default: None,
             comment: None,
             default_sequences: vec![],
+            default_functions: Vec::new(),
             identity: None,
 
             collation: None,
@@ -563,6 +608,53 @@ mod tests {
     }
 
     #[test]
+    fn routines_follow_the_clean_and_a_kept_routine_keeps_its_types() {
+        use pgmig_model::{ArgMode, Dependency, ParallelSafety, Routine, RoutineArg, RoutineId, Volatility};
+        let mut full = model();
+        let app = QualName::new("app", "mood");
+        full.enums.insert(app.clone(), Enum { name: app.clone(), labels: vec!["ok".into()], comment: None });
+        full.schemas.insert("app".into(), Schema { name: "app".into(), comment: None });
+        let name = QualName::new("public", "f");
+        let args =
+            vec![RoutineArg { mode: ArgMode::In, name: Some("m".into()), type_name: "app.mood".into(), type_ref: Some(app.clone()) }];
+        let id = RoutineId::new(name.clone(), vec!["app.mood".into()]);
+        let f = Routine {
+            name,
+            args,
+            result: Some("app.mood".into()),
+            result_ref: Some(app.clone()),
+            language: "sql".into(),
+            volatility: Volatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: vec![],
+            body: "SELECT m".into(),
+            sql_body: false,
+            comment: None,
+            dependencies: vec![Dependency { name: app.clone(), columns: vec![] }],
+        };
+        full.functions.insert(id.clone(), f);
+        // A table default that calls a routine keeps it.
+        let keep = QualName::new("public", "keep");
+        full.tables.get_mut(&keep).expect("keep").columns[0]
+            .default_functions
+            .push(RoutineId::new(QualName::new("public", "f"), vec!["app.mood".into()]));
+        let (bare, _) = clean_desired(&full, &Options::default());
+        assert!(bare.functions.is_empty());
+        let opts = Options { filter: Filter::parse::<&str, _>(&[], &["function:public.f"]).expect("filter"), ..Options::default() };
+        let (d, kept) = clean_desired(&full, &opts);
+        assert!(d.functions.contains_key(&id));
+        assert!(d.enums.contains_key(&app));
+        assert!(d.schemas.contains_key("app"));
+        let shown: Vec<String> = kept.iter().map(|k| format!("{} ({})", k.object, k.because)).collect();
+        assert_eq!(shown, ["enum app.mood (function public.f(app.mood) uses it)", "schema app (enum app.mood is in it)",]);
+    }
+
+    #[test]
     fn views_follow_the_clean_and_a_kept_view_keeps_its_table_and_columns() {
         use pgmig_model::{Dependency, View, ViewColumn, ViewOptions};
         let mut full = model();
@@ -576,6 +668,7 @@ mod tests {
                 comment: None,
                 options: ViewOptions::default(),
                 dependencies: vec![Dependency { name: QualName::new("public", "gone"), columns: vec!["id".into()] }],
+                routine_dependencies: Vec::new(),
             },
         );
         // Managed views go with the rest.

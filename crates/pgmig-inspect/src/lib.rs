@@ -7,10 +7,11 @@ use pgmig_conn::{Conn, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
+    ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
-    PartitionOf, QualName, References, ReplicaIdentity, Schema, Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn,
-    ViewOptions, inherited_constraint, inherited_index, partition_column_differs, quote_literal,
+    ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
+    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
+    quote_literal,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -29,9 +30,8 @@ const USER_SCHEMA: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema')
 
 /// `NOT EXISTS` a `pg_depend` row with `deptype = 'e'` for the object `oid` of catalog `class`:
 /// objects an extension owns (its tables, types, functions, ...) are not the schema's, so no
-/// object query admits them. Functions and views are not modeled yet; the exclusion that
-/// matters today is over `pg_class` relations and `pg_type` types (and constraints, in case an
-/// extension adds one to a table of the schema).
+/// object query admits them (over `pg_class` relations, `pg_type` types, `pg_proc` routines, and
+/// constraints, in case an extension adds one to a table of the schema).
 fn not_owned_by_extension(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend depe WHERE depe.deptype = 'e' AND depe.classid = '{class}'::regclass AND depe.objid = {oid})"
@@ -288,6 +288,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
             type_ref: type_ref(&row),
             comment: row.get(8).cloned().flatten(),
             default_sequences,
+            default_functions: Vec::new(),
             identity,
             collation: qual_name(&row, 12, 13),
             generated: generated_column,
@@ -370,6 +371,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     }
 
     inspect_views(conn, &mut model, &mut attnames)?;
+    inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
 
@@ -399,6 +401,7 @@ fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(Qu
             comment: row.get(4).cloned().flatten(),
             options,
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         model.views.insert(name, view);
     }
@@ -429,6 +432,7 @@ fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(Qu
             reloptions,
             indexes: Vec::new(),
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         model.materialized_views.insert(name, mv);
     }
@@ -519,6 +523,217 @@ fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(Qu
         m.dependencies.sort_by(|a, b| a.name.cmp(&b.name));
     }
     Ok(())
+}
+
+/// Functions and procedures (`pg_proc.prokind` `'f'` and `'p'`): their signature, return type,
+/// attributes, body, comment and the modeled types their signature references.
+///
+/// Argument types come from `proargtypes`/`proallargtypes`, formatted with `format_type`, rather
+/// than `pg_get_function_identity_arguments`: pgmem omits the `IN` keyword for procedure arguments
+/// there (tinkworks/pgmem#385), and the types are the identity Postgres uses. Argument defaults
+/// are not modeled yet (tinkworks/pgmem#384).
+fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
+    let what = "routines";
+    let owned = not_owned_by_extension("pg_proc", "p.oid");
+    // tinkworks/pgmem#387: pgmem flattens `BEGIN ATOMIC` into `prosrc`, has no `prosqlbody` value
+    // and lacks `pg_get_function_sqlbody`. Probe `pg_proc` for the function before naming it in a
+    // query, and fall back to `prosrc` (string body) where it is absent.
+    let has_sql_body = !run(
+        conn,
+        "routine sql body support",
+        "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.proname = 'pg_get_function_sqlbody' AND n.nspname = 'pg_catalog' LIMIT 1",
+    )?
+    .is_empty();
+    let (body_expr, sql_body_expr) = if has_sql_body {
+        ("COALESCE(pg_get_function_sqlbody(p.oid), p.prosrc, '')", "p.prosqlbody IS NOT NULL")
+    } else {
+        ("COALESCE(p.prosrc, '')", "false")
+    };
+    let routines = format!(
+        "SELECT n.nspname, p.proname, p.oid, p.prokind, l.lanname, p.provolatile, p.proisstrict, p.prosecdef, \
+                p.proleakproof, p.proparallel, p.procost::text, p.prorows::text, p.proconfig, {body_expr} AS body, \
+                pg_get_function_result(p.oid), obj_description(p.oid, 'pg_proc'), rn.nspname, \
+                COALESCE(re.typname, rt.typname), {sql_body_expr} AS sql_body \
+         FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_language l ON l.oid = p.prolang \
+         LEFT JOIN pg_type rt ON rt.oid = p.prorettype \
+         LEFT JOIN pg_type re ON re.typarray = rt.oid \
+         LEFT JOIN pg_namespace rn ON rn.oid = COALESCE(re.typnamespace, rt.typnamespace) \
+         WHERE {USER_SCHEMA} AND {owned} AND p.prokind IN ('f', 'p') ORDER BY 1, 2, 3"
+    );
+    let mut by_oid: BTreeMap<String, (bool, Routine)> = BTreeMap::new();
+    for row in run(conn, what, &routines)? {
+        let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let oid = text(&row, 2, what)?;
+        // Aggregates (`a`) and window functions (`w`) are not functions; ignore any other kind.
+        let procedure = match text(&row, 3, what)?.as_str() {
+            "f" => false,
+            "p" => true,
+            _ => continue,
+        };
+        let result = row.get(14).cloned().flatten();
+        let result_ref = if procedure { None } else { user_type(&row, 16, 17) };
+        let mut config = row.get(12).cloned().flatten().map(|printed| text_array(&printed)).unwrap_or_default();
+        config.sort();
+        let routine = Routine {
+            name,
+            args: Vec::new(),
+            result,
+            result_ref,
+            language: text(&row, 4, what)?,
+            volatility: Volatility::from_catalog(&text(&row, 5, what)?).unwrap_or_default(),
+            strict: text(&row, 6, what)? == "t",
+            security_definer: text(&row, 7, what)? == "t",
+            leakproof: text(&row, 8, what)? == "t",
+            parallel_safety: ParallelSafety::from_catalog(&text(&row, 9, what)?).unwrap_or_default(),
+            cost: text(&row, 10, what)?,
+            rows: text(&row, 11, what)?,
+            config,
+            body: text(&row, 13, what)?,
+            sql_body: row.get(18).cloned().flatten().as_deref() == Some("t"),
+            comment: row.get(15).cloned().flatten(),
+            dependencies: Vec::new(),
+        };
+        by_oid.insert(oid, (procedure, routine));
+    }
+
+    let what = "routine arguments";
+    let arguments = format!(
+        "SELECT p.oid, a.ord, format_type(a.typ, NULL), a.mode, a.name, tn.nspname, COALESCE(te.typname, t.typname) \
+         FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         LEFT JOIN LATERAL ( \
+             SELECT t.typ, t.ord, CASE WHEN p.proargmodes IS NULL THEN 'i' ELSE p.proargmodes[t.ord] END AS mode, \
+                    COALESCE(p.proargnames[t.ord], '') AS name \
+             FROM unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) WITH ORDINALITY AS t(typ, ord) \
+         ) a ON true \
+         LEFT JOIN pg_type t ON t.oid = a.typ \
+         LEFT JOIN pg_type te ON te.typarray = t.oid \
+         LEFT JOIN pg_namespace tn ON tn.oid = COALESCE(te.typnamespace, t.typnamespace) \
+         WHERE {USER_SCHEMA} AND {owned} AND p.prokind IN ('f', 'p') AND a.ord IS NOT NULL ORDER BY 1, 2"
+    );
+    for row in run(conn, what, &arguments)? {
+        let Some((_, routine)) = by_oid.get_mut(&text(&row, 0, what)?) else { continue };
+        let mode_code = text(&row, 3, what)?;
+        // TABLE columns (`t`) are the function's `RETURNS TABLE (...)` result, not arguments in
+        // its signature or `CREATE` argument list; `pg_get_function_arguments` omits them too. A
+        // user-defined type they name is still a dependency.
+        if mode_code == "t" {
+            if let Some(t) = user_type(&row, 5, 6) {
+                add_routine_dependency(routine, t);
+            }
+            continue;
+        }
+        let mode = ArgMode::from_catalog(&mode_code).unwrap_or_default();
+        let arg_name = text(&row, 4, what)?;
+        let arg = RoutineArg {
+            mode,
+            name: (!arg_name.is_empty()).then_some(arg_name),
+            type_name: text(&row, 2, what)?,
+            type_ref: user_type(&row, 5, 6),
+        };
+        routine.args.push(arg);
+    }
+
+    let what = "routine dependencies";
+    let deps = format!(
+        "SELECT d.objid::text, tn.nspname, COALESCE(te.typname, t.typname) \
+         FROM pg_depend d \
+         JOIN pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_type t ON d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid \
+         LEFT JOIN pg_type te ON te.typarray = t.oid \
+         JOIN pg_namespace tn ON tn.oid = COALESCE(te.typnamespace, t.typnamespace) \
+         WHERE {USER_SCHEMA} AND {owned} AND p.prokind IN ('f', 'p') \
+           AND tn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(tn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 3"
+    );
+    for row in run(conn, what, &deps)? {
+        let Some((_, routine)) = by_oid.get_mut(&text(&row, 0, what)?) else { continue };
+        let dep = QualName::new(text(&row, 1, what)?, text(&row, 2, what)?);
+        add_routine_dependency(routine, dep);
+    }
+    let what = "column default functions";
+    let default_functions = format!(
+        "SELECT n.nspname, c.relname, a.attname, d.refobjid::text \
+         FROM pg_attrdef ad \
+         JOIN pg_class c ON c.oid = ad.adrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+         JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid \
+         WHERE d.refclassid = 'pg_proc'::regclass AND c.relkind IN ('r', 'p') \
+           AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA} AND {owned_table} \
+         ORDER BY 1, 2, 3, 4",
+        owned_table = not_owned_by_extension("pg_class", "c.oid")
+    );
+    for row in run(conn, what, &default_functions)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let column = text(&row, 2, what)?;
+        let oid = text(&row, 3, what)?;
+        let Some((_, routine)) = by_oid.get(&oid) else { continue };
+        let id = routine.id();
+        if let Some(col) = model.tables.get_mut(&table).and_then(|t| t.columns.iter_mut().find(|c| c.name == column))
+            && !col.default_functions.contains(&id)
+        {
+            col.default_functions.push(id);
+        }
+    }
+    let what = "view routine dependencies";
+    let view_routines = format!(
+        "SELECT n.nspname, c.relname, d.refobjid::text \
+         FROM pg_rewrite r \
+         JOIN pg_class c ON c.oid = r.ev_class \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+         WHERE d.refclassid = 'pg_proc'::regclass AND c.relkind IN ('v', 'm') \
+           AND {USER_SCHEMA} AND {owned_view} \
+         ORDER BY 1, 2, 3",
+        owned_view = not_owned_by_extension("pg_class", "c.oid")
+    );
+    for row in run(conn, what, &view_routines)? {
+        let view = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let oid = text(&row, 2, what)?;
+        let Some((_, routine)) = by_oid.get(&oid) else { continue };
+        let id = routine.id();
+        if let Some(v) = model.views.get_mut(&view) {
+            if !v.routine_dependencies.contains(&id) {
+                v.routine_dependencies.push(id);
+            }
+        } else if let Some(m) = model.materialized_views.get_mut(&view)
+            && !m.routine_dependencies.contains(&id)
+        {
+            m.routine_dependencies.push(id);
+        }
+    }
+    for (procedure, mut routine) in by_oid.into_values() {
+        // The signature's types are dependencies too, even where pg_depend does not record them.
+        let refs: Vec<QualName> =
+            routine.args.iter().filter_map(|a| a.type_ref.clone()).chain(routine.result_ref.iter().cloned()).collect();
+        for r in refs {
+            add_routine_dependency(&mut routine, r);
+        }
+        routine.dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+        let id = routine.id();
+        if procedure {
+            model.procedures.insert(id, routine);
+        } else {
+            model.functions.insert(id, routine);
+        }
+    }
+    for v in model.views.values_mut() {
+        v.routine_dependencies.sort();
+    }
+    for m in model.materialized_views.values_mut() {
+        m.routine_dependencies.sort();
+    }
+    Ok(())
+}
+fn add_routine_dependency(routine: &mut Routine, name: QualName) {
+    if !routine.dependencies.iter().any(|d| d.name == name) {
+        routine.dependencies.push(Dependency { name, columns: Vec::new() });
+    }
 }
 
 /// Adds `dep` (and a referenced column, when known) to `view`'s dependencies, merging columns of

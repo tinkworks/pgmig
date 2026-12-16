@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pgmig::api::{self, DiffRequest, ErrorCode, PlanApplyRequest};
-use pgmig::{ChangeKind, Error, Options, ShadowSpec, Source, apply};
+use pgmig::{ChangeKind, Error, Filter, Options, ShadowSpec, Source, apply};
 
 use crate::support::{TestDb, backend_name, postgres_dsn};
 
@@ -312,9 +312,8 @@ fn a_hint_in_schema_mode_prints_unqualified_names() {
 }
 
 #[test]
-fn a_hint_whose_copy_cannot_be_made_says_so() {
-    // The copy is rebuilt from what pgmig models, which has no functions: a default that calls one
-    // cannot be copied, so the rename cannot be checked and nothing is guessed.
+fn a_hint_copies_a_function_a_default_calls() {
+    // Functions are modeled: the copy includes the function before the table whose default calls it.
     let t = Tmp::new();
     let (shadow, _keep) = shadow();
     let from = t.sql(
@@ -325,11 +324,28 @@ fn a_hint_whose_copy_cannot_be_made_says_so() {
         "to.sql",
         "CREATE FUNCTION f() RETURNS integer LANGUAGE sql AS 'SELECT 1';\n-- pgmig:rename column public.t.a b\nCREATE TABLE t (id integer DEFAULT f(), b text);\n",
     );
-    let err = pgmig::schema_diff(&from, &to, &shadow, &Options::default()).expect_err("no copy");
-    assert!(matches!(&err, Error::RenameSetup { statement, .. } if statement.contains("CREATE TABLE")), "{err}");
-    assert_eq!(api::ApiError::from(&err).code, ErrorCode::RenameHint);
+    let res = pgmig::schema_diff(&from, &to, &shadow, &Options::default()).expect("rename");
+    assert_eq!(res.statements, ["ALTER TABLE public.t RENAME COLUMN a TO b"]);
 }
 
+#[test]
+fn a_hint_copies_a_needed_function_left_out_by_the_filter() {
+    // A managed table's default calls the function; the copy keeps what the table needs from the
+    // current state even when the filter leaves the function out, as it does for foreign keys.
+    let t = Tmp::new();
+    let (shadow, _keep) = shadow();
+    let from = t.sql(
+        "from.sql",
+        "CREATE FUNCTION f() RETURNS integer LANGUAGE sql AS 'SELECT 1';\nCREATE TABLE t (id integer DEFAULT f(), a text);\n",
+    );
+    let to = t.sql(
+        "to.sql",
+        "CREATE FUNCTION f() RETURNS integer LANGUAGE sql AS 'SELECT 1';\n-- pgmig:rename column public.t.a b\nCREATE TABLE t (id integer DEFAULT f(), b text);\n",
+    );
+    let opts = Options { filter: Filter::parse::<&str, _>(&[], &["function:public.f"]).expect("filter"), ..Options::default() };
+    let res = pgmig::schema_diff(&from, &to, &shadow, &opts).expect("rename");
+    assert_eq!(res.statements, ["ALTER TABLE public.t RENAME COLUMN a TO b"]);
+}
 #[test]
 fn migrate_diff_writes_the_renames_and_reports_the_hints() {
     let t = Tmp::new();
