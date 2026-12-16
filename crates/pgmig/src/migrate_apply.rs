@@ -125,6 +125,7 @@ use pgmig_migrate::history::{self, Pending};
 use pgmig_migrate::revisions::{Kind, Revision, Table};
 use serde::{Deserialize, Serialize};
 
+use crate::schema_migrations::SchemaMigrations;
 use crate::{Conn, Error, MigrationDir, Result};
 
 /// How pending files are grouped into transactions.
@@ -189,6 +190,38 @@ impl From<ExecOrder> for history::ExecOrder {
     }
 }
 
+/// Which advisory lock key `migrate apply` and `migrate set` take on the target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LockMode {
+    /// pgmig's own lock: the first 8 bytes of the SHA-256 of the lock name, by default
+    /// `pgmig:<revisions schema>`.
+    #[default]
+    Pgmig,
+    /// The lock of the `schema_migrations` table layout: CRC-32 of
+    /// `<current_schema>\0schema_migrations\0<current_database>` multiplied by 1486364155 in
+    /// wrapping `u32`, so pgmig excludes a runner that uses the same table layout.
+    #[serde(rename = "golang-migrate")]
+    GolangMigrate,
+}
+
+impl LockMode {
+    pub fn parse(s: &str) -> Option<LockMode> {
+        match s {
+            "pgmig" => Some(LockMode::Pgmig),
+            "golang-migrate" => Some(LockMode::GolangMigrate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockMode::Pgmig => "pgmig",
+            LockMode::GolangMigrate => "golang-migrate",
+        }
+    }
+}
+
 /// The default [`ApplyOptions::lock_timeout_ms`].
 pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 10_000;
 
@@ -202,6 +235,8 @@ pub struct ApplyOptions {
     pub lock: bool,
     /// The lock's name; `None` is `pgmig:<revisions_schema>`.
     pub lock_name: Option<String>,
+    /// Which advisory lock key to take.
+    pub lock_mode: LockMode,
     /// How long to wait for the lock; 0 tries once.
     pub lock_timeout_ms: u64,
     /// SQL run right after each `BEGIN`.
@@ -229,6 +264,7 @@ impl Default for ApplyOptions {
             exec_order: ExecOrder::Linear,
             lock: true,
             lock_name: None,
+            lock_mode: LockMode::Pgmig,
             lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
             before_sql: None,
             after_sql: None,
@@ -424,6 +460,8 @@ struct Job<'a, 'b> {
     p: &'b Prepared<'a>,
     resume: Option<Revision>,
     mode: TxMode,
+    /// The numeric version to record in a `schema_migrations` table, when one exists.
+    numeric: Option<i64>,
 }
 
 impl Job<'_, '_> {
@@ -501,7 +539,38 @@ fn check_options(opts: &ApplyOptions) -> Result<()> {
     if opts.lock_name.as_deref() == Some("") {
         return Err(Error::Options("the lock name must not be empty".into()));
     }
+    if opts.lock_mode == LockMode::GolangMigrate {
+        if opts.lock_name.is_some() {
+            return Err(Error::Options(
+                "lock_mode golang-migrate derives its advisory lock key from schema_migrations and cannot be combined with lock_name"
+                    .into(),
+            ));
+        }
+        if !opts.lock {
+            return Err(Error::Options("lock_mode golang-migrate takes its advisory lock and cannot be combined with no_lock".into()));
+        }
+    }
     Ok(())
+}
+
+/// The advisory lock's display name and key for `mode`: pgmig's SHA-256 name key, or the
+/// `schema_migrations` layout key from `current_schema()` and `current_database()`.
+pub(crate) fn lock_identity(conn: &mut Conn, mode: LockMode, lock_name: Option<&str>, revisions_schema: &str) -> Result<(String, i64)> {
+    match mode {
+        LockMode::Pgmig => {
+            let name = lock_name.map(str::to_owned).unwrap_or_else(|| history::default_lock_name(revisions_schema));
+            let key = history::lock_key(&name);
+            Ok((name, key))
+        }
+        LockMode::GolangMigrate => {
+            let rows = conn.query("SELECT current_database(), current_schema()")?;
+            let row = rows.first();
+            let database = row.and_then(|r| r.first()).and_then(Option::as_deref).unwrap_or("").to_owned();
+            let schema = row.and_then(|r| r.get(1)).and_then(Option::as_deref).unwrap_or("").to_owned();
+            let key = history::schema_migrations_lock_key(&schema, &database);
+            Ok((format!("schema_migrations:{schema}"), key))
+        }
+    }
 }
 
 /// Everything about the run that needs no connection: the options, the sum file, imports refused,
@@ -515,12 +584,13 @@ fn prepare_all<'a>(dir: &'a MigrationDir, opts: &ApplyOptions) -> Result<Vec<Pre
 
 /// [`apply_with_conn`] with the files already prepared by [`prepare_all`].
 fn apply_prepared(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &ApplyOptions) -> Result<MigrateApplyReport> {
-    let key = history::lock_key(&opts.lock_name());
-    if opts.lock {
-        lock(conn, &opts.lock_name(), key, Duration::from_millis(opts.lock_timeout_ms))?;
+    let identity =
+        if opts.lock { Some(lock_identity(conn, opts.lock_mode, opts.lock_name.as_deref(), &opts.revisions_schema)?) } else { None };
+    if let Some((name, key)) = &identity {
+        lock(conn, name, *key, Duration::from_millis(opts.lock_timeout_ms))?;
     }
     let res = locked(conn, dir, prepared, opts);
-    if opts.lock {
+    if let Some((_, key)) = identity {
         // The session's end releases it too; an error here would only hide the result.
         let _ = conn.query(&format!("SELECT pg_advisory_unlock({key})"));
     }
@@ -838,17 +908,92 @@ pub(crate) fn lock(conn: &mut Conn, name: &str, key: i64, timeout: Duration) -> 
 /// The run, with the lock held.
 fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &ApplyOptions) -> Result<MigrateApplyReport> {
     let prepared_of = |f: &pgmig_migrate::File| prepared.iter().find(|p| std::ptr::eq(p.file, f)).expect("every file is prepared");
+    // A target with the schema_migrations(version bigint, dirty boolean) table: its single row is
+    // a trusted history up to a clean numeric version. A dirty row refuses the run before anything
+    // else is read or written.
+    let (sm_table, sm_version) = match crate::schema_migrations::read(conn)? {
+        Some((table, version)) => (Some(table), version),
+        None => (None, None),
+    };
     let before = Table::open(conn, &opts.revisions_schema)?;
     let history = match &before {
         Some(t) => t.read(conn)?,
         None => Vec::new(),
     };
-    let mut baselined: Vec<Revision> =
-        baseline_files(dir, &history, opts)?.into_iter().map(|f| baseline_revision(prepared_of(f))).collect();
+    let table_name = before.as_ref().map_or_else(|| format!("{}.pgmig_revisions", opts.revisions_schema), Table::name);
+    if sm_table.is_some() {
+        for f in dir.files() {
+            crate::schema_migrations::numeric_version(&f.version, &dir.path.join(&f.name))?;
+        }
+    }
+    let mut schema_baselined: Vec<Revision> = Vec::new();
+    if let Some(version) = sm_version {
+        let n = version.to_string();
+        if !dir.files().iter().any(|f| pgmig_migrate::compare_versions(&f.version, &n).is_eq()) {
+            return Err(Error::SchemaMigrationsMissingVersion { version, dir: dir.path.clone() });
+        }
+        // pgmig's own revisions table must agree with the clean schema_migrations version: complete
+        // rows can be older or equal (with their file unchanged), never newer; an incomplete row
+        // at or before it conflicts, while a newer incomplete row is an interrupted migration to
+        // resume.
+        for r in &history {
+            let Some(f) = dir.files().iter().find(|f| pgmig_migrate::compare_versions(&f.version, &r.version).is_eq()) else {
+                return Err(Error::SchemaMigrationsConflict {
+                    version,
+                    table: table_name.clone(),
+                    reason: format!("records version {} which no file of {} has", r.version, dir.path.display()),
+                });
+            };
+            let after = pgmig_migrate::compare_versions(&r.version, &n).is_gt();
+            if r.is_complete() {
+                if after {
+                    return Err(Error::SchemaMigrationsConflict {
+                        version,
+                        table: table_name.clone(),
+                        reason: format!("records version {} as applied, newer than schema_migrations version {version}", r.version),
+                    });
+                }
+                if r.hash != f.hash() {
+                    return Err(Error::SchemaMigrationsConflict {
+                        version,
+                        table: table_name.clone(),
+                        reason: format!("records version {} for a file that has changed since it was applied", r.version),
+                    });
+                }
+            } else if !after {
+                return Err(Error::SchemaMigrationsConflict {
+                    version,
+                    table: table_name.clone(),
+                    reason: format!(
+                        "records version {} as started but not complete, which conflicts with clean schema_migrations version {version}",
+                        r.version
+                    ),
+                });
+            }
+        }
+        schema_baselined = dir
+            .files()
+            .iter()
+            .filter(|f| {
+                pgmig_migrate::compare_versions(&f.version, &n).is_le()
+                    && !history.iter().any(|r| r.is_complete() && pgmig_migrate::compare_versions(&r.version, &f.version).is_eq())
+            })
+            .map(|f| baseline_revision(prepared_of(f)))
+            .collect();
+    }
+    // An explicit --baseline is checked against both histories: already covered by schema_migrations
+    // (its version is at or before the schema_migrations version) it is ignored as already applied;
+    // beyond it, the database has history without that version and is refused.
+    let effective_history: Vec<Revision> = history.iter().cloned().chain(schema_baselined.iter().cloned()).collect();
+    let explicit = baseline_files(dir, &effective_history, opts)?;
+    let mut baselined = schema_baselined;
+    baselined.extend(explicit.into_iter().map(|f| baseline_revision(prepared_of(f))));
     let mut baseline_skipped = false;
-    // Without history: a baseline applies only to a database that holds objects; an empty one
-    // runs every file. Without a baseline, one that holds objects is refused unless allowed.
-    if history.is_empty() && !dir.files().is_empty() && (!baselined.is_empty() || !opts.allow_dirty) {
+    // Without schema_migrations history: a baseline applies only to a database that holds objects;
+    // an empty one runs every file. Without a baseline, one that holds objects is refused unless
+    // allowed. A schema_migrations baseline is trusted even when no other objects exist: the table
+    // itself records the history.
+    if sm_version.is_none() && history.is_empty() && !dir.files().is_empty() && (!baselined.is_empty() || !opts.allow_dirty) {
         let objects = existing_objects(conn, &opts.revisions_schema)?;
         if objects.is_empty() {
             baseline_skipped = !baselined.is_empty();
@@ -864,11 +1009,25 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
             if !baselined.is_empty() {
                 record_baseline(conn, t, &baselined)?;
             }
+            // An explicit --baseline on a target with an empty schema_migrations table records
+            // the same version there, so the shared history reflects the baselined files.
+            if sm_version.is_none() && !baselined.is_empty() {
+                let max = baselined
+                    .iter()
+                    .filter_map(|r| {
+                        let d = r.version.trim_start_matches('0');
+                        let d = if d.is_empty() { "0" } else { d };
+                        d.parse::<i64>().ok()
+                    })
+                    .max();
+                if let (Some(sm), Some(max)) = (&sm_table, max) {
+                    crate::schema_migrations::set_version(conn, sm, max, false)?;
+                }
+            }
             t.read(conn)?
         }
         None => Vec::new(),
     };
-    let table_name = table.as_ref().map_or_else(|| format!("{}.pgmig_revisions", opts.revisions_schema), Table::name);
     let status = history::pending(dir, &rows, opts.exec_order.into(), &table_name)?;
     let limit = opts.limit.unwrap_or(usize::MAX);
     let mut jobs = Vec::new();
@@ -892,7 +1051,11 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         if let Some(r) = &resume {
             check_resume(p, r)?;
         }
-        jobs.push(Job { p, resume, mode });
+        let numeric = match &sm_table {
+            Some(_) => Some(crate::schema_migrations::numeric_version(&p.file.version, &p.path)?),
+            None => None,
+        };
+        jobs.push(Job { p, resume, mode, numeric });
     }
 
     let mut reports: Vec<FileReport> = Vec::new();
@@ -930,7 +1093,7 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
     if !opts.dry_run && !jobs.is_empty() {
         let table = table.expect("ensured");
         let started = Instant::now();
-        let res = run(conn, &table, &jobs, opts, &mut out.files[first_job..]);
+        let res = run(conn, &table, &jobs, opts, &mut out.files[first_job..], sm_table.as_ref());
         out.execution_ms = elapsed(started);
         let ran = &out.files[first_job..];
         out.applied = ran.iter().filter(|r| r.status == FileStatus::Applied).count();
@@ -1003,8 +1166,9 @@ fn existing_objects(conn: &mut Conn, revisions_schema: &str) -> Result<Vec<Strin
     let queries = [
         format!(
             "SELECT c.relkind, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'c') AND {user} AND {}",
-            not_extension("pg_class", "c")
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'c') AND {user} AND {} AND NOT {}",
+            not_extension("pg_class", "c"),
+            pgmig_inspect::is_schema_migrations_table("c", "n")
         ),
         format!(
             "SELECT t.typtype, n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
@@ -1070,8 +1234,16 @@ fn check_resume(p: &Prepared, r: &Revision) -> Result<()> {
 }
 
 /// Run the jobs, recording in `reports` (one per job) each file's time and statement timings; after
-/// a failure, what became of each file.
-fn run(conn: &mut Conn, table: &Table, jobs: &[Job], opts: &ApplyOptions, reports: &mut [FileReport]) -> Result<()> {
+/// a failure, what became of each file. When `schema_migrations` exists, each successfully applied
+/// file updates its single row to the file's numeric version with `dirty = false`.
+fn run(
+    conn: &mut Conn,
+    table: &Table,
+    jobs: &[Job],
+    opts: &ApplyOptions,
+    reports: &mut [FileReport],
+    sm: Option<&SchemaMigrations>,
+) -> Result<()> {
     if opts.tx_mode == TxMode::All {
         let started = Instant::now();
         let mut current: Option<usize> = None;
@@ -1093,6 +1265,7 @@ fn run(conn: &mut Conn, table: &Table, jobs: &[Job], opts: &ApplyOptions, report
                 let done = in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, &mut reports[i]);
                 reports[i].execution_ms = elapsed(t);
                 done?;
+                record_layout_version(conn, sm, j, true)?;
                 in_file = false;
             }
             hook(conn, "after_sql", opts.after_sql.as_deref())?;
@@ -1139,7 +1312,8 @@ fn run(conn: &mut Conn, table: &Table, jobs: &[Job], opts: &ApplyOptions, report
                 hook(conn, "before_sql", opts.before_sql.as_deref())?;
                 table.replace(conn, &rev, false)?;
                 no_transaction(conn, table, j, &mut rev, t, rep)?;
-                hook(conn, "after_sql", opts.after_sql.as_deref())
+                hook(conn, "after_sql", opts.after_sql.as_deref())?;
+                record_layout_version(conn, sm, j, false)
             })()
         } else {
             (|| -> std::result::Result<(), Failure> {
@@ -1148,6 +1322,7 @@ fn run(conn: &mut Conn, table: &Table, jobs: &[Job], opts: &ApplyOptions, report
                 table.replace(conn, &rev, true)?;
                 in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, rep)?;
                 hook(conn, "after_sql", opts.after_sql.as_deref())?;
+                record_layout_version(conn, sm, j, true)?;
                 step(conn, "COMMIT")
             })()
         };
@@ -1189,6 +1364,15 @@ fn run(conn: &mut Conn, table: &Table, jobs: &[Job], opts: &ApplyOptions, report
         }
     }
     Ok(())
+}
+
+/// Record the file's numeric version in the target's `schema_migrations` row when one exists:
+/// inside the caller's transaction (`in_tx`, so a rollback leaves the previous version) or in a
+/// transaction of its own.
+fn record_layout_version(conn: &mut Conn, sm: Option<&SchemaMigrations>, j: &Job, in_tx: bool) -> std::result::Result<(), Failure> {
+    let (Some(table), Some(version)) = (sm, j.numeric) else { return Ok(()) };
+    crate::schema_migrations::set_version(conn, table, version, in_tx)
+        .map_err(|source| Failure::Step { step: "updating schema_migrations".to_owned(), source })
 }
 
 fn timing(index: usize, s: &pgmig_sql::Statement, began: Instant) -> StatementTiming {

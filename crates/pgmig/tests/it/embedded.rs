@@ -101,6 +101,35 @@ fn embedded_migrations_get_the_directory_checks() {
     assert_eq!(status.issues.iter().map(|i| i.kind).collect::<Vec<_>>(), [IssueKind::Directory], "{status:?}");
 }
 
+/// Embedded migrations accept up/down pairs: down entries are ignored, the sum covers the up
+/// files under their own names, and the report uses those names and descriptions.
+#[test]
+fn embedded_migrations_ignore_down_files() {
+    let server = pgmem::Server::start().expect("start pgmem");
+    let dir = std::env::temp_dir().join(format!("pgmig_embedded_updown_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let up_name = "000001_users.up.sql";
+    let down_name = "000001_users.down.sql";
+    std::fs::write(dir.join(up_name), "CREATE TABLE users (id int);\n").expect("write up");
+    std::fs::write(dir.join(down_name), "DROP TABLE users;\n").expect("write down");
+    let (sum, _) = pgmig::migrate_hash(&dir).expect("hash");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let files = [(up_name, "CREATE TABLE users (id int);\n"), (down_name, "DROP TABLE users;\n")];
+    let mut migrator = Migrator::embedded(files, Some(sum.render().as_bytes()), caller_conn(&server)).expect("built");
+    let report = migrator.apply(&ApplyOptions::default()).expect("apply");
+    assert_eq!(report.files.len(), 1);
+    assert_eq!((report.files[0].file.as_str(), report.files[0].version.as_str()), (up_name, "000001"));
+    let status = migrator.status(DEFAULT_SCHEMA).expect("status");
+    assert!(status.is_up_to_date(), "{status:?}");
+    assert_eq!(status.files.len(), 1);
+    assert_eq!(
+        (status.files[0].file.as_str(), status.files[0].version.as_str(), status.files[0].description.as_str()),
+        (up_name, "000001", "users")
+    );
+}
+
 /// `-- pgmig:import` is refused in an embedded migration, as in a directory file. The sum for this
 /// one file is hashed with a throwaway directory, only to build it: the migrator sees pairs.
 #[test]

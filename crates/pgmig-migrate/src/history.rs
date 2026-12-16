@@ -138,6 +138,27 @@ pub fn default_lock_name(revisions_schema: &str) -> String {
     format!("pgmig:{revisions_schema}")
 }
 
+/// CRC-32 (IEEE 802.3, reflected polynomial `0xedb88320`, the same as `zlib.crc32`) of `bytes`.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// The advisory lock key of the `schema_migrations` table layout for `schema` and `database`:
+/// `crc32_ieee("<schema>\0schema_migrations\0<database>") * 1486364155`, wrapping in `u32` and
+/// widening to `i64` (so it is non-negative, as `pg_advisory_lock(bigint)` receives it).
+pub fn schema_migrations_lock_key(schema: &str, database: &str) -> i64 {
+    let key = format!("{schema}\0schema_migrations\0{database}");
+    i64::from(crc32_ieee(key.as_bytes()).wrapping_mul(1_486_364_155))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -226,5 +247,17 @@ mod tests {
         for (s, ok) in [("linear", true), ("linear-skip", true), ("non-linear", true), ("nonlinear", false)] {
             assert_eq!(ExecOrder::parse(s).map(ExecOrder::as_str) == Some(s), ok);
         }
+    }
+
+    #[test]
+    fn crc32_and_schema_migrations_lock_key_match_the_known_formula() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
+        assert_eq!(crc32_ieee(b"public\0schema_migrations\0appdb"), 0x6d92_e4a9);
+        assert_eq!(schema_migrations_lock_key("public", "appdb"), 4_014_298_803);
+        let expected = i64::from(crc32_ieee(b"public\0schema_migrations\0appdb").wrapping_mul(1_486_364_155));
+        assert_eq!(schema_migrations_lock_key("public", "appdb"), expected);
+        assert!(schema_migrations_lock_key("public", "appdb") >= 0);
+        assert_ne!(schema_migrations_lock_key("public", "appdb"), schema_migrations_lock_key("ops", "appdb"));
     }
 }

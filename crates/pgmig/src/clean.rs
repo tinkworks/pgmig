@@ -55,6 +55,9 @@ pub struct SchemaClean {
 pub fn schema_plan_clean(target: &str, opts: &Options) -> Result<SchemaClean> {
     opts.validate()?;
     let mut conn = Conn::connect(target)?;
+    // Schemas that hold a legacy schema_migrations table stay even when their managed objects are
+    // dropped: dropping the schema would drop the table pgmig never manages.
+    let protected = pgmig_inspect::schema_migrations_schemas(&mut conn)?;
     let full = inspect(&mut conn)?;
     let first = |rows: Vec<pgmig_conn::Row>| rows.into_iter().next().and_then(|r| r.into_iter().next().flatten());
     let database = first(conn.query("SELECT current_database()")?).unwrap_or_default();
@@ -64,7 +67,12 @@ pub fn schema_plan_clean(target: &str, opts: &Options) -> Result<SchemaClean> {
     // Local when the target names only this machine (a published container port reports the
     // container's address) or the server says so (a name that resolves to loopback).
     let local = Conn::is_local_target(target)? || server_local;
-    let (desired, kept) = clean_desired(&full, opts);
+    let (mut desired, kept) = clean_desired(&full, opts);
+    for schema in &protected {
+        if let Some(s) = full.schemas.get(schema) {
+            desired.schemas.entry(schema.clone()).or_insert_with(|| s.clone());
+        }
+    }
     let changes = diff(&opts.managed(&full), &opts.managed(&desired));
     let plan = plan_with(&changes, &PlanOptions::default())?;
     Ok(SchemaClean { database, server_address, local, plan, changes, kept })

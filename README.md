@@ -268,6 +268,55 @@ A failure prints the usual error object (`code` `migration`, `message`, `sqlstat
 | `execution_ms` | The run, hooks and bookkeeping included. Times are whole milliseconds. |
 | `baseline_skipped` | `--baseline` was ignored because the database is empty. |
 
+### Migration directory layouts and `migrate import`
+
+A migration directory holds `<version>_<description>.sql` files directly in the directory plus
+`pgmig.sum`. The up/down pair layout is read too: `<version>_<description>.up.sql` is the migration
+(version and description as in its plain name, file name kept in `pgmig.sum` and in reports), and a
+matching `<version>_<description>.down.sql` is left on disk and ignored. Plain and up files can be
+mixed as long as no two migrations share a version; other `.sql` files are still a name error.
+`migrate rm` and `migrate edit` act on the up file only and leave down files untouched.
+
+`pgmig migrate import --from golang-migrate --dir <dir>` converts that up/down pair layout to
+pgmig's format in place: each `<version>_<name>.up.sql` is renamed to `<version>_<name>.sql` (the
+version digits stay as written, so `000001_users.up.sql` becomes `000001_users.sql`), `.down.sql`
+files stay untouched, and `pgmig.sum` is written over the resulting migrations. Nothing changes if a
+target file already exists, a file name is invalid, or two migrations share a version; invalid names
+and duplicate versions are refused before any rename. `--dry-run` only reports what would change and
+`--format json` prints `dir`, `from`, `dry_run`, `renamed` (`from`, `to`, `version`,
+`description`), `down_files`, `sum_file` and `sum_written`. Library: `pgmig::migrate_import`,
+`ImportLayout`, `api::migrate_import`.
+
+### `schema_migrations` history and `--lock-mode`
+
+A target that holds the `schema_migrations(version bigint, dirty boolean)` table (in `public` or
+another user schema) is integrated with pgmig's own history. The table is never a managed object:
+`schema inspect`, `schema diff`, `schema fingerprint`, `schema clean` and `--verify` leave it out,
+and `migrate apply` does not count it as an existing user object when adopting a database. When it
+exists, `migrate apply` reads its single row:
+
+- a dirty row is refused (`schema_migrations_dirty`) naming the dirty version, applying nothing;
+- a clean version `N` must match a directory file's numeric version (`000001` is `1`; otherwise
+  `schema_migrations_missing`), and pgmig's revisions table must agree with it (no complete rows
+  newer than `N`, no changed or incomplete rows at or before it; otherwise
+  `schema_migrations_conflict`). Every file up to and including `N` is recorded as a complete
+  `baseline` row in `pgmig_revisions` without running it (reported as `baselined`), even when the
+  database holds no other objects, and the files after `N` apply normally;
+- an empty table, no row, or `-1` is no history, and a missing table keeps the usual pgmig behavior
+  (pgmig never creates `schema_migrations`).
+
+After each file pgmig applies, when `schema_migrations` exists, its single row is updated to that
+file's numeric version with `dirty = false` in the same transaction as the file (or its own
+transaction for a non-transactional file), so other tools using the table see the same version; a
+failure leaves the previous version. `--dry-run` reads but never writes.
+
+`--lock-mode golang-migrate` (config: `[migrations] lock_mode = "golang-migrate"`, or `"pgmig"`,
+the default) makes `migrate apply` and `migrate set` take the advisory lock of the
+`schema_migrations` layout instead of pgmig's SHA-256 lock name: key
+`crc32_ieee("<current_schema>\0schema_migrations\0<current_database>") * 1486364155` in wrapping
+`u32`, widened to `i64`. It conflicts with `--lock-name` and `--no-lock`. Library:
+`ApplyOptions::lock_mode`, `SetOptions::lock_mode`, `pgmig::LockMode`.
+
 ### `drift check`
 
 `pgmig drift check --url <db> --dir migrations/` compares a live database with the migration

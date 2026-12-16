@@ -27,6 +27,53 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 const USER_SCHEMA: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_'";
+/// The name of the legacy migration history table that is never a managed object.
+pub const SCHEMA_MIGRATIONS_TABLE: &str = "schema_migrations";
+
+/// SQL predicate, for a `pg_class` relation alias `rel` joined with `pg_namespace` alias `ns`:
+/// the relation is a `schema_migrations(version bigint, dirty boolean)` history table in a user
+/// schema. Such a table belongs to the migration runner that keeps it, not to the schema's
+/// desired state, so inspection leaves it out of the model and adoption does not count it as a
+/// user object. Other tables named `schema_migrations` with another shape stay ordinary tables.
+pub fn is_schema_migrations_table(rel: &str, ns: &str) -> String {
+    let column = |name: &str, typ: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM pg_attribute sa JOIN pg_type st ON st.oid = sa.atttypid \
+             JOIN pg_namespace sn ON sn.oid = st.typnamespace \
+             WHERE sa.attrelid = {rel}.oid AND sa.attname = '{name}' AND NOT sa.attisdropped \
+               AND sn.nspname = 'pg_catalog' AND st.typname = '{typ}')"
+        )
+    };
+    format!(
+        "({rel}.relname = 'schema_migrations' AND {ns}.nspname NOT IN ('pg_catalog', 'information_schema') \
+         AND left({ns}.nspname, 3) <> 'pg_' AND {} AND {})",
+        column("version", "int8"),
+        column("dirty", "bool")
+    )
+}
+
+/// The schemas of every `schema_migrations(version bigint, dirty boolean)` table in user schemas,
+/// in name order.
+pub fn schema_migrations_schemas(conn: &mut Conn) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT DISTINCT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {} ORDER BY 1",
+        is_schema_migrations_table("c", "n")
+    );
+    run(conn, "schema_migrations tables", &sql)?.iter().map(|row| text(row, 0, "schema_migrations tables")).collect::<Result<Vec<_>>>()
+}
+
+/// The schema holding the visible `schema_migrations` table, or the only one if none is on the
+/// session's `search_path`; `None` when there is no such table.
+pub fn schema_migrations_schema(conn: &mut Conn) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {} \
+         ORDER BY pg_table_is_visible(c.oid) DESC, n.nspname",
+        is_schema_migrations_table("c", "n")
+    );
+    run(conn, "schema_migrations table", &sql)?.first().map(|row| text(row, 0, "schema_migrations table")).transpose()
+}
 
 /// `NOT EXISTS` a `pg_depend` row with `deptype = 'e'` for the object `oid` of catalog `class`:
 /// objects an extension owns (its tables, types, functions, ...) are not the schema's, so no
@@ -116,6 +163,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         let name = text(&row, 0, "schemas")?;
         model.schemas.insert(name.clone(), Schema { name, comment: row.get(1).cloned().flatten() });
     }
+    let schema_migrations = schema_migrations_schemas(conn)?.into_iter().collect::<BTreeSet<_>>();
 
     // A partition's parent is its one `pg_inherits` row; `pg_get_partkeydef` is NULL for a table
     // that is not partitioned.
@@ -128,8 +176,9 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
          LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
          LEFT JOIN pg_index ri ON ri.indrelid = c.oid AND ri.indisreplident \
          LEFT JOIN pg_class ric ON ric.oid = ri.indexrelid \
-         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {owned_class} ORDER BY 1, 2",
-        owned_class = not_owned_by_extension("pg_class", "c.oid")
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND {owned_class} AND NOT {sm} ORDER BY 1, 2",
+        owned_class = not_owned_by_extension("pg_class", "c.oid"),
+        sm = is_schema_migrations_table("c", "n")
     );
     for row in run(conn, "tables", &tables)? {
         let what = "tables";
@@ -374,8 +423,29 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
     inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
+    // A schema whose only remaining object was a schema_migrations table is not part of the
+    // model either: it is not managed, and `schema clean` never drops it.
+    for schema in &schema_migrations {
+        if schema != "public" && !has_objects_in_schema(&model, schema) {
+            model.schemas.remove(schema);
+        }
+    }
 
     Ok(model)
+}
+
+/// Whether `model` holds any object (other than the schema itself) in `schema`.
+fn has_objects_in_schema(model: &Model, schema: &str) -> bool {
+    model.tables.keys().any(|n| n.schema == schema)
+        || model.enums.keys().any(|n| n.schema == schema)
+        || model.domains.keys().any(|n| n.schema == schema)
+        || model.composites.keys().any(|n| n.schema == schema)
+        || model.sequences.keys().any(|n| n.schema == schema)
+        || model.views.keys().any(|n| n.schema == schema)
+        || model.materialized_views.keys().any(|n| n.schema == schema)
+        || model.functions.keys().any(|n| n.name.schema == schema)
+        || model.procedures.keys().any(|n| n.name.schema == schema)
+        || model.extensions.values().any(|e| e.schema == schema)
 }
 
 /// Views and materialized views: their definitions, options, columns, comments and dependencies

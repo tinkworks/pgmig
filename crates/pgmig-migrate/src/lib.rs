@@ -10,6 +10,12 @@
 //! files without the `.sql` extension, names starting with `.` (editor lock and swap files), the
 //! sum file and subdirectories.
 //!
+//! The up/down pair layout is read too: `<version>_<description>.up.sql` is a migration with the
+//! same version and description as `<version>_<description>.sql`, keeping its own file name in the
+//! sum file and for file operations; a matching `<version>_<description>.down.sql` is left on disk
+//! and ignored (pgmig does not run or hash down migrations). Plain and up files can be mixed as
+//! long as no two migrations share a version, and any other `.sql` file is still a name error.
+//!
 //! A new migration's version is the UTC time as `YYYYMMDDHHMMSS`, or one more than the newest
 //! file's when the clock does not give a greater one ([`next_version`]), so it always sorts last;
 //! its description is the name it was given made of `[a-z0-9_]` ([`sanitize_description`]).
@@ -51,6 +57,7 @@
 //! with the sum file rewritten to match.
 
 pub mod history;
+pub mod import;
 pub mod maintain;
 pub mod revisions;
 
@@ -81,6 +88,10 @@ pub enum Error {
     Ambiguous { dir: PathBuf, key: String, candidates: Vec<String> },
     #[error("{path} already exists")]
     Exists { path: PathBuf },
+    #[error("{to} already exists: importing {from} would overwrite it")]
+    ImportTargetExists { from: PathBuf, to: PathBuf },
+    #[error("{dir}: no <version>_<name>.up.sql files to import")]
+    NoImports { dir: PathBuf },
     /// An operation that changes files on disk was asked of migrations held in memory
     /// ([`Dir::embedded`]), which have no directory to change.
     #[error("{operation} needs a migration directory on disk; these migrations are in memory")]
@@ -98,6 +109,8 @@ pub enum NameError {
     NoVersion,
     #[error("migration file names are <version>_<description>.sql; the description is missing")]
     NoDescription,
+    #[error("a .down.sql file is kept beside its migration and is not a migration itself")]
+    DownFile,
 }
 
 /// One migration file.
@@ -127,13 +140,26 @@ impl File {
     }
 }
 
-/// Split `<version>_<description>.sql` into its version and description.
+/// Whether `name` is a down migration of the up/down pair layout: `<...>.down.sql`. Such files
+/// are kept beside their up files and ignored by pgmig.
+pub fn is_down_file(name: &str) -> bool {
+    name.ends_with(".down.sql")
+}
+
+/// Split `<version>_<description>.sql` (or `<version>_<description>.up.sql`) into its version and
+/// description.
 pub fn parse_name(name: &str) -> std::result::Result<(&str, &str), NameError> {
     // A control character (a newline, say) would make the sum file unreadable.
     if name.chars().any(char::is_control) {
         return Err(NameError::NoVersion);
     }
-    let stem = name.strip_suffix(".sql").unwrap_or(name);
+    if is_down_file(name) {
+        return Err(NameError::DownFile);
+    }
+    let stem = match name.strip_suffix(".up.sql") {
+        Some(stem) => stem,
+        None => name.strip_suffix(".sql").unwrap_or(name),
+    };
     let digits = stem.bytes().take_while(u8::is_ascii_digit).count();
     let (version, rest) = stem.split_at(digits);
     if version.is_empty() {
@@ -180,7 +206,7 @@ impl Dir {
             let p = entry.path();
             let name = entry.file_name();
             let lossy = name.to_string_lossy();
-            if !p.extension().is_some_and(|e| e == "sql") || lossy.starts_with('.') || p.is_dir() {
+            if !p.extension().is_some_and(|e| e == "sql") || lossy.starts_with('.') || p.is_dir() || is_down_file(&lossy) {
                 continue;
             }
             let Some(name) = name.to_str() else { return Err(Error::Name { path: p, reason: NameError::NotUtf8 }) };
@@ -372,7 +398,7 @@ fn write_synced(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Flush the directory entry changes in the parent of `path` to disk (a no-op off unix).
-fn sync_parent(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = match path.parent() {
@@ -746,12 +772,15 @@ mod tests {
     fn names_split_into_version_and_description() {
         assert_eq!(parse_name("20261126103000_create_users.sql"), Ok(("20261126103000", "create_users")));
         assert_eq!(parse_name("1_a b.sql"), Ok(("1", "a b")));
+        assert_eq!(parse_name("000001_users.up.sql"), Ok(("000001", "users")));
         assert_eq!(parse_name("create_users.sql"), Err(NameError::NoVersion));
         assert_eq!(parse_name("_x.sql"), Err(NameError::NoVersion));
         assert_eq!(parse_name("2026x_a.sql"), Err(NameError::NoVersion));
         assert_eq!(parse_name("2026-11-26_a.sql"), Err(NameError::NoVersion));
         assert_eq!(parse_name("20261126.sql"), Err(NameError::NoDescription));
         assert_eq!(parse_name("20261126_.sql"), Err(NameError::NoDescription));
+        assert_eq!(parse_name("000001_users.down.sql"), Err(NameError::DownFile));
+        assert!(File::new("000001_users.down.sql", "").is_err());
     }
 
     #[test]
@@ -990,6 +1019,41 @@ mod tests {
         assert_eq!(names(&d), ["1_a.sql"]);
     }
 
+    #[test]
+    fn open_reads_up_files_and_ignores_down_files() {
+        let t = TempDir::new(&[
+            ("000002_jobs.up.sql", b"CREATE TABLE jobs (id bigint);"),
+            ("000002_jobs.down.sql", b"DROP TABLE jobs;"),
+            ("000001_users.up.sql", b"CREATE TABLE users (id int);"),
+            ("000001_users.down.sql", b"DROP TABLE users;"),
+        ]);
+        let d = Dir::open(&t.0).expect("open");
+        assert_eq!(names(&d), ["000001_users.up.sql", "000002_jobs.up.sql"]);
+        let f = &d.files()[0];
+        assert_eq!(
+            (f.version.as_str(), f.description.as_str(), f.bytes.as_slice()),
+            ("000001", "users", b"CREATE TABLE users (id int);".as_slice())
+        );
+        let sum = d.sum();
+        assert_eq!(sum.lines.iter().map(|l| l.file.as_str()).collect::<Vec<_>>(), ["000001_users.up.sql", "000002_jobs.up.sql"]);
+        let (_, written) = d.write_sum().expect("sum");
+        assert!(written);
+        validate(&Dir::open(&t.0).expect("open")).expect("valid");
+    }
+
+    #[test]
+    fn open_allows_mixed_plain_and_up_files_but_not_duplicate_versions() {
+        let t = TempDir::new(&[("000001_users.sql", b"A"), ("000002_jobs.up.sql", b"B"), ("000002_jobs.down.sql", b"ignored")]);
+        let d = Dir::open(&t.0).expect("open");
+        assert_eq!(names(&d), ["000001_users.sql", "000002_jobs.up.sql"]);
+        assert_eq!((d.files()[1].version.as_str(), d.files()[1].description.as_str()), ("000002", "jobs"));
+
+        let t = TempDir::new(&[("000001_users.sql", b"A"), ("000001_users.up.sql", b"B"), ("000001_users.down.sql", b"ignored")]);
+        let err = Dir::open(&t.0).expect_err("duplicate");
+        assert!(matches!(err, Error::DuplicateVersion { .. }), "{err}");
+        assert!(err.to_string().contains("000001_users.up.sql") && err.to_string().contains("000001_users.sql"), "{err}");
+    }
+
     fn leftovers(t: &TempDir) -> Vec<String> {
         let mut v: Vec<String> =
             std::fs::read_dir(&t.0).expect("read").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
@@ -1069,6 +1133,8 @@ mod tests {
         let t = TempDir::new(&[("1_a.sql", b"A"), ("001_b.sql", b"B")]);
         let err = Dir::open(&t.0).expect_err("duplicate");
         assert!(err.to_string().contains("001_b.sql") && err.to_string().contains("1_a.sql"), "{err}");
+        let t = TempDir::new(&[("000001_users.down.sql", b"DROP TABLE users;")]);
+        assert!(Dir::open(&t.0).expect("down only is ignored").files().is_empty());
         let missing = t.0.join("nope");
         assert!(matches!(Dir::open(&missing), Err(Error::Io { .. })));
     }

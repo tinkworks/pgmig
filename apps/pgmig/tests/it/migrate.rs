@@ -430,3 +430,129 @@ fn apply_stops_at_a_failing_assertion() {
     assert_eq!(json["migration"]["outcome"], "file_rolled_back");
     assert_eq!(db.connect().query("SELECT to_regclass('a')::text").expect("query")[0][0], None);
 }
+
+#[test]
+fn import_converts_up_down_pairs_with_text_json_and_dry_run() {
+    let d = Dir::new(&[
+        ("000001_users.up.sql", "CREATE TABLE users (id int PRIMARY KEY);\n"),
+        ("000001_users.down.sql", "DROP TABLE IF EXISTS users;\n"),
+        ("000002_jobs.up.sql", "CREATE TABLE jobs (id int PRIMARY KEY);\n"),
+        ("000002_jobs.down.sql", "DROP TABLE IF EXISTS jobs;\n"),
+    ]);
+    let out = pgmig(&["migrate", "import", "--from", "golang-migrate", "--dir", &d.arg(), "--dry-run", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v = parse(&out);
+    assert_eq!((v["dry_run"].as_bool(), v["sum_written"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(v["renamed"].as_array().map(Vec::len), Some(2));
+    assert_eq!(v["renamed"][0]["version"], "000001");
+    assert_eq!(v["renamed"][0]["description"], "users");
+    assert!(d.0.join("000001_users.up.sql").is_file(), "dry run changes nothing");
+
+    let out = pgmig(&["migrate", "import", "--from", "golang-migrate", "--dir", &d.arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("renamed") && err.contains("000001_users.sql") && err.contains("wrote"), "{err}");
+    assert!(d.0.join("000001_users.sql").is_file() && d.0.join("000002_jobs.sql").is_file());
+    assert!(d.0.join("000001_users.down.sql").is_file() && d.0.join("000002_jobs.down.sql").is_file());
+    assert!(d.0.join("pgmig.sum").is_file());
+    assert!(std::fs::read_to_string(d.0.join("pgmig.sum")).expect("sum").contains("000001_users.sql h1:"));
+
+    // The converted directory validates and lists the numeric versions and descriptions.
+    let (shadow, _keep) = shadow_arg();
+    let out = pgmig(&["migrate", "validate", "--dir", &d.arg(), "--shadow", &shadow]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = pgmig(&["migrate", "ls", "--dir", &d.arg(), "--format", "json"]);
+    let v = parse(&out);
+    assert_eq!(v["files"][0]["version"], "000001");
+    assert_eq!(v["files"][0]["description"], "users");
+    assert_eq!(v["files"][1]["version"], "000002");
+    assert_eq!(v["files"][1]["description"], "jobs");
+}
+
+#[test]
+fn import_refuses_an_existing_target_and_leaves_the_directory_alone() {
+    let d = Dir::new(&[
+        ("000001_users.up.sql", "CREATE TABLE users (id int);\n"),
+        ("000001_users.sql", "CREATE TABLE old_users (id int);\n"),
+        ("000002_jobs.up.sql", "CREATE TABLE jobs (id int);\n"),
+    ]);
+    let out = pgmig(&["migrate", "import", "--from", "golang-migrate", "--dir", &d.arg(), "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = parse(&out);
+    assert_eq!(v["code"], "migration_name");
+    assert!(v["message"].as_str().is_some_and(|m| m.contains("000001_users.sql") && m.contains("already exists")), "{v}");
+    assert!(d.0.join("000001_users.up.sql").is_file() && d.0.join("000002_jobs.up.sql").is_file());
+    assert!(!d.0.join("000002_jobs.sql").exists());
+    assert!(!d.0.join("pgmig.sum").exists());
+}
+
+#[test]
+fn lock_mode_flag_and_config_are_accepted_and_conflict_with_lock_name() {
+    let db = TestDb::new();
+    let d = Dir::new(&[("1_users.sql", USERS)]);
+    assert_eq!(pgmig(&["migrate", "hash", "--dir", &d.arg()]).status.code(), Some(0));
+    let out = pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg(), "--lock-mode", "golang-migrate", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("error"), "{}", stderr(&out));
+
+    // Config `[migrations] lock_mode` works for apply and set; config validate accepts it.
+    let t = Dir::new(&[("pgmig.toml", "[migrations]\nlock_mode = \"golang-migrate\"\n")]);
+    let config = t.0.join("pgmig.toml");
+    let out = pgmig(&["--config", &config.to_string_lossy(), "config", "validate"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = pgmig(&["--config", &config.to_string_lossy(), "migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg(), "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = pgmig(&[
+        "--config",
+        &config.to_string_lossy(),
+        "migrate",
+        "set",
+        "1",
+        "--url",
+        &db.conninfo,
+        "--dir",
+        &d.arg(),
+        "--dry-run",
+        "--force",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // The flag conflicts with --lock-name and --no-lock; the config's mode conflicts with --lock-name.
+    let out = pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg(), "--lock-mode", "golang-migrate", "--lock-name", "x"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg(), "--lock-mode", "golang-migrate", "--no-lock"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = pgmig(&[
+        "--config",
+        &config.to_string_lossy(),
+        "migrate",
+        "apply",
+        "--url",
+        &db.conninfo,
+        "--dir",
+        &d.arg(),
+        "--lock-name",
+        "x",
+        "--dry-run",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("lock_mode"), "{}", stderr(&out));
+}
+
+#[test]
+fn migrate_apply_refuses_dirty_schema_migrations_with_json_code() {
+    let db = TestDb::new();
+    db.connect()
+        .batch(
+            "CREATE TABLE public.schema_migrations (version bigint NOT NULL PRIMARY KEY, dirty boolean NOT NULL);
+             INSERT INTO public.schema_migrations (version, dirty) VALUES (1, true);",
+        )
+        .expect("schema_migrations");
+    let d = Dir::new(&[("1_users.sql", USERS)]);
+    assert_eq!(pgmig(&["migrate", "hash", "--dir", &d.arg()]).status.code(), Some(0));
+    let out = pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg(), "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let v = parse(&out);
+    assert_eq!(v["code"], "schema_migrations_dirty");
+    assert!(v["message"].as_str().is_some_and(|m| m.contains("dirty version 1")), "{v}");
+}

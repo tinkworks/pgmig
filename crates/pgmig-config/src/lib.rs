@@ -18,6 +18,7 @@
 //! | `migrations.tx_mode` | `--tx-mode` | `"file"`, `"all"` or `"none"` |
 //! | `migrations.exec_order` | `--exec-order` | `"linear"`, `"linear-skip"` or `"non-linear"` |
 //! | `migrations.lock_name` | `--lock-name` | string |
+//! | `migrations.lock_mode` | `--lock-mode` | `"pgmig"` (default) or `"golang-migrate"` |
 //! | `migrations.lock_timeout` | `--lock-timeout` | duration: `"500ms"`, `"10s"`, `"2m"`, `"0"` ([`parse_duration_ms`]) |
 //! | `migrations.before_sql` | `--before-sql` | string |
 //! | `migrations.after_sql` | `--after-sql` | string |
@@ -80,6 +81,8 @@ pub struct Settings {
     /// `[migrations] exec_order` (checked when parsed).
     pub migrations_exec_order: Option<String>,
     pub migrations_lock_name: Option<String>,
+    /// `[migrations] lock_mode` (checked when parsed).
+    pub migrations_lock_mode: Option<String>,
     /// `[migrations] lock_timeout`, as written (checked when parsed; see [`parse_duration_ms`]).
     pub migrations_lock_timeout: Option<String>,
     pub migrations_before_sql: Option<String>,
@@ -126,6 +129,7 @@ impl fmt::Debug for Settings {
             .field("migrations_tx_mode", &self.migrations_tx_mode)
             .field("migrations_exec_order", &self.migrations_exec_order)
             .field("migrations_lock_name", &self.migrations_lock_name)
+            .field("migrations_lock_mode", &self.migrations_lock_mode)
             .field("migrations_lock_timeout", &self.migrations_lock_timeout)
             .field("migrations_before_sql", &self.migrations_before_sql)
             .field("migrations_after_sql", &self.migrations_after_sql)
@@ -540,7 +544,7 @@ fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) 
 
 /// The keys of `[migrations]`.
 const MIGRATIONS_KEYS: &[&str] =
-    &["dir", "revisions_schema", "tx_mode", "exec_order", "lock_name", "lock_timeout", "before_sql", "after_sql"];
+    &["dir", "revisions_schema", "tx_mode", "exec_order", "lock_name", "lock_mode", "lock_timeout", "before_sql", "after_sql"];
 
 fn migrations_slot<'a>(s: &'a mut Settings, key: &str) -> Option<&'a mut Option<String>> {
     Some(match key {
@@ -549,6 +553,7 @@ fn migrations_slot<'a>(s: &'a mut Settings, key: &str) -> Option<&'a mut Option<
         "tx_mode" => &mut s.migrations_tx_mode,
         "exec_order" => &mut s.migrations_exec_order,
         "lock_name" => &mut s.migrations_lock_name,
+        "lock_mode" => &mut s.migrations_lock_mode,
         "lock_timeout" => &mut s.migrations_lock_timeout,
         "before_sql" => &mut s.migrations_before_sql,
         "after_sql" => &mut s.migrations_after_sql,
@@ -561,6 +566,7 @@ fn check_migrations_value(key: &str, v: &str) -> Option<&'static str> {
     match key {
         "revisions_schema" if v.is_empty() => Some("expected a schema name, not an empty string"),
         "lock_name" if v.is_empty() => Some("expected a lock name, not an empty string"),
+        "lock_mode" if !matches!(v, "pgmig" | "golang-migrate") => Some("expected \"pgmig\" or \"golang-migrate\""),
         "tx_mode" if !matches!(v, "file" | "all" | "none") => Some("expected \"file\", \"all\" or \"none\""),
         "exec_order" if !matches!(v, "linear" | "linear-skip" | "non-linear") => {
             Some("expected \"linear\", \"linear-skip\" or \"non-linear\"")
@@ -735,6 +741,7 @@ impl Config {
         let migrations_tx_mode = one(&section.migrations_tx_mode, &self.top.migrations_tx_mode, "migrations.tx_mode");
         let migrations_exec_order = one(&section.migrations_exec_order, &self.top.migrations_exec_order, "migrations.exec_order");
         let migrations_lock_name = one(&section.migrations_lock_name, &self.top.migrations_lock_name, "migrations.lock_name");
+        let migrations_lock_mode = one(&section.migrations_lock_mode, &self.top.migrations_lock_mode, "migrations.lock_mode");
         let migrations_lock_timeout = one(&section.migrations_lock_timeout, &self.top.migrations_lock_timeout, "migrations.lock_timeout");
         let migrations_before_sql = one(&section.migrations_before_sql, &self.top.migrations_before_sql, "migrations.before_sql");
         let migrations_after_sql = one(&section.migrations_after_sql, &self.top.migrations_after_sql, "migrations.after_sql");
@@ -813,6 +820,7 @@ impl Config {
             ("tx_mode", &migrations_tx_mode, &section.migrations_tx_mode),
             ("exec_order", &migrations_exec_order, &section.migrations_exec_order),
             ("lock_name", &migrations_lock_name, &section.migrations_lock_name),
+            ("lock_mode", &migrations_lock_mode, &section.migrations_lock_mode),
             ("lock_timeout", &migrations_lock_timeout, &section.migrations_lock_timeout),
         ];
         let mut problems = Vec::new();
@@ -845,6 +853,7 @@ impl Config {
             migrations_tx_mode,
             migrations_exec_order,
             migrations_lock_name,
+            migrations_lock_mode,
             migrations_lock_timeout,
             migrations_before_sql,
             migrations_after_sql,
@@ -1025,7 +1034,7 @@ include = ["i"]
 exclude = ["e"]
 schema = "app"
 format = "text"
-migrations = { dir = "m", revisions_schema = "ops", tx_mode = "none", exec_order = "linear-skip", lock_name = "l", lock_timeout = "5s", before_sql = "SET LOCAL lock_timeout = '1s'", after_sql = "SELECT 1" }
+migrations = { dir = "m", revisions_schema = "ops", tx_mode = "none", exec_order = "linear-skip", lock_name = "l", lock_mode = "golang-migrate", lock_timeout = "5s", before_sql = "SET LOCAL lock_timeout = '1s'", after_sql = "SELECT 1" }
 diff = { skip = ["drop_table", "drop_column"], verify = true, concurrent_indexes = true, if_exists = true, cascade = true }
 lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "warn", force = true }, "ops/*" = { force = true } } }
 "#,
@@ -1045,6 +1054,7 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
             migrations_tx_mode: Some("none".into()),
             migrations_exec_order: Some("linear-skip".into()),
             migrations_lock_name: Some("l".into()),
+            migrations_lock_mode: Some("golang-migrate".into()),
             migrations_lock_timeout: Some("5s".into()),
             migrations_before_sql: Some("SET LOCAL lock_timeout = '1s'".into()),
             migrations_after_sql: Some("SELECT 1".into()),
@@ -1115,7 +1125,7 @@ skip = true
         assert!(!got[1].contains("`env`)"), "env is a top-level key only: {got:?}");
         assert_eq!(
             got[2],
-            "migrations.dri: unknown key (expected one of `dir`, `revisions_schema`, `tx_mode`, `exec_order`, `lock_name`, `lock_timeout`, `before_sql`, `after_sql`)"
+            "migrations.dri: unknown key (expected one of `dir`, `revisions_schema`, `tx_mode`, `exec_order`, `lock_name`, `lock_mode`, `lock_timeout`, `before_sql`, `after_sql`)"
         );
         assert!(got[3].starts_with("urll: unknown key") && got[3].contains("`env`"), "{got:?}");
     }
@@ -1297,22 +1307,34 @@ skip = true
     fn migrations_values_are_checked() {
         assert_eq!(
             problems(
-                "[migrations]\ntx_mode = \"some\"\nexec_order = \"random\"\nlock_timeout = \"10\"\nlock_name = \"\"\nbefore_sql = 1\n"
+                "[migrations]\ntx_mode = \"some\"\nexec_order = \"random\"\nlock_timeout = \"10\"\nlock_name = \"\"\nlock_mode = \"other\"\nbefore_sql = 1\n"
             ),
             [
                 "migrations.before_sql: expected a string",
                 "migrations.exec_order: expected \"linear\", \"linear-skip\" or \"non-linear\"",
+                "migrations.lock_mode: expected \"pgmig\" or \"golang-migrate\"",
                 "migrations.lock_name: expected a lock name, not an empty string",
                 "migrations.lock_timeout: expected a duration such as \"500ms\", \"10s\" or \"2m\"",
                 "migrations.tx_mode: expected \"file\", \"all\" or \"none\"",
             ]
         );
         // A placeholder is checked once interpolated.
-        let c = parse("[env.a.migrations]\ntx_mode = \"${MODE}\"\n");
-        assert_eq!(c.resolve(Some("a"), &vars(&[("MODE", "all")])).expect("resolve").migrations_tx_mode.as_deref(), Some("all"));
+        let c = parse("[env.a.migrations]\ntx_mode = \"${MODE}\"\nlock_mode = \"${LOCK}\"\n");
         assert_eq!(
-            resolve_err(&c, Some("a"), &vars(&[("MODE", "both")])),
+            c.resolve(Some("a"), &vars(&[("MODE", "all"), ("LOCK", "golang-migrate")])).expect("resolve").migrations_tx_mode.as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            c.resolve(Some("a"), &vars(&[("MODE", "all"), ("LOCK", "golang-migrate")])).expect("resolve").migrations_lock_mode.as_deref(),
+            Some("golang-migrate")
+        );
+        assert_eq!(
+            resolve_err(&c, Some("a"), &vars(&[("MODE", "both"), ("LOCK", "golang-migrate")])),
             ["env.a.migrations.tx_mode: expected \"file\", \"all\" or \"none\""]
+        );
+        assert_eq!(
+            resolve_err(&c, Some("a"), &vars(&[("MODE", "all"), ("LOCK", "other")])),
+            ["env.a.migrations.lock_mode: expected \"pgmig\" or \"golang-migrate\""]
         );
         for (text, ms) in [
             ("0", Some(0)),
