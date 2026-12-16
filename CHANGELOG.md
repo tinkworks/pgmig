@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
 ### Added
 
 - Up/down pair migration directories: `<version>_<description>.up.sql` files are read as
@@ -578,6 +580,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Prebuilt binaries for Linux (glibc and static musl), macOS and Windows on each GitHub release;
   `cargo binstall pgmig-cli` installs them.
 
-[Unreleased]: https://github.com/tinkworks/pgmig/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/tinkworks/pgmig/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/tinkworks/pgmig/releases/tag/v0.2.1
 [0.2.0]: https://github.com/tinkworks/pgmig/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tinkworks/pgmig/releases/tag/v0.1.0
