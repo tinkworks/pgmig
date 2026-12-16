@@ -4,17 +4,22 @@
 //! the inspector compares.
 //!
 //! TLS follows the conninfo's `sslmode` and `sslrootcert` (the `tls` module lists the modes), on rustls.
-//! A caller that builds its own [`postgres::Client`] (its own TLS, CA and `sslmode`) hands it to
-//! [`Conn::from_client`] instead, and no conninfo is parsed on that path.
+//! A caller that builds its own [`postgres::Config`] and [`rustls::ClientConfig`] (its own CA,
+//! roots, verifier, ALPN and `sslmode`) uses [`Conn::connect_with_tls`]; one that builds its own
+//! [`postgres::Client`] uses [`Conn::from_client`]. Neither path parses a conninfo.
 
 use std::fmt;
 
 mod tls;
 
-/// The `postgres` crate this connection wraps, re-exported so a caller building a client for
-/// [`Conn::from_client`] names the same `Client`/`Config` version pgmig compiles against, instead
-/// of pinning a matching `postgres` version independently.
+/// The `postgres` crate this connection wraps, re-exported so a caller building a client or a
+/// config for [`Conn::from_client`] or [`Conn::connect_with_tls`] names the same `Client`/`Config`
+/// version pgmig compiles against, instead of pinning a matching `postgres` version independently.
 pub use postgres;
+/// The `rustls` crate this connection builds on, re-exported so a caller supplying a
+/// `ClientConfig` to [`Conn::connect_with_tls`] names the same `rustls` version pgmig compiles
+/// against.
+pub use rustls;
 
 #[derive(Debug, thiserror::Error)]
 pub struct Error {
@@ -93,21 +98,40 @@ impl Conn {
         if tls.explicit {
             config.ssl_mode(tls.postgres_mode());
         }
-        tls::hosts_from_hostaddrs(&mut config);
-        let client = match tls.client_config()? {
-            Some(rustls) => {
-                let make = tls::MakeRustls::new(rustls);
-                match config.connect(make.clone()) {
-                    Ok(client) => client,
-                    Err(e) if tls::retry_without_tls(tls.mode, make.handshake_failed(), e.as_db_error().is_some()) => {
-                        config.ssl_mode(postgres::config::SslMode::Disable);
-                        config.connect(postgres::NoTls)?
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            None => config.connect(postgres::NoTls)?,
-        };
+        let client = tls::connect(&mut config, tls.client_config()?)?;
+        Ok(Conn { client })
+    }
+
+    /// Connect with a caller-built [`postgres::Config`] and the caller's own rustls configuration,
+    /// for a service that has already built its TLS setup (CA, roots, verifier, ALPN and
+    /// `ssl_mode`). pgmig parses no conninfo and changes none of it: `tls`, when `Some`, is handed
+    /// to the `postgres` crate verbatim, so roots, ALPN protocols and certificate verification are
+    /// the caller's; pgmig adds no roots and installs no verifier.
+    ///
+    /// `config`'s `ssl_mode` is honored as the `postgres` crate and [`Conn::connect`] define it:
+    /// - `SslMode::Disable` connects in plaintext, ignoring `tls`;
+    /// - `SslMode::Prefer` uses TLS when the server offers it and, as in libpq, retries in
+    ///   plaintext when the TLS handshake fails (a server error is not retried);
+    /// - `SslMode::Require` requires TLS and fails when the server does not offer it or the
+    ///   handshake fails.
+    ///
+    /// With `tls` as `None`, `Disable` and `Prefer` connect in plaintext, and `Require` fails (no
+    /// TLS implementation). Build `tls` from the re-exported [`rustls`] (for example
+    /// `pgmig::rustls`) so both sides use the same rustls version.
+    ///
+    /// The returned connection is one session, and pgmig relies on that: `migrate apply` holds its
+    /// advisory lock on the session, and inspection sets and relies on the session's
+    /// `search_path`. Use a direct connection, or one a pooler pins to a single server session
+    /// (session mode); a transaction-mode pooler (for example Neon's, which wants its own direct
+    /// URL for this) can run each transaction on another server connection, so the lock would not
+    /// exclude other runs and an inspection could land on another `search_path`.
+    ///
+    /// This is synchronous. From async code, call it in `tokio::task::spawn_blocking`, moving
+    /// cloned `Config` and `ClientConfig` values into the task; the `pgmig` README's "Library for
+    /// services" section has a complete example.
+    pub fn connect_with_tls(config: &postgres::Config, tls: Option<rustls::ClientConfig>) -> Result<Conn> {
+        let mut config = config.clone();
+        let client = tls::connect(&mut config, tls)?;
         Ok(Conn { client })
     }
 

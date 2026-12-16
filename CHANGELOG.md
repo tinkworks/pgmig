@@ -8,6 +8,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Service TLS connections: `Conn::connect_with_tls` connects with a caller-built `postgres::Config`
+  and an optional caller-built `rustls::ClientConfig`, so a service reuses its own CA, roots,
+  verifier, ALPN and `ssl_mode` without pgmig parsing a conninfo or adding roots. The config's
+  `ssl_mode` is honored (`disable` is plaintext, `prefer` tries TLS and falls back to plaintext
+  after a failed handshake, `require` needs TLS; with no TLS config, `prefer` is plaintext and
+  `require` fails). The caller's rustls config is used verbatim, and `rustls` is re-exported
+  (`pgmig_conn::rustls`, `pgmig::rustls`) next to `postgres` so callers name the same version. The
+  README documents the async `tokio::task::spawn_blocking` pattern for a service wrapping
+  `Migrator` methods (`status`, `up_all`, `up_one`, `force`).
+
 - Functions and procedures are inspected, diffed and planned. Inspection reads `pg_proc` for
   functions (`prokind = 'f'`) and procedures (`'p'`) in user schemas, excluding extension-owned
   routines and ignoring aggregates (`'a'`) and window functions (`'w'`); signatures are compared by

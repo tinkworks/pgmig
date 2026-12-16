@@ -43,10 +43,13 @@ pub use migrate_status::{
 /// `pgmig.toml`: project configuration.
 pub use pgmig_config as config;
 pub use pgmig_conn::Conn;
-/// The `postgres` crate, as re-exported by `pgmig-conn`: build a caller client from it
-/// (`pgmig::postgres::Config`, `pgmig::postgres::Client`) for [`Conn::from_client`] without
-/// pinning a matching `postgres` version.
+/// The `postgres` crate, as re-exported by `pgmig-conn`: build a caller client or config from it
+/// (`pgmig::postgres::Config`, `pgmig::postgres::Client`) for [`Conn::from_client`] or
+/// [`Conn::connect_with_tls`] without pinning a matching `postgres` version.
 pub use pgmig_conn::postgres;
+/// The `rustls` crate, as re-exported by `pgmig-conn`: build the `ClientConfig` for
+/// [`Conn::connect_with_tls`] without pinning a matching `rustls` version.
+pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
     Change, ChangeKind, ColumnOrderWarning, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff, resolve, suggest,
 };
@@ -724,7 +727,8 @@ fn open_checked(path: &Path) -> Result<MigrationDir> {
 /// Everything here is synchronous. From async code, run the `Migrator` on a blocking thread (for
 /// example `spawn_blocking` in tokio): move it and its connection into the blocking task, apply
 /// and read the status there, and await only the task's result. Never block an async runtime
-/// thread on it.
+/// thread on it. The README's "Library for services" section shows the pattern with a service's
+/// own `postgres::Config` and `rustls::ClientConfig` ([`Conn::connect_with_tls`]).
 ///
 /// The connection is one session, and the advisory lock is per session: use a direct connection,
 /// or one a pooler pins to a single server session. A transaction-mode pooler must not be used
