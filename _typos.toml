@@ -2,6 +2,8 @@
 locale = "en-us"
 
 [default.extend-words]
+# tinkworks/mek, whose pipeline is mek/pull-request.js.
+mek = "mek"
 # British spellings used throughout the documentation and comments.
 analyse = "analyse"
 behaviour = "behaviour"
