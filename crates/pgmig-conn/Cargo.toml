@@ -14,12 +14,19 @@ readme = "README.md"
 # Doctests compile and link one binary per example; unit tests cover the same ground far faster.
 doctest = false
 
+[features]
+default = ["tls"]
+# pgmig's own TLS: rustls on the `ring` provider and the bundled Mozilla roots, for `sslmode` and
+# `sslrootcert` in a conninfo and `Conn::connect_with_tls`. A build without it has no TLS stack:
+# the caller brings its own through `Conn::from_client`.
+tls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
+
 [dependencies]
 postgres = { workspace = true }
-rustls = { workspace = true }
-tokio = { workspace = true }
-tokio-rustls = { workspace = true }
-webpki-roots = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [lints]

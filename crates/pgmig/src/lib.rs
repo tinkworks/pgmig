@@ -50,6 +50,7 @@ pub use pgmig_conn::Conn;
 pub use pgmig_conn::postgres;
 /// The `rustls` crate, as re-exported by `pgmig-conn`: build the `ClientConfig` for
 /// [`Conn::connect_with_tls`] without pinning a matching `rustls` version.
+#[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
     Change, ChangeKind, ColumnOrderWarning, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff, resolve, suggest,
@@ -860,16 +861,7 @@ impl Migrator {
         N: AsRef<str>,
         B: AsRef<[u8]>,
     {
-        let mut parsed = Vec::new();
-        for (name, bytes) in files {
-            let name = name.as_ref();
-            if pgmig_migrate::is_down_file(name) {
-                continue;
-            }
-            let file = pgmig_migrate::File::new(name, bytes.as_ref())
-                .map_err(|reason| pgmig_migrate::Error::Name { path: PathBuf::from(name), reason })?;
-            parsed.push(file);
-        }
+        let parsed = embedded_files(files)?;
         let sum = match sum {
             Some(bytes) => Some(parse_sum(bytes)?),
             None => None,
@@ -889,10 +881,59 @@ impl Migrator {
         migrate_status::status_with_conn(&mut self.conn, &self.dir, revisions_schema).map(|(status, _)| status)
     }
 
+    /// Fix the history by hand, running nothing: [`migrate_set`] without a directory or a
+    /// conninfo, over the caller's session and under the same advisory lock. The history becomes
+    /// exactly the embedded files up to and including `version` (an exact version or file name;
+    /// `0` clears it). The embedded files must match their sum file, as for [`Migrator::apply`].
+    ///
+    /// - `SetOptions { force: true, .. }` with a later file's version records a row that did not
+    ///   complete (a failure, a statement left in flight) as complete, once the caller has checked
+    ///   and finished it by hand;
+    /// - `set` to an earlier version is how a service steps its history back after undoing a
+    ///   migration by hand (`down`): the later rows are deleted, which needs `force` for rows that
+    ///   record a complete migration, and `apply` then runs those files again. pgmig computes no
+    ///   down SQL yet (`migrate down` is tinkworks/pgmig#70).
+    pub fn set(&mut self, version: &str, opts: &SetOptions) -> Result<MigrateSet> {
+        migrate_status::set_on_conn(&mut self.conn, &self.dir, version, opts)
+    }
+
     /// The caller's connection back, as it was given ([`Conn::into_client`] for the client itself).
     pub fn into_conn(self) -> Conn {
         self.conn
     }
+}
+
+/// The files of embedded migrations, as [`Migrator::embedded`] reads them: down files of the up/down
+/// pair layout skipped, every other name checked.
+fn embedded_files<N, B>(files: impl IntoIterator<Item = (N, B)>) -> Result<Vec<pgmig_migrate::File>>
+where
+    N: AsRef<str>,
+    B: AsRef<[u8]>,
+{
+    let mut parsed = Vec::new();
+    for (name, bytes) in files {
+        let name = name.as_ref();
+        if pgmig_migrate::is_down_file(name) {
+            continue;
+        }
+        let file = pgmig_migrate::File::new(name, bytes.as_ref())
+            .map_err(|reason| pgmig_migrate::Error::Name { path: PathBuf::from(name), reason })?;
+        parsed.push(file);
+    }
+    Ok(parsed)
+}
+
+/// The sum file (`pgmig.sum`) of embedded migrations, computed from memory: what `migrate hash`
+/// writes for a directory holding these files. A service generates its embedded sum with this, or
+/// checks in a test that the one it embeds is current (`embedded_sum(FILES)?.render()` equals the
+/// `pgmig.sum` it ships). `files` are `(name, bytes)` pairs as for [`Migrator::embedded`]; the
+/// same name and duplicate-version checks apply.
+pub fn embedded_sum<N, B>(files: impl IntoIterator<Item = (N, B)>) -> Result<SumFile>
+where
+    N: AsRef<str>,
+    B: AsRef<[u8]>,
+{
+    Ok(MigrationDir::embedded(embedded_files(files)?, None)?.sum())
 }
 
 /// Parse embedded sum-file `bytes` as [`MigrationDir::read_sum`] reports a bad one on disk: not

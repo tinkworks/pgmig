@@ -154,6 +154,9 @@ jobs:
       - name: repo-rules
         run: repo-rules check
       - run: cargo shear
+      # The library for a service that brings its own connection and TLS: no TLS stack of pgmig's
+      # own without `tls`, and no aws-lc anywhere.
+      - run: scripts/check-library-deps.sh
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
@@ -257,9 +260,10 @@ jobs:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
 
-  # The `pgmig` library without its `shadow` feature: no pgmem anywhere in its dependency tree,
-  # and the code that needs no shadow (migrate apply/status/set, database sources) still builds and
-  # its tests pass. The CLI turns the feature on; this job proves a consumer need not. The workspace
+  # The `pgmig` library without its `tls` feature (`--no-default-features`) and without its `shadow`
+  # feature: no pgmem and no rustls anywhere in its dependency tree, and the code that needs no
+  # shadow (migrate apply/status/set, database sources) still builds and its tests pass. The CLI
+  # turns the features on; this job proves a consumer need not. The workspace
   # test/postgres jobs unify `shadow` on via pgmig-cli, so only this job proves the feature-off build
   # actually runs: against the Postgres service below (support.rs then uses a real Postgres as both
   # target and shadow). The full it suite is not repeated here (the postgres job runs it, with the
@@ -292,11 +296,14 @@ jobs:
       - run: cargo check --locked -p pgmig --no-default-features --all-targets --profile ci
       - run: cargo clippy --locked -p pgmig --no-default-features --all-targets --profile ci -- -D warnings
       - run: cargo test --locked -p pgmig --no-default-features --lib --profile ci
+      # `--no-default-features` turns `tls` off: no rustls, so sslmode=require is refused and the
+      # rest connects in plaintext.
+      - run: cargo test --locked -p pgmig-conn --no-default-features --profile ci
       - name: Apply-path integration tests on real Postgres, without the shadow feature
         run: >-
           cargo nextest run --locked -p pgmig --no-default-features --test it
           --cargo-profile ci --profile ci
-          -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::)'
+          -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::) or test(library::)'
         env:
           PGMIG_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       - name: pgmem is not in the no-default-features tree

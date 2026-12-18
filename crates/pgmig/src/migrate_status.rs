@@ -341,6 +341,23 @@ pub struct MigrateSet {
 /// `migrate set`: make the history of the database at `target` exactly the files of the directory
 /// at `dir` up to and including `version` (exact version or file name; see the module docs).
 pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -> Result<MigrateSet> {
+    check_set_options(opts)?;
+    let d = MigrationDir::open(dir)?;
+    let wanted = wanted_files(&d, version)?;
+    let mut conn = Conn::connect(target)?;
+    set_with_conn(&mut conn, &d, &wanted, version, opts)
+}
+
+/// [`migrate_set`] on a connection the caller built, over a directory already opened (embedded in
+/// the caller's binary or read from disk): it validates `d` against its sum file, as
+/// [`migrate_set`] does, and runs under the same advisory lock on `conn`'s session.
+pub(crate) fn set_on_conn(conn: &mut Conn, d: &MigrationDir, version: &str, opts: &SetOptions) -> Result<MigrateSet> {
+    check_set_options(opts)?;
+    let wanted = wanted_files(d, version)?;
+    set_with_conn(conn, d, &wanted, version, opts)
+}
+
+fn check_set_options(opts: &SetOptions) -> Result<()> {
     if opts.revisions_schema.is_empty() {
         return Err(Error::Options("revisions_schema must be a schema name, not an empty string".into()));
     }
@@ -358,9 +375,14 @@ pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -
             return Err(Error::Options("lock_mode golang-migrate takes its advisory lock and cannot be combined with no_lock".into()));
         }
     }
-    let d = MigrationDir::open(dir)?;
-    pgmig_migrate::validate(&d)?;
-    let upto = match crate::exact_file(&d, version) {
+    Ok(())
+}
+
+/// The files `set` to `version` leaves in the history (with their statement counts), after `d` is
+/// checked against its sum file. `0` (when no file has that version) is none.
+fn wanted_files<'a>(d: &'a MigrationDir, version: &str) -> Result<Vec<(&'a pgmig_migrate::File, u32)>> {
+    pgmig_migrate::validate(d)?;
+    let upto = match crate::exact_file(d, version) {
         Ok(f) => Some(f),
         Err(_) if !version.is_empty() && version.bytes().all(|b| b == b'0') => None,
         Err(e) => return Err(e),
@@ -368,19 +390,29 @@ pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -
     let mut wanted = Vec::new();
     if let Some(u) = upto {
         for f in d.files().iter().filter(|f| compare_versions(&f.version, &u.version).is_le()) {
-            wanted.push((f, statement_count(&d, f)?));
+            wanted.push((f, statement_count(d, f)?));
         }
     }
-    let mut conn = Conn::connect(target)?;
+    Ok(wanted)
+}
+
+fn set_with_conn(
+    conn: &mut Conn,
+    d: &MigrationDir,
+    wanted: &[(&pgmig_migrate::File, u32)],
+    version: &str,
+    opts: &SetOptions,
+) -> Result<MigrateSet> {
+    let upto = wanted.last().map(|(f, _)| *f);
     let identity = if opts.lock {
-        Some(crate::migrate_apply::lock_identity(&mut conn, opts.lock_mode, opts.lock_name.as_deref(), &opts.revisions_schema)?)
+        Some(crate::migrate_apply::lock_identity(conn, opts.lock_mode, opts.lock_name.as_deref(), &opts.revisions_schema)?)
     } else {
         None
     };
     if let Some((name, key)) = &identity {
-        crate::migrate_apply::lock(&mut conn, name, *key, Duration::from_millis(opts.lock_timeout_ms))?;
+        crate::migrate_apply::lock(conn, name, *key, Duration::from_millis(opts.lock_timeout_ms))?;
     }
-    let res = set_locked(&mut conn, &d, &wanted, version, opts);
+    let res = set_locked(conn, d, wanted, version, opts);
     if let Some((_, key)) = identity {
         let _ = conn.query(&format!("SELECT pg_advisory_unlock({key})"));
     }
