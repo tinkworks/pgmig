@@ -354,57 +354,78 @@ database drifted.
 
 ## Library for services
 
-`pgmig` is synchronous. A service can keep the `postgres::Config` and rustls `ClientConfig` it
-already builds (its CA plus bundled roots, verifier, ALPN `postgresql` and `sslmode`) and hand
-them to `Conn::connect_with_tls`: pgmig parses no conninfo, adds no roots and uses the TLS config
-verbatim. `postgres` and `rustls` are re-exported (`pgmig::postgres`, `pgmig::rustls`) so the
-service names the same versions. Embedded migrations go through `Migrator::embedded`:
+`pgmig` is synchronous, and a service that already has its Postgres connection and TLS setup runs
+`apply`, `status` and `set` on them. Three pieces:
+
+- **Migrations from memory.** `Migrator::embedded` takes `(file name, bytes)` pairs, such as
+  `include_str!` of each `<version>_<name>.sql` (up/down pairs work: `.down.sql` entries are
+  ignored), and the bytes of the embedded `pgmig.sum`. The sum is verified as for a directory: a
+  missing, malformed or stale sum is refused, and so is a name or version that is not a migration's.
+  `pgmig::embedded_sum(files)` computes the sum from the same pairs, to generate it or to test that
+  the embedded one is current. No directory is read.
+- **The caller's connection.** `Conn::from_client` wraps a `postgres::Client` the service built
+  itself, with whatever `MakeTlsConnect` it already uses for the rest of its database access (for
+  example `tokio-postgres-rustls`'s): its CA, roots, verifier and `sslmode` are in effect, and pgmig
+  parses no conninfo. A service whose TLS is a rustls `ClientConfig` can instead give it to
+  `Conn::connect_with_tls`, with its `postgres::Config`. A connected `tokio_postgres::Client` cannot
+  be handed over: pgmig runs everything on one blocking session, so build the sync client from the
+  same `postgres::Config` and connector, on a blocking thread.
+- **No TLS stack of pgmig's own.** TLS from a `sslmode`/`sslrootcert` conninfo and
+  `Conn::connect_with_tls` are the `tls` feature (on by default: rustls on `ring`, bundled roots).
+  `pgmig = { version = "...", default-features = false }` pulls no rustls, `ring`, tokio-rustls or
+  webpki-roots, and `aws-lc-rs` is in no configuration (`scripts/check-library-deps.sh`, run in CI).
+  Without `tls`, `Conn::connect` connects in plaintext (`sslmode=disable` or `prefer`) and refuses
+  `require`, `verify-ca` and `verify-full`.
 
 ```rust
-use pgmig::{ApplyOptions, Conn, Migrator, postgres, rustls};
+use pgmig::postgres::tls::{MakeTlsConnect, TlsConnect};
+use pgmig::postgres::{self, Socket};
+use pgmig::revisions::DEFAULT_SCHEMA;
+use pgmig::{ApplyOptions, Conn, Migrator, SetOptions};
 
-const MIGRATIONS: [(&str, &str); 1] = [(
-    "20260101000000_create_users.sql",
-    include_str!("migrations/20260101000000_create_users.sql"),
-)];
-const SUM: &[u8] = include_bytes!("migrations/pgmig.sum");
+const MIGRATIONS: [(&str, &str); 2] = [
+    ("20260101000000_create_users.sql", include_str!("migrations/20260101000000_create_users.sql")),
+    ("20260102000000_create_posts.sql", include_str!("migrations/20260102000000_create_posts.sql")),
+];
+const SUM: &str = include_str!("migrations/pgmig.sum");
 
-struct PgMigrator {
-    config: postgres::Config,  // host, port, user, dbname and ssl_mode built in code
-    tls: rustls::ClientConfig, // webpki roots + CA PEM, verifier, ALPN `postgresql`
-}
-
-impl PgMigrator {
-    /// Run one synchronous pgmig call on a blocking thread, with its own session.
-    async fn run<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Migrator) -> pgmig::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let config = self.config.clone();
-        let tls = self.tls.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let conn = Conn::connect_with_tls(&config, Some(tls))?;
-            let mut migrator = Migrator::embedded(MIGRATIONS, Some(SUM), conn)?;
-            f(&mut migrator)
-        })
-        .await?; // JoinError
-        Ok(result?)
+/// Blocking: from async code call it in `tokio::task::spawn_blocking`, with a clone of the
+/// service's `postgres::Config` (the *direct* URL, not a pooler's) and of its TLS connector.
+fn migrate<T>(direct: &postgres::Config, tls: T) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    T: MakeTlsConnect<Socket> + 'static + Send,
+    T::TlsConnect: Send,
+    T::Stream: Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    let client = direct.connect(tls)?; // the service's connector: its TLS, its CA
+    let mut migrator = Migrator::embedded(MIGRATIONS, Some(SUM.as_bytes()), Conn::from_client(client))?;
+    let status = migrator.status(DEFAULT_SCHEMA)?; // only reads, takes no lock
+    if !status.is_up_to_date() {
+        migrator.apply(&ApplyOptions::default())?; // takes the advisory lock
     }
-
-    // The service's PgMigrator trait methods wrap `run`, for example:
-    //   status -> self.run(|m| m.status(pgmig::revisions::DEFAULT_SCHEMA)).await
-    //   up_all -> self.run(|m| m.apply(&ApplyOptions::default())).await
-    //   up_one -> self.run(|m| m.apply(&ApplyOptions { limit: Some(1), ..Default::default() })).await
-    // `force` (set the recorded version) has no `Migrator::embedded` method yet; `migrate_set`
-    // works on a migration directory.
+    // Operator commands, for a `status`/`force`/`down` surface:
+    //   migrator.set("20260102000000", &SetOptions { force: true, ..SetOptions::default() })?;
+    Ok(())
 }
 ```
 
-Every call should open a direct connection (or a pooler session pinned to one backend): pgmig's
-advisory lock and inspection's session `search_path` need one session, so never hand it a
-transaction-mode pooler. For plaintext pass `None` for the TLS config with
-`ssl_mode(SslMode::Disable)`; `SslMode::Require` needs `Some(tls)` and `SslMode::Prefer` uses TLS
-when offered, falling back to plaintext after a failed handshake as `Conn::connect` does.
+`Migrator::set` is `migrate set`: it makes the history exactly the files up to a version, running
+nothing. With `force` it records a file that failed or stopped part way as complete (after the
+service finished it by hand), and setting an earlier version drops the later rows, the history half
+of a down (pgmig computes no down SQL yet: `migrate down` is [#70](https://github.com/tinkworks/pgmig/issues/70)),
+so the next `apply` runs those files again. A database that golang-migrate left at version N is read
+from its `schema_migrations` table: `apply` records the files up to N as baseline without running
+them, and runs the rest; `ApplyOptions::baseline` adopts a database that has no history at all.
+
+Each call opens one session, and pgmig relies on that. `apply` and `set` take a session advisory
+lock, `pg_try_advisory_lock` on a key derived from the revisions schema (`pgmig:<schema>`, or
+`ApplyOptions::lock_name`), retried for `lock_timeout_ms` (10 s) and released when the call
+returns, so two service instances starting together run the files once. A session lock only excludes
+other runs when every run holds it on the same server session, so give pgmig a direct connection (or
+a pooler session pinned to one backend), never a transaction-mode pooler: on Neon, that is the
+direct URL, not the pooled one the service queries with. For plaintext use `NoTls` with
+`ssl_mode(SslMode::Disable)`.
 
 ## Layout
 

@@ -17,6 +17,7 @@ mod fork;
 mod functions;
 mod import;
 mod inspect;
+mod library;
 mod load;
 mod migrate;
 mod migrate_apply;

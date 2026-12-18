@@ -16,6 +16,11 @@ exclude = ["tests/"]
 doctest = false
 
 [features]
+default = ["tls"]
+# pgmig's own TLS (rustls on the `ring` provider, bundled roots): `sslmode`/`sslrootcert` in a
+# conninfo and `Conn::connect_with_tls`. A service that brings its own connection and TLS
+# (`Conn::from_client`) builds with `default-features = false` and gets no TLS stack from pgmig.
+tls = ["pgmig-conn/tls"]
 # The embedded pgmem shadow (and pgmem itself). Off by default: a build that only runs migrations
 # against a real database, or uses a real Postgres shadow, does not need it. `pgmig-cli` turns it on.
 shadow = ["pgmig-shadow/pgmem", "dep:pgmem"]

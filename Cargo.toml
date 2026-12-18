@@ -16,7 +16,9 @@ categories = ["database", "development-tools", "command-line-utilities"]
 [workspace.dependencies]
 pgmig = { path = "crates/pgmig", version = "=0.2.2" }
 pgmig-config = { path = "crates/pgmig-config", version = "=0.2.2" }
-pgmig-conn = { path = "crates/pgmig-conn", version = "=0.2.2" }
+# Without default features: only `pgmig` (and so the CLI) turns on pgmig-conn's `tls`, so a library
+# build of `pgmig` without it has no TLS stack.
+pgmig-conn = { path = "crates/pgmig-conn", version = "=0.2.2", default-features = false }
 pgmig-diff = { path = "crates/pgmig-diff", version = "=0.2.2" }
 pgmig-inspect = { path = "crates/pgmig-inspect", version = "=0.2.2" }
 pgmig-lint = { path = "crates/pgmig-lint", version = "=0.2.2" }

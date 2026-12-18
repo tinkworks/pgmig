@@ -3,13 +3,19 @@
 //! Queries use the simple protocol, so every value comes back in Postgres' text form: exactly what
 //! the inspector compares.
 //!
-//! TLS follows the conninfo's `sslmode` and `sslrootcert` (the `tls` module lists the modes), on rustls.
-//! A caller that builds its own [`postgres::Config`] and [`rustls::ClientConfig`] (its own CA,
-//! roots, verifier, ALPN and `sslmode`) uses [`Conn::connect_with_tls`]; one that builds its own
-//! [`postgres::Client`] uses [`Conn::from_client`]. Neither path parses a conninfo.
+//! TLS follows the conninfo's `sslmode` and `sslrootcert` (the `tls` module lists the modes), on rustls,
+//! when the `tls` feature (on by default) is built. A caller that builds its own [`postgres::Config`]
+//! and [`rustls::ClientConfig`] (its own CA, roots, verifier, ALPN and `sslmode`) uses
+//! [`Conn::connect_with_tls`]; one that builds its own [`postgres::Client`], with any
+//! `MakeTlsConnect` (the connector its service already uses), uses [`Conn::from_client`]. Neither
+//! path parses a conninfo. Without the `tls` feature the crate has no TLS stack of its own (no
+//! rustls, no `ring`, no root store): [`Conn::connect`] connects in plaintext, or refuses a
+//! conninfo that needs TLS, and [`Conn::from_client`] is how a caller brings its TLS.
 
 use std::fmt;
 
+#[cfg(feature = "tls")]
+mod rustls_tls;
 mod tls;
 
 /// The `postgres` crate this connection wraps, re-exported so a caller building a client or a
@@ -18,7 +24,8 @@ mod tls;
 pub use postgres;
 /// The `rustls` crate this connection builds on, re-exported so a caller supplying a
 /// `ClientConfig` to [`Conn::connect_with_tls`] names the same `rustls` version pgmig compiles
-/// against.
+/// against. Only with the `tls` feature.
+#[cfg(feature = "tls")]
 pub use rustls;
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +80,27 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Connect with the settings taken out of a conninfo.
+#[cfg(feature = "tls")]
+fn connect_options(config: &mut postgres::Config, tls: &tls::TlsOptions) -> Result<postgres::Client> {
+    rustls_tls::connect(config, tls.client_config()?)
+}
+
+/// Without the `tls` feature there is no TLS implementation to connect with: plaintext (`disable`,
+/// and `prefer`, which uses TLS only when it can), or an error for a mode that needs TLS.
+#[cfg(not(feature = "tls"))]
+fn connect_options(config: &mut postgres::Config, tls: &tls::TlsOptions) -> Result<postgres::Client> {
+    if tls.postgres_mode() == postgres::config::SslMode::Require {
+        return Err(tls::config_error(
+            "this sslmode needs TLS, but pgmig was built without its `tls` feature; \
+             build the connection with your own TLS connector and pass it to Conn::from_client"
+                .to_owned(),
+        ));
+    }
+    tls::hosts_from_hostaddrs(config);
+    Ok(config.connect(postgres::NoTls)?)
+}
+
 /// `127.0.0.0/8`, `::1`, or an IPv4-mapped `::ffff:127.x.y.z`.
 pub fn is_loopback(ip: &std::net::IpAddr) -> bool {
     match ip {
@@ -98,7 +126,7 @@ impl Conn {
         if tls.explicit {
             config.ssl_mode(tls.postgres_mode());
         }
-        let client = tls::connect(&mut config, tls.client_config()?)?;
+        let client = connect_options(&mut config, &tls)?;
         Ok(Conn { client })
     }
 
@@ -129,9 +157,14 @@ impl Conn {
     /// This is synchronous. From async code, call it in `tokio::task::spawn_blocking`, moving
     /// cloned `Config` and `ClientConfig` values into the task; the `pgmig` README's "Library for
     /// services" section has a complete example.
+    ///
+    /// Only with the `tls` feature. A caller whose TLS is not a rustls `ClientConfig` (or that
+    /// builds pgmig without the feature) connects with its own `MakeTlsConnect`:
+    /// `config.connect(connector)`, then [`Conn::from_client`].
+    #[cfg(feature = "tls")]
     pub fn connect_with_tls(config: &postgres::Config, tls: Option<rustls::ClientConfig>) -> Result<Conn> {
         let mut config = config.clone();
-        let client = tls::connect(&mut config, tls)?;
+        let client = rustls_tls::connect(&mut config, tls)?;
         Ok(Conn { client })
     }
 
@@ -223,6 +256,22 @@ mod tests {
             "host=localhostx",
         ] {
             assert!(!Conn::is_local_target(t).expect(t), "{t}");
+        }
+    }
+
+    /// Without the `tls` feature there is no TLS stack, so a conninfo that needs TLS is refused
+    /// before any connection is tried (nothing listens on the port).
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn tls_modes_are_refused_without_the_tls_feature() {
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let err = Conn::connect(&format!("host=127.0.0.1 port=1 user=x sslmode={mode}")).err().expect(mode);
+            assert!(err.code.is_none() && err.message.contains("without its `tls` feature"), "{mode}: {err}");
+        }
+        // `prefer` and `disable` are plaintext, so they get as far as the refused connection.
+        for mode in ["prefer", "disable"] {
+            let err = Conn::connect(&format!("host=127.0.0.1 port=1 user=x sslmode={mode}")).err().expect(mode);
+            assert!(!err.message.contains("`tls` feature"), "{mode}: {err}");
         }
     }
 }

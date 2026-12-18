@@ -6,6 +6,25 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
+  step back to an earlier version) on the caller's connection, under the same advisory lock as
+  `apply`, so a service that embeds its migrations can apply, read status and fix its history over
+  the connection and TLS it already has (#215).
+- Library: `embedded_sum(files)` computes the `pgmig.sum` of in-memory migrations, so a service
+  generates its embedded sum, or checks in a test that it is current, without a directory.
+
+### Changed
+
+- `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
+  `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.
+  With `default-features = false` neither pulls rustls, `ring`, tokio-rustls or webpki-roots:
+  `Conn::connect` then connects in plaintext (`sslmode=disable` and `prefer`) and refuses
+  `require`, `verify-ca` and `verify-full`, and a service brings its TLS through its own
+  `postgres::Client` and `Conn::from_client`. CI checks that `aws-lc-rs` is in no configuration's
+  dependency tree (`scripts/check-library-deps.sh`).
+
 ## [0.2.1] - 2026-12-16
 
 ### Added
