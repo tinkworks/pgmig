@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every test matrix of .github/workflows/ci.yml that splits a job with nextest's `--partition count:i/n`
+# Every test matrix of .github/workflows/ci.yml that splits a job with nextest's `--partition slice:i/n`
 # lists `part: ["1/n", ..., "n/n"]`: all parts of one n. A matrix that lacks one runs a part of the
 # suite less, and nothing else would notice. Run from the repository root; prints what it checked.
 set -euo pipefail

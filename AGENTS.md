@@ -52,7 +52,7 @@ After any change: `cargo fmt --all --check && cargo c && cargo lint && cargo t`,
 `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` and
 `cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity`.
 
-CI splits the pgmem tests into 8 runs and each Postgres version into 3 (nextest `--partition count:i/n`, the
+CI splits the pgmem tests into 8 runs and each Postgres version into 3 (nextest `--partition slice:i/n`, the
 `part:` matrices of `ci.yml`; `scripts/check-ci-partitions.sh` fails when a matrix lacks a part). The required
 check is still `ci`. CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
 actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. `ci.yml` can run one job at a commit:

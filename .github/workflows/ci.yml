@@ -107,7 +107,7 @@ jobs:
           key: ${{ steps.setup.outputs.deps-key }}
 
   # The whole test suite on embedded pgmem, including the corpus and its known-failures ratchet,
-  # split into the runs of the matrix. nextest's count partition (`i/n`, round-robin over the
+  # split into the runs of the matrix. nextest's sliced partition (`i/n`, round-robin over the
   # sorted list of tests) gives each test to exactly one run, so the runs together are the whole
   # suite; scripts/check-ci-partitions.sh fails the policy job when a matrix lacks one of its
   # parts. A run with `test` set (one test to bisect with) is the first entry only.
@@ -132,7 +132,7 @@ jobs:
       - if: ${{ !inputs.test || strategy.job-index == 0 }}
         run: |
           if [ -z "$TEST" ]; then
-            set -- --partition "count:$PART" -E 'all()'
+            set -- --partition "slice:$PART" -E 'all()'
           else
             set -- -E "$TEST" --stress-count "${REPEAT:-1}"
           fi
@@ -240,7 +240,7 @@ jobs:
       - if: ${{ !inputs.test || matrix.part == '1/3' }}
         run: |
           if [ -z "$TEST" ]; then
-            set -- --partition "count:$PART"
+            set -- --partition "slice:$PART"
           else
             set -- -E "$TEST" --stress-count "${REPEAT:-1}"
           fi
