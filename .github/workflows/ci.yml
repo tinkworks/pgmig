@@ -4,6 +4,7 @@ name: CI
 # replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
 # own superseded runs. To find which commit broke one test, run it alone at a commit:
 #   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
+# Add -f repeat=10 to run the matching tests 10 times (a flakiness check).
 on:
   push:
     branches: [main]
@@ -20,7 +21,10 @@ on:
         description: Branch, tag or full commit SHA
         type: string
       test:
-        description: "rust job only: run just the tests matching this nextest filter"
+        description: "rust and postgres jobs: run just the tests matching this nextest filter (first part only)"
+        type: string
+      repeat:
+        description: "rust and postgres jobs, with a test filter: run those tests this many times (nextest --stress-count)"
         type: string
 
 concurrency:
@@ -72,11 +76,10 @@ jobs:
           args=(scope --base HEAD^1 --head HEAD)
           "$plan" "${args[@]}" | tee -a "$GITHUB_OUTPUT"
 
-  # Format, lint (including the cognitive-complexity gate) and the whole test suite on embedded
-  # pgmem, including the corpus and its known-failures ratchet.
-  rust:
+  # Format and lint (including the cognitive-complexity gate). The tests are in `rust`, in parallel.
+  lint:
     needs: scope
-    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    if: ${{ !cancelled() && inputs.job != 'policy' && !inputs.test && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -86,24 +89,62 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      # Function complexity (threshold in clippy.toml).
+      - run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        run: rm -rf target/tmp
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
+
+  # The whole test suite on embedded pgmem, including the corpus and its known-failures ratchet,
+  # split into the runs of the matrix. nextest's sliced partition (`i/n`, round-robin over the
+  # sorted list of tests) gives each test to exactly one run, so the runs together are the whole
+  # suite; scripts/check-ci-partitions.sh fails the policy job when a matrix lacks one of its
+  # parts. A run with `test` set (one test to bisect with) is the first entry only.
+  rust:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+    steps:
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+        id: setup
+        with:
+          sha: ${{ inputs.ref }}
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
-      - if: ${{ !inputs.test }}
-        run: cargo fmt --all --check
-      - if: ${{ !inputs.test }}
-        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
-      # Function complexity (threshold in clippy.toml).
-      - if: ${{ !inputs.test }}
-        run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
       # A filter that matches no test fails the run.
-      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"
+      - if: ${{ !inputs.test || strategy.job-index == 0 }}
+        run: |
+          if [ -z "$TEST" ]; then
+            set -- --partition "slice:$PART" -E 'all()'
+          else
+            set -- -E "$TEST" --stress-count "${REPEAT:-1}"
+          fi
+          cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
           TEST: ${{ inputs.test }}
+          REPEAT: ${{ inputs.repeat }}
+          PART: ${{ matrix.part }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: junit-pgmem
+          name: junit-pgmem-${{ strategy.job-index }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
@@ -157,13 +198,15 @@ jobs:
       # The library for a service that brings its own connection and TLS: no TLS stack of pgmig's
       # own without `tls`, and no aws-lc anywhere.
       - run: scripts/check-library-deps.sh
+      # Every part of a partitioned test matrix is listed.
+      - run: scripts/check-ci-partitions.sh
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
       - run: typos
 
   # The same tests against every supported Postgres major version: proves the corpus describes
-  # real Postgres, not just pgmem.
+  # real Postgres, not just pgmem. Each version is split into the parts of the matrix, as in `rust`.
   postgres:
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.only != 'true' && (inputs.job == '' || inputs.job == 'all') }}
@@ -173,6 +216,7 @@ jobs:
       fail-fast: false
       matrix:
         version: ["15", "16", "17", "18"]
+        part: ["1/3", "2/3", "3/3"]
     services:
       postgres:
         image: postgres:${{ matrix.version }}
@@ -193,8 +237,18 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci
+      - if: ${{ !inputs.test || matrix.part == '1/3' }}
+        run: |
+          if [ -z "$TEST" ]; then
+            set -- --partition "slice:$PART"
+          else
+            set -- -E "$TEST" --stress-count "${REPEAT:-1}"
+          fi
+          cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
+          TEST: ${{ inputs.test }}
+          REPEAT: ${{ inputs.repeat }}
+          PART: ${{ matrix.part }}
           PGMIG_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -356,7 +410,7 @@ jobs:
   # The one check to require. On main it also lists the merges this run covers.
   ci:
     if: always()
-    needs: [scope, rust, policy, postgres, tls, no-shadow, build]
+    needs: [scope, lint, rust, policy, postgres, tls, no-shadow, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

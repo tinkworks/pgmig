@@ -97,10 +97,34 @@ fn a_schema_whose_table_is_kept_is_kept() {
 /// A name, the target's SQL, the desired SQL, the kinds skipped and the notices expected.
 type Case = (&'static str, &'static str, &'static str, &'static [ChangeKind], &'static [&'static str]);
 
+/// The cases of `plans_with_skipped_changes_apply` run as this many tests (case `i` in test
+/// `i % APPLY_SHARDS`), side by side: together they were the longest test of the run.
+const APPLY_SHARDS: usize = 4;
+const _: () = assert!(APPLY_SHARDS == 4, "one test below per shard");
+
+#[test]
+fn plans_with_skipped_changes_apply_0() {
+    plans_with_skipped_changes_apply(0);
+}
+
+#[test]
+fn plans_with_skipped_changes_apply_1() {
+    plans_with_skipped_changes_apply(1);
+}
+
+#[test]
+fn plans_with_skipped_changes_apply_2() {
+    plans_with_skipped_changes_apply(2);
+}
+
+#[test]
+fn plans_with_skipped_changes_apply_3() {
+    plans_with_skipped_changes_apply(3);
+}
+
 /// Applying the plan made under a policy succeeds, and planning again finds nothing but what the
 /// policy skips (again: a skipped difference stays).
-#[test]
-fn plans_with_skipped_changes_apply() {
+fn plans_with_skipped_changes_apply(shard: usize) {
     let cases: &[Case] = &[
         (
             "schema with a kept table",
@@ -243,7 +267,7 @@ fn plans_with_skipped_changes_apply() {
             ],
         ),
     ];
-    for (name, from, to, kinds, want) in cases {
+    for (name, from, to, kinds, want) in cases.iter().enumerate().filter(|(i, _)| i % APPLY_SHARDS == shard).map(|(_, case)| case) {
         let t = Tmp::new();
         let db = TestDb::new();
         db.connect().batch(from).expect("load target");

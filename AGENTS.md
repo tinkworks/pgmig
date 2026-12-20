@@ -23,7 +23,8 @@ Milestones: [docs/ROADMAP.md](docs/ROADMAP.md).
   inspect the catalog. Model fields hold what the server prints (`format_type`, `pg_get_expr`, ...).
 - The diff corpus (`corpus/<area>/<case>/{from.sql,to.sql,plan.sql}`) is the planner's spec. Every
   case must round-trip: apply the plan to `from` and nothing is left to change. `make bless`
-  rewrites `plan.sql`; review the diff. Cases failing only on pgmem go in
+  rewrites `plan.sql`; review the diff. The runner is `SHARDS` tests (`corpus::shard_N`, case `i` in shard
+  `i % SHARDS`) so nextest runs them side by side; a case needs no list entry. Cases failing only on pgmem go in
   `corpus/pgmem_known_failures.txt` with their pgmem issue; the corpus test fails when that list is
   out of date in either direction.
 - The core is synchronous. No async in library crates.
@@ -51,7 +52,9 @@ After any change: `cargo fmt --all --check && cargo c && cargo lint && cargo t`,
 `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` and
 `cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity`.
 
-CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
+CI splits the pgmem tests into 8 runs and each Postgres version into 3 (nextest `--partition slice:i/n`, the
+`part:` matrices of `ci.yml`; `scripts/check-ci-partitions.sh` fails when a matrix lacks a part). The required
+check is still `ci`. CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
 actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. `ci.yml` can run one job at a commit:
 `gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'`.
 
