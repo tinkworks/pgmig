@@ -223,7 +223,7 @@ fn skip_name(t: &[String], mut i: usize) -> usize {
     i
 }
 
-/// The index after the parenthesised group that starts at `i`.
+/// The index after the parenthesized group that starts at `i`.
 fn skip_group(t: &[String], mut i: usize) -> usize {
     let mut depth = 0;
     while let Some(x) = t.get(i) {
