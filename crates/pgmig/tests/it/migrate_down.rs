@@ -159,7 +159,7 @@ const CASES: &[Case] = &[
             "CREATE TABLE t (id positive, m mood DEFAULT 'ok', p pair);",
             "ALTER DOMAIN positive ADD CONSTRAINT small CHECK (VALUE < 1000); ALTER TABLE t ADD COLUMN c pair;",
         ],
-        lossy: false,
+        lossy: true,
     },
     Case {
         name: "sequences and identity columns",
@@ -178,7 +178,7 @@ const CASES: &[Case] = &[
             "CREATE INDEX t_n ON public.t (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
             "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t; CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 2';",
         ],
-        lossy: false,
+        lossy: true,
     },
     Case {
         name: "partitioned tables",
@@ -187,7 +187,7 @@ const CASES: &[Case] = &[
             "CREATE TABLE m_2026 PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
             "CREATE TABLE m_2027 PARTITION OF m FOR VALUES FROM ('2027-01-01') TO ('2028-01-01'); CREATE INDEX m_id ON m (id);",
         ],
-        lossy: false,
+        lossy: true,
     },
     Case {
         name: "drops: tables, columns, enum values, narrowed types",
@@ -329,15 +329,17 @@ fn a_column_with_values_is_not_dropped() {
 fn a_type_that_does_not_convert_back_stops_the_down() {
     let env = Env::new(&["CREATE TABLE t (id int, n int);", "ALTER TABLE t ALTER COLUMN n TYPE bigint;"], true);
     env.batch("INSERT INTO t VALUES (1, 5)");
-    // Widening was reversible; narrowing back is fine while every value fits.
+    // A type change rewrites through casts and domain checks that may be code of a user: it needs the
+    // flag, and the plan's own data check still stops a value that does not fit.
+    let accept = |d: &mut DownOptions| d.allow_irreversible = true;
     let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
-    assert!(dry.irreversible.is_empty() && dry.blockers.is_empty(), "{:?} {:?}", dry.irreversible, dry.blockers);
+    assert_eq!(kinds(&dry), [BlockerKind::Irreversible]);
     env.batch("UPDATE t SET n = 5000000000");
-    let err = env.one().expect_err("does not fit");
+    let err = env.down(DownTarget::Steps(1), accept).expect_err("does not fit");
     assert_eq!(blocked(err), [BlockerKind::DataLoss]);
     assert_eq!(env.versions(), ["1", "2"]);
     env.batch("UPDATE t SET n = 6");
-    env.one().expect("fits");
+    env.down(DownTarget::Steps(1), accept).expect("fits");
     assert_eq!(env.schema(), schema_after(&["CREATE TABLE t (id int, n int);"], 1));
 }
 
@@ -346,10 +348,12 @@ fn an_enum_value_in_use_stops_the_down() {
     let steps = ["CREATE TYPE mood AS ENUM ('ok', 'sad'); CREATE TABLE t (m mood);", "ALTER TYPE mood ADD VALUE 'happy';"];
     let env = Env::new(&steps, true);
     env.batch("INSERT INTO t VALUES ('happy')");
-    let err = env.one().expect_err("value in use");
+    // Removing a value rewrites the columns through casts: the flag, and then the data check.
+    let accept = |d: &mut DownOptions| d.allow_irreversible = true;
+    let err = env.down(DownTarget::Steps(1), accept).expect_err("value in use");
     assert_eq!(blocked(err), [BlockerKind::DataLoss]);
     env.batch("UPDATE t SET m = 'ok'");
-    env.one().expect("no row has it");
+    env.down(DownTarget::Steps(1), accept).expect("no row has it");
     assert_eq!(env.schema(), schema_after(&steps, 1));
 }
 
@@ -401,11 +405,11 @@ destroyed! {
     an_added_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ADD ATTRIBUTE b int;";
     a_dropped_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int, b int);", "ALTER TYPE pr DROP ATTRIBUTE b;";
     a_changed_attribute_type_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ALTER ATTRIBUTE a TYPE bigint;";
-    a_type_narrowed_and_changed_back_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER ts TYPE timestamp;";
-    a_type_narrowed_and_changed_back_with_a_quoted_column_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER \"ts\" TYPE timestamp;";
-    a_type_narrowed_and_changed_back_with_a_quoted_table_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE \"a\" ALTER ts TYPE date; ALTER TABLE a ALTER TS TYPE timestamp;";
-    a_type_changed_between_two_renames_of_the_column_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME COLUMN ts TO t2; ALTER TABLE a ALTER t2 TYPE timestamp; ALTER TABLE a RENAME COLUMN t2 TO ts;";
-    a_type_changed_between_two_renames_of_the_table_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME TO b; ALTER TABLE b ALTER ts TYPE timestamp; ALTER TABLE b RENAME TO a;";
+    a_type_narrowed_and_changed_back_is_irreversible: "unknown_effect", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER ts TYPE timestamp;";
+    a_type_narrowed_and_changed_back_with_a_quoted_column_is_irreversible: "unknown_effect", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER \"ts\" TYPE timestamp;";
+    a_type_narrowed_and_changed_back_with_a_quoted_table_is_irreversible: "unknown_effect", "CREATE TABLE a (ts timestamp);", "ALTER TABLE \"a\" ALTER ts TYPE date; ALTER TABLE a ALTER TS TYPE timestamp;";
+    a_type_changed_between_two_renames_of_the_column_is_irreversible: "unknown_effect", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME COLUMN ts TO t2; ALTER TABLE a ALTER t2 TYPE timestamp; ALTER TABLE a RENAME COLUMN t2 TO ts;";
+    a_type_changed_between_two_renames_of_the_table_is_irreversible: "unknown_effect", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME TO b; ALTER TABLE b ALTER ts TYPE timestamp; ALTER TABLE b RENAME TO a;";
     swapped_tables_are_irreversible: "rename", "CREATE TABLE a (id int); CREATE TABLE b (id int);", "ALTER TABLE a RENAME TO tmp; ALTER TABLE b RENAME TO a; ALTER TABLE tmp RENAME TO b;";
     swapped_enum_values_are_irreversible: "rename", "CREATE TYPE mood AS ENUM ('a', 'b');", "ALTER TYPE mood RENAME VALUE 'a' TO 'tmp'; ALTER TYPE mood RENAME VALUE 'b' TO 'a'; ALTER TYPE mood RENAME VALUE 'tmp' TO 'b';";
     a_dropped_and_added_identity_is_irreversible: "drop_sequence", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id DROP IDENTITY; ALTER TABLE a ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY;";
@@ -455,15 +459,18 @@ fn a_dry_run_lists_the_irreversible_steps() {
 }
 
 #[test]
-fn a_widened_type_loses_nothing_and_any_dropped_column_is_irreversible() {
+fn any_type_change_and_any_dropped_column_is_irreversible() {
     let base = "CREATE TABLE a (n int, g int GENERATED ALWAYS AS (n * 2) STORED, v varchar(10), s smallint);";
+    // A widened type is still rewritten through casts that may be code: marked, with the net difference silent.
     let env = Env::new(&[base, "ALTER TABLE a ALTER COLUMN v TYPE varchar(20); ALTER TABLE a ALTER COLUMN s TYPE bigint;"], true);
     let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
-    assert!(dry.irreversible.is_empty() && dry.blockers.is_empty(), "{:?}", dry.irreversible);
+    assert!(dry.irreversible.iter().all(|i| i.kind == "unknown_effect"), "{:?}", dry.irreversible);
+    assert!(!dry.irreversible.is_empty());
     // A statement is read, not the column: a generated column's drop is flagged too.
     let env = Env::new(&[base, "ALTER TABLE a DROP COLUMN g;"], true);
     let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
-    assert_eq!(dry.irreversible.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["drop_column"]);
+    // (The plan adds the generated column again, which evaluates its expression: marked too.)
+    assert_eq!(dry.irreversible.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["drop_column", "unknown_effect"]);
 }
 
 /// Done when: a database that is not as the history says is refused.
@@ -930,10 +937,36 @@ ALTER TABLE u SET (fillfactor = 80);
 COMMENT ON TABLE u IS 'u';
 COMMENT ON COLUMN t.n IS 'n';
 COMMENT ON FUNCTION f() IS 'f';
-COMMENT ON VIEW v IS 'v';";
+COMMENT ON VIEW v IS 'v';
+CREATE VIEW vc AS SELECT id FROM public.t;
+COMMENT ON COLUMN vc.id IS 'vc';
+CREATE TABLE log (n int);
+CREATE FUNCTION w(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO public.log VALUES ($1); RETURN $1; END';
+CREATE FUNCTION iw(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT public.w($1)';
+CREATE FUNCTION w2(int, int) RETURNS int LANGUAGE sql AS 'SELECT public.w($1 + $2)';
+CREATE DOMAIN dw AS int;
+CREATE DOMAIN dd AS int DEFAULT public.w(1);
+CREATE TABLE d (x dw);
+CREATE INDEX ib ON u (public.iw(x));";
+
+/// Made in the live database after the first migration, outside any migration (a first apply refuses a
+/// database that is not empty): what `IF NOT EXISTS` and
+/// `OR REPLACE` of the generated migration would adopt, and a down would drop or replace.
+const PRE: &str = "CREATE SCHEMA pre;
+CREATE SEQUENCE seq500;
+SELECT setval('seq500', 500);
+CREATE FUNCTION pf() RETURNS int LANGUAGE sql AS 'SELECT 1';
+REVOKE ALL ON FUNCTION pf() FROM PUBLIC;
+CREATE TABLE ptab (a int);
+GRANT SELECT ON ptab TO PUBLIC;
+INSERT INTO ptab VALUES (1);
+CREATE VIEW pv AS SELECT a FROM public.ptab;
+GRANT SELECT ON pv TO PUBLIC;
+CREATE INDEX pidx ON ptab (a);";
 
 /// What only real Postgres has: a range type, and roles that own things.
 const PG_BASE: &str = "CREATE TYPE r AS RANGE (subtype = int);
+CREATE OPERATOR public.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = public.w2);
 DO $$ BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 GRANT ALL ON SCHEMA public TO {role};
 ALTER FUNCTION f() OWNER TO {role};
@@ -995,6 +1028,34 @@ const POOL: &[&str] = &[
     "ALTER TABLE u RENAME COLUMN x TO y",
     "COMMENT ON TABLE t IS 'c'",
     "CREATE SEQUENCE q",
+    "ALTER DOMAIN dw ADD CONSTRAINT dwc CHECK (public.iw(VALUE) >= 0)",
+    "ALTER DOMAIN dw ADD CONSTRAINT dwn CHECK (VALUE > -5) NOT VALID; ALTER DOMAIN dw VALIDATE CONSTRAINT dwn",
+    "CREATE INDEX ie ON u (public.iw(x))",
+    "CREATE INDEX ip ON u (x) WHERE public.iw(x) > 0",
+    "CREATE INDEX iq ON u (x)",
+    "ALTER TABLE u ADD CONSTRAINT uck CHECK (public.iw(x) >= 0)",
+    "ALTER TABLE u ADD CONSTRAINT ukey UNIQUE (x)",
+    "ALTER TABLE u ADD COLUMN y int DEFAULT public.w(1)",
+    "ALTER TABLE u ADD COLUMN y int DEFAULT (1 OPERATOR(public.===) 1)",
+    "ALTER TABLE u ADD COLUMN y dd",
+    "ALTER TABLE u ADD COLUMN y dw",
+    "ALTER TABLE u ADD COLUMN y int DEFAULT 7",
+    "ALTER TABLE u ADD COLUMN y int GENERATED ALWAYS AS (public.iw(x)) STORED",
+    "ALTER TABLE d ADD COLUMN z int DEFAULT 1 + public.w(1)",
+    "ALTER TABLE e ADD COLUMN q int NOT NULL DEFAULT 3",
+    "REINDEX TABLE u",
+    "ANALYZE u",
+    "ALTER TABLE u SET UNLOGGED",
+    "DROP VIEW vc; CREATE VIEW vc AS SELECT id FROM public.t",
+    "CREATE OR REPLACE VIEW vc AS SELECT id, n FROM public.t",
+    "COMMENT ON COLUMN vc.id IS 'other'",
+    "CREATE SCHEMA IF NOT EXISTS pre",
+    "CREATE SEQUENCE IF NOT EXISTS seq500",
+    "CREATE OR REPLACE FUNCTION pf() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    "CREATE TABLE IF NOT EXISTS ptab (a int)",
+    "CREATE OR REPLACE VIEW pv AS SELECT a FROM public.ptab",
+    "CREATE INDEX IF NOT EXISTS pidx ON ptab (a)",
+    "ALTER TABLE ptab ADD COLUMN IF NOT EXISTS a int",
     "ALTER TABLE t ADD CONSTRAINT pos CHECK (n > 0)",
     "DO $$ BEGIN DELETE FROM u; END $$",
     "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
@@ -1136,10 +1197,13 @@ fn a_down_either_refuses_or_gives_back_what_was_before() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let (mut ran, mut refused) = (0, 0);
     for case in 0..cases {
-        let steps: Vec<&str> =
-            (0..1 + rng.pick(4)).map(|_| POOL[rng.pick(POOL.len())]).filter(|s| *s != "DROP TYPE r" || postgres_dsn().is_some()).collect();
+        let steps: Vec<&str> = (0..1 + rng.pick(4))
+            .map(|_| POOL[rng.pick(POOL.len())])
+            .filter(|s| postgres_dsn().is_some() || !(*s == "DROP TYPE r" || s.contains("OPERATOR(")))
+            .collect();
         let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
         let env = Env::new(&[&base], true);
+        env.batch(PRE);
         env.batch("INSERT INTO t VALUES (1, 5, 6, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL, NULL); INSERT INTO u VALUES (1); INSERT INTO e VALUES ('a'), ('b'); INSERT INTO i (v) VALUES (1), (2)");
         let before = snapshot(&env);
         env.m.write("2_m2.sql", &file2);
@@ -1185,7 +1249,7 @@ fn a_view_made_again_by_the_undone_files_with_the_same_definition_is_not_restore
         "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t;",
     ] {
         let env = Env::new(&[&base, change], true);
-        let err = env.one().expect_err("refused");
+        let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
         let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
         assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
         assert!(blockers[0].message.contains("relation public.v"), "{change}: {}", blockers[0].message);
@@ -1255,4 +1319,119 @@ fn every_materialized_view_statement_is_unknown_effect() {
     let kept = format!("{base} CREATE MATERIALIZED VIEW m AS SELECT x FROM public.vw WITH NO DATA;");
     refused("unknown_effect", &kept, "REFRESH MATERIALIZED VIEW m;");
     refused("unknown_effect", &kept, "DROP MATERIALIZED VIEW m;");
+}
+
+/// A writer: `w` inserts into `log`, `iw` is an `IMMUTABLE` wrapper of it, `dd` is a domain whose default
+/// writes, `===` an operator whose function writes. Each is reachable from a check, a default, an index
+/// or a domain; the migrations being undone must not run any of them without the flag.
+const WRITERS: &str = "CREATE TABLE a (x int); CREATE TABLE log (n int);
+    CREATE FUNCTION w(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO public.log VALUES ($1); RETURN $1; END';
+    CREATE FUNCTION iw(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT public.w($1)';
+    CREATE FUNCTION w2(int, int) RETURNS int LANGUAGE sql AS 'SELECT public.w($1 + $2)';
+    CREATE DOMAIN dw AS int; CREATE DOMAIN dd AS int DEFAULT public.w(1); CREATE TABLE d (x dw);
+    CREATE INDEX ib ON a (public.iw(x));";
+
+fn log_rows(env: &Env) -> String {
+    env.db.connect().query("SELECT count(*) FROM log").expect("count")[0][0].clone().unwrap_or_default()
+}
+
+/// A statement that would run a writer over the rows that are there is `unknown_effect`: the down is
+/// refused, and nothing was written by it.
+fn runs_user_code(change: &str) {
+    // pgmem has no `CREATE OPERATOR`.
+    if change.contains("OPERATOR(") && postgres_dsn().is_none() {
+        return;
+    }
+    let writers = format!("{WRITERS} CREATE OPERATOR public.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = public.w2);");
+    let writers = if postgres_dsn().is_some() { writers } else { WRITERS.to_owned() };
+    let env = Env::new(&[&writers], true);
+    env.batch("INSERT INTO a VALUES (1), (2)");
+    env.m.write("2_m2.sql", change);
+    // The writes the up made are not the down's: count from here.
+    env.up();
+    let (rows, versions) = (log_rows(&env), env.versions());
+    let err = env.one().expect_err("refused");
+    assert!(blocked(err).contains(&BlockerKind::Irreversible), "{change}");
+    assert_eq!((log_rows(&env), env.versions()), (rows, versions), "{change}: a refused down writes nothing");
+}
+
+#[test]
+fn a_statement_that_runs_user_code_is_marked() {
+    for change in [
+        "ALTER DOMAIN dw ADD CONSTRAINT c CHECK (public.iw(VALUE) >= 0);",
+        "ALTER DOMAIN dw ADD CONSTRAINT c CHECK (VALUE > -5) NOT VALID; ALTER DOMAIN dw VALIDATE CONSTRAINT c;",
+        "CREATE INDEX ie ON a (public.iw(x));",
+        "CREATE INDEX ip ON a (x) WHERE public.iw(x) > 0;",
+        "ALTER TABLE a ADD CONSTRAINT ck CHECK (public.iw(x) >= 0);",
+        "ALTER TABLE a ADD COLUMN y int DEFAULT public.w(1);",
+        "ALTER TABLE a ADD COLUMN y int DEFAULT (1 OPERATOR(public.===) 1);",
+        "ALTER TABLE a ADD COLUMN y int DEFAULT 1 + public.w(1);",
+        "ALTER TABLE a ADD COLUMN y dd;",
+        "ALTER TABLE a ADD COLUMN y int GENERATED ALWAYS AS (public.iw(x)) STORED;",
+        "REINDEX TABLE a;",
+        "ANALYZE a;",
+        "ALTER TABLE a SET UNLOGGED;",
+    ] {
+        runs_user_code(change);
+    }
+}
+
+/// The plan itself may run user code (an index over an expression made again): marked too.
+#[test]
+fn a_plan_that_makes_an_expression_index_again_is_marked() {
+    let env = Env::new(&["CREATE TABLE a (x int); CREATE INDEX ib ON a (abs(x));", "DROP INDEX ib;"], true);
+    let err = env.one().expect_err("refused");
+    assert!(blocked(err).contains(&BlockerKind::Irreversible));
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// `IF NOT EXISTS` and `OR REPLACE` adopt what was there before the migration; the down would drop or
+/// replace it: refused, and the object is as it was.
+#[test]
+fn what_if_not_exists_and_or_replace_adopt_is_not_dropped() {
+    const PRE: &str = "CREATE SCHEMA pre; CREATE SEQUENCE seq500; SELECT setval('seq500', 500);
+        CREATE FUNCTION pf() RETURNS int LANGUAGE sql AS 'SELECT 1'; REVOKE ALL ON FUNCTION pf() FROM PUBLIC;
+        CREATE TABLE ptab (a int); GRANT SELECT ON ptab TO PUBLIC; INSERT INTO ptab VALUES (1);
+        CREATE VIEW pv AS SELECT a FROM public.ptab; GRANT SELECT ON pv TO PUBLIC;
+        CREATE INDEX pidx ON ptab (a);";
+    for change in [
+        "CREATE SCHEMA IF NOT EXISTS pre;",
+        "CREATE SEQUENCE IF NOT EXISTS seq500;",
+        "CREATE OR REPLACE FUNCTION pf() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "CREATE TABLE IF NOT EXISTS ptab (a int);",
+        "CREATE OR REPLACE VIEW pv AS SELECT a FROM public.ptab;",
+        "CREATE INDEX IF NOT EXISTS pidx ON ptab (a);",
+        "ALTER TABLE ptab ADD COLUMN IF NOT EXISTS a int;",
+    ] {
+        let env = Env::new(&["CREATE TABLE t (id int);"], true);
+        env.batch(PRE);
+        env.m.write("2_m2.sql", change);
+        env.up();
+        let before = snapshot(&env);
+        // Refused: or the replay of the files cannot run without the object that was there before.
+        match env.one().expect_err("refused") {
+            Error::DownBlocked { blockers } => assert!(blockers.iter().any(|b| b.kind == BlockerKind::Irreversible), "{change}"),
+            other => assert!(change.contains("ptab") || change.contains("pv"), "{change}: {other}"),
+        }
+        same(&snapshot(&env), &before, change);
+        assert_eq!(env.versions(), ["1", "2"], "{change}");
+    }
+}
+
+/// The comment on a view's column is lost when the view is dropped and made again with the same
+/// definition (an empty plan), and said.
+#[test]
+fn a_comment_on_a_views_column_is_not_lost_unsaid() {
+    let base = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t; COMMENT ON COLUMN v.a IS 'the a';";
+    for change in ["DROP VIEW v; CREATE VIEW v AS SELECT a FROM public.t;", "DROP VIEW v;"] {
+        let env = Env::new(&[base, change], true);
+        let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
+        assert!(
+            blockers[0].message.contains("relation public.v") && blockers[0].message.contains("comments=a=the a"),
+            "{change}: {}",
+            blockers[0].message
+        );
+    }
 }

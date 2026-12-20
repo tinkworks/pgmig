@@ -350,45 +350,51 @@ far as its row says it ran, and a failed or stopped file counts as a version to 
 history rows are deleted in the plan's last transaction (a `schema_migrations` table follows), so
 the history never says more than the schema has. The diff policy (`skip`) is not applied.
 
-A down destroys data, so the rule is turned around: **a down runs without a flag only when every
-statement of the undone files is on the list below, and each statement on it is there because
-something stops what it did from being lost: the net difference between the two replays shows it, a
-data check or a lock stops the plan from losing it, or it holds no data.** Everything else refuses and
-names its flag. The list is an allow-list in code (`down_statements`): what is not named is not
-covered, and what cannot be argued is `unknown_effect`. An extra mark costs a flag; a missing one costs
-data. Statements are classified from their tokens (quoted text and comments are not keywords, a quoted
-name is folded as the server folds it), never parsed into the model.
+A down destroys data, so the rule fails closed: **a down runs without a flag only when every statement
+of the undone files, and every step of the plan that undoes them, can run no user code at all (no
+function, operator, cast, domain, index expression, default, check or generated column of a user can
+run while it executes), adopts no object that existed before the up, and what it undoes is shown by
+the net difference between the two replays, stopped by a data check under a lock, or holds no data.**
+Everything else refuses and names its flag. The list is an allow-list in code (`down_statements`):
+what is not named is not covered, and what cannot be argued is `unknown_effect`. An extra mark costs a
+flag; a missing one costs data. Statements are classified from their tokens (quoted text and comments
+are not keywords, a quoted name is folded as the server folds it), never parsed into the model. A name
+that is not a type of the server in a column definition may be a domain; a call or an operator may be
+a user's; so neither is covered, and the server's own functions are not told apart from a user's.
+What is covered, with its reason in one line:
 
-What is covered, and why nothing is lost:
-
-| Statement | Why nothing is lost |
+| Statement | Why it runs no user code and loses nothing |
 | --- | --- |
-| `BEGIN`, `COMMIT`, `END`, `START`, `ROLLBACK`, `LOCK`, `ANALYZE`, `VACUUM`, `REINDEX` | Hold no schema or rows: transaction control, a lock, statistics and storage rewrites. |
-| `SET`/`RESET` of `search_path`, `statement_timeout`, `lock_timeout`, `client_min_messages`, `check_function_bodies`, `idle_in_transaction_session_timeout`, `RESET ALL` | A session setting that changes no stored object. Any other setting (`ROLE`, `SESSION AUTHORIZATION`, `default_tablespace`, ...) can change who owns or where an object is, and is unmodelled. |
-| `CREATE TABLE` (not `AS`, no `INHERITS`, `TABLESPACE`, `USING`, TOAST options), `PARTITION OF` | The table is new and empty; undoing it drops it, and the drop is checked to be empty first. |
-| `CREATE INDEX`, `CREATE [OR REPLACE] VIEW`, `CREATE FUNCTION`/`PROCEDURE`, `CREATE SEQUENCE`, `CREATE DOMAIN`, `CREATE TYPE AS ENUM` / `AS (...)`, `CREATE SCHEMA name` | Hold no rows (a sequence's position is its own and starts again). A replaced view or function is restored by the net difference, and its privileges are compared. A schema is dropped without `CASCADE`, so it must be empty. |
-| `CREATE EXTENSION` | Dropping it drops the tables it owns: the plan's data check fails when it owns a table. |
-| `ALTER TABLE ... ADD [COLUMN]` / `ADD CONSTRAINT` | Dropping the column is checked to be all `NULL`; a constraint holds rules, not rows. A default, a generated column or a check that calls anything but a known pure function of the server may write: `unknown_effect`. |
-| `ALTER TABLE ... DROP CONSTRAINT`, `VALIDATE`, `ALTER CONSTRAINT`, `RENAME CONSTRAINT`, `REPLICA IDENTITY`, `SET LOGGED`/`UNLOGGED`, `SET (...)`/`RESET (...)` (not `toast.`), `ATTACH`/`DETACH PARTITION` | Rules, flags and storage settings. Attaching and detaching move no row. |
-| `ALTER TABLE ... ALTER COLUMN` `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP EXPRESSION`, `SET EXPRESSION`, `SET STORAGE`, `SET COMPRESSION`, `ADD GENERATED`, `SET GENERATED`, identity options other than `RESTART` | Rules and settings. |
-| `ALTER TABLE ... ALTER COLUMN ... TYPE` (without `USING`) | Once for a column, the net difference says whether the type widens, and the plan checks that every value converts back unchanged. More than once, or with any rename in the undone files, it is marked (a type narrowed and changed back leaves a net difference of none). |
-| `ALTER INDEX ... RENAME`, `ATTACH PARTITION` | An index holds no rows and is compared by name and definition. |
-| `ALTER TYPE ... ADD VALUE`, `RENAME VALUE` (once) | Undoing the first removes a value, checked to be in no row; one renamed value is a difference the plan sees (renaming two swaps names, and is marked). |
-| `ALTER DOMAIN ... ADD`, `VALIDATE`, `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP CONSTRAINT`; `ALTER VIEW ... SET`/`RESET (...)`; `ALTER SEQUENCE` options other than `RESTART`; `ALTER FUNCTION`/`PROCEDURE` attributes | Rules and settings, compared by the net difference. |
-| `DROP INDEX`, `VIEW`, `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `SCHEMA` (without `CASCADE`) | Hold no rows; the plan makes them again (with their privileges compared, and a range or base type, which the model lacks, refused). |
-| `COMMENT ON` table, column of a table or composite type, constraint, index, view, materialized view, sequence, type, domain, function, procedure, schema | A comment the model holds. Not extensions, not the column of a view. |
+| `BEGIN`, `COMMIT`, `END`, `START`, `ROLLBACK`, `LOCK`; `SET`/`RESET` of `search_path`, the timeouts, `client_min_messages`, `check_function_bodies`; `RESET ALL` | Run nothing and store nothing. Any other `SET` (`ROLE`, `SESSION AUTHORIZATION`, `default_tablespace`) changes who owns an object or where it is, and is unmodelled. |
+| `CREATE TABLE` (not `AS`, `PARTITION OF`, `INHERITS`, `TABLESPACE`, `USING`, TOAST options) | The table is new and empty: no default, check or generated expression has a row to run on. Undoing it drops it after a check that it is empty. |
+| `CREATE INDEX` on plain columns | No expression, predicate, operator class or collation: only the built-in comparison of the columns' types runs over the rows. Dropping it holds no rows. |
+| `CREATE VIEW`, `CREATE SEQUENCE`, `CREATE DOMAIN`, `CREATE TYPE AS ENUM`/`AS (...)`, `CREATE SCHEMA name` | New objects nothing uses yet; a view's query runs when it is read, a domain's checks when a column uses it. |
+| `CREATE FUNCTION`/`PROCEDURE` in `sql` or `plpgsql` | The body is parsed, not run. Any other language loads code. |
+| `ALTER TABLE ... ADD [COLUMN]` of a type of the server with `NOT NULL`, a literal default, a key or a reference | A literal default and `NOT NULL` run nothing; any other type may be a domain whose default and checks run, any other default or a `CHECK` or `GENERATED` runs an expression over every row. The new column is dropped after a check that it is all `NULL`. |
+| `ALTER TABLE ... ADD` `PRIMARY KEY`, `UNIQUE` on plain columns, `FOREIGN KEY` on plain columns, a `CHECK` that is `NOT VALID` | An index on plain columns; a foreign key is checked with the equality of the columns' types; a `NOT VALID` check is not evaluated until a `VALIDATE`, which is marked. |
+| `ALTER TABLE ... DROP CONSTRAINT`, `RENAME CONSTRAINT`, `ALTER CONSTRAINT`, `DETACH PARTITION`, `REPLICA IDENTITY`, `SET (...)`/`RESET (...)` (not `toast.`) | Rules and flags; no row is read or rewritten. |
+| `ALTER TABLE ... ALTER COLUMN` `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP EXPRESSION`, `SET STORAGE`, `SET COMPRESSION`, `ADD GENERATED`, `SET GENERATED`, identity options other than `RESTART` | A default is stored, not run; a null scan runs no code; the others are settings. |
+| `ALTER INDEX ... RENAME`/`ATTACH PARTITION`; `ALTER TYPE ... ADD VALUE` and one `RENAME VALUE`; `ALTER DOMAIN ... SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP CONSTRAINT`; `ALTER VIEW ... SET`/`RESET (...)`; `ALTER SEQUENCE` options other than `RESTART`; `ALTER FUNCTION`/`PROCEDURE` attributes | Settings of an object that holds no rows, compared by the net difference. Undoing `ADD VALUE` removes a value, checked to be in no row. |
+| `DROP INDEX`, `VIEW`, `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `SCHEMA` (without `CASCADE`) | They hold no rows. The plan makes them again, and its own steps are judged by the same rules (an index over an expression made again is marked). |
+| `COMMENT ON` a table, a column of a table or composite type, a constraint, an index, a view, a sequence, a type, a domain, a function, a procedure, a schema | A comment runs no code; the model holds it. |
+
+Not covered, and so marked, with no exception for built-in names: a call (`now()` included), an operator, a cast, a `CHECK`,
+an index over an expression or with a predicate, `ALTER COLUMN TYPE`, `SET EXPRESSION`, `ATTACH PARTITION`, `SET LOGGED`/`UNLOGGED`
+(a rewrite rebuilds the indexes), `VALIDATE CONSTRAINT`, `ALTER DOMAIN ... ADD`/`VALIDATE`, `ANALYZE`, `VACUUM`, `REINDEX`
+(they evaluate index expressions), `CREATE EXTENSION` (its script), every statement on a materialized view, and any `CREATE` or
+`ALTER` with `IF NOT EXISTS` or `OR REPLACE`, which may adopt an object that existed before the up and would be dropped or
+replaced by the down. The up does not record that an object was new, so a flag is the only way to undo one of these.
 
 Everything else is not covered. Marked `--allow-irreversible`:
 - `DROP TABLE`, `DROP COLUMN` (a generated one too), `DROP SEQUENCE`, `DROP ... CASCADE`, `DROP
   EXTENSION` (its tables), any `USING`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a
   `WITH` that has one; `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, `ALTER EXTENSION UPDATE`,
-  `CREATE TABLE AS`, and every statement on a materialized view (`CREATE`, with or without data, `REFRESH`,
+  `CREATE TABLE AS`, everything in "Not covered" above, and every statement on a materialized view (`CREATE`, with or without data, `REFRESH`,
   `DROP`, `ALTER`): it runs its query when it is made, refreshed or made again, and the query may call a
   function, or read a view that does, that changes rows (a function can do anything);
 - every `RENAME` of a table, column, schema, sequence, view, function, procedure, type or domain, and a
   second renamed enum value: swapping two names leaves the data under the other name, and the net
-  difference of the two states is none. With any such rename in the undone files, every type change is
-  marked too, since the name no longer follows the column;
+  difference of the two states is none;
 - an identity or sequence `RESTART` (anywhere in the subcommand), `DROP IDENTITY` (its position goes
   with it), a composite type's attribute added, dropped or changed;
 - from the net difference of the two replays, a dropped table or column, a type not known to widen

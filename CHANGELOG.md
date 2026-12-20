@@ -12,14 +12,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   computed from the database: the directory is replayed in the shadow database to what the history
   says is applied and to the target version, and the plan goes from the live database to the
   latter, so it works after a partial failure. The history rows are deleted in the plan's last
-  transaction. It runs without a flag only when every statement of the undone files is on a short list, each
-  statement there because the net difference, a data check under a lock or the absence of data keeps
-  anything from being lost (DESIGN.md gives the reason for each); the rest stops it, each kind under
-  its own flag: what the undone migrations destroyed or may have (any dropped table, column or
-  sequence, `USING`, a column type changed more than once, any rename of a table, column or schema, a
-  second renamed enum value, an identity `RESTART` or `DROP IDENTITY`, a composite type's attribute, a
-  data statement, a `DO` block, a function call, `CREATE TABLE AS`, any statement on a materialized view) is marked `IRREVERSIBLE`
-  and needs `--allow-irreversible`; what pgmig does not model (triggers, policies, row security,
+  transaction. It fails closed: it runs without a flag only when every statement of the undone files and every
+  step of its plan can run no user code at all (no function, operator, cast, domain, index expression,
+  default, check or generated column of a user), adopts nothing that existed before the up, and what it
+  undoes is shown by the net difference, stopped by a data check under a lock, or holds no data (DESIGN.md
+  gives the reason for each statement on the short list). The rest stops it, each kind under its own
+  flag: what the undone migrations destroyed or may have, or may run code of a user (any dropped table,
+  column or sequence, `USING`, any rename of a table, column or schema, an identity `RESTART` or `DROP
+  IDENTITY`, a data statement, `DO`, `SELECT`, `CREATE TABLE AS`, any statement on a materialized view,
+  an index over an expression, a default, check or generated column that is not a literal, a type
+  change, `REINDEX`, `ANALYZE`, `IF NOT EXISTS`, `OR REPLACE`) is marked `IRREVERSIBLE` and needs
+  `--allow-irreversible`; what pgmig does not model (triggers, policies, row security,
   grants, roles, statistics, range types, objects the undone files made again or the plan makes without
   their owner, privileges, column privileges, row security, policies or triggers, objects left out by
   `--schema` or `--include`) needs

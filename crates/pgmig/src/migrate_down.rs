@@ -7,16 +7,21 @@
 //! is undone from exactly the statements that ran. The history rows after the target are deleted in
 //! the plan's last transaction, so the history never says more than the schema has.
 //!
-//! A down destroys data, so it runs without a flag only when every statement of the undone files is
-//! on the short list in `down_statements`, each there because the net difference of the two replays,
-//! a data check under a lock, or the absence of data keeps anything from being lost (DESIGN.md gives
-//! the reason for each). What is not on it, it says, and nothing runs until the caller has chosen:
+//! A down destroys data, so it fails closed: it runs without a flag only when every statement of the
+//! undone files, and every step of its plan, is on the short list in `down_statements`: it can run no
+//! user code at all (no function, operator, cast, domain, index expression, default, check or generated
+//! column of a user), it adopts nothing that existed before the up (`IF NOT EXISTS`, `OR REPLACE`), and
+//! what it undoes is shown by the net difference of the two replays, stopped by a data check under a
+//! lock, or holds no data (DESIGN.md gives the reason for each). What is not, it says, and nothing runs
+//! until the caller has chosen:
 //!
 //! - **Irreversible** ([`Irreversible`]): what the migrations being undone destroyed or may have. A
 //!   dropped table, column or sequence, a type changed with `USING`, to one that may hold less or more
 //!   than once, a rename (two names swapped leave the data under the other), an identity position, an
 //!   enum value removed, an attribute of a composite type, any `DROP ... CASCADE`, a data statement,
-//!   and what cannot be told (`DO`, `CALL`, `SELECT`, `CREATE TABLE AS`, any statement on a materialized view). The plan
+//!   and what may run code of a user (`DO`, `CALL`, `SELECT`, `CREATE TABLE AS`, any statement on a
+//!   materialized view, an index over an expression, a default or check that is not a literal, a type
+//!   change, `REINDEX`, `IF NOT EXISTS`, `OR REPLACE`). The plan
 //!   recreates the structure, empty or with the default; the data is gone. Refused unless
 //!   [`DownOptions::allow_irreversible`].
 //! - **Unmodelled** ([`Unmodelled`]): a statement not on the list (a trigger, a policy, row security, a
@@ -60,7 +65,7 @@ use pgmig_migrate::revisions::Stored;
 use pgmig_model::{Model, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
-use crate::down_statements::{Effect, classify};
+use crate::down_statements::{Effect, classify, classify_plan};
 use crate::migrate_status::{IssueKind, status_with_conn};
 use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect};
 
@@ -407,6 +412,7 @@ fn locked(
     out.changes = changes;
     let (irreversible, statements) = irreversible(d, &rolled, &wanted, &live)?;
     out.irreversible = irreversible;
+    out.irreversible.extend(plan_runs_user_code(&out.plan));
     for c in &out.changes {
         if let Change::CreateMaterializedView(v) = c
             && !out.irreversible.iter().any(|i| i.kind == "unknown_effect" && i.object == v.name.to_string())
@@ -687,11 +693,6 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
     // Something that happens once is judged by the net difference between the two states; the second
     // time, each is marked: a type narrowed and changed back, names swapped.
     from_statements.extend(repeats.values().filter(|v| v.len() > 1).flatten().cloned());
-    // A rename moves what a name stands for, so a type change can no longer be followed by the
-    // column's name: every one is marked.
-    if from_statements.iter().any(|i| i.kind == "rename") {
-        from_statements.extend(repeats.values().filter(|v| v.len() == 1).flatten().filter(|i| i.kind == "alter_column_type").cloned());
-    }
     // The net difference may show a statement already (a dropped column); each statement beyond what
     // it shows is marked too, so the list a caller accepts is not shorter than what was done.
     let mut kinds: Vec<&str> = from_statements.iter().map(|i| i.kind.as_str()).collect();
@@ -743,6 +744,8 @@ fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> B
         "SELECT 'relation ' || quote_ident(cn.nspname) || '.' || quote_ident(c.relname), {} || ' acl=' || coalesce(c.relacl::text, '-')
              || ' rls=' || c.relrowsecurity::text || c.relforcerowsecurity::text
              || ' columns=' || coalesce((SELECT string_agg(a.attname || a.attacl::text, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL), '-')
+             || ' comments=' || coalesce((SELECT string_agg(a.attname || '=' || col_description(a.attrelid, a.attnum), ',' ORDER BY a.attname) FROM pg_attribute a
+                  WHERE a.attrelid = c.oid AND c.relkind IN ('v', 'm') AND a.attnum > 0 AND col_description(a.attrelid, a.attnum) IS NOT NULL), '-')
              || ' policies=' || coalesce((SELECT string_agg(p.polname, ',' ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid = c.oid), '-')
              || ' triggers=' || coalesce((SELECT string_agg(pg_get_triggerdef(g.oid), ',' ORDER BY g.tgname) FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal), '-')
          FROM pg_class c JOIN pg_namespace cn ON cn.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND c.relnamespace {system}
@@ -777,7 +780,11 @@ fn unrestored(
     mut errors: Vec<String>,
 ) -> Vec<Unmodelled> {
     let default = |name: &str| {
-        if name.starts_with("relation ") { "owner=<me> acl=- rls=falsefalse columns=- policies=- triggers=-" } else { "owner=<me> acl=-" }
+        if name.starts_with("relation ") {
+            "owner=<me> acl=- rls=falsefalse columns=- comments=- policies=- triggers=-"
+        } else {
+            "owner=<me> acl=-"
+        }
     };
     let mut out = Vec::new();
     for (name, had) in target {
@@ -820,6 +827,25 @@ fn unrestored(
         object: "catalog".into(),
         detail: format!("what the objects had could not be read, so it cannot be said they come back whole: {e}"),
     }));
+    out
+}
+
+/// The steps of the plan that may run user code over the rows that are there (an index over an
+/// expression, a check validated, a type rewritten, a partition attached, ...): the down itself would
+/// run them.
+fn plan_runs_user_code(plan: &Plan) -> Vec<Irreversible> {
+    let mut out = Vec::new();
+    for (i, statement) in plan.statements.iter().enumerate() {
+        for effect in classify_plan(statement) {
+            if let Effect::Lossy { kind: "unknown_effect", detail } = effect {
+                out.push(Irreversible {
+                    kind: "unknown_effect".into(),
+                    object: format!("plan statement {}", i + 1),
+                    detail: format!("`{}` {detail}", excerpt(statement)),
+                });
+            }
+        }
+    }
     out
 }
 

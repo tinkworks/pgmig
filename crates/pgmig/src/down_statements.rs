@@ -1,10 +1,13 @@
-//! What each statement of a migration file being undone does, read from its tokens (a statement is
-//! never parsed): a down runs without a flag only when every statement is on the list of what the
-//! model covers and is known to lose nothing. The list is an allow-list: the statements, the `ALTER`
-//! subcommands and the forms of `CREATE TYPE` that are covered are named below, and whatever is not
-//! named is [`Effect::Unmodelled`] (the plan cannot undo it, and a down would still delete its
-//! history row), [`Effect::Lossy`] (it destroys or may destroy data) or a type change counted by the
-//! caller ([`Effect::TypeChange`]).
+//! What each statement of a migration file being undone (and of the plan that undoes it) does, read
+//! from its tokens (a statement is never parsed): a down runs without a flag only when the statement
+//! is on a short list, and the list fails closed.
+//!
+//! A statement is covered only if it can run no user code at all: no function, operator, cast, domain,
+//! index expression, default, check or generated column of a user can run while it executes, so it
+//! cannot write, and it does not adopt an object that existed before the up (`IF NOT EXISTS`, `OR
+//! REPLACE`). What touches the rows that are there, or evaluates an expression, is `unknown_effect`;
+//! what the model does not hold is [`Effect::Unmodelled`]. Every covered statement has its reason in
+//! one line in `DESIGN.md`.
 
 use pgmig_sql::tokens;
 
@@ -16,9 +19,8 @@ pub(crate) enum Effect {
     /// A kind of object, setting or subcommand pgmig does not model, so the plan would not undo it.
     Unmodelled(String),
     /// Covered when it happens once, by the net difference between the two states, and not when the
-    /// same `key` happens again in the files being undone: a column's type changed twice (narrowed
-    /// and changed back), an enum value renamed twice (names swapped). The caller marks every
-    /// occurrence of a key that is seen more than once.
+    /// same `key` happens again in the files being undone: an enum value renamed twice (names
+    /// swapped). The caller marks every occurrence of a key that is seen more than once.
     Repeat { kind: &'static str, key: String, detail: String },
     /// `COMMENT ON COLUMN` of this relation: covered when the model holds the relation's columns
     /// (a table or a composite type), not when it is a view.
@@ -33,13 +35,20 @@ fn unmodelled(what: impl Into<String>) -> Vec<Effect> {
     vec![Effect::Unmodelled(what.into())]
 }
 
-const MATVIEW: &str = "a materialized view runs its query when it is made, refreshed or made again, and the query may call a function that changes rows (or read a view that does)";
+fn unknown(why: &str) -> Vec<Effect> {
+    lossy("unknown_effect", why)
+}
+
 const UNKNOWN: &str = "may run anything, such as a function that changes rows; the plan cannot tell";
 const DATA: &str = "changed rows; the plan cannot undo data changes";
+const MATVIEW: &str = "a materialized view runs its query when it is made, refreshed or made again, and the query may call a function that changes rows (or read a view that does)";
+const RENAME: &str = "swapping names leaves data (or privileges) under the other name, which the net difference cannot see";
+const ADOPTS: &str = "IF NOT EXISTS or OR REPLACE may adopt an object that existed before the up, which the down would drop or replace";
+const ROWS: &str =
+    "runs over the rows that are there, and may call a function, an operator, a cast or a domain check of a user, which may change rows";
 
-/// Statements that change nothing the schema holds: transaction control, locks, and maintenance that
-/// rewrites storage and not rows.
-const HARMLESS: &[&str] = &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "LOCK", "ANALYZE", "VACUUM", "REINDEX"];
+/// Statements that run nothing and hold no schema or rows: transaction control and a lock.
+const HARMLESS: &[&str] = &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "LOCK"];
 
 /// Settings a `SET` may change: none of them changes what a statement leaves behind.
 const SETTINGS: &[&str] = &[
@@ -50,8 +59,6 @@ const SETTINGS: &[&str] = &[
     "CHECK_FUNCTION_BODIES",
     "IDLE_IN_TRANSACTION_SESSION_TIMEOUT",
 ];
-
-const RENAME: &str = "swapping names leaves data (or privileges) under the other name, which the net difference cannot see";
 
 /// Subcommands of an `ALTER` that change what the model does not hold, wherever they are.
 const UNMODELLED_PAIRS: [(&str, &str); 14] = [
@@ -71,107 +78,80 @@ const UNMODELLED_PAIRS: [(&str, &str); 14] = [
     ("CLUSTER", "ON"),
 ];
 
-/// Words that start something in a query that is not a function call: keywords and type names.
-const NOT_CALLS: &[&str] = &[
-    "AS",
-    "IN",
-    "ANY",
-    "ALL",
-    "SOME",
-    "EXISTS",
-    "AND",
-    "OR",
-    "NOT",
-    "ON",
-    "WHERE",
-    "FROM",
-    "JOIN",
-    "SELECT",
-    "VALUES",
-    "UNION",
-    "INTERSECT",
-    "EXCEPT",
-    "WITH",
-    "BY",
-    "OVER",
+/// The words of the types of the server, in a column definition: a name that is none of these may be
+/// a domain, whose default and checks are code of a user.
+const BUILTIN_TYPE_WORDS: &[&str] = &[
+    "INT",
+    "INTEGER",
+    "INT2",
+    "INT4",
+    "INT8",
+    "SMALLINT",
+    "BIGINT",
+    "SERIAL",
+    "BIGSERIAL",
+    "SMALLSERIAL",
+    "TEXT",
     "VARCHAR",
     "CHAR",
     "CHARACTER",
+    "VARYING",
+    "BOOLEAN",
+    "BOOL",
     "NUMERIC",
     "DECIMAL",
-    "TIMESTAMP",
+    "REAL",
+    "FLOAT",
+    "FLOAT4",
+    "FLOAT8",
+    "DOUBLE",
+    "PRECISION",
+    "DATE",
     "TIME",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "TIMETZ",
+    "INTERVAL",
+    "UUID",
+    "JSON",
+    "JSONB",
+    "BYTEA",
+    "INET",
+    "CIDR",
+    "MACADDR",
+    "MONEY",
     "BIT",
     "VARBIT",
-    "VARYING",
-    "INTERVAL",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "USING",
-    "LIMIT",
-    "OFFSET",
-    "HAVING",
-    "CHECK",
-    "DEFAULT",
-    "TO",
-    "KEY",
-    "UNIQUE",
-    "REFERENCES",
+    "WITH",
+    "WITHOUT",
+    "ZONE",
 ];
 
-/// Functions of the server that read their arguments and change nothing, which a column default, a
-/// generated column or a check may call (a user's function may write).
-const PURE_CALLS: &[&str] = &[
-    "NOW",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_DATE",
-    "CURRENT_TIME",
-    "LOCALTIMESTAMP",
-    "CLOCK_TIMESTAMP",
-    "STATEMENT_TIMESTAMP",
-    "TRANSACTION_TIMESTAMP",
-    "GEN_RANDOM_UUID",
-    "NEXTVAL",
-    "RANDOM",
-    "COALESCE",
-    "NULLIF",
-    "GREATEST",
-    "LEAST",
-    "LOWER",
-    "UPPER",
-    "LENGTH",
-    "CHAR_LENGTH",
-    "CONCAT",
-    "ABS",
-    "ROUND",
-    "CEIL",
-    "FLOOR",
-    "CAST",
-    "ARRAY",
-    "ROW",
-    "EXTRACT",
-    "DATE_TRUNC",
-    "TO_CHAR",
-    "MD5",
-    "TRIM",
-    "SUBSTRING",
-    "POSITION",
-    "COUNT",
-    "SUM",
-];
-
-/// What undoing `sql` means; empty when it is covered and loses nothing.
+/// What undoing `sql` means; empty when it is covered.
 pub(crate) fn classify(sql: &str) -> Vec<Effect> {
+    classify_with(sql, false)
+}
+
+/// What running `sql` as a step of the plan means: the same, except that `IF NOT EXISTS` and `OR
+/// REPLACE` are the plan's own, and only what may run user code matters to the caller.
+pub(crate) fn classify_plan(sql: &str) -> Vec<Effect> {
+    classify_with(sql, true)
+}
+
+fn classify_with(sql: &str, plan: bool) -> Vec<Effect> {
     let t = tokens(sql);
     let w = |i: usize| t.get(i).map_or("", String::as_str);
     let has = |word: &str| t.iter().any(|x| x == word);
+    let adopts =
+        t.windows(3).any(|p| p[0] == "IF" && p[1] == "NOT" && p[2] == "EXISTS") || t.windows(2).any(|p| p[0] == "OR" && p[1] == "REPLACE");
     match w(0) {
         "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY" | "MERGE" => lossy("data_change", DATA),
         "WITH" if has("INSERT") || has("UPDATE") || has("DELETE") || has("MERGE") => lossy("data_change", DATA),
-        // A query may call a function, a view may call one, and a materialized view runs its query.
-        "DO" | "CALL" | "SELECT" | "WITH" | "VALUES" | "TABLE" | "EXECUTE" | "EXPLAIN" | "REFRESH" => lossy("unknown_effect", UNKNOWN),
+        // A query may call a function, a view may call one, a materialized view runs its query, and
+        // ANALYZE, VACUUM and REINDEX evaluate the expressions of the indexes of the table.
+        "DO" | "CALL" | "SELECT" | "WITH" | "VALUES" | "TABLE" | "EXECUTE" | "EXPLAIN" | "REFRESH" | "ANALYZE" | "VACUUM" | "REINDEX" => {
+            unknown(UNKNOWN)
+        }
         first if HARMLESS.contains(&first) => Vec::new(),
         "SET" | "RESET" => {
             let at = if matches!(w(1), "LOCAL" | "SESSION") { 2 } else { 1 };
@@ -181,6 +161,7 @@ pub(crate) fn classify(sql: &str) -> Vec<Effect> {
                 unmodelled(format!("{} {}", w(0), w(at)))
             }
         }
+        "CREATE" | "ALTER" if adopts && !plan => unknown(ADOPTS),
         "CREATE" => create(&t),
         "DROP" => drop_statement(&t),
         "ALTER" => alter(&t),
@@ -190,9 +171,10 @@ pub(crate) fn classify(sql: &str) -> Vec<Effect> {
     }
 }
 
-/// `COMMENT ON <kind>`: the model holds the comments of tables, columns of tables and composite types,
-/// constraints, indexes, views, materialized views, sequences, types, domains, functions, procedures and
-/// schemas; not those of extensions, and not those of the columns of a view.
+/// `COMMENT ON <kind>`: a comment runs no code. The model holds the comments of tables, columns of
+/// tables and composite types, constraints, indexes, views, materialized views, sequences, types,
+/// domains, functions, procedures and schemas; not those of extensions, and not those of the columns
+/// of a view.
 fn comment(t: &[String]) -> Vec<Effect> {
     let w = |i: usize| t.get(i).map_or("", String::as_str);
     let kind = if w(2) == "MATERIALIZED" { "VIEW" } else { w(2) };
@@ -224,6 +206,11 @@ fn first_words(t: &[String]) -> String {
     t.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
 }
 
+/// An identifier: a quoted name, or a word that starts like one.
+fn is_ident(tok: &str) -> bool {
+    tok.starts_with('"') || tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
 /// The index after the name at `i`: `a`, `a.b`, and an argument list `(...)` after it.
 fn skip_name(t: &[String], mut i: usize) -> usize {
     i += 1;
@@ -231,20 +218,69 @@ fn skip_name(t: &[String], mut i: usize) -> usize {
         i += 2;
     }
     if t.get(i).is_some_and(|x| x == "(") {
-        let mut depth = 0;
-        while let Some(x) = t.get(i) {
-            match x.as_str() {
-                "(" => depth += 1,
-                ")" => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-            if depth == 0 {
-                break;
-            }
+        i = skip_group(t, i);
+    }
+    i
+}
+
+/// The index after the parenthesised group that starts at `i`.
+fn skip_group(t: &[String], mut i: usize) -> usize {
+    let mut depth = 0;
+    while let Some(x) = t.get(i) {
+        match x.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            break;
         }
     }
     i
+}
+
+/// The index after the dotted name at `i`, `None` when there is none.
+fn dotted(t: &[String], mut i: usize) -> Option<usize> {
+    if !t.get(i).is_some_and(|x| is_ident(x)) {
+        return None;
+    }
+    i += 1;
+    while t.get(i).is_some_and(|x| x == ".") {
+        if !t.get(i + 1).is_some_and(|x| is_ident(x)) {
+            return None;
+        }
+        i += 2;
+    }
+    Some(i)
+}
+
+/// The index after a list of plain column names in parentheses at `i`, with `ASC`, `DESC` and `NULLS
+/// FIRST|LAST` allowed: a name followed by anything else is an expression, an operator class or a
+/// collation, which may be code.
+fn plain_group(t: &[String], mut i: usize) -> Option<usize> {
+    let w = |i: usize| t.get(i).map_or("", String::as_str);
+    if w(i) != "(" {
+        return None;
+    }
+    i += 1;
+    loop {
+        if !is_ident(w(i)) {
+            return None;
+        }
+        i += 1;
+        if matches!(w(i), "ASC" | "DESC") {
+            i += 1;
+        }
+        if w(i) == "NULLS" && matches!(w(i + 1), "FIRST" | "LAST") {
+            i += 2;
+        }
+        match w(i) {
+            "," => i += 1,
+            ")" => return Some(i + 1),
+            _ => return None,
+        }
+    }
 }
 
 /// The index after any of `words` at `i`, in order.
@@ -271,15 +307,161 @@ fn top_level(t: &[String], word: &str) -> bool {
     false
 }
 
-/// Whether the tokens hold a call of a function that may write: a name followed by `(` that is not a
-/// keyword, a type name or a function of the server known to be pure. A quoted name is a call.
-fn unsafe_calls(t: &[String]) -> bool {
-    t.windows(2).any(|p| {
-        p[1] == "("
-            && (p[0].starts_with('"') || p[0].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
-            && !NOT_CALLS.contains(&p[0].as_str())
-            && !PURE_CALLS.contains(&p[0].as_str())
-    })
+/// The number of tokens of a literal at `i` (a string, a number, `NULL`, `TRUE`, `FALSE`), `None`
+/// when what is there is anything else: a call, an operator, a cast.
+fn literal_len(t: &[String], i: usize) -> Option<usize> {
+    let w = |i: usize| t.get(i).map_or("", String::as_str);
+    let number = |i: usize| w(i).starts_with(|c: char| c.is_ascii_digit());
+    let sign = usize::from(w(i) == "-");
+    match w(i + sign) {
+        "'" if sign == 0 => Some(1),
+        "NULL" | "TRUE" | "FALSE" if sign == 0 => Some(1),
+        _ if number(i + sign) => Some(sign + if w(i + sign + 1) == "." && number(i + sign + 2) { 3 } else { 1 }),
+        _ => None,
+    }
+}
+
+/// The words after `FOREIGN KEY (...) REFERENCES t (...)` or a column's `REFERENCES t (...)` that
+/// only say what happens later and run nothing: `MATCH`, `ON DELETE|UPDATE action`, `DEFERRABLE`,
+/// `INITIALLY`, `NOT VALID`. Returns the index where something else starts.
+fn references_tail(t: &[String], mut i: usize) -> usize {
+    let w = |i: usize| t.get(i).map_or("", String::as_str);
+    loop {
+        match (w(i), w(i + 1)) {
+            ("MATCH", "FULL" | "SIMPLE" | "PARTIAL") => i += 2,
+            ("ON", "DELETE" | "UPDATE") => {
+                i += 2;
+                i = match (w(i), w(i + 1)) {
+                    ("CASCADE" | "RESTRICT", _) => i + 1,
+                    ("NO", "ACTION") => i + 2,
+                    ("SET", "NULL" | "DEFAULT") => plain_group(t, i + 2).unwrap_or(i + 2),
+                    _ => return i,
+                }
+            }
+            ("DEFERRABLE", _) => i += 1,
+            ("NOT", "DEFERRABLE" | "VALID") => i += 2,
+            ("INITIALLY", "DEFERRED" | "IMMEDIATE") => i += 2,
+            _ => return i,
+        }
+    }
+}
+
+/// `REFERENCES t [(cols)] tail` at `i`: the index after it.
+fn references(t: &[String], i: usize) -> Option<usize> {
+    let mut i = dotted(t, i + 1)?;
+    if t.get(i).is_some_and(|x| x == "(") {
+        i = plain_group(t, i)?;
+    }
+    Some(references_tail(t, i))
+}
+
+/// A table constraint that checks nothing of the rows with code: a key on plain columns, a foreign key
+/// on plain columns (checked with the equality of the columns' types), a check that is not validated.
+fn constraint_ok(c: &[String]) -> bool {
+    let w = |i: usize| c.get(i).map_or("", String::as_str);
+    let end = |i: usize| i >= c.len();
+    match w(0) {
+        "PRIMARY" if w(1) == "KEY" => plain_group(c, 2).is_some_and(|i| end(references_tail(c, i))),
+        "UNIQUE" => {
+            let i = if w(1) == "NULLS" && w(2) == "NOT" && w(3) == "DISTINCT" { 4 } else { 1 };
+            plain_group(c, i).is_some_and(|i| end(references_tail(c, i)))
+        }
+        "FOREIGN" if w(1) == "KEY" => {
+            let Some(i) = plain_group(c, 2) else { return false };
+            w(i) == "REFERENCES" && references(c, i).is_some_and(end)
+        }
+        // Evaluated over the rows only when it is validated: `NOT VALID` leaves that to a later
+        // `VALIDATE CONSTRAINT`, which is `unknown_effect`.
+        "CHECK" => {
+            let i = skip_group(c, 1);
+            let i = if w(i) == "NO" && w(i + 1) == "INHERIT" { i + 2 } else { i };
+            w(i) == "NOT" && w(i + 1) == "VALID" && end(i + 2)
+        }
+        _ => false,
+    }
+}
+
+/// A column definition of `ADD COLUMN` that runs no code over the rows that are there: a type of the
+/// server, `NOT NULL`, a literal default, a key, a reference. A default that is a call or an operator,
+/// a check, a generated column, a type that may be a domain (whose default and checks are code) are not.
+fn column_def_ok(s: &[String]) -> bool {
+    let w = |i: usize| s.get(i).map_or("", String::as_str);
+    if !is_ident(w(0)) {
+        return false;
+    }
+    let starts_clause = |x: &str| {
+        matches!(x, "NOT" | "NULL" | "DEFAULT" | "PRIMARY" | "UNIQUE" | "REFERENCES" | "CONSTRAINT" | "COLLATE" | "CHECK" | "GENERATED")
+    };
+    let mut i = 1;
+    let type_start = i;
+    while i < s.len() && !starts_clause(&s[i]) {
+        let ok = BUILTIN_TYPE_WORDS.contains(&s[i].as_str())
+            || matches!(s[i].as_str(), "(" | ")" | "," | "[" | "]")
+            || s[i].starts_with(|c: char| c.is_ascii_digit());
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    if i == type_start {
+        return false;
+    }
+    while i < s.len() {
+        match (w(i), w(i + 1)) {
+            ("NOT", "NULL") | ("PRIMARY", "KEY") => i += 2,
+            ("NULL" | "UNIQUE", _) => i += 1,
+            ("DEFAULT", _) => match literal_len(s, i + 1) {
+                Some(n) => i += 1 + n,
+                None => return false,
+            },
+            ("REFERENCES", _) => match references(s, i) {
+                Some(next) => i = next,
+                None => return false,
+            },
+            ("CONSTRAINT", _) => i += 2,
+            ("COLLATE", _) => match dotted(s, i + 1) {
+                Some(next) => i = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `CREATE [UNIQUE] INDEX [CONCURRENTLY] [name] ON [ONLY] t [USING method] (plain columns) [INCLUDE
+/// (columns)] [WITH (...)]` and nothing else: no expression, no predicate, no operator class, no
+/// collation, which are where an index can run code of a user over the rows.
+fn index_ok(t: &[String], i: usize) -> bool {
+    let w = |i: usize| t.get(i).map_or("", String::as_str);
+    let mut i = skip_words(t, i, &["CONCURRENTLY"]);
+    i = skip_words(t, i, &["IF", "NOT", "EXISTS"]);
+    if w(i) != "ON" {
+        if !is_ident(w(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    if w(i) != "ON" {
+        return false;
+    }
+    i = skip_words(t, i + 1, &["ONLY"]);
+    let Some(mut i) = dotted(t, i) else { return false };
+    if w(i) == "USING" && is_ident(w(i + 1)) {
+        i += 2;
+    }
+    let Some(mut i) = plain_group(t, i) else { return false };
+    if w(i) == "INCLUDE" {
+        let Some(next) = plain_group(t, i + 1) else { return false };
+        i = next;
+    }
+    if w(i) == "NULLS" && w(i + 1) == "NOT" && w(i + 2) == "DISTINCT" {
+        i += 3;
+    }
+    if w(i) == "WITH" && w(i + 1) == "(" {
+        i = skip_group(t, i + 1);
+    }
+    i >= t.len()
 }
 
 fn create(t: &[String]) -> Vec<Effect> {
@@ -293,9 +475,12 @@ fn create(t: &[String]) -> Vec<Effect> {
     let has = |word: &str| t.iter().any(|x| x == word);
     let toast = t.windows(2).any(|p| p[0] == "TOAST" && p[1] == ".");
     match w(i) {
+        // A new table has no rows: nothing runs, whatever its defaults and checks say.
         "TABLE" => {
             if top_level(t, "AS") {
-                lossy("unknown_effect", "CREATE TABLE AS runs a query, which may call a function that changes rows")
+                unknown("CREATE TABLE AS runs a query, which may call a function that changes rows")
+            } else if t.windows(2).any(|p| p[0] == "PARTITION" && p[1] == "OF") {
+                unknown("a partition is checked against the rows of the default partition, with the expressions of the key")
             } else if has("INHERITS") || has("TABLESPACE") || top_level(t, "USING") || toast {
                 unmodelled("CREATE TABLE with INHERITS, TABLESPACE, USING or TOAST options")
             } else {
@@ -303,10 +488,24 @@ fn create(t: &[String]) -> Vec<Effect> {
             }
         }
         "INDEX" if has("TABLESPACE") => unmodelled("CREATE INDEX with TABLESPACE"),
-        "INDEX" | "VIEW" | "FUNCTION" | "PROCEDURE" | "SEQUENCE" | "DOMAIN" | "EXTENSION" => Vec::new(),
-        // Whatever the view's query is (it may call a function, or read a view that does), it runs
-        // when the view is made, and the plan that makes it again runs it too.
-        "MATERIALIZED" if w(i + 1) == "VIEW" => lossy("unknown_effect", MATVIEW),
+        "INDEX" if index_ok(t, i + 1) => Vec::new(),
+        "INDEX" => unknown(
+            "an index over an expression, with a predicate, an operator class or a collation evaluates it over the rows that are there",
+        ),
+        // A new object that nothing uses yet; a view's query is not run until it is read.
+        "VIEW" | "SEQUENCE" | "DOMAIN" => Vec::new(),
+        // The body is parsed, not run; a language other than SQL and PL/pgSQL loads code.
+        "FUNCTION" | "PROCEDURE" => {
+            let language = t.iter().position(|x| x == "LANGUAGE").map_or("", |p| w(p + 1));
+            if matches!(language, "SQL" | "PLPGSQL") {
+                Vec::new()
+            } else {
+                unknown("the language of the function runs code when it is made")
+            }
+        }
+        // The install script of an extension is code of its author.
+        "EXTENSION" => unknown("the install script of an extension runs when it is made"),
+        "MATERIALIZED" if w(i + 1) == "VIEW" => unknown(MATVIEW),
         "SCHEMA" => {
             let at = skip_words(t, i + 1, &["IF", "NOT", "EXISTS"]);
             if skip_name(t, at) >= t.len() { Vec::new() } else { unmodelled("CREATE SCHEMA with AUTHORIZATION or elements") }
@@ -326,7 +525,7 @@ fn create(t: &[String]) -> Vec<Effect> {
 fn drop_statement(t: &[String]) -> Vec<Effect> {
     let w = |i: usize| t.get(i).map_or("", String::as_str);
     if w(1) == "MATERIALIZED" {
-        return lossy("unknown_effect", MATVIEW);
+        return unknown(MATVIEW);
     }
     let kind = w(1);
     if kind == "TABLE" {
@@ -338,7 +537,8 @@ fn drop_statement(t: &[String]) -> Vec<Effect> {
     } else if kind == "EXTENSION" {
         lossy("drop_extension", "the tables the extension owns are dropped with their rows; the plan makes the extension again")
     } else if ["INDEX", "VIEW", "FUNCTION", "PROCEDURE", "TYPE", "DOMAIN", "SCHEMA"].contains(&kind) {
-        // A range or base type is not in the model; the caller compares the two replays for those.
+        // They hold no rows. The plan makes them again, and its own statements are judged too; a
+        // range or base type is not in the model, and the caller compares the two replays for those.
         Vec::new()
     } else {
         unmodelled(format!("DROP {kind}"))
@@ -349,7 +549,7 @@ fn alter(t: &[String]) -> Vec<Effect> {
     let w = |i: usize| t.get(i).map_or("", String::as_str);
     let has = |word: &str| t.iter().any(|x| x == word);
     if w(1) == "MATERIALIZED" {
-        return lossy("unknown_effect", MATVIEW);
+        return unknown(MATVIEW);
     }
     let kind = w(1);
     if !["TABLE", "INDEX", "VIEW", "FUNCTION", "PROCEDURE", "SEQUENCE", "TYPE", "DOMAIN", "SCHEMA", "EXTENSION"].contains(&kind) {
@@ -361,7 +561,8 @@ fn alter(t: &[String]) -> Vec<Effect> {
     if has("INHERIT") || (has("DEPENDS") && has("EXTENSION")) {
         return unmodelled(format!("inheritance or a dependency on a {}", kind.to_lowercase()));
     }
-    if has("CASCADE") {
+    // `ON DELETE CASCADE` of a foreign key drops nothing now.
+    if has("CASCADE") && has("DROP") {
         return lossy("drop_cascade", "CASCADE drops what depends on the object, which the plan does not list");
     }
     let start = skip_words(t, 2, &["IF", "EXISTS", "ONLY"]);
@@ -371,7 +572,7 @@ fn alter(t: &[String]) -> Vec<Effect> {
     // Only an index's or a constraint's name carries nothing but itself.
     let renamed = || lossy("rename", RENAME);
     match kind {
-        "TABLE" => alter_table(t, start, after),
+        "TABLE" => alter_table(t, after),
         "INDEX" if first == "RENAME" => Vec::new(),
         "INDEX" => covered(first == "ATTACH", first),
         _ if first == "RENAME" && kind != "TYPE" => renamed(),
@@ -394,9 +595,10 @@ fn alter(t: &[String]) -> Vec<Effect> {
         }],
         "TYPE" if first == "RENAME" => renamed(),
         "TYPE" => covered(first == "ADD" && w(after + 1) == "VALUE", first),
+        // A constraint is checked, or validated, over every column of the domain, with the code of its check.
+        "DOMAIN" if matches!(first, "ADD" | "VALIDATE") => unknown(ROWS),
         "DOMAIN" => covered(
-            matches!(first, "ADD" | "VALIDATE")
-                || (first == "SET" && matches!(w(after + 1), "DEFAULT" | "NOT"))
+            (first == "SET" && matches!(w(after + 1), "DEFAULT" | "NOT"))
                 || (first == "DROP" && matches!(w(after + 1), "DEFAULT" | "NOT" | "CONSTRAINT")),
             first,
         ),
@@ -421,18 +623,15 @@ fn alter(t: &[String]) -> Vec<Effect> {
             ),
             first,
         ),
-        "SCHEMA" => covered(false, first),
         // The update script can do anything.
-        _ if first == "UPDATE" => lossy("unknown_effect", UNKNOWN),
+        "EXTENSION" if first == "UPDATE" => unknown(UNKNOWN),
         _ => covered(false, first),
     }
 }
 
-fn alter_table(t: &[String], start: usize, after: usize) -> Vec<Effect> {
-    let table = t[start..after].iter().rev().find(|x| !matches!(x.as_str(), "." | "(" | ")")).map(|x| norm(x)).unwrap_or_default();
+fn alter_table(t: &[String], after: usize) -> Vec<Effect> {
     let mut out = Vec::new();
-    let using = t.iter().any(|x| x == "USING");
-    if using {
+    if t.iter().any(|x| x == "USING") {
         out.extend(lossy("alter_column_type", "a USING conversion may lose values; the plan cannot convert them back"));
     }
     // The subcommands, split at the commas outside parentheses.
@@ -455,29 +654,38 @@ fn alter_table(t: &[String], start: usize, after: usize) -> Vec<Effect> {
         let toast = s.windows(2).any(|p| p[0] == "TOAST" && p[1] == ".");
         match w(0) {
             "ADD" => {
-                // A default, a generated column or a check is run over the rows that are there.
-                let expression = s.iter().enumerate().find(|(i, x)| {
-                    matches!(x.as_str(), "DEFAULT" | "CHECK") || (x.as_str() == "AS" && s.get(i + 1).is_some_and(|n| n == "("))
-                });
-                if expression.is_some_and(|(i, _)| unsafe_calls(&s[i..])) {
-                    out.extend(lossy("unknown_effect", "a default, generated column or check calls a function that may change rows"));
+                // Whatever is added, the rows that are there are checked or filled with it.
+                let (head, constraint) = match w(1) {
+                    "CONSTRAINT" => (3, true),
+                    "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "EXCLUDE" => (1, true),
+                    "COLUMN" => (2, false),
+                    _ => (1, false),
+                };
+                let ok = if constraint { s.get(head..).is_some_and(constraint_ok) } else { s.get(head..).is_some_and(column_def_ok) };
+                if !ok {
+                    out.extend(unknown(ROWS));
                 }
             }
-            "VALIDATE" | "REPLICA" => {}
+            "VALIDATE" => out.extend(unknown(ROWS)),
+            "REPLICA" => {}
             "RENAME" if w(1) == "CONSTRAINT" => {}
             "RENAME" => out.extend(lossy("rename", RENAME)),
             "DROP" if w(1) == "CONSTRAINT" => {}
             "DROP" => out.extend(lossy("drop_column", "the column's values are lost; the plan adds it back with its default, or NULL")),
-            "ATTACH" | "DETACH" if w(1) == "PARTITION" => {}
+            // Attaching checks the rows against the partition constraint, with the expressions of the key;
+            // detaching moves no row.
+            "ATTACH" if w(1) == "PARTITION" => out.extend(unknown(ROWS)),
+            "DETACH" if w(1) == "PARTITION" => {}
             "SET" if toast => out.extend(unmodelled("table TOAST options")),
             "RESET" if toast => out.extend(unmodelled("table TOAST options")),
-            "SET" if matches!(w(1), "LOGGED" | "UNLOGGED" | "(") => {}
+            // Rewriting the table rebuilds its indexes, with the expressions of the indexes.
+            "SET" if matches!(w(1), "LOGGED" | "UNLOGGED") => out.extend(unknown(ROWS)),
+            "SET" if w(1) == "(" => {}
             "RESET" if w(1) == "(" => {}
             "ALTER" if w(1) == "CONSTRAINT" => {}
             "ALTER" => {
                 let at = if w(1) == "COLUMN" { 2 } else { 1 };
-                let (column, action, next) = (w(at), w(at + 1), w(at + 2));
-                let key = format!("{table}.{}", norm(column));
+                let (action, next) = (w(at + 1), w(at + 2));
                 let restarts = s.iter().any(|x| x == "RESTART");
                 let ok = if restarts {
                     out.extend(lossy("sequence_position", "the identity's position was changed; the plan does not restore it"));
@@ -490,16 +698,16 @@ fn alter_table(t: &[String], start: usize, after: usize) -> Vec<Effect> {
                     true
                 } else {
                     match action {
-                        "TYPE" | "SET" if action == "TYPE" || next == "DATA" => {
-                            if !using {
-                                out.push(Effect::Repeat {
-                                    kind: "alter_column_type",
-                                    key: format!("type {key}"),
-                                    detail: format!("one of several type changes of column {key}: a value may not survive a narrower type and the way back"),
-                                });
-                            }
+                        // A rewrite through casts and domain checks of a user, and the generated column's expression.
+                        "TYPE" => {
+                            out.extend(unknown(ROWS));
                             true
                         }
+                        "SET" if next == "DATA" || next == "EXPRESSION" => {
+                            out.extend(unknown(ROWS));
+                            true
+                        }
+                        // Stored, not evaluated; a null scan runs no code.
                         "SET" => matches!(
                             next,
                             "DEFAULT"
@@ -514,7 +722,6 @@ fn alter_table(t: &[String], start: usize, after: usize) -> Vec<Effect> {
                                 | "CACHE"
                                 | "CYCLE"
                                 | "NO"
-                                | "EXPRESSION"
                         ),
                         "DROP" => matches!(next, "DEFAULT" | "NOT" | "EXPRESSION"),
                         "ADD" => next == "GENERATED",
@@ -563,28 +770,82 @@ mod tests {
         ] {
             assert_eq!(kind(sql), "data_change", "{sql}");
         }
+    }
+
+    /// Anything that can run user code, or adopt an object that was there before the up.
+    #[test]
+    fn what_can_run_user_code_or_adopt_is_unknown() {
         for sql in [
             "DO $$ BEGIN END $$",
             "CALL p()",
             "SELECT f()",
             "WITH x AS (SELECT 1) SELECT * FROM x",
             "CREATE TABLE w AS SELECT f()",
-            "CREATE TABLE w AS SELECT 1",
+            "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)",
             "CREATE MATERIALIZED VIEW m AS SELECT 1 FROM t",
             "CREATE MATERIALIZED VIEW m AS SELECT 1 FROM t WITH NO DATA",
-            "CREATE MATERIALIZED VIEW m AS SELECT \"w\"() AS x",
             "DROP MATERIALIZED VIEW m",
             "ALTER MATERIALIZED VIEW m SET (fillfactor = 70)",
-            "CREATE MATERIALIZED VIEW m AS SELECT \"F\"() FROM t WITH DATA",
             "REFRESH MATERIALIZED VIEW m",
+            "ANALYZE t",
+            "VACUUM t",
+            "REINDEX TABLE t",
+            "CREATE EXTENSION e",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE c AS 'x', 'y'",
+            "CREATE FUNCTION f() RETURNS int AS 'SELECT 1'",
+            "ALTER EXTENSION e UPDATE",
+            // An index over an expression, a predicate, an operator class or a collation.
+            "CREATE INDEX i ON t (lower(a))",
+            "CREATE INDEX i ON t ((a + 1))",
+            "CREATE INDEX i ON t (a) WHERE w(a) > 0",
+            "CREATE INDEX i ON t (a text_pattern_ops)",
+            "CREATE INDEX i ON t (a COLLATE \"C\")",
+            // What is added is checked or filled over the rows that are there.
             "ALTER TABLE t ADD COLUMN c int DEFAULT f()",
             "ALTER TABLE t ADD COLUMN c int DEFAULT \"f\"(1)",
-            "ALTER TABLE t ADD CONSTRAINT k CHECK (f(c))",
+            "ALTER TABLE t ADD COLUMN c int DEFAULT (1 OPERATOR(public.+++) 1)",
+            "ALTER TABLE t ADD COLUMN c int DEFAULT 1 + 1",
+            "ALTER TABLE t ADD COLUMN c int DEFAULT now()",
+            "ALTER TABLE t ADD COLUMN c d",
+            "ALTER TABLE t ADD COLUMN c public.d",
+            "ALTER TABLE t ADD COLUMN c int CHECK (c > 0)",
             "ALTER TABLE t ADD COLUMN g int GENERATED ALWAYS AS (f(c)) STORED",
-            "ALTER EXTENSION e UPDATE",
+            "ALTER TABLE t ADD CONSTRAINT k CHECK (f(c))",
+            "ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0)",
+            "ALTER TABLE t ADD CONSTRAINT k UNIQUE (lower(c))",
+            "ALTER TABLE t VALIDATE CONSTRAINT k",
+            "ALTER TABLE t ALTER COLUMN c TYPE bigint",
+            "ALTER TABLE t ALTER COLUMN c SET DATA TYPE text",
+            "ALTER TABLE t ALTER COLUMN c SET EXPRESSION AS (f(a))",
+            "ALTER TABLE t ATTACH PARTITION c FOR VALUES IN (1)",
+            "ALTER TABLE t SET LOGGED",
+            "ALTER TABLE t SET UNLOGGED",
+            "ALTER DOMAIN d ADD CONSTRAINT k CHECK (VALUE > 0)",
+            "ALTER DOMAIN d VALIDATE CONSTRAINT k",
+            // IF NOT EXISTS and OR REPLACE adopt what was there before the up.
+            "CREATE TABLE IF NOT EXISTS t (a int)",
+            "CREATE SCHEMA IF NOT EXISTS s",
+            "CREATE SEQUENCE IF NOT EXISTS s",
+            "CREATE INDEX IF NOT EXISTS i ON t (a)",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS c int",
         ] {
             assert_eq!(kind(sql), "unknown_effect", "{sql}");
         }
+    }
+
+    #[test]
+    fn an_exclusion_constraint_is_an_operator_and_a_using() {
+        assert_eq!(kind("ALTER TABLE t ADD CONSTRAINT k EXCLUDE USING gist (c WITH =)"), "alter_column_type+unknown_effect");
+    }
+
+    #[test]
+    fn the_plan_may_replace_and_create_if_not_exists() {
+        assert!(classify_plan("CREATE OR REPLACE VIEW v AS SELECT 1").is_empty());
+        assert!(classify_plan("CREATE TABLE IF NOT EXISTS t (a int)").is_empty());
+        assert!(!classify_plan("CREATE INDEX i ON t USING btree (lower(a))").is_empty());
+        assert!(!classify_plan("ALTER TABLE t ALTER COLUMN c TYPE bigint").is_empty());
     }
 
     #[test]
@@ -598,7 +859,6 @@ mod tests {
             ("DROP EXTENSION e", "drop_extension"),
             ("ALTER TABLE t DROP COLUMN c", "drop_column"),
             ("ALTER TABLE t DROP c", "drop_column"),
-            ("ALTER TABLE t ALTER COLUMN c TYPE int USING c::int", "alter_column_type"),
             ("ALTER TYPE pr ADD ATTRIBUTE z int", "alter_attribute"),
             ("ALTER TYPE pr DROP ATTRIBUTE z", "alter_attribute"),
             ("ALTER SEQUENCE s RESTART WITH 10", "sequence_position"),
@@ -614,23 +874,11 @@ mod tests {
             ("ALTER VIEW v RENAME TO w", "rename"),
             ("ALTER TYPE mood RENAME TO m", "rename"),
             ("ALTER FUNCTION f(int) RENAME TO g", "rename"),
-            ("ALTER TABLE t ALTER COLUMN c TYPE date, ALTER c2 SET DATA TYPE text", "repeat alter_column_type+repeat alter_column_type"),
             ("ALTER TYPE mood RENAME VALUE 'a' TO 'b'", "repeat rename"),
+            ("ALTER TABLE t ALTER COLUMN c TYPE int USING c::int", "alter_column_type+unknown_effect"),
         ] {
             assert_eq!(kind(sql), k, "{sql}");
         }
-        // The same column, however it is spelled.
-        let key = |sql: &str| match classify(sql).remove(0) {
-            Effect::Repeat { key, .. } => key,
-            other => panic!("{other:?}"),
-        };
-        let spelled = [
-            "ALTER TABLE a ALTER ts TYPE date",
-            "ALTER TABLE \"a\" ALTER \"ts\" TYPE date",
-            "ALTER TABLE public.A ALTER COLUMN TS TYPE date",
-        ];
-        assert!(spelled.iter().all(|s| key(s) == key(spelled[0])), "{:?}", spelled.map(key));
-        assert_ne!(key("ALTER TABLE a ALTER \"Ts\" TYPE date"), key(spelled[0]));
     }
 
     #[test]
@@ -658,7 +906,6 @@ mod tests {
             "ALTER TABLE t DISABLE TRIGGER ALL",
             "ALTER TABLE t ALTER COLUMN c SET STATISTICS 100",
             "ALTER TABLE t ALTER COLUMN c SET (n_distinct = 5)",
-            "ALTER TABLE t ALTER COLUMN c SET (n_distinct = 5), ADD COLUMN d int",
             "ALTER TABLE t SET (toast.autovacuum_enabled = false)",
             "ALTER TABLE t RESET (toast.autovacuum_enabled)",
             "ALTER TABLE t CLUSTER ON i",
@@ -680,28 +927,38 @@ mod tests {
         }
     }
 
-    /// Why each of these loses nothing is in DESIGN.md.
+    /// Why each of these runs no user code and loses nothing is in DESIGN.md.
     #[test]
-    fn what_the_model_covers_and_loses_nothing_is_covered() {
+    fn what_runs_no_user_code_is_covered() {
         for sql in [
-            "CREATE TABLE t (owner text, \"drop\" int, g int GENERATED ALWAYS AS (1) STORED)",
-            "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)",
+            "CREATE TABLE t (owner text, \"drop\" int, g int GENERATED ALWAYS AS (f(owner)) STORED, d dom DEFAULT f(), CHECK (g(x) > 0))",
             "CREATE UNIQUE INDEX i ON t (a)",
-            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE INDEX CONCURRENTLY i ON public.t USING btree (a DESC NULLS LAST, b) INCLUDE (c) WITH (fillfactor = 70)",
+            "CREATE VIEW v AS SELECT f() FROM t",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT delete_all() $$",
-            "CREATE SCHEMA IF NOT EXISTS s",
-            "CREATE EXTENSION e",
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN END $$",
+            "CREATE SEQUENCE s",
+            "CREATE DOMAIN d AS int CHECK (w(VALUE) > 0) DEFAULT w(1)",
+            "CREATE SCHEMA s",
             "CREATE TYPE mood AS ENUM ('a')",
             "CREATE TYPE pr AS (a int, b text)",
-            "ALTER TABLE t ADD COLUMN owner text, ADD CONSTRAINT k UNIQUE (owner)",
-            "ALTER TABLE t ADD COLUMN d timestamptz DEFAULT now() NOT NULL, ADD COLUMN u uuid DEFAULT gen_random_uuid()",
-            "ALTER TABLE t ADD COLUMN v numeric(10,2) DEFAULT 0",
+            "ALTER TABLE t ADD COLUMN owner text, ADD COLUMN n numeric(10, 2) NOT NULL DEFAULT 0",
+            "ALTER TABLE t ADD COLUMN d timestamp with time zone DEFAULT NULL, ADD COLUMN s varchar(20) DEFAULT 'x'",
+            "ALTER TABLE t ADD COLUMN r int REFERENCES u (id) ON DELETE CASCADE",
+            "ALTER TABLE t ADD COLUMN a int[]",
+            "ALTER TABLE t ADD CONSTRAINT k PRIMARY KEY (a, b)",
+            "ALTER TABLE t ADD CONSTRAINT k UNIQUE (a)",
+            "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES u (id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED",
+            "ALTER TABLE t ADD CONSTRAINT k CHECK (f(a)) NOT VALID",
             "ALTER TABLE t ALTER COLUMN c SET DEFAULT f(), ALTER COLUMN d DROP NOT NULL, ALTER e ADD GENERATED ALWAYS AS IDENTITY",
+            "ALTER TABLE t ALTER COLUMN c SET NOT NULL",
             "ALTER TABLE t DROP CONSTRAINT k, RENAME CONSTRAINT a TO b",
             "ALTER TABLE t SET (fillfactor = 70)",
-            "ALTER TABLE t ATTACH PARTITION c FOR VALUES IN (1, 2)",
+            "ALTER TABLE t DETACH PARTITION c",
             "ALTER TYPE mood ADD VALUE 'x'",
-            "ALTER DOMAIN d ADD CONSTRAINT k CHECK (VALUE > 0)",
+            "ALTER DOMAIN d SET DEFAULT 1",
+            "ALTER DOMAIN d DROP CONSTRAINT k",
+            "ALTER DOMAIN d SET NOT NULL",
             "ALTER SEQUENCE s INCREMENT BY 2",
             "ALTER INDEX i RENAME TO j",
             "ALTER FUNCTION f(int) SECURITY DEFINER",
@@ -713,10 +970,10 @@ mod tests {
             "SET search_path = a",
             "RESET ALL",
             "LOCK TABLE t",
+            "COMMIT",
         ] {
             assert_eq!(kind(sql), "covered", "{sql}");
         }
-        assert_eq!(kind("ALTER TABLE t ALTER COLUMN c TYPE bigint"), "repeat alter_column_type");
         assert_eq!(classify("COMMENT ON COLUMN s.v.c IS 'x'"), [Effect::CommentOnColumn("v".into())]);
     }
 }
