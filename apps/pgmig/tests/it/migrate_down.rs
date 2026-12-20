@@ -130,3 +130,26 @@ fn down_to_a_version_in_json() {
     let out = pgmig(&["migrate", "down", "2", "--to", "0", "--url", &db.conninfo, "--dir", &d.arg()]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+#[test]
+fn what_pgmig_does_not_model_needs_its_own_flag() {
+    let (shadow, _keep) = shadow_arg();
+    let d = Dir::new(&[("1_t.sql", "CREATE TABLE t (id int);\n"), ("2_rls.sql", "ALTER TABLE t ENABLE ROW LEVEL SECURITY;\n")]);
+    let dir = d.arg();
+    assert_eq!(pgmig(&["migrate", "hash", "--dir", &dir]).status.code(), Some(0));
+    let db = TestDb::new();
+    assert_eq!(pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &dir]).status.code(), Some(0));
+    let down = |extra: &[&str]| {
+        let mut args = vec!["migrate", "down", "--url", &db.conninfo, "--dir", &dir, "--shadow", &shadow];
+        args.extend_from_slice(extra);
+        pgmig(&args)
+    };
+    // Every other override together does not accept it.
+    let out = down(&["--allow-irreversible", "--allow-drift", "--no-checks"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("2_rls.sql statement 1") && err.contains("not modelled") && err.contains("--allow-unmodelled"), "{err}");
+    let out = down(&["--allow-unmodelled"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("history now ends at 1"), "{}", stderr(&out));
+}

@@ -7,22 +7,32 @@
 //! is undone from exactly the statements that ran. The history rows after the target are deleted in
 //! the plan's last transaction, so the history never says more than the schema has.
 //!
-//! What the computed plan cannot do, it says, and nothing runs until the caller has chosen:
+//! A down destroys data, so it runs without a flag only when every statement of the undone files is of
+//! a kind the model covers and is known to lose nothing (see `down_statements`). What is not, it says,
+//! and nothing runs until the caller has chosen:
 //!
-//! - **Irreversible** ([`Irreversible`]): what the migrations being undone destroyed. A dropped
-//!   table or column, a type changed to one that may hold less, an enum value removed, a data
-//!   statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`, `CALL`, `DO`). The plan
-//!   recreates the structure, empty or with the default; the data is gone. Refused unless
-//!   [`DownOptions::allow_irreversible`].
+//! - **Irreversible** ([`Irreversible`]): what the migrations being undone destroyed or may have.
+//!   A dropped table or column, a type changed with `USING` or to one that may hold less, an enum
+//!   value removed, an attribute of a composite type changed, a dropped sequence, any `DROP ...
+//!   CASCADE`, a data statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`), and what
+//!   cannot be told (`DO`, `CALL`, `SELECT`). The plan recreates the structure, empty or with the
+//!   default; the data is gone. Refused unless [`DownOptions::allow_irreversible`].
+//! - **Unmodelled** ([`Unmodelled`]): a statement of a kind pgmig does not model (a trigger, a policy,
+//!   row security, a grant, a role, ...), and a table that comes back without row security, policies,
+//!   triggers or privileges it had. The plan does not undo them. Refused unless
+//!   [`DownOptions::allow_unmodelled`].
 //! - **Data the plan would destroy** ([`DownCheck`]): before anything runs, each step that destroys
-//!   data that is there now is checked with a query: a table that is dropped holds no rows, a column
-//!   that is dropped is all `NULL`, a column whose type changes converts back to the same value, an
-//!   enum value that is removed is in no row. Refused unless [`DownOptions::no_checks`].
+//!   data that is there now is checked with a query (with `row_security = off`, so hidden rows make
+//!   the query fail, not pass): a table that is dropped holds no rows, a column that is dropped is
+//!   all `NULL`, a column whose type changes converts back to the same value, an enum value that is
+//!   removed is in no row. The transaction that runs the step locks the table and checks again, so a
+//!   row inserted since is not lost. Refused unless [`DownOptions::no_checks`].
 //! - **A database that is not as the history says** (drift): the live schema differs from the replay
 //!   of the applied files, so the plan would also revert what the migrations never made. Refused
 //!   unless [`DownOptions::allow_drift`]. A history with a problem `migrate status` reports (an
 //!   applied file edited or missing, a row edited by hand, a statement left in flight, a directory
-//!   not matching its sum file) is always refused: the replay cannot be trusted.
+//!   not matching its sum file), or a newest version that changed while the down waited for the
+//!   lock, is always refused: the replay cannot be trusted.
 //!
 //! The diff policy (`skip`) is not applied: a down must reach the target state exactly.
 //!
@@ -34,7 +44,8 @@
 //!
 //! Not undone: the position of a sequence that is dropped and made again, the rows of a table that
 //! is dropped by an `--no-checks` down, anything a hand-written statement did that the schema does
-//! not show. A check and the plan are separate statements: a row inserted between them is not seen.
+//! not show. The locks and repeated checks sit in the transaction of the step they guard; they are
+//! not in [`MigrateDown::sql`].
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -46,6 +57,7 @@ use pgmig_migrate::revisions::Stored;
 use pgmig_model::{Model, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
+use crate::down_statements::{Effect, classify};
 use crate::migrate_status::{IssueKind, status_with_conn};
 use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect};
 
@@ -72,6 +84,9 @@ pub struct DownOptions {
     pub no_checks: bool,
     /// Go on although the migrations being undone destroyed data that the plan cannot restore.
     pub allow_irreversible: bool,
+    /// Go on although a migration being undone did something pgmig does not model (a trigger, a
+    /// policy, row security, a grant, a role, ...): the plan does not undo it.
+    pub allow_unmodelled: bool,
     /// Go on although the schema is not what the history says: the plan is from the live database.
     pub allow_drift: bool,
     /// Take `migrate apply`'s advisory lock (default true).
@@ -90,6 +105,7 @@ impl Default for DownOptions {
             dry_run: false,
             no_checks: false,
             allow_irreversible: false,
+            allow_unmodelled: false,
             allow_drift: false,
             lock: true,
             lock_name: None,
@@ -121,7 +137,17 @@ pub struct Irreversible {
     pub detail: String,
 }
 
-/// A query run before the plan: does the plan destroy data that is there now.
+/// Something the migrations being undone did that pgmig does not model, so the plan does not undo it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unmodelled {
+    /// The file and statement, or the table that comes back.
+    pub object: String,
+    /// What it is.
+    pub detail: String,
+}
+
+/// A query run before the plan, and again in the transaction that destroys the data: does the plan
+/// destroy data that is there now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownCheck {
     /// The kind of the plan's change (`drop_table`, `drop_column`, `alter_column_type`,
@@ -146,8 +172,10 @@ pub enum BlockerKind {
     History,
     /// The schema is not what the applied files make.
     Drift,
-    /// The migrations destroyed data ([`Irreversible`]).
+    /// The migrations destroyed data, or may have ([`Irreversible`]).
     Irreversible,
+    /// The migrations did what pgmig does not model ([`Unmodelled`]).
+    Unmodelled,
     /// The plan would destroy data ([`DownCheck`]).
     DataLoss,
 }
@@ -177,6 +205,7 @@ pub struct MigrateDown {
     /// The plan as a script, headed by a comment for each irreversible step.
     pub sql: String,
     pub irreversible: Vec<Irreversible>,
+    pub unmodelled: Vec<Unmodelled>,
     pub checks: Vec<DownCheck>,
     /// Reasons it did not run; empty when it ran (or would).
     pub blockers: Vec<Blocker>,
@@ -197,6 +226,7 @@ impl MigrateDown {
             plan: Plan::default(),
             sql: String::new(),
             irreversible: Vec::new(),
+            unmodelled: Vec::new(),
             checks: Vec::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
@@ -230,10 +260,12 @@ pub(crate) fn down_on_conn(
     } else {
         None
     };
+    // The newest version the caller saw before it waited: another down may run first.
+    let seen = if identity.is_some() { Some(newest_version(conn, &opts.revisions_schema)?) } else { None };
     if let Some((name, key)) = &identity {
         crate::migrate_apply::lock(conn, name, *key, Duration::from_millis(down.lock_timeout_ms))?;
     }
-    let res = locked(conn, d, shadow, opts, down);
+    let res = locked(conn, d, shadow, opts, down, seen);
     if let Some((_, key)) = identity {
         let _ = conn.query(&format!("SELECT pg_advisory_unlock({key})"));
     }
@@ -242,6 +274,13 @@ pub(crate) fn down_on_conn(
         return Err(Error::DownBlocked { blockers: out.blockers });
     }
     Ok(out)
+}
+
+/// The newest version in the history; `None` when there is no revisions table or it is empty.
+fn newest_version(conn: &mut Conn, schema: &str) -> Result<Option<String>> {
+    let Some(table) = pgmig_migrate::revisions::Table::open(conn, schema)? else { return Ok(None) };
+    let rows = table.read(conn)?;
+    Ok(rows.into_iter().map(|r| r.version).max_by(|a, b| compare_versions(a, b)))
 }
 
 /// The blockers as one line, for [`Error::DownBlocked`].
@@ -265,11 +304,31 @@ fn check_options(down: &DownOptions) -> Result<()> {
     Ok(())
 }
 
-fn locked(conn: &mut Conn, d: &MigrationDir, shadow: &ShadowSpec, opts: &Options, down: &DownOptions) -> Result<MigrateDown> {
+fn locked(
+    conn: &mut Conn,
+    d: &MigrationDir,
+    shadow: &ShadowSpec,
+    opts: &Options,
+    down: &DownOptions,
+    seen: Option<Option<String>>,
+) -> Result<MigrateDown> {
     let (status, mut rows) = status_with_conn(conn, d, &opts.revisions_schema)?;
     rows.sort_by(|a, b| compare_versions(&a.revision.version, &b.revision.version));
     let from = rows.last().map(|r| r.revision.version.clone());
-    let mut out = MigrateDown::nothing(down.dry_run, from);
+    let mut out = MigrateDown::nothing(down.dry_run, from.clone());
+    if let Some(seen) = seen.filter(|seen| *seen != from) {
+        let name = |v: &Option<String>| v.as_deref().map_or("none".to_owned(), |v| format!("version {v}"));
+        out.blockers.push(Blocker {
+            kind: BlockerKind::History,
+            message: format!(
+                "the history changed while this down waited for the lock: the newest was {}, now {}",
+                name(&seen),
+                name(&from)
+            ),
+            hint: "another migrate ran first; look at `pgmig migrate status` and run the down again".into(),
+        });
+        return Ok(out);
+    }
 
     // The history must be one the replay can be trusted with.
     for issue in &status.issues {
@@ -310,6 +369,7 @@ fn locked(conn: &mut Conn, d: &MigrationDir, shadow: &ShadowSpec, opts: &Options
         crate::drift::replay_rows(conn, d, &rows, &|v| kept.iter().any(|k| compare_versions(k, v).is_eq()), shadow, schema)?;
     let wanted = opts.managed(&inspect(target.conn())?);
     let changes = diff_with_casts(&live, &wanted, target.conn());
+    out.unmodelled = comes_back_bare(target.conn(), &changes);
     drop(target);
 
     if !drift.is_empty() {
@@ -334,7 +394,9 @@ fn locked(conn: &mut Conn, d: &MigrationDir, shadow: &ShadowSpec, opts: &Options
 
     out.plan = pgmig_plan::plan_with(&changes, &opts.qualified_plan_options())?;
     out.changes = changes;
-    out.irreversible = irreversible(d, &rolled, &wanted, &live)?;
+    let (irreversible, statements) = irreversible(d, &rolled, &wanted, &live)?;
+    out.irreversible = irreversible;
+    out.unmodelled.extend(statements);
     if !out.irreversible.is_empty() {
         let list = out.irreversible.iter().map(|i| format!("{} {}", i.kind, i.object)).collect::<Vec<_>>().join(", ");
         if down.allow_irreversible {
@@ -347,12 +409,26 @@ fn locked(conn: &mut Conn, d: &MigrationDir, shadow: &ShadowSpec, opts: &Options
             });
         }
     }
+    if !out.unmodelled.is_empty() {
+        let list = out.unmodelled.iter().map(|u| format!("{} ({})", u.object, u.detail)).collect::<Vec<_>>().join("; ");
+        if down.allow_unmodelled {
+            out.warnings.push(format!("unmodelled changes accepted, the plan does not undo them: {list}"));
+        } else {
+            out.blockers.push(Blocker {
+                kind: BlockerKind::Unmodelled,
+                message: format!("undoing these migrations would not undo what pgmig does not model: {list}"),
+                hint: "undo them by hand; pass --allow-unmodelled to run the down without them".into(),
+            });
+        }
+    }
     out.sql = script(&out.plan, &out.irreversible);
 
+    let mut probes = Vec::new();
     if down.no_checks {
         out.warnings.push("data checks skipped (--no-checks): rows the plan destroys are destroyed".into());
     } else {
-        out.checks = run_checks(conn, &out.changes, &live);
+        probes = probes_for(&out.changes, &live);
+        out.checks = run_probes(conn, &probes);
         let failed: Vec<_> = out.checks.iter().filter(|c| !c.passed).map(|c| format!("{} ({})", c.object, c.message)).collect();
         if !failed.is_empty() {
             out.blockers.push(Blocker {
@@ -366,8 +442,9 @@ fn locked(conn: &mut Conn, d: &MigrationDir, shadow: &ShadowSpec, opts: &Options
         return Ok(out);
     }
 
-    // The history goes in the plan's last transaction.
-    let mut full = out.plan.clone();
+    // Each step that destroys data locks its table and looks again in its own transaction, so a row
+    // inserted since the checks is not lost; the history goes in the plan's last transaction.
+    let mut full = guarded(&out.plan, &out.changes, &probes, opts);
     full.statements.extend(history_statements(conn, d, opts, &out.rolled_back, out.to.as_deref())?);
     out.report = Some(apply_conn(conn, &full)?);
     out.applied = true;
@@ -402,8 +479,10 @@ fn script(plan: &Plan, irreversible: &[Irreversible]) -> String {
     out
 }
 
-/// What the rows being undone destroyed: the structure the plan brings back is empty.
-fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Model) -> Result<Vec<Irreversible>> {
+/// What the rows being undone destroyed (the structure the plan brings back is empty), and what they
+/// did that pgmig does not model. Every kind of change is decided here: a new one does not compile
+/// until it is.
+fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Model) -> Result<(Vec<Irreversible>, Vec<Unmodelled>)> {
     let mut out = Vec::new();
     for c in pgmig_diff::diff(wanted, live) {
         match &c {
@@ -446,24 +525,139 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
                     });
                 }
             }
-            _ => {}
+            // The stored values of a composite type change with its attributes, both ways.
+            Change::AddAttribute { .. }
+            | Change::DropAttribute { .. }
+            | Change::AlterAttributeType { .. }
+            | Change::UnsupportedCompositeChange { .. } => out.push(Irreversible {
+                kind: "alter_attribute".into(),
+                object: c.object(),
+                detail: "an attribute of a composite type changed; the values stored in it are not restored".into(),
+            }),
+            // A sequence made again starts from its start, not where it was.
+            Change::DropSequence(_) | Change::DropIdentity { .. } => out.push(Irreversible {
+                kind: "drop_sequence".into(),
+                object: c.object(),
+                detail: "the sequence's position was dropped with it; the plan makes it again from its start".into(),
+            }),
+            Change::CreateSchema(..)
+            | Change::DropSchema(..)
+            | Change::CreateTable(..)
+            | Change::CreateView(..)
+            | Change::DropView(..)
+            | Change::ReplaceView { .. }
+            | Change::AlterViewOptions { .. }
+            | Change::CreateMaterializedView(..)
+            | Change::DropMaterializedView(..)
+            | Change::CreateFunction(..)
+            | Change::DropFunction(..)
+            | Change::ReplaceFunction { .. }
+            | Change::CreateProcedure(..)
+            | Change::DropProcedure(..)
+            | Change::ReplaceProcedure { .. }
+            | Change::AddColumn { .. }
+            | Change::SetNotNull { .. }
+            | Change::DropNotNull { .. }
+            | Change::SetDefault { .. }
+            | Change::DropDefault { .. }
+            | Change::SetColumnStorage { .. }
+            | Change::SetColumnCompression { .. }
+            | Change::UnsupportedGeneratedChange { .. }
+            | Change::SetTablePersistence { .. }
+            | Change::AlterTableOptions { .. }
+            | Change::AlterReplicaIdentity { .. }
+            | Change::AddIdentity { .. }
+            | Change::AlterIdentity { .. }
+            | Change::CreateSequence(..)
+            | Change::AlterSequence { .. }
+            | Change::SetSequenceOwner { .. }
+            | Change::CreateEnum(..)
+            | Change::DropEnum(..)
+            | Change::AddEnumValue { .. }
+            | Change::RenameEnumValue { .. }
+            | Change::CreateDomain(..)
+            | Change::DropDomain(..)
+            | Change::SetDomainDefault { .. }
+            | Change::DropDomainDefault { .. }
+            | Change::SetDomainNotNull { .. }
+            | Change::DropDomainNotNull { .. }
+            | Change::AddDomainConstraint { .. }
+            | Change::DropDomainConstraint { .. }
+            | Change::ValidateDomainConstraint { .. }
+            | Change::UnsupportedDomainChange { .. }
+            | Change::CreateCompositeType(..)
+            | Change::DropCompositeType(..)
+            | Change::AddConstraint { .. }
+            | Change::DropConstraint { .. }
+            | Change::RenameConstraint { .. }
+            | Change::AlterConstraint { .. }
+            | Change::CreateIndex { .. }
+            | Change::DropIndex { .. }
+            | Change::DetachPartition { .. }
+            | Change::AttachPartition { .. }
+            | Change::UnsupportedPartitionChange { .. }
+            | Change::RenameTable { .. }
+            | Change::RenameColumn { .. }
+            | Change::RenameEnum { .. }
+            | Change::RenameSequence { .. }
+            | Change::RenameDomain { .. }
+            | Change::RenameCompositeType { .. }
+            | Change::RenameIndex { .. }
+            | Change::SetComment { .. }
+            | Change::CreateExtension(..)
+            | Change::AlterExtension { .. }
+            | Change::DropExtension(..) => {}
         }
     }
+    let net: Vec<String> = out.iter().map(|o| o.kind.clone()).collect();
+    let mut unmodelled = Vec::new();
     for r in rolled {
         let Some(f) = d.files().iter().find(|f| compare_versions(&f.version, &r.revision.version).is_eq()) else { continue };
         let file = crate::split_migration(d, f)?;
         let ran = if r.revision.is_complete() { file.statements.len() } else { (r.revision.applied as usize).min(file.statements.len()) };
         for (i, s) in file.statements.iter().take(ran).enumerate() {
-            if changes_data(&s.sql) {
-                out.push(Irreversible {
-                    kind: "data_change".into(),
-                    object: format!("{} statement {}", f.name, i + 1),
-                    detail: format!("`{}` changed rows; the plan cannot undo data changes", excerpt(&s.sql)),
-                });
+            let object = format!("{} statement {}", f.name, i + 1);
+            match classify(&s.sql) {
+                Effect::Covered => {}
+                // The net change may not show it (a column dropped and added again in one file).
+                Effect::Lossy { kind, .. } if net.iter().any(|k| k == kind) => {}
+                Effect::Lossy { kind, detail } => {
+                    out.push(Irreversible { kind: kind.into(), object, detail: format!("`{}` {detail}", excerpt(&s.sql)) })
+                }
+                Effect::Unmodelled(what) => {
+                    unmodelled.push(Unmodelled { object, detail: format!("`{}`: {what} is not modelled", excerpt(&s.sql)) })
+                }
             }
         }
     }
-    Ok(out)
+    Ok((out, unmodelled))
+}
+
+/// The tables the plan makes again that had what pgmig does not model (row security, policies,
+/// triggers, privileges) in the state the down returns to: they come back without it.
+fn comes_back_bare(shadow: &mut Conn, changes: &[Change]) -> Vec<Unmodelled> {
+    let mut out = Vec::new();
+    for c in changes {
+        let Change::CreateTable(t) = c else { continue };
+        let sql = format!(
+            "SELECT concat_ws(', ', CASE WHEN c.relrowsecurity THEN 'row level security' END, \
+             CASE WHEN c.relforcerowsecurity THEN 'forced row level security' END, \
+             CASE WHEN c.relacl IS NOT NULL THEN 'privileges' END, \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) THEN 'policies' END, \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) THEN 'triggers' END) \
+             FROM pg_class c WHERE c.oid = {}::regclass",
+            quote_literal(&t.name.to_string())
+        );
+        let had = conn_text(shadow, &sql);
+        if !had.is_empty() {
+            out.push(Unmodelled { object: t.name.to_string(), detail: format!("the table comes back without what it had: {had}") });
+        }
+    }
+    out
+}
+
+fn conn_text(conn: &mut Conn, sql: &str) -> String {
+    conn.query(sql).ok().and_then(|rows| rows.into_iter().next()).and_then(|r| r.into_iter().next()).flatten().unwrap_or_default()
 }
 
 fn quoted(labels: &[&String]) -> String {
@@ -473,18 +667,6 @@ fn quoted(labels: &[&String]) -> String {
 fn excerpt(sql: &str) -> String {
     let one: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 60 { format!("{}...", one.chars().take(60).collect::<String>()) } else { one }
-}
-
-/// Whether a statement changes rows, by its leading keyword (a statement is never parsed): `WITH`
-/// counts when a data-changing keyword follows in it. `SELECT` calling a function with side effects
-/// is not seen.
-fn changes_data(sql: &str) -> bool {
-    let mut words = sql.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_uppercase());
-    match words.next().as_deref() {
-        Some("INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY" | "MERGE" | "CALL" | "DO") => true,
-        Some("WITH") => words.any(|w| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")),
-        _ => false,
-    }
 }
 
 /// Whether every value of type `old` converts to `new` without losing any (the types are the
@@ -530,44 +712,61 @@ fn widens(old: &str, new: &str) -> bool {
     false
 }
 
-/// The checks for the steps of `changes` that destroy data of `live`.
-fn run_checks(conn: &mut Conn, changes: &[Change], live: &Model) -> Vec<DownCheck> {
-    let mut checks = Vec::new();
-    let mut check = |kind: &str, object: String, message: String, sql: String| {
-        let (passed, error) = match conn.query(&sql) {
-            Ok(rows) => (rows.first().and_then(|r| r.first()).and_then(Option::as_deref) != Some("t"), None),
-            Err(e) => (false, Some(e.to_string())),
-        };
-        checks.push(DownCheck { kind: kind.into(), object, message, sql, passed, error });
-    };
+/// A step of the plan that destroys data if there is some: the question to ask, and the table to
+/// lock while the step runs.
+struct Probe {
+    kind: &'static str,
+    object: String,
+    message: String,
+    /// A boolean expression: true when there is something to lose.
+    expr: String,
+    /// The tables to lock before looking again.
+    tables: Vec<QualName>,
+    /// The index of the change in the plan's changes.
+    change: usize,
+}
+
+fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
+    let mut probes = Vec::new();
     let column_type = |t: &QualName, c: &str| live.tables.get(t).and_then(|t| t.columns.iter().find(|x| x.name == c));
-    for c in changes {
+    for (change, c) in changes.iter().enumerate() {
         match c {
             Change::DropTable { table, .. } => {
                 let name = &table.name;
-                check("drop_table", name.to_string(), "the table must be empty".into(), format!("SELECT EXISTS (SELECT 1 FROM {name})"));
+                probes.push(Probe {
+                    kind: "drop_table",
+                    object: name.to_string(),
+                    message: "the table must be empty".into(),
+                    expr: format!("EXISTS (SELECT 1 FROM {name})"),
+                    tables: vec![name.clone()],
+                    change,
+                });
             }
             Change::DropColumn { table, column, .. } => {
                 if column_type(table, column).is_some_and(|c| c.generated.is_none()) {
                     let q = quote_ident(column);
-                    check(
-                        "drop_column",
-                        format!("{table}.{q}"),
-                        "the column must be all NULL".into(),
-                        format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {q} IS NOT NULL)"),
-                    );
+                    probes.push(Probe {
+                        kind: "drop_column",
+                        object: format!("{table}.{q}"),
+                        message: "the column must be all NULL".into(),
+                        expr: format!("EXISTS (SELECT 1 FROM {table} WHERE {q} IS NOT NULL)"),
+                        tables: vec![table.clone()],
+                        change,
+                    });
                 }
             }
             Change::AlterColumnType { table, column, type_name, using, .. } => {
                 let Some(old) = column_type(table, column).map(|c| c.type_name.clone()) else { continue };
                 let q = quote_ident(column);
                 let converted = using.clone().unwrap_or_else(|| format!("{q}::{type_name}"));
-                check(
-                    "alter_column_type",
-                    format!("{table}.{q}"),
-                    format!("every value must survive the conversion from {old} to {type_name} and back"),
-                    format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE ({converted})::{old} IS DISTINCT FROM {q})"),
-                );
+                probes.push(Probe {
+                    kind: "alter_column_type",
+                    object: format!("{table}.{q}"),
+                    message: format!("every value must survive the conversion from {old} to {type_name} and back"),
+                    expr: format!("EXISTS (SELECT 1 FROM {table} WHERE ({converted})::{old} IS DISTINCT FROM {q})"),
+                    tables: vec![table.clone()],
+                    change,
+                });
             }
             Change::RecreateEnum { name, from, to, columns, .. } => {
                 let removed: Vec<_> = from.iter().filter(|l| !to.contains(l)).collect();
@@ -577,23 +776,160 @@ fn run_checks(conn: &mut Conn, changes: &[Change], live: &Model) -> Vec<DownChec
                 let labels = quoted(&removed);
                 for u in columns {
                     let q = quote_ident(&u.column);
-                    let sql = if u.array {
-                        format!("SELECT EXISTS (SELECT 1 FROM {t}, unnest({q}) AS pgmig_v WHERE pgmig_v::text IN ({labels}))", t = u.table)
+                    let expr = if u.array {
+                        format!("EXISTS (SELECT 1 FROM {t}, unnest({q}) AS pgmig_v WHERE pgmig_v::text IN ({labels}))", t = u.table)
                     } else {
-                        format!("SELECT EXISTS (SELECT 1 FROM {t} WHERE {q}::text IN ({labels}))", t = u.table)
+                        format!("EXISTS (SELECT 1 FROM {t} WHERE {q}::text IN ({labels}))", t = u.table)
                     };
-                    check(
-                        "recreate_enum",
-                        format!("{}.{q}", u.table),
-                        format!("no row may hold the value(s) {labels} of {name}, which the plan removes"),
-                        sql,
-                    );
+                    probes.push(Probe {
+                        kind: "recreate_enum",
+                        object: format!("{}.{q}", u.table),
+                        message: format!("no row may hold the value(s) {labels} of {name}, which the plan removes"),
+                        expr,
+                        tables: vec![u.table.clone()],
+                        change,
+                    });
                 }
             }
-            _ => {}
+            // The other steps destroy nothing a row holds (or are decided by `irreversible`).
+            Change::CreateSchema(..)
+            | Change::DropSchema(..)
+            | Change::CreateTable(..)
+            | Change::CreateView(..)
+            | Change::DropView(..)
+            | Change::ReplaceView { .. }
+            | Change::AlterViewOptions { .. }
+            | Change::CreateMaterializedView(..)
+            | Change::DropMaterializedView(..)
+            | Change::CreateFunction(..)
+            | Change::DropFunction(..)
+            | Change::ReplaceFunction { .. }
+            | Change::CreateProcedure(..)
+            | Change::DropProcedure(..)
+            | Change::ReplaceProcedure { .. }
+            | Change::AddColumn { .. }
+            | Change::SetNotNull { .. }
+            | Change::DropNotNull { .. }
+            | Change::SetDefault { .. }
+            | Change::DropDefault { .. }
+            | Change::SetColumnStorage { .. }
+            | Change::SetColumnCompression { .. }
+            | Change::UnsupportedGeneratedChange { .. }
+            | Change::SetTablePersistence { .. }
+            | Change::AlterTableOptions { .. }
+            | Change::AlterReplicaIdentity { .. }
+            | Change::AddIdentity { .. }
+            | Change::AlterIdentity { .. }
+            | Change::DropIdentity { .. }
+            | Change::CreateSequence(..)
+            | Change::DropSequence(..)
+            | Change::AlterSequence { .. }
+            | Change::SetSequenceOwner { .. }
+            | Change::CreateEnum(..)
+            | Change::DropEnum(..)
+            | Change::AddEnumValue { .. }
+            | Change::RenameEnumValue { .. }
+            | Change::UnsupportedEnumChange { .. }
+            | Change::CreateDomain(..)
+            | Change::DropDomain(..)
+            | Change::SetDomainDefault { .. }
+            | Change::DropDomainDefault { .. }
+            | Change::SetDomainNotNull { .. }
+            | Change::DropDomainNotNull { .. }
+            | Change::AddDomainConstraint { .. }
+            | Change::DropDomainConstraint { .. }
+            | Change::ValidateDomainConstraint { .. }
+            | Change::UnsupportedDomainChange { .. }
+            | Change::CreateCompositeType(..)
+            | Change::DropCompositeType(..)
+            | Change::AddAttribute { .. }
+            | Change::DropAttribute { .. }
+            | Change::AlterAttributeType { .. }
+            | Change::UnsupportedCompositeChange { .. }
+            | Change::AddConstraint { .. }
+            | Change::DropConstraint { .. }
+            | Change::RenameConstraint { .. }
+            | Change::AlterConstraint { .. }
+            | Change::CreateIndex { .. }
+            | Change::DropIndex { .. }
+            | Change::DetachPartition { .. }
+            | Change::AttachPartition { .. }
+            | Change::UnsupportedPartitionChange { .. }
+            | Change::RenameTable { .. }
+            | Change::RenameColumn { .. }
+            | Change::RenameEnum { .. }
+            | Change::RenameSequence { .. }
+            | Change::RenameDomain { .. }
+            | Change::RenameCompositeType { .. }
+            | Change::RenameIndex { .. }
+            | Change::SetComment { .. }
+            | Change::CreateExtension(..)
+            | Change::AlterExtension { .. }
+            | Change::DropExtension(..) => {}
         }
     }
-    checks
+    probes
+}
+
+/// Runs each probe as the owner sees it with row security off, so a table whose policies would hide
+/// rows from the check makes the server refuse the query and the check fail, never pass.
+fn run_probes(conn: &mut Conn, probes: &[Probe]) -> Vec<DownCheck> {
+    probes
+        .iter()
+        .map(|p| {
+            let sql = format!("SELECT {}", p.expr);
+            let outcome = conn.batch("BEGIN").and_then(|()| conn.batch("SET LOCAL row_security = off")).and_then(|()| conn.query(&sql));
+            let _ = conn.batch("ROLLBACK");
+            let (passed, error) = match outcome {
+                Ok(rows) => (rows.first().and_then(|r| r.first()).and_then(Option::as_deref) == Some("f"), None),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            DownCheck { kind: p.kind.into(), object: p.object.clone(), message: p.message.clone(), sql, passed, error }
+        })
+        .collect()
+}
+
+/// `plan` with, at the start of the transaction that runs each probed step, a lock on the tables it
+/// destroys data of and the probe again (it fails the statement when there is something to lose), so
+/// a row inserted since the checks is not lost. A step is found by its own statements in the plan; one
+/// that is not found is guarded in the first transaction.
+fn guarded(plan: &Plan, changes: &[Change], probes: &[Probe], opts: &Options) -> Plan {
+    let units = plan.units();
+    let plan_options = opts.qualified_plan_options();
+    let mut at_unit: Vec<Vec<&Probe>> = vec![Vec::new(); units.len()];
+    for p in probes {
+        let first =
+            pgmig_plan::plan_with(&changes[p.change..=p.change], &plan_options).ok().and_then(|own| own.statements.into_iter().next());
+        let index = first.and_then(|st| plan.statements.iter().position(|x| *x == st));
+        let unit = index.and_then(|i| units.iter().position(|u| u.statements.contains(&i) && u.transactional));
+        let unit = unit.or_else(|| units.iter().position(|u| u.transactional));
+        if let Some(unit) = unit {
+            at_unit[unit].push(p);
+        }
+    }
+    let mut out = Plan::default();
+    let mut moved = Vec::new();
+    for (unit, probes) in units.iter().zip(&at_unit) {
+        let before = out.statements.len();
+        if !probes.is_empty() {
+            out.statements.push("SET LOCAL row_security = off".into());
+            let tables: BTreeSet<String> = probes.iter().flat_map(|p| p.tables.iter().map(ToString::to_string)).collect();
+            for t in tables {
+                out.statements.push(format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE"));
+            }
+            for p in probes {
+                let message = quote_literal(&format!("{}: {}", p.object, p.message));
+                out.statements.push(format!("SELECT CAST(CASE WHEN {} THEN {message} ELSE '0' END AS integer)", p.expr));
+            }
+        }
+        let shift = out.statements.len() - before + before - unit.statements.start;
+        moved.push((unit.statements.clone(), shift));
+        out.statements.extend(plan.statements[unit.statements.clone()].iter().cloned());
+    }
+    let new_index = |old: usize| moved.iter().find(|(r, _)| r.contains(&old)).map(|(_, shift)| old + shift);
+    out.commit_after = plan.commit_after.and_then(new_index);
+    out.non_transactional = plan.non_transactional.iter().filter_map(|&i| new_index(i)).collect();
+    out
 }
 
 /// The statements that make the history what the down leaves: delete the undone rows, and keep a
@@ -642,26 +978,6 @@ mod tests {
             ("timestamp without time zone", "date"),
         ] {
             assert!(!widens(old, new), "{old} -> {new}");
-        }
-    }
-
-    #[test]
-    fn data_statements_are_found_by_their_leading_keyword() {
-        for sql in [
-            "INSERT INTO t VALUES (1)",
-            "update t set a = 1",
-            "DELETE FROM t",
-            "TRUNCATE t",
-            "COPY t FROM stdin",
-            "CALL p()",
-            "DO $$ BEGIN END $$",
-            "WITH x AS (DELETE FROM t RETURNING *) SELECT 1",
-        ] {
-            assert!(changes_data(sql), "{sql}");
-        }
-        for sql in ["CREATE TABLE t (a int)", "ALTER TABLE t ADD c int", "WITH x AS (SELECT 1) SELECT * FROM x", "SELECT 1", "DROP TABLE t"]
-        {
-            assert!(!changes_data(sql), "{sql}");
         }
     }
 }

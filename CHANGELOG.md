@@ -12,11 +12,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   computed from the database: the directory is replayed in the shadow database to what the history
   says is applied and to the target version, and the plan goes from the live database to the
   latter, so it works after a partial failure. The history rows are deleted in the plan's last
-  transaction. It stops until the caller chooses when a step could lose data: what the undone
-  migrations destroyed (dropped table or column, narrowed type, removed enum value, data
-  statement) is marked `IRREVERSIBLE` and needs `--allow-irreversible`; rows the plan would
-  destroy are checked first (`--no-checks`); a database that is not as the history says needs
-  `--allow-drift`; a history the replay cannot be trusted with is always refused. `--dry-run`
+  transaction. It runs without a flag only when every statement of the undone files is of a kind the
+  model covers and loses nothing; the rest stops it, each kind under its own flag: what the undone
+  migrations destroyed or may have (any dropped table or column, `USING`, a narrowed type, a removed
+  enum value, a composite type's attribute, a dropped sequence, a data statement, a `DO` block or a
+  function call) is marked `IRREVERSIBLE` and needs `--allow-irreversible`; what pgmig does not
+  model (triggers, policies, row security, grants, roles, statistics) needs `--allow-unmodelled`;
+  rows the plan would destroy are checked first with row security off, and again under a table lock
+  in the transaction that destroys them (`--no-checks`); a database that is not as the history says
+  needs `--allow-drift`; a history the replay cannot be trusted with, or one that moved while the
+  down waited for the lock, is always refused. `--dry-run`
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.

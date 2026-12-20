@@ -10,6 +10,8 @@ use pgmig::{
     ApplyOptions, BlockerKind, DownOptions, DownTarget, Error, MigrateDown, Model, Options, ShadowSpec, migrate_apply, migrate_down,
 };
 
+use pgmig::Conn;
+
 use crate::support::{TestDb, postgres_dsn};
 
 /// A shadow on the test backend; keep the database alive as long as the spec is used.
@@ -389,6 +391,17 @@ destroyed! {
     an_insert_is_irreversible: "data_change", "CREATE TABLE a (id int);", "INSERT INTO a VALUES (1);";
     an_update_is_irreversible: "data_change", "CREATE TABLE a (id int);", "UPDATE a SET id = 2;";
     a_truncate_is_irreversible: "data_change", "CREATE TABLE a (id int);", "TRUNCATE a;";
+    a_data_change_in_a_with_is_irreversible: "data_change", "CREATE TABLE a (id int);", "WITH x AS(DELETE FROM a RETURNING id) SELECT 1;";
+    an_update_after_a_comment_is_irreversible: "data_change", "CREATE TABLE a (id int);", "UPDATE/**/a SET id = 2;";
+    a_do_block_is_irreversible: "unknown_effect", "CREATE TABLE a (id int);", "DO $$ BEGIN DELETE FROM a; END $$;";
+    a_function_call_is_irreversible: "unknown_effect", "CREATE TABLE a (id int);", "SELECT pg_sleep(0);";
+    a_using_conversion_is_irreversible: "alter_column_type", "CREATE TABLE a (n int);", "ALTER TABLE a ALTER COLUMN n TYPE bigint USING n::bigint;";
+    a_column_dropped_and_added_again_is_irreversible: "drop_column", "CREATE TABLE a (n int);", "ALTER TABLE a DROP COLUMN n; ALTER TABLE a ADD COLUMN n int;";
+    a_table_dropped_and_made_again_is_irreversible: "drop_table", "CREATE TABLE a (n int);", "DROP TABLE a; CREATE TABLE a (n int);";
+    an_added_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ADD ATTRIBUTE b int;";
+    a_dropped_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int, b int);", "ALTER TYPE pr DROP ATTRIBUTE b;";
+    a_changed_attribute_type_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ALTER ATTRIBUTE a TYPE bigint;";
+    a_dropped_sequence_is_irreversible: "drop_sequence", "CREATE SEQUENCE s;", "DROP SEQUENCE s;";
 }
 
 /// A dry run reports what blocks the down without refusing.
@@ -402,14 +415,15 @@ fn a_dry_run_lists_the_irreversible_steps() {
 }
 
 #[test]
-fn a_dropped_generated_column_and_a_widened_type_lose_nothing() {
-    let steps = [
-        "CREATE TABLE a (n int, g int GENERATED ALWAYS AS (n * 2) STORED, v varchar(10), s smallint);",
-        "ALTER TABLE a DROP COLUMN g; ALTER TABLE a ALTER COLUMN v TYPE varchar(20); ALTER TABLE a ALTER COLUMN s TYPE bigint;",
-    ];
-    let env = Env::new(&steps, true);
+fn a_widened_type_loses_nothing_and_any_dropped_column_is_irreversible() {
+    let base = "CREATE TABLE a (n int, g int GENERATED ALWAYS AS (n * 2) STORED, v varchar(10), s smallint);";
+    let env = Env::new(&[base, "ALTER TABLE a ALTER COLUMN v TYPE varchar(20); ALTER TABLE a ALTER COLUMN s TYPE bigint;"], true);
     let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
-    assert!(dry.irreversible.is_empty(), "{:?}", dry.irreversible);
+    assert!(dry.irreversible.is_empty() && dry.blockers.is_empty(), "{:?}", dry.irreversible);
+    // A statement is read, not the column: a generated column's drop is flagged too.
+    let env = Env::new(&[base, "ALTER TABLE a DROP COLUMN g;"], true);
+    let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
+    assert_eq!(dry.irreversible.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["drop_column"]);
 }
 
 /// Done when: a database that is not as the history says is refused.
@@ -546,4 +560,178 @@ fn down_requests_read_from_json() {
     assert!(req.down.dry_run && req.down.allow_irreversible && !req.down.no_checks && req.down.lock);
     assert_eq!(DownOptions::default().to, DownTarget::Steps(1));
     assert!(serde_json::from_str::<pgmig::api::MigrateDownRequest>(r#"{"target":"h","dir":"m","down":{"force":true}}"#).is_err());
+}
+
+/// What pgmig does not model is never reported as undone: its statement blocks the down under a flag of
+/// its own, and the output names it.
+fn unmodelled(base: &str, change: &str) {
+    let steps = [base, change];
+    let env = Env::new(&steps, true);
+    let before = env.schema();
+    let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
+    let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+    assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
+    assert!(blockers[0].message.contains("2_m2.sql statement"), "{change}: {}", blockers[0].message);
+    assert!(blockers[0].hint.contains("--allow-unmodelled"));
+    assert_eq!((env.schema(), env.versions().len()), (before, 2), "a refused down changes nothing");
+    // Every other flag together does not override it.
+    let all = |d: &mut DownOptions| {
+        d.allow_irreversible = true;
+        d.allow_drift = true;
+        d.no_checks = true;
+    };
+    assert_eq!(blocked(env.down(DownTarget::Steps(1), all).expect_err("still refused")), [BlockerKind::Unmodelled]);
+    let done = env.down(DownTarget::Steps(1), |d| d.allow_unmodelled = true).expect("accepted");
+    assert!(done.applied && done.warnings.iter().any(|w| w.contains("unmodelled")), "{:?}", done.warnings);
+    assert_eq!(env.versions(), ["1"]);
+}
+
+const TRIGGER_BASE: &str = "CREATE TABLE t (a int); CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';";
+
+macro_rules! unmodelled {
+    ($($test:ident: $base:expr, $change:literal;)*) => {
+        $(
+            #[test]
+            fn $test() {
+                unmodelled($base, $change);
+            }
+        )*
+    };
+}
+
+unmodelled! {
+    a_created_trigger_is_unmodelled: TRIGGER_BASE, "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg();";
+    a_created_policy_is_unmodelled: "CREATE TABLE t (a int);", "CREATE POLICY p ON t USING (true);";
+    row_security_enabled_is_unmodelled: "CREATE TABLE t (a int);", "ALTER TABLE t ENABLE ROW LEVEL SECURITY;";
+    a_grant_is_unmodelled: "CREATE TABLE t (a int);", "GRANT SELECT ON t TO PUBLIC;";
+    created_statistics_are_unmodelled: "CREATE TABLE t (a int, b int);", "CREATE STATISTICS st ON a, b FROM t;";
+}
+
+/// Statements that undo something pgmig does not model, in a file that also has modelled ones.
+#[test]
+fn what_was_dropped_or_disabled_is_unmodelled_too() {
+    let base = "CREATE TABLE t (a int); ALTER TABLE t ENABLE ROW LEVEL SECURITY;";
+    unmodelled(base, "ALTER TABLE t DISABLE ROW LEVEL SECURITY;");
+    unmodelled("CREATE TABLE t (a int); CREATE POLICY p ON t USING (true);", "DROP POLICY p ON t;");
+    unmodelled(&format!("{TRIGGER_BASE} CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg();"), "DROP TRIGGER x ON t;");
+    unmodelled("CREATE TABLE t (a int); GRANT SELECT ON t TO PUBLIC;", "REVOKE SELECT ON t FROM PUBLIC;");
+}
+
+/// A table made again by the down comes back without the row security it had.
+#[test]
+fn a_table_that_comes_back_without_its_row_security_says_so() {
+    let env = Env::new(&["CREATE TABLE t (a int); ALTER TABLE t ENABLE ROW LEVEL SECURITY;", "DROP TABLE t;"], true);
+    let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
+    let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+    assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
+    assert!(blockers[0].message.contains("public.t") && blockers[0].message.contains("row level security"), "{}", blockers[0].message);
+}
+
+/// What the model covers and loses nothing is not blocked by any of this.
+#[test]
+fn covered_statements_run_without_a_flag() {
+    let env = Env::new(
+        &[
+            "CREATE TABLE a (id int);",
+            "ALTER TABLE a ADD COLUMN owner text; COMMENT ON TABLE a IS 'drop table'; CREATE INDEX a_id ON a (id);",
+        ],
+        true,
+    );
+    let report = env.one().expect("no flag needed");
+    assert!(report.applied && report.blockers.is_empty() && report.irreversible.is_empty() && report.unmodelled.is_empty());
+}
+
+/// A role that owns its tables, so row security (forced on its own table) applies to it; real
+/// Postgres only (pgmem has no roles).
+struct Owner {
+    name: String,
+    conninfo: String,
+}
+
+fn owner_of(env: &Env) -> Owner {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name = format!("pgmig_owner_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let db = env.db.connect().query("SELECT current_database()").expect("db")[0][0].clone().expect("name");
+    let mut admin = Conn::connect(&postgres_dsn().expect("dsn")).expect("admin");
+    admin.batch(&format!("CREATE ROLE {name} LOGIN")).expect("role");
+    env.batch(&format!("GRANT ALL ON DATABASE {db} TO {name}; GRANT ALL ON SCHEMA public TO {name}"));
+    Owner { conninfo: format!("{} user={name}", env.db.conninfo), name }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = Conn::connect(&postgres_dsn().expect("dsn")) {
+            let _ = admin.batch(&format!("DROP ROLE IF EXISTS {}", self.name));
+        }
+    }
+}
+
+/// Done when: forced row security that hides every row from the table's owner does not make a table
+/// with rows look empty: the check fails and the table is not dropped.
+#[test]
+fn forced_row_security_does_not_hide_rows_from_the_check() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], false);
+    let owner = owner_of(&env);
+    migrate_apply(&owner.conninfo, env.m.path(), &ApplyOptions::default()).expect("apply as the owner");
+    env.batch("ALTER TABLE b ENABLE ROW LEVEL SECURITY; ALTER TABLE b FORCE ROW LEVEL SECURITY; CREATE POLICY none ON b USING (false)");
+    env.batch("INSERT INTO b VALUES (1), (2)");
+    let down = DownOptions::default();
+    let err = migrate_down(&owner.conninfo, env.m.path(), &env.shadow, &Options::default(), &down).expect_err("rows the owner cannot see");
+    assert_eq!(blocked(err), [BlockerKind::DataLoss]);
+    assert_eq!(env.db.connect().query("SELECT count(*) FROM b").expect("count")[0][0].as_deref(), Some("2"));
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// Done when: a row inserted after the checks and before the table is dropped is not lost: the step
+/// locks the table and looks again in its own transaction.
+#[test]
+fn a_row_inserted_between_the_check_and_the_drop_is_kept() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], true);
+    let mut writer = env.db.connect();
+    // An insert in flight: the check does not see its row, and the lock of the plan waits for it.
+    writer.batch("BEGIN").expect("begin");
+    writer.batch("INSERT INTO b VALUES (1)").expect("insert");
+    let (conninfo, dir, shadow) = (env.db.conninfo.clone(), env.m.path().to_owned(), env.shadow.clone());
+    let down = std::thread::spawn(move || migrate_down(&conninfo, &dir, &shadow, &Options::default(), &DownOptions::default()));
+    let mut admin = env.db.connect();
+    let mut waiting =
+        || admin.query("SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation'").expect("locks")[0][0].clone();
+    let start = std::time::Instant::now();
+    while waiting().as_deref() == Some("0") {
+        assert!(start.elapsed().as_secs() < 120, "the down never reached the table's lock");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    writer.batch("COMMIT").expect("commit");
+    let err = down.join().expect("thread").expect_err("the row appeared");
+    assert!(err.to_string().contains("the table must be empty"), "{err}");
+    assert_eq!(env.db.connect().query("SELECT count(*) FROM b").expect("count")[0][0].as_deref(), Some("1"));
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// Done when: two downs at once undo one version, not two: the second sees that the newest version
+/// changed while it waited for the lock, and refuses.
+#[test]
+fn a_down_that_waited_for_the_lock_refuses_when_the_history_moved() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);", "CREATE TABLE c (id int);"], true);
+    let key = pgmig_migrate::history::lock_key("down-test");
+    let mut holder = env.db.connect();
+    holder.query(&format!("SELECT pg_advisory_lock({key})")).expect("lock");
+    let (conninfo, dir, shadow) = (env.db.conninfo.clone(), env.m.path().to_owned(), env.shadow.clone());
+    let second = std::thread::spawn(move || {
+        let down = DownOptions { lock_name: Some("down-test".into()), ..DownOptions::default() };
+        migrate_down(&conninfo, &dir, &shadow, &Options::default(), &down)
+    });
+    // The other down: it ran while the second waited.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    env.batch("DROP TABLE c; DELETE FROM pgmig.pgmig_revisions WHERE version = '3'");
+    holder.query(&format!("SELECT pg_advisory_unlock({key})")).expect("unlock");
+    let err = second.join().expect("thread").expect_err("the history moved");
+    assert_eq!(blocked(err), [BlockerKind::History]);
+    assert_eq!(env.versions(), ["1", "2"]);
 }

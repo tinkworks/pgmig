@@ -338,28 +338,32 @@ transaction, under `migrate apply`'s advisory lock (`--lock-name`, `--lock-mode`
 managed objects; `--skip` and the other diff policies do not apply, as a down must reach the target
 state exactly.
 
-A down that could lose data never runs as if it could not. It stops, prints the plan and what it
-found, and waits for you to choose:
+A down destroys data, so it runs without a flag only when every statement of the undone files is of a
+kind pgmig models and is known to lose nothing; everything else stops it, prints the plan and what it
+found, and names its flag. Each flag overrides one kind of stop and no other:
 
 | Found | Meaning | To go on |
 | --- | --- | --- |
-| `irreversible` | The migrations being undone destroyed data that the plan cannot restore: a dropped table or column (the plan recreates it empty), a type changed to one that may hold less (anything not known to widen), an enum value removed, a data statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`, `CALL`, `DO`, found by the statement's first keyword). The printed plan is headed by an `-- IRREVERSIBLE` line for each. | `--allow-irreversible` |
-| data checks | The plan would destroy data that is there now, checked by a query before anything runs: a table to drop holds rows, a column to drop has a non-`NULL` value, a column's values do not convert to the old type and back to the same value, a removed enum value is in a row. A conversion that fails fails the check. | empty them, or `--no-checks` |
+| `irreversible` | The migrations being undone destroyed data, or may have, and the plan cannot restore it: a dropped table or column (any `DROP TABLE` or `DROP COLUMN`, even one the net result hides, such as a column dropped and added again), a type changed to one that may hold less or with `USING`, an enum value removed, an attribute added, dropped or changed on a composite type, a dropped sequence, `DROP ... CASCADE`, a data statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`, also inside a `WITH`), and what cannot be told: `DO`, `CALL`, `SELECT` (a function can do anything). The printed plan is headed by an `-- IRREVERSIBLE` line for each. | `--allow-irreversible` |
+| `unmodelled` | An undone file does what pgmig does not model, so the plan does not undo it: a trigger, a policy, row security enabled, disabled or forced, a grant or revoke, statistics, a role, an owner change, or any other statement of a kind not listed. A table that comes back and had row security, policies, triggers or privileges comes back without them, and says so. Each is named in the output. | undo it by hand, or `--allow-unmodelled` |
+| data checks | The plan would destroy data that is there now, checked by a query before anything runs: a table to drop holds rows, a column to drop has a non-`NULL` value, a column's values do not convert to the old type and back to the same value, a removed enum value is in a row. A conversion that fails, or a query the server refuses (row security that hides rows from the owner), fails the check. The transaction that destroys data locks the tables and checks again, so a row inserted in between is not lost. | empty them, or `--no-checks` |
 | drift | The live schema is not what the applied files make, so the plan would also revert what the migrations never made. | `--allow-drift` (also to finish a down that failed part way) |
-| history | An applied file was edited or is missing, a row was edited by hand, a statement is left in flight, or the directory does not match `pgmig.sum`: the replay cannot be trusted. | fix it (`migrate status` says how); no flag |
+| history | An applied file was edited or is missing, a row was edited by hand, a statement is left in flight, the directory does not match `pgmig.sum`, or the newest version changed while the down waited for the lock: the replay cannot be trusted. | fix it (`migrate status` says how); no flag |
 
 `--dry-run` prints the plan, runs the checks and takes no lock; it exits 1 when something would
 stop the down. A plan can have statements that cannot run in a transaction (`CREATE INDEX
 CONCURRENTLY` with `--concurrent-indexes`, each run on its own, marked `-- pgmig:notx` in the
 printed plan) and a commit point (an enum value added back, marked `-- pgmig:commit`); a plan with
 more than one unit is not atomic: a failure leaves the earlier units committed and the history
-unchanged, and running the down again with `--allow-drift` finishes it. Limits: a table that the
-migrations dropped and created again looks unchanged, so its lost rows are not reported; a check
-and the plan are separate statements, so a row inserted between them is not seen; the position of a
-sequence is not restored; `SELECT` calling a function that writes is not seen as a data statement.
+unchanged, and running the down again with `--allow-drift` finishes it. The printed plan leaves out
+the locks and repeated checks that run in its transactions. Limits: the checks look at the live
+tables, so a table that the migrations dropped and created again has no rows to report (its statement
+is `irreversible` all the same); a down with more than one unit locks each table only in the
+transaction of its step; the position of a sequence is not restored; the model's gaps (triggers,
+policies, grants, roles) are what `unmodelled` lists.
 
 `--format json` prints `from`, `to`, `rolled_back[]`, `changes[]`, `plan`, `sql`, `irreversible[]`,
-`checks[]`, `blockers[]` (`kind`: `history`, `drift`, `irreversible` or `data_loss`), `warnings[]`,
+`unmodelled[]`, `checks[]`, `blockers[]` (`kind`: `history`, `drift`, `irreversible`, `unmodelled` or `data_loss`), `warnings[]`,
 `applied` and `report`; a refused down (without `--dry-run`) is the error `down_blocked`. Library:
 `pgmig::migrate_down`, `DownOptions`, `DownTarget`, `Migrator::down`, `api::migrate_down`.
 

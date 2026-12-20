@@ -285,12 +285,17 @@ enum MigrateCommand {
     /// (`0`: all). The history rows go in the plan's last transaction. Holds `migrate apply`'s
     /// advisory lock.
     ///
-    /// Nothing runs while a step could lose data, until you choose: what the undone migrations
-    /// destroyed (a dropped table or column, a narrowed type, a removed enum value, a data
-    /// statement) cannot come back, so the plan is marked IRREVERSIBLE and refused without
-    /// --allow-irreversible; data the plan would destroy (rows in a table to drop, values in a
-    /// column to drop, a value that does not convert back) is checked first and refused without
-    /// --no-checks; a database that is not as the history says is refused without --allow-drift.
+    /// Nothing runs unless every statement of the undone files is of a kind the model covers and is
+    /// known to lose nothing; the rest is refused, each kind under a flag of its own. What the
+    /// undone migrations destroyed or may have (a dropped table or column, any USING, a narrowed
+    /// type, a removed enum value, a composite type's attribute, a dropped sequence, a data
+    /// statement, a DO block or a function call) cannot come back, so the plan is marked
+    /// IRREVERSIBLE and refused without --allow-irreversible; what pgmig does not model (a trigger,
+    /// a policy, row security, a grant, a role, statistics, ...) is not undone by the plan and is
+    /// refused without --allow-unmodelled; data the plan would destroy (rows in a table to drop,
+    /// values in a column to drop, a value that does not convert back) is checked first, and again
+    /// under a lock in the transaction that destroys it, and refused without --no-checks; a database
+    /// that is not as the history says is refused without --allow-drift.
     /// Statements that cannot run in a transaction are marked in the printed plan.
     Down {
         /// Undo this many versions (default 1).
@@ -314,6 +319,10 @@ enum MigrateCommand {
         /// Run although the undone migrations destroyed data the plan cannot restore.
         #[arg(long)]
         allow_irreversible: bool,
+        /// Run although an undone migration did what pgmig does not model (a trigger, a policy, row
+        /// security, a grant, a role, ...): the plan does not undo it.
+        #[arg(long)]
+        allow_unmodelled: bool,
         /// Plan from the live database although it is not as the history says (it also reverts what
         /// the migrations did not make). Needed to finish a down that failed part way.
         #[arg(long)]
@@ -1193,6 +1202,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             scope,
             no_checks,
             allow_irreversible,
+            allow_unmodelled,
             allow_drift,
             lock_name,
             lock_mode,
@@ -1221,6 +1231,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     dry_run,
                     no_checks,
                     allow_irreversible,
+                    allow_unmodelled,
                     allow_drift,
                     lock: !no_lock,
                     lock_name: lock_name.or_else(|| s.migrations_lock_name.clone()),
@@ -1921,6 +1932,9 @@ fn migrate_down(req: &api::MigrateDownRequest, target: &Target, format: Format) 
     std::io::stdout().flush()?;
     for i in &res.irreversible {
         eprintln!("irreversible: {} {}: {}", i.kind, i.object, i.detail);
+    }
+    for u in &res.unmodelled {
+        eprintln!("unmodelled: {}: {}", u.object, u.detail);
     }
     for c in &res.checks {
         match (&c.error, c.passed) {

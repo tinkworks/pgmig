@@ -350,28 +350,54 @@ far as its row says it ran, and a failed or stopped file counts as a version to 
 history rows are deleted in the plan's last transaction (a `schema_migrations` table follows), so
 the history never says more than the schema has. The diff policy (`skip`) is not applied.
 
-A computed down cannot undo what the up migrations destroyed, and it must never look as if it could.
-Four things stop it, each overridden by its own flag and none by another:
+A down destroys data, so the rule is turned around: **a down runs without a flag only when every
+statement of the undone files is of a kind the model covers and is known to lose nothing.** Everything
+else refuses and names its flag. Each statement is classified from its tokens (the splitter's view:
+quoted text and comments are not keywords, so `UPDATE/**/t` and `WITH x AS(DELETE ...)` are seen); it
+is never parsed into the model. A kind is *covered* when the plan undoes it from the catalog: creating
+and altering tables, columns, constraints, indexes, views, materialized views, functions, procedures,
+sequences, types, domains, schemas and extensions, comments on those, and session statements such as
+`SET`. Five things stop a down, each overridden by its own flag and none by another:
 
-- **Irreversible steps.** From the net difference between the target state and the live one: a
-  dropped table or column (not a generated one), a column type that is not known to widen
-  (`smallint` to `integer`, `varchar(n)` to a longer one or `text`, `numeric(p,s)` to a larger `p`
-  and the same `s`, `real` to `double precision`), an enum value removed. From the files being
-  undone, by each statement's first keyword: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`,
-  `MERGE`, `CALL`, `DO`. The plan recreates the structure without the data, says so in a comment,
-  and runs only with `--allow-irreversible`. Statement text is never parsed into the model; the
-  keyword is a conservative test, and a table dropped then created again by the same migrations
-  looks unchanged and is not reported.
+- **Irreversible steps.** What the undone files destroyed or may have, which the plan cannot restore:
+  - from the net difference between the target state and the live one: a dropped table or column, a
+    column type not known to widen (`smallint` to `integer`, `varchar(n)` to a longer one or `text`,
+    `numeric(p,s)` to a larger `p` and the same `s`, `real` to `double precision`) or changed with
+    `USING`, an enum value removed, an attribute added, dropped or changed on a composite type (the
+    values stored in it), a dropped sequence or identity (its position);
+  - from the statements, because the net difference can hide them (a column dropped and added again in
+    one file): any `DROP TABLE`, any `DROP COLUMN` (a generated one too: the statement is read, not
+    the column), any `USING`, any `DROP ... CASCADE`, `ALTER SEQUENCE ... RESTART`, `INSERT`, `UPDATE`,
+    `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a `WITH` that has one of them;
+  - what cannot be told: `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, a `WITH` without a data keyword
+    (a function can do anything), reported as `unknown_effect`.
+
+  The plan recreates the structure without the data, says so in a comment, and runs only with
+  `--allow-irreversible`. Every kind of change is decided in a `match` with no wildcard, so a new one
+  does not compile until it is decided.
+- **What pgmig does not model.** A statement of an undone file that creates or drops a trigger, a
+  policy, a statistics object, a role or anything else not covered, changes row security (enable,
+  disable, force), owner, tablespace or schema of an object, or grants or revokes: the plan does not
+  undo it and the history row would be deleted all the same. Each is named in the output and refused
+  without `--allow-unmodelled`. A table the plan makes again that has row security, policies, triggers
+  or privileges in the state the down returns to comes back without them, and says so under the same
+  flag. An unknown first keyword is unmodelled.
 - **Data the plan would destroy.** Before anything executes, each step of the plan that destroys
   data now present gets a query: a table dropped is empty, a column dropped is all `NULL`, a column
   whose type changes converts to the old type and back to the same value, a removed enum value is
-  in no row. A failing conversion fails the check. `--no-checks` skips them (an up/down/up test
-  without data needs no flag: the checks pass).
+  in no row. A failing conversion fails the check, and only a query that answers "nothing to lose"
+  passes. The queries run with `row_security = off`, so a table whose policies hide its rows from the
+  owner makes the server refuse the query and the check fail, not pass. The transaction that runs a
+  destroying step then takes `ACCESS EXCLUSIVE` locks on its tables and repeats the checks, so a row
+  inserted since is not lost; the step fails and rolls back. `--no-checks` skips both (an up/down/up
+  test without data needs no flag: the checks pass).
 - **Drift.** The live schema is compared with the replay of the applied files first; a difference
   means the plan would revert what the migrations did not make, so it is refused without
   `--allow-drift`, which is also how a down that failed part way is finished.
 - **A history that cannot be trusted.** An applied file edited or missing, a row edited by hand, a
-  statement left in flight, a directory that does not match its sum file: refused, no flag.
+  statement left in flight, a directory that does not match its sum file, or a newest version that
+  changed while the down waited for the lock (another down ran first): refused, no flag. Two downs
+  at once undo one version, not two.
 
 Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY` when asked for) and the
 commit point of an added enum value are in the plan as for `schema apply`. A plan of several units

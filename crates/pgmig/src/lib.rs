@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod api;
 pub mod clean;
+mod down_statements;
 pub mod drift;
 pub mod edit;
 mod files;
@@ -35,7 +36,9 @@ pub use migrate_apply::{
     ApplyOptions, ExecOrder, FailedAssertion, FileReport, FileStatus, LockMode, MigrateApplyReport, MigrationOutcome, StatementTiming,
     TxMode, migrate_apply,
 };
-pub use migrate_down::{Blocker, BlockerKind, DownCheck, DownOptions, DownTarget, Irreversible, MigrateDown, RolledBack, migrate_down};
+pub use migrate_down::{
+    Blocker, BlockerKind, DownCheck, DownOptions, DownTarget, Irreversible, MigrateDown, RolledBack, Unmodelled, migrate_down,
+};
 pub use migrate_maintain::{
     Guard, ListedMigration, MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateShow, MissingRevision, RebasedFile, RevisionStatus,
     migrate_edit, migrate_ls, migrate_rebase, migrate_rm, migrate_show,
