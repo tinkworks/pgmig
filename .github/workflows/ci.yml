@@ -138,6 +138,8 @@ jobs:
           fi
           cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
           REPEAT: ${{ inputs.repeat }}
           PART: ${{ matrix.part }}
@@ -246,6 +248,8 @@ jobs:
           fi
           cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
           REPEAT: ${{ inputs.repeat }}
           PART: ${{ matrix.part }}
@@ -298,6 +302,8 @@ jobs:
           exit 1
       - run: cargo nextest run --locked -p pgmig-conn --cargo-profile ci --profile ci
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           PGMIG_TEST_TLS_DSN: port=5433 user=postgres
           PGMIG_TEST_TLS_ROOT: ${{ runner.temp }}/tls/ca.pem
           PGMIG_TEST_TLS_WRONG_ROOT: ${{ runner.temp }}/tls/wrong.pem
@@ -348,17 +354,28 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo check --locked -p pgmig --no-default-features --all-targets --profile ci
+        env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
       - run: cargo clippy --locked -p pgmig --no-default-features --all-targets --profile ci -- -D warnings
       - run: cargo test --locked -p pgmig --no-default-features --lib --profile ci
+        env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
       # `--no-default-features` turns `tls` off: no rustls, so sslmode=require is refused and the
       # rest connects in plaintext.
       - run: cargo test --locked -p pgmig-conn --no-default-features --profile ci
+        env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
       - name: Apply-path integration tests on real Postgres, without the shadow feature
         run: >-
           cargo nextest run --locked -p pgmig --no-default-features --test it
           --cargo-profile ci --profile ci
           -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::) or test(library::)'
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           PGMIG_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       - name: pgmem is not in the no-default-features tree
         run: |
