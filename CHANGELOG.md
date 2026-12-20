@@ -18,10 +18,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   its own flag: what the undone migrations destroyed or may have (any dropped table, column or
   sequence, `USING`, a column type changed more than once, any rename of a table, column or schema, a
   second renamed enum value, an identity `RESTART` or `DROP IDENTITY`, a composite type's attribute, a
-  data statement, a `DO` block, a function call, `REFRESH`, `CREATE TABLE AS`) is marked `IRREVERSIBLE`
+  data statement, a `DO` block, a function call, `CREATE TABLE AS`, any statement on a materialized view) is marked `IRREVERSIBLE`
   and needs `--allow-irreversible`; what pgmig does not model (triggers, policies, row security,
-  grants, roles, statistics, range types, objects that come back without their privileges, column
-  privileges or triggers, owners, objects left out by `--schema` or `--include`) needs
+  grants, roles, statistics, range types, objects the undone files made again or the plan makes without
+  their owner, privileges, column privileges, row security, policies or triggers, objects left out by
+  `--schema` or `--include`) needs
   `--allow-unmodelled`; rows the plan would destroy are checked first with row security off, and again
   under a table lock in the transaction that destroys them (`--no-checks`); a database that is not as
   the history says needs `--allow-drift`; a history the replay cannot be trusted with, or one that moved while the

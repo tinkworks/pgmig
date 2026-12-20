@@ -367,7 +367,6 @@ What is covered, and why nothing is lost:
 | `SET`/`RESET` of `search_path`, `statement_timeout`, `lock_timeout`, `client_min_messages`, `check_function_bodies`, `idle_in_transaction_session_timeout`, `RESET ALL` | A session setting that changes no stored object. Any other setting (`ROLE`, `SESSION AUTHORIZATION`, `default_tablespace`, ...) can change who owns or where an object is, and is unmodelled. |
 | `CREATE TABLE` (not `AS`, no `INHERITS`, `TABLESPACE`, `USING`, TOAST options), `PARTITION OF` | The table is new and empty; undoing it drops it, and the drop is checked to be empty first. |
 | `CREATE INDEX`, `CREATE [OR REPLACE] VIEW`, `CREATE FUNCTION`/`PROCEDURE`, `CREATE SEQUENCE`, `CREATE DOMAIN`, `CREATE TYPE AS ENUM` / `AS (...)`, `CREATE SCHEMA name` | Hold no rows (a sequence's position is its own and starts again). A replaced view or function is restored by the net difference, and its privileges are compared. A schema is dropped without `CASCADE`, so it must be empty. |
-| `CREATE MATERIALIZED VIEW ... WITH NO DATA` | Runs no query. With data it runs the query, which may call a function (or read a view that does): `unknown_effect`. |
 | `CREATE EXTENSION` | Dropping it drops the tables it owns: the plan's data check fails when it owns a table. |
 | `ALTER TABLE ... ADD [COLUMN]` / `ADD CONSTRAINT` | Dropping the column is checked to be all `NULL`; a constraint holds rules, not rows. A default, a generated column or a check that calls anything but a known pure function of the server may write: `unknown_effect`. |
 | `ALTER TABLE ... DROP CONSTRAINT`, `VALIDATE`, `ALTER CONSTRAINT`, `RENAME CONSTRAINT`, `REPLICA IDENTITY`, `SET LOGGED`/`UNLOGGED`, `SET (...)`/`RESET (...)` (not `toast.`), `ATTACH`/`DETACH PARTITION` | Rules, flags and storage settings. Attaching and detaching move no row. |
@@ -376,14 +375,16 @@ What is covered, and why nothing is lost:
 | `ALTER INDEX ... RENAME`, `ATTACH PARTITION` | An index holds no rows and is compared by name and definition. |
 | `ALTER TYPE ... ADD VALUE`, `RENAME VALUE` (once) | Undoing the first removes a value, checked to be in no row; one renamed value is a difference the plan sees (renaming two swaps names, and is marked). |
 | `ALTER DOMAIN ... ADD`, `VALIDATE`, `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP CONSTRAINT`; `ALTER VIEW ... SET`/`RESET (...)`; `ALTER SEQUENCE` options other than `RESTART`; `ALTER FUNCTION`/`PROCEDURE` attributes | Rules and settings, compared by the net difference. |
-| `DROP INDEX`, `VIEW`, `MATERIALIZED VIEW`, `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `SCHEMA` (without `CASCADE`) | Hold no rows; the plan makes them again (with their privileges compared, and a range or base type, which the model lacks, refused). |
+| `DROP INDEX`, `VIEW`, `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `SCHEMA` (without `CASCADE`) | Hold no rows; the plan makes them again (with their privileges compared, and a range or base type, which the model lacks, refused). |
 | `COMMENT ON` table, column of a table or composite type, constraint, index, view, materialized view, sequence, type, domain, function, procedure, schema | A comment the model holds. Not extensions, not the column of a view. |
 
 Everything else is not covered. Marked `--allow-irreversible`:
 - `DROP TABLE`, `DROP COLUMN` (a generated one too), `DROP SEQUENCE`, `DROP ... CASCADE`, `DROP
   EXTENSION` (its tables), any `USING`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a
-  `WITH` that has one; `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, `REFRESH`, `ALTER EXTENSION UPDATE`,
-  `CREATE TABLE AS` and a materialized view made with data (a function can do anything);
+  `WITH` that has one; `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, `ALTER EXTENSION UPDATE`,
+  `CREATE TABLE AS`, and every statement on a materialized view (`CREATE`, with or without data, `REFRESH`,
+  `DROP`, `ALTER`): it runs its query when it is made, refreshed or made again, and the query may call a
+  function, or read a view that does, that changes rows (a function can do anything);
 - every `RENAME` of a table, column, schema, sequence, view, function, procedure, type or domain, and a
   second renamed enum value: swapping two names leaves the data under the other name, and the net
   difference of the two states is none. With any such rename in the undone files, every type change is
@@ -406,13 +407,16 @@ Marked `--allow-unmodelled`:
   force), an owner, tablespace or schema change, `SET STATISTICS` or `SET (...)` on a column, TOAST
   options, a grant or revoke, `SET ROLE`, a comment on an extension or on a column of a view, any
   unknown first keyword; the history row would be deleted all the same;
-- an object the plan creates (tables, views, materialized views, functions, procedures, sequences,
-  types, domains, schemas) that had privileges (a relation's columns' too), triggers (an `INSTEAD OF`
-  trigger of a view too), policies or row security in the state the down returns to, and one the plan
-  drops and makes again that has them in the live database: it comes back without them;
-- an object replaced in place (`CREATE OR REPLACE`) whose live privileges differ from those it had;
-- an owner: what the plan makes belongs to the role that runs the down, and when the database has
-  objects owned by others the original owner, which is not recorded, was probably one of them;
+- what the two replays hold differently that the model does not hold: the owner, privileges (a
+  relation's columns' too), row security, policies and non-internal triggers (an `INSTEAD OF` trigger
+  of a view too) of every relation, routine, type and schema, compared between the replay of all the
+  applied files and the replay to return to. A view dropped and made again by the undone files has the
+  same definition, so the plan is empty, and it has lost its grants, its owner and its trigger; an
+  object the plan makes has them in the state to return to; both are named. The owner of a role is
+  compared as `<me>` for the role the session runs as, so a replay is compared with a replay;
+- an owner the plan cannot know: what the plan makes belongs to the role that runs the down, and when
+  the database has objects owned by others the original owner, which is not recorded, was probably
+  one of them;
 - a range or base type that the state to return to has and the live database has not;
 - what `--schema`, `--include` and `--exclude` leave out: the changes of the two replays unfiltered
   that the filtered ones do not hold, since the history row would go while those objects stay;

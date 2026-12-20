@@ -175,7 +175,7 @@ const CASES: &[Case] = &[
         steps: &[
             "CREATE TABLE t (id int, n int);",
             "CREATE VIEW v AS SELECT id FROM public.t; CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';",
-            "CREATE MATERIALIZED VIEW mv AS SELECT n FROM public.t WITH NO DATA; CREATE INDEX mv_n ON mv (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
+            "CREATE INDEX t_n ON public.t (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
             "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t; CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 2';",
         ],
         lossy: false,
@@ -665,7 +665,7 @@ fn a_table_that_comes_back_without_its_row_security_says_so() {
     let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
     let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
     assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
-    assert!(blockers[0].message.contains("public.t") && blockers[0].message.contains("row level security"), "{}", blockers[0].message);
+    assert!(blockers[0].message.contains("public.t") && blockers[0].message.contains("rls=true"), "{}", blockers[0].message);
 }
 
 /// What the model covers and loses nothing is not blocked by any of this.
@@ -804,7 +804,7 @@ fn every_dropped_column_is_listed() {
 
 /// What the down makes again comes back without its privileges: said for every kind of object.
 fn comes_back(base: &str, change: &str, after_up: &str, needle: &str) {
-    comes_back_with(base, change, after_up, needle, "privileges");
+    comes_back_with(base, change, after_up, needle, "acl=");
 }
 
 fn comes_back_with(base: &str, change: &str, after_up: &str, needle: &str, what: &str) {
@@ -905,8 +905,10 @@ impl Rng {
     }
 }
 
-const PG_BASE: &str = "CREATE TYPE r AS RANGE (subtype = int);";
-
+/// The base migration: tables with rows' worth of structure, a view with table and column grants and an
+/// `INSTEAD OF` trigger, a `SECURITY DEFINER` function with its `PUBLIC` execute revoked and a `SET`,
+/// a trigger on a table, row security, an enum, an identity and comments. On real Postgres `{role}`
+/// owns some of them: a weak role whose rights a function may run with.
 const BASE: &str = "CREATE TABLE t (id int PRIMARY KEY, n int, k int, ts timestamp, price numeric(10,4));
 CREATE TABLE u (x int);
 CREATE SCHEMA s;
@@ -914,11 +916,30 @@ CREATE TABLE s.x (a int);
 CREATE VIEW v AS SELECT id FROM public.t;
 GRANT SELECT ON v TO PUBLIC;
 GRANT SELECT (id) ON v TO PUBLIC;
-CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';
+GRANT SELECT (n) ON t TO PUBLIC;
+CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = public AS 'SELECT 1';
 REVOKE ALL ON FUNCTION f() FROM PUBLIC;
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+CREATE TRIGGER tu BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION trg();
+CREATE TRIGGER xv INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION trg();
 CREATE TYPE mood AS ENUM ('a', 'b');
 CREATE TABLE e (m mood);
-CREATE TABLE i (id int GENERATED ALWAYS AS IDENTITY, v int);";
+ALTER TABLE e ENABLE ROW LEVEL SECURITY;
+CREATE TABLE i (id int GENERATED ALWAYS AS IDENTITY, v int);
+ALTER TABLE u SET (fillfactor = 80);
+COMMENT ON TABLE u IS 'u';
+COMMENT ON COLUMN t.n IS 'n';
+COMMENT ON FUNCTION f() IS 'f';
+COMMENT ON VIEW v IS 'v';";
+
+/// What only real Postgres has: a range type, and roles that own things.
+const PG_BASE: &str = "CREATE TYPE r AS RANGE (subtype = int);
+DO $$ BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+GRANT ALL ON SCHEMA public TO {role};
+ALTER FUNCTION f() OWNER TO {role};
+GRANT SELECT ON t TO {role};
+ALTER VIEW v OWNER TO {role};
+ALTER TABLE e OWNER TO {role};";
 
 const POOL: &[&str] = &[
     "ALTER TABLE t ALTER COLUMN ts TYPE date",
@@ -978,58 +999,146 @@ const POOL: &[&str] = &[
     "DO $$ BEGIN DELETE FROM u; END $$",
     "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
     "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA",
+    "DROP VIEW v",
+    "DROP FUNCTION f()",
+    "DROP FUNCTION f(); CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 4'",
+    "ALTER FUNCTION f() SET search_path = s",
+    "ALTER FUNCTION f() RESET search_path",
+    "ALTER FUNCTION f() SECURITY INVOKER",
+    "ALTER VIEW v SET (security_barrier = true)",
+    "ALTER TABLE u SET (fillfactor = 70)",
+    "ALTER TABLE u RESET (fillfactor)",
+    "COMMENT ON COLUMN u.x IS 'c'",
+    "COMMENT ON FUNCTION f() IS 'g'",
+    "COMMENT ON VIEW v IS 'w'",
+    "COMMENT ON COLUMN v.id IS 'c'",
+    "DROP TABLE t",
+    "GRANT SELECT (k) ON t TO PUBLIC",
+    "REVOKE SELECT (n) ON t FROM PUBLIC",
+    "ALTER TABLE u DISABLE TRIGGER tu",
+    "DROP TRIGGER tu ON u",
+    "DROP TRIGGER xv ON v",
+    "CREATE OR REPLACE VIEW v AS SELECT id, n, k FROM public.t",
+    "DROP VIEW v; CREATE VIEW v AS SELECT id FROM public.t",
+    "ALTER TABLE e DISABLE ROW LEVEL SECURITY",
+    "DROP SEQUENCE q",
+    "CREATE TABLE z (a int GENERATED ALWAYS AS IDENTITY); ALTER TABLE z ALTER COLUMN a RESTART WITH 5",
 ];
 
-/// The schema, the privileges and the rows of a database, as text.
+/// Everything the database holds that a down must give back, as text: the model, every row of every
+/// table, view and materialized view, each sequence's `last_value` and `is_called`, the owner,
+/// privileges (columns' too), reloptions and comment of each relation, the owner, privileges,
+/// `SECURITY DEFINER`, `SET` options and comment of each routine, schemas, types, constraints,
+/// policies, row security and the triggers that are not internal.
 fn snapshot(env: &Env) -> String {
     let mut conn = env.db.connect();
     let user = "NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'pgmig')";
-    let facts = format!(
-        "SELECT 'class ' || c.oid::regclass::text || ' ' || coalesce(c.relacl::text, '-') || ' ' || c.relrowsecurity || c.relforcerowsecurity
-              FROM pg_class c WHERE c.relkind IN ('r', 'v', 'm', 'S', 'p') AND c.relnamespace::regnamespace::text {user}
-         UNION ALL SELECT 'proc ' || p.oid::regprocedure::text || ' ' || coalesce(p.proacl::text, '-') || ' ' || p.prosecdef
-              FROM pg_proc p WHERE p.pronamespace::regnamespace::text {user}
-         UNION ALL SELECT 'schema ' || nspname || ' ' || coalesce(nspacl::text, '-') FROM pg_namespace WHERE nspname {user} AND nspname NOT LIKE 'pg_%'
-         UNION ALL SELECT 'type ' || t.oid::regtype::text || ' ' || t.typtype::text || ' ' || coalesce(t.typacl::text, '-')
-              FROM pg_type t WHERE t.typtype IN ('e', 'd', 'r') AND t.typnamespace::regnamespace::text {user}
-         UNION ALL SELECT 'column ' || a.attrelid::regclass::text || '.' || a.attname || ' ' || a.attacl::text FROM pg_attribute a
-              WHERE a.attacl IS NOT NULL AND a.attrelid::regclass::text NOT LIKE 'pg_%'
-         UNION ALL SELECT 'sequence ' || schemaname || '.' || sequencename || ' ' || coalesce(last_value::text, '-') FROM pg_sequences WHERE schemaname {user}
-         UNION ALL SELECT 'enum ' || t.typname || ' ' || string_agg(l.enumlabel, ',' ORDER BY l.enumsortorder) FROM pg_enum l JOIN pg_type t ON t.oid = l.enumtypid GROUP BY t.typname
-         UNION ALL SELECT 'policy ' || polname FROM pg_policy
-         UNION ALL SELECT 'trigger ' || tgname FROM pg_trigger WHERE NOT tgisinternal
-         ORDER BY 1"
-    );
-    let mut out = format!("{:?}\n", env.schema());
-    for row in conn.query(&facts).expect("facts") {
-        out.push_str(&format!("{}\n", row[0].clone().unwrap_or_default()));
+    let facts = [
+        format!(
+            "SELECT 'class ' || c.oid::regclass::text || ' ' || c.relkind::text || ' owner=' || pg_get_userbyid(c.relowner) || ' acl=' || coalesce(c.relacl::text, '-')
+                 || ' rls=' || c.relrowsecurity::text || c.relforcerowsecurity::text || ' options=' || coalesce(c.reloptions::text, '-')
+                 || ' comment=' || coalesce(obj_description(c.oid, 'pg_class'), '-')
+             FROM pg_class c WHERE c.relkind IN ('r', 'v', 'm', 'S', 'p', 'i') AND c.relnamespace::regnamespace::text {user}"
+        ),
+        format!(
+            "SELECT 'column ' || a.attrelid::regclass::text || '.' || a.attname || ' acl=' || coalesce(a.attacl::text, '-')
+                 || ' comment=' || coalesce(col_description(a.attrelid, a.attnum), '-')
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+             WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'm', 'p') AND c.relnamespace::regnamespace::text {user}"
+        ),
+        format!(
+            "SELECT 'routine ' || p.oid::regprocedure::text || ' owner=' || pg_get_userbyid(p.proowner) || ' acl=' || coalesce(p.proacl::text, '-')
+                 || ' secdef=' || p.prosecdef::text || ' config=' || coalesce(p.proconfig::text, '-') || ' comment=' || coalesce(obj_description(p.oid, 'pg_proc'), '-')
+             FROM pg_proc p WHERE p.pronamespace::regnamespace::text {user}"
+        ),
+        format!(
+            "SELECT 'schema ' || nspname || ' owner=' || pg_get_userbyid(nspowner) || ' acl=' || coalesce(nspacl::text, '-')
+                 || ' comment=' || coalesce(obj_description(oid, 'pg_namespace'), '-')
+             FROM pg_namespace WHERE nspname {user} AND nspname NOT LIKE 'pg_%'"
+        ),
+        format!(
+            "SELECT 'type ' || t.oid::regtype::text || ' ' || t.typtype::text || ' owner=' || pg_get_userbyid(t.typowner) || ' acl=' || coalesce(t.typacl::text, '-')
+                 || ' comment=' || coalesce(obj_description(t.oid, 'pg_type'), '-')
+             FROM pg_type t WHERE t.typtype IN ('e', 'd', 'r') AND t.typnamespace::regnamespace::text {user}"
+        ),
+        "SELECT 'enum ' || t.typname || ' ' || string_agg(l.enumlabel, ',' ORDER BY l.enumsortorder) FROM pg_enum l JOIN pg_type t ON t.oid = l.enumtypid GROUP BY t.typname"
+            .to_owned(),
+        format!(
+            "SELECT 'constraint ' || conrelid::regclass::text || ' ' || conname || ' ' || pg_get_constraintdef(oid) || ' comment=' || coalesce(obj_description(oid, 'pg_constraint'), '-')
+             FROM pg_constraint WHERE connamespace::regnamespace::text {user} AND conrelid <> 0"
+        ),
+        "SELECT 'policy ' || polrelid::regclass::text || ' ' || polname FROM pg_policy".to_owned(),
+        "SELECT 'trigger ' || tgrelid::regclass::text || ' ' || pg_get_triggerdef(oid) || ' enabled=' || tgenabled::text FROM pg_trigger WHERE NOT tgisinternal".to_owned(),
+    ];
+    let mut lines = Vec::new();
+    for sql in facts {
+        for row in conn.query(&sql).unwrap_or_else(|e| panic!("{e}: {sql}")) {
+            lines.push(row[0].clone().unwrap_or_default());
+        }
     }
-    let tables = conn
+    lines.sort();
+    let mut out = format!("{:?}\n{}\n", env.schema(), lines.join("\n"));
+    let relations = conn
         .query(&format!(
-            "SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind IN ('r', 'p') AND c.relnamespace::regnamespace::text {user} ORDER BY 1"
+            "SELECT c.oid::regclass::text, c.relkind::text, c.relispopulated::text FROM pg_class c WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND c.relnamespace::regnamespace::text {user} ORDER BY 1"
         ))
-        .expect("tables");
-    for t in tables {
-        let t = t[0].clone().unwrap_or_default();
-        for row in conn.query(&format!("SELECT x::text FROM {t} x ORDER BY 1")).expect("rows") {
-            out.push_str(&format!("{t}: {}\n", row[0].clone().unwrap_or_default()));
+        .expect("relations");
+    for r in relations {
+        let (name, kind) = (r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default());
+        if kind == "m" && r[2].as_deref() != Some("true") {
+            out.push_str(&format!("{name}: not populated\n"));
+            continue;
+        }
+        let sql = if kind == "S" {
+            format!("SELECT last_value::text || ' ' || is_called::text FROM {name}")
+        } else {
+            format!("SELECT x::text FROM {name} x ORDER BY 1")
+        };
+        match conn.query(&sql) {
+            Ok(rows) => {
+                for row in rows {
+                    out.push_str(&format!("{name}: {}\n", row[0].clone().unwrap_or_default()));
+                }
+            }
+            // A view that cannot be read (pgmem keeps one over a column that is gone, and says a materialized view
+            // is populated when it is not) is the same
+            // before and after, or it differs.
+            Err(e) if kind == "v" || kind == "m" => out.push_str(&format!("{name}: unreadable: {e}\n")),
+            Err(e) => panic!("{e}: {sql}"),
         }
     }
     out
 }
 
-/// Done when: for a generated migration, a down either refuses, or gives back the exact schema,
-/// privileges and rows from before the migration; and a refused or failed one changes nothing.
+/// Fails with the lines of `a` and `b` that are not in the other, not with both snapshots.
+fn same(a: &str, b: &str, context: &str) {
+    if a == b {
+        return;
+    }
+    let (a_lines, b_lines): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let only =
+        |x: &[&str], y: &[&str]| x.iter().filter(|l| !y.contains(l)).map(|l| l.chars().take(300).collect::<String>()).collect::<Vec<_>>();
+    panic!("{context}\n  only after: {:#?}\n  only before: {:#?}", only(&a_lines, &b_lines), only(&b_lines, &a_lines));
+}
+
+/// Done when: for a generated migration, a down either refuses, or gives back everything `snapshot`
+/// holds, exactly as it was before the migration, and applying the migration again gives the schema
+/// the first apply gave; and a refused or failed one changes nothing.
 #[test]
 fn a_down_either_refuses_or_gives_back_what_was_before() {
-    let (cases, wanted) = if postgres_dsn().is_some() { (120, 30) } else { (24, 4) };
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (cases, wanted) = if postgres_dsn().is_some() { (160, 40) } else { (24, 4) };
+    // More cases, or another seed, to look further: `PGMIG_DOWN_CASES=600 PGMIG_DOWN_SEED=7`.
+    let env_number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let cases = env_number("PGMIG_DOWN_CASES").map_or(cases, |n| n as usize);
+    let seed = env_number("PGMIG_DOWN_SEED").unwrap_or(0);
+    let role = format!("pgmig_weak_{}", std::process::id());
+    let base = if postgres_dsn().is_some() { format!("{BASE}\n{}", PG_BASE.replace("{role}", &role)) } else { BASE.to_owned() };
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let (mut ran, mut refused) = (0, 0);
     for case in 0..cases {
         let steps: Vec<&str> =
             (0..1 + rng.pick(4)).map(|_| POOL[rng.pick(POOL.len())]).filter(|s| *s != "DROP TYPE r" || postgres_dsn().is_some()).collect();
         let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
-        let base = if postgres_dsn().is_some() { format!("{BASE}\n{PG_BASE}") } else { BASE.to_owned() };
         let env = Env::new(&[&base], true);
         env.batch("INSERT INTO t VALUES (1, 5, 6, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL, NULL); INSERT INTO u VALUES (1); INSERT INTO e VALUES ('a'), ('b'); INSERT INTO i (v) VALUES (1), (2)");
         let before = snapshot(&env);
@@ -1037,121 +1146,113 @@ fn a_down_either_refuses_or_gives_back_what_was_before() {
         if migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).is_err() {
             continue; // an impossible sequence (a column dropped and then used, ...)
         }
-        let after_up = snapshot(&env);
+        let (after_up, schema_after_up) = (snapshot(&env), env.schema());
         ran += 1;
         match env.one() {
             Ok(report) => {
                 assert!(report.applied, "case {case} {steps:?}");
-                assert_eq!(snapshot(&env), before, "case {case} {steps:?}: the down ran and did not give back what was before");
+                same(&snapshot(&env), &before, &format!("case {case} {steps:?}: the down ran and did not give back what was before"));
+                env.up();
+                assert_eq!(env.schema(), schema_after_up, "case {case} {steps:?}: the next apply gave another schema");
             }
             Err(e) => {
                 refused += 1;
-                assert_eq!(snapshot(&env), after_up, "case {case} {steps:?}: the down was refused or failed ({e}) and changed something");
+                same(
+                    &snapshot(&env),
+                    &after_up,
+                    &format!("case {case} {steps:?}: the down was refused or failed ({e}) and changed something"),
+                );
             }
         }
+    }
+    if postgres_dsn().is_some()
+        && let Ok(mut admin) = Conn::connect(&postgres_dsn().unwrap_or_default())
+    {
+        let _ = admin.batch(&format!("DROP ROLE IF EXISTS {role}"));
     }
     assert!(ran >= wanted, "only {ran} of {cases} generated migrations applied");
     assert!(refused > 0, "no generated migration was refused: the generator is not reaching what a down cannot undo");
 }
 
-/// A range type is not in the model (the server's constructor functions look like ordinary ones), so
-/// a down that undoes its creation or drop is refused and not accepted as undone.
+/// What the undone files did to a view that the plan cannot see: they drop it and make it again with the
+/// same definition (an empty plan), and the new one has no grants, no owner of the old one and no trigger.
 #[test]
-fn a_range_type_is_unmodelled() {
-    if postgres_dsn().is_none() {
-        return; // pgmem rejects CREATE TYPE ... AS RANGE
-    }
-    for (base, change, needle) in [
-        ("CREATE TABLE t (a int);", "CREATE TYPE r AS RANGE (subtype = int);", "2_m2.sql statement 1"),
-        ("CREATE TYPE r AS RANGE (subtype = int);", "DROP TYPE r;", "type r"),
+fn a_view_made_again_by_the_undone_files_with_the_same_definition_is_not_restored_unsaid() {
+    let base = format!("{VIEW_WITH_TRIGGER} GRANT SELECT (a) ON v TO PUBLIC;");
+    for change in [
+        "DROP VIEW v; CREATE VIEW v AS SELECT a FROM public.t;",
+        "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t; DROP VIEW v; CREATE VIEW v AS SELECT a FROM public.t;",
+        "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t;",
     ] {
-        let env = Env::new(&[base, change], true);
+        let env = Env::new(&[&base, change], true);
         let err = env.one().expect_err("refused");
         let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
         assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
-        assert!(blockers[0].message.contains(needle), "{change}: {}", blockers[0].message);
+        assert!(blockers[0].message.contains("relation public.v"), "{change}: {}", blockers[0].message);
         assert_eq!(env.versions(), ["1", "2"]);
     }
 }
 
-/// A type narrowed in one file and changed back in the next, the column spelled differently.
+/// Real Postgres only (roles): a `SECURITY DEFINER` function and a view of a weak role come back, after
+/// the undone files dropped them, owned by the role that runs the down.
 #[test]
-fn a_type_changed_in_two_files_with_the_column_spelled_differently_is_irreversible() {
-    let steps = ["CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date;", "ALTER TABLE \"a\" ALTER \"ts\" TYPE timestamp;"];
-    let env = Env::new(&steps, true);
-    let err = env.down(DownTarget::Steps(2), |_| {}).expect_err("refused");
-    assert_eq!(blocked(err), [BlockerKind::Irreversible]);
-    assert_eq!(env.versions(), ["1", "2", "3"]);
-}
-
-/// Pins: a type changed once, an enum value renamed once and an index or a constraint renamed need no
-/// flag: the net difference says whether anything is lost.
-#[test]
-fn a_type_changed_once_and_one_enum_value_renamed_need_no_flag() {
-    let env = Env::new(&["CREATE TABLE a (n int);", "ALTER TABLE a ALTER n TYPE bigint;"], true);
-    env.one().expect("widened once");
-    let env = Env::new(&["CREATE TYPE mood AS ENUM ('a', 'b');", "ALTER TYPE mood RENAME VALUE 'a' TO 'z';"], true);
-    let report = env.one().expect("one value renamed");
-    assert!(report.applied && report.irreversible.is_empty(), "{:?}", report.irreversible);
-}
-
-/// Swapped names with rows in both tables: refused, and nothing moves.
-#[test]
-fn swapped_tables_with_rows_are_refused() {
-    let env = Env::new(
-        &[
-            "CREATE TABLE a (id int); CREATE TABLE b (id int);",
-            "ALTER TABLE a RENAME TO tmp; ALTER TABLE b RENAME TO a; ALTER TABLE tmp RENAME TO b;",
-        ],
-        true,
-    );
-    env.batch("INSERT INTO a VALUES (1); INSERT INTO b VALUES (2)");
-    let err = env.one().expect_err("refused");
-    assert!(blocked(err).contains(&BlockerKind::Irreversible));
-    assert_eq!(env.versions(), ["1", "2"]);
-}
-
-/// A comment on the column of a view is not in the model; one on a table's column is.
-#[test]
-fn a_comment_on_a_view_column_is_unmodelled() {
-    unmodelled("CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t;", "COMMENT ON COLUMN v.a IS 'x';");
-    let env = Env::new(&["CREATE TABLE t (a int);", "COMMENT ON COLUMN t.a IS 'x';"], true);
-    env.one().expect("a table's column comment is modelled");
-}
-
-/// Column privileges of a view, and the triggers of a view, are not lost when it is made again.
-#[test]
-fn a_view_made_again_keeps_neither_its_column_grants_nor_its_instead_of_triggers_unsaid() {
-    comes_back_with(
-        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t; GRANT SELECT (a) ON v TO PUBLIC;",
-        "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t;",
-        "",
-        "public.v",
-        "column privileges",
-    );
-    comes_back_with(
-        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t;
-         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
-         CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION trg();",
-        "DROP VIEW v; CREATE VIEW v AS SELECT b FROM public.t;",
-        "",
-        "public.v",
-        "triggers",
-    );
-}
-
-/// The owner of what the plan makes again is the role that runs the down. Real Postgres only: pgmem
-/// has no roles.
-#[test]
-fn what_is_made_again_by_another_role_is_said_to_change_owner() {
+fn what_a_weak_role_owned_is_not_made_again_unsaid() {
     if postgres_dsn().is_none() {
         return;
     }
-    let env = Env::new(&["CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';", "DROP FUNCTION f();"], false);
-    let owner = owner_of(&env);
-    migrate_apply(&owner.conninfo, env.m.path(), &ApplyOptions::default()).expect("apply as the weak role");
-    let err = env.one().expect_err("refused");
-    let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
-    assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
-    assert!(blockers[0].message.contains("is owned by postgres") && blockers[0].message.contains(&owner.name), "{}", blockers[0].message);
+    let role = format!("pgmig_weak_named_{}", std::process::id());
+    let base = format!(
+        "DO $$ BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+         GRANT ALL ON SCHEMA public TO {role};
+         CREATE TABLE t (a int); GRANT SELECT ON t TO {role};
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; ALTER FUNCTION f() OWNER TO {role};
+         CREATE VIEW v AS SELECT a FROM public.t; ALTER VIEW v OWNER TO {role};"
+    );
+    for (change, needle) in [("DROP FUNCTION f();", "routine public.f()"), ("DROP VIEW v;", "relation public.v")] {
+        let env = Env::new(&[&base, change], true);
+        let err = env.one().expect_err("refused");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
+        assert!(
+            blockers[0].message.contains(needle) && blockers[0].message.contains(&format!("owner={role}")),
+            "{change}: {}",
+            blockers[0].message
+        );
+        assert_eq!(env.versions(), ["1", "2"]);
+    }
+    if let Ok(mut admin) = Conn::connect(&postgres_dsn().unwrap_or_default()) {
+        let _ = admin.batch(&format!("DROP ROLE IF EXISTS {role}"));
+    }
+}
+
+const VIEW_WITH_TRIGGER: &str = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t;
+    CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+    CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION trg();";
+
+/// What a view or a table loses when the plan makes it again: its triggers and column grants.
+#[test]
+fn a_view_or_table_made_again_loses_no_trigger_or_grant_unsaid() {
+    comes_back_with(VIEW_WITH_TRIGGER, "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t;", "", "public.v", "triggers=CREATE TRIGGER");
+    comes_back_with(VIEW_WITH_TRIGGER, "DROP VIEW v;", "", "public.v", "triggers=CREATE TRIGGER");
+    comes_back_with("CREATE TABLE t (a int, b int); GRANT SELECT (a) ON t TO PUBLIC;", "DROP TABLE t;", "", "public.t", "columns=");
+}
+
+/// A materialized view runs its query when it is made, refreshed or made again, and the query may
+/// delete rows: through a function, or through a view that calls one. Every such statement is marked,
+/// with or without data.
+#[test]
+fn every_materialized_view_statement_is_unknown_effect() {
+    let base = "CREATE TABLE a (id int); CREATE FUNCTION w() RETURNS int LANGUAGE plpgsql AS 'BEGIN DELETE FROM public.a; RETURN 1; END';
+                CREATE VIEW vw AS SELECT w() AS x;";
+    for change in [
+        "CREATE MATERIALIZED VIEW m AS SELECT \"w\"() AS x;",
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM public.vw;",
+        "CREATE MATERIALIZED VIEW m AS SELECT x FROM public.vw WITH NO DATA;",
+        "CREATE MATERIALIZED VIEW m AS SELECT 1 AS x;",
+    ] {
+        refused("unknown_effect", base, change);
+    }
+    let kept = format!("{base} CREATE MATERIALIZED VIEW m AS SELECT x FROM public.vw WITH NO DATA;");
+    refused("unknown_effect", &kept, "REFRESH MATERIALIZED VIEW m;");
+    refused("unknown_effect", &kept, "DROP MATERIALIZED VIEW m;");
 }

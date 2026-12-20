@@ -33,6 +33,7 @@ fn unmodelled(what: impl Into<String>) -> Vec<Effect> {
     vec![Effect::Unmodelled(what.into())]
 }
 
+const MATVIEW: &str = "a materialized view runs its query when it is made, refreshed or made again, and the query may call a function that changes rows (or read a view that does)";
 const UNKNOWN: &str = "may run anything, such as a function that changes rows; the plan cannot tell";
 const DATA: &str = "changed rows; the plan cannot undo data changes";
 
@@ -303,16 +304,9 @@ fn create(t: &[String]) -> Vec<Effect> {
         }
         "INDEX" if has("TABLESPACE") => unmodelled("CREATE INDEX with TABLESPACE"),
         "INDEX" | "VIEW" | "FUNCTION" | "PROCEDURE" | "SEQUENCE" | "DOMAIN" | "EXTENSION" => Vec::new(),
-        "MATERIALIZED" if w(i + 1) == "VIEW" => {
-            // The query runs when the view is made, and may call a function that changes rows, or
-            // read a view that does; only a view made empty is known to run nothing.
-            let n = t.len();
-            if n >= 3 && t[n - 3] == "WITH" && t[n - 2] == "NO" && t[n - 1] == "DATA" {
-                Vec::new()
-            } else {
-                lossy("unknown_effect", "the view's query runs when it is made, and may call a function that changes rows")
-            }
-        }
+        // Whatever the view's query is (it may call a function, or read a view that does), it runs
+        // when the view is made, and the plan that makes it again runs it too.
+        "MATERIALIZED" if w(i + 1) == "VIEW" => lossy("unknown_effect", MATVIEW),
         "SCHEMA" => {
             let at = skip_words(t, i + 1, &["IF", "NOT", "EXISTS"]);
             if skip_name(t, at) >= t.len() { Vec::new() } else { unmodelled("CREATE SCHEMA with AUTHORIZATION or elements") }
@@ -331,7 +325,10 @@ fn create(t: &[String]) -> Vec<Effect> {
 
 fn drop_statement(t: &[String]) -> Vec<Effect> {
     let w = |i: usize| t.get(i).map_or("", String::as_str);
-    let kind = if w(1) == "MATERIALIZED" { "VIEW" } else { w(1) };
+    if w(1) == "MATERIALIZED" {
+        return lossy("unknown_effect", MATVIEW);
+    }
+    let kind = w(1);
     if kind == "TABLE" {
         lossy("drop_table", "the table's rows are lost; the plan recreates it empty")
     } else if t.iter().any(|x| x == "CASCADE") {
@@ -351,7 +348,10 @@ fn drop_statement(t: &[String]) -> Vec<Effect> {
 fn alter(t: &[String]) -> Vec<Effect> {
     let w = |i: usize| t.get(i).map_or("", String::as_str);
     let has = |word: &str| t.iter().any(|x| x == word);
-    let kind = if w(1) == "MATERIALIZED" { "VIEW" } else { w(1) };
+    if w(1) == "MATERIALIZED" {
+        return lossy("unknown_effect", MATVIEW);
+    }
+    let kind = w(1);
     if !["TABLE", "INDEX", "VIEW", "FUNCTION", "PROCEDURE", "SEQUENCE", "TYPE", "DOMAIN", "SCHEMA", "EXTENSION"].contains(&kind) {
         return unmodelled(first_words(t));
     }
@@ -571,6 +571,10 @@ mod tests {
             "CREATE TABLE w AS SELECT f()",
             "CREATE TABLE w AS SELECT 1",
             "CREATE MATERIALIZED VIEW m AS SELECT 1 FROM t",
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 FROM t WITH NO DATA",
+            "CREATE MATERIALIZED VIEW m AS SELECT \"w\"() AS x",
+            "DROP MATERIALIZED VIEW m",
+            "ALTER MATERIALIZED VIEW m SET (fillfactor = 70)",
             "CREATE MATERIALIZED VIEW m AS SELECT \"F\"() FROM t WITH DATA",
             "REFRESH MATERIALIZED VIEW m",
             "ALTER TABLE t ADD COLUMN c int DEFAULT f()",
@@ -684,7 +688,6 @@ mod tests {
             "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)",
             "CREATE UNIQUE INDEX i ON t (a)",
             "CREATE OR REPLACE VIEW v AS SELECT 1",
-            "CREATE MATERIALIZED VIEW m AS SELECT n, f(n) FROM t WITH NO DATA",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT delete_all() $$",
             "CREATE SCHEMA IF NOT EXISTS s",
             "CREATE EXTENSION e",
