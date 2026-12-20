@@ -323,6 +323,46 @@ the default) makes `migrate apply` and `migrate set` take the advisory lock of t
 `u32`, widened to `i64`. It conflicts with `--lock-name` and `--no-lock`. Library:
 `ApplyOptions::lock_mode`, `SetOptions::lock_mode`, `pgmig::LockMode`.
 
+### `migrate down`
+
+`pgmig migrate down [N] [--to <version>] --url <db> --dir migrations/` undoes the newest migrations
+with SQL computed from the database, not written by hand (the `.down.sql` files of the up/down
+layout are still ignored). It replays the directory in the shadow database to what the revisions
+table says is applied and to the version to return to, and plans from the live database to the
+latter, so a file that stopped part way is undone from exactly the statements that ran. No argument
+steps back one version; `N` steps back N, `--to <version>` (an exact version or file name) goes back
+to it, `--to 0` undoes everything. A failed or stopped file counts as a version, so from a dirty
+state one step restores the state before the file. The history rows go in the plan's last
+transaction, under `migrate apply`'s advisory lock (`--lock-name`, `--lock-mode`, `--lock-timeout`,
+`--no-lock`); a `schema_migrations` table follows. `--include`, `--exclude` and `--schema` choose the
+managed objects; `--skip` and the other diff policies do not apply, as a down must reach the target
+state exactly.
+
+A down that could lose data never runs as if it could not. It stops, prints the plan and what it
+found, and waits for you to choose:
+
+| Found | Meaning | To go on |
+| --- | --- | --- |
+| `irreversible` | The migrations being undone destroyed data that the plan cannot restore: a dropped table or column (the plan recreates it empty), a type changed to one that may hold less (anything not known to widen), an enum value removed, a data statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`, `CALL`, `DO`, found by the statement's first keyword). The printed plan is headed by an `-- IRREVERSIBLE` line for each. | `--allow-irreversible` |
+| data checks | The plan would destroy data that is there now, checked by a query before anything runs: a table to drop holds rows, a column to drop has a non-`NULL` value, a column's values do not convert to the old type and back to the same value, a removed enum value is in a row. A conversion that fails fails the check. | empty them, or `--no-checks` |
+| drift | The live schema is not what the applied files make, so the plan would also revert what the migrations never made. | `--allow-drift` (also to finish a down that failed part way) |
+| history | An applied file was edited or is missing, a row was edited by hand, a statement is left in flight, or the directory does not match `pgmig.sum`: the replay cannot be trusted. | fix it (`migrate status` says how); no flag |
+
+`--dry-run` prints the plan, runs the checks and takes no lock; it exits 1 when something would
+stop the down. A plan can have statements that cannot run in a transaction (`CREATE INDEX
+CONCURRENTLY` with `--concurrent-indexes`, each run on its own, marked `-- pgmig:notx` in the
+printed plan) and a commit point (an enum value added back, marked `-- pgmig:commit`); a plan with
+more than one unit is not atomic: a failure leaves the earlier units committed and the history
+unchanged, and running the down again with `--allow-drift` finishes it. Limits: a table that the
+migrations dropped and created again looks unchanged, so its lost rows are not reported; a check
+and the plan are separate statements, so a row inserted between them is not seen; the position of a
+sequence is not restored; `SELECT` calling a function that writes is not seen as a data statement.
+
+`--format json` prints `from`, `to`, `rolled_back[]`, `changes[]`, `plan`, `sql`, `irreversible[]`,
+`checks[]`, `blockers[]` (`kind`: `history`, `drift`, `irreversible` or `data_loss`), `warnings[]`,
+`applied` and `report`; a refused down (without `--dry-run`) is the error `down_blocked`. Library:
+`pgmig::migrate_down`, `DownOptions`, `DownTarget`, `Migrator::down`, `api::migrate_down`.
+
 ### `drift check`
 
 `pgmig drift check --url <db> --dir migrations/` compares a live database with the migration
@@ -404,7 +444,7 @@ where
     if !status.is_up_to_date() {
         migrator.apply(&ApplyOptions::default())?; // takes the advisory lock
     }
-    // Operator commands, for a `status`/`force`/`down` surface:
+    // Operator commands, for a `status`/`force`/`down` surface (`migrator.down(&shadow, &opts, &DownOptions::default())?`):
     //   migrator.set("20260102000000", &SetOptions { force: true, ..SetOptions::default() })?;
     Ok(())
 }
@@ -413,8 +453,8 @@ where
 `Migrator::set` is `migrate set`: it makes the history exactly the files up to a version, running
 nothing. With `force` it records a file that failed or stopped part way as complete (after the
 service finished it by hand), and setting an earlier version drops the later rows, the history half
-of a down (pgmig computes no down SQL yet: `migrate down` is [#70](https://github.com/tinkworks/pgmig/issues/70)),
-so the next `apply` runs those files again. A database that golang-migrate left at version N is read
+of a down by hand, so the next `apply` runs those files again. `Migrator::down` computes the whole
+down instead: the SQL and the history, with the checks of `migrate down` (see above). A database that golang-migrate left at version N is read
 from its `schema_migrations` table: `apply` records the files up to N as baseline without running
 them, and runs the rest; `ApplyOptions::baseline` adopts a database that has no history at all.
 

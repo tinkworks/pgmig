@@ -1,0 +1,549 @@
+//! `migrate down` (#70): the plan back to an earlier version is computed from the database, never
+//! written as if it undid what it cannot, and never run on a database that is not as the history
+//! says. Each test runs on the test backend (pgmem, or real Postgres with `PGMIG_TEST_DSN`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use pgmig::revisions::{DEFAULT_SCHEMA, Revision, Table};
+use pgmig::{
+    ApplyOptions, BlockerKind, DownOptions, DownTarget, Error, MigrateDown, Model, Options, ShadowSpec, migrate_apply, migrate_down,
+};
+
+use crate::support::{TestDb, postgres_dsn};
+
+/// A shadow on the test backend; keep the database alive as long as the spec is used.
+fn shadow_spec() -> (ShadowSpec, Option<TestDb>) {
+    if postgres_dsn().is_none() {
+        return (ShadowSpec::Pgmem, None);
+    }
+    let db = TestDb::new();
+    (ShadowSpec::Postgres(db.conninfo.clone()), Some(db))
+}
+
+/// A migration directory in a temp directory, hashed after every change; removed on drop.
+struct Migrations(PathBuf);
+
+impl Migrations {
+    fn new(files: &[(String, String)]) -> Migrations {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!("pgmig_migrate_down_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let m = Migrations(path);
+        for (name, sql) in files {
+            m.write(name, sql);
+        }
+        m
+    }
+
+    fn write(&self, name: &str, sql: &str) {
+        std::fs::create_dir_all(&self.0).expect("create temp dir");
+        std::fs::write(self.0.join(name), sql).expect("write migration");
+        pgmig::migrate_hash(&self.0).expect("hash");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Migrations {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn named(files: &[&str]) -> Vec<(String, String)> {
+    files.iter().enumerate().map(|(i, sql)| (format!("{}_m{}.sql", i + 1, i + 1), (*sql).to_owned())).collect()
+}
+
+/// A directory, a database it was applied to, and a shadow.
+struct Env {
+    m: Migrations,
+    db: TestDb,
+    shadow: ShadowSpec,
+    _shadow_db: Option<TestDb>,
+}
+
+impl Env {
+    /// `files` written, and applied when `apply` is true.
+    fn new(files: &[&str], apply: bool) -> Env {
+        let (shadow, _shadow_db) = shadow_spec();
+        let env = Env { m: Migrations::new(&named(files)), db: TestDb::new(), shadow, _shadow_db };
+        if apply {
+            env.up();
+        }
+        env
+    }
+
+    fn up(&self) {
+        migrate_apply(&self.db.conninfo, self.m.path(), &ApplyOptions::default()).expect("apply");
+    }
+
+    fn down(&self, to: DownTarget, f: impl FnOnce(&mut DownOptions)) -> pgmig::Result<MigrateDown> {
+        let mut down = DownOptions { to, ..DownOptions::default() };
+        f(&mut down);
+        migrate_down(&self.db.conninfo, self.m.path(), &self.shadow, &Options::default(), &down)
+    }
+
+    fn one(&self) -> pgmig::Result<MigrateDown> {
+        self.down(DownTarget::Steps(1), |_| {})
+    }
+
+    fn schema(&self) -> Model {
+        schema_of(&self.db)
+    }
+
+    fn versions(&self) -> Vec<String> {
+        let mut conn = self.db.connect();
+        match Table::open(&mut conn, DEFAULT_SCHEMA).expect("open") {
+            Some(t) => t.read(&mut conn).expect("read").into_iter().map(|r: Revision| r.version).collect(),
+            None => vec![],
+        }
+    }
+
+    fn batch(&self, sql: &str) {
+        self.db.connect().batch(sql).expect(sql);
+    }
+}
+
+fn schema_of(db: &TestDb) -> Model {
+    Options::default().managed(&pgmig::inspect(&mut db.connect()).expect("inspect"))
+}
+
+/// The schema after applying the first `n` of `files` to a new database.
+fn schema_after(files: &[&str], n: usize) -> Model {
+    let env = Env::new(&files[..n], true);
+    env.schema()
+}
+
+fn blocked(err: Error) -> Vec<BlockerKind> {
+    match err {
+        Error::DownBlocked { blockers } => blockers.into_iter().map(|b| b.kind).collect(),
+        other => panic!("expected the down to be refused: {other}"),
+    }
+}
+
+fn kinds(report: &MigrateDown) -> Vec<BlockerKind> {
+    report.blockers.iter().map(|b| b.kind).collect()
+}
+
+/// One kind of object, made and changed step by step.
+struct Case {
+    name: &'static str,
+    steps: &'static [&'static str],
+    /// Some step destroys data, so its undoing is irreversible and must be accepted.
+    lossy: bool,
+}
+
+// The views name `public.t`: pgmem types the columns of a view over an unqualified table `text`,
+// where Postgres has `integer` (found while writing these tests; the case would then differ between
+// the replayed and the recreated view).
+const CASES: &[Case] = &[
+    Case {
+        name: "tables, columns, defaults, constraints and indexes",
+        steps: &[
+            "CREATE SCHEMA app; CREATE TABLE app.users (id int PRIMARY KEY, name text NOT NULL DEFAULT 'x', CONSTRAINT pos CHECK (id > 0));",
+            "ALTER TABLE app.users ADD COLUMN email text; CREATE INDEX users_name ON app.users (name);",
+            "ALTER TABLE app.users ADD CONSTRAINT users_email UNIQUE (email); ALTER TABLE app.users ALTER COLUMN name DROP NOT NULL;",
+            "CREATE TABLE app.posts (id int PRIMARY KEY, user_id int REFERENCES app.users (id), body text); COMMENT ON TABLE app.posts IS 'posts'; ALTER TABLE app.posts ALTER COLUMN body SET DEFAULT 'none';",
+        ],
+        lossy: false,
+    },
+    Case {
+        name: "enums, domains and composite types",
+        steps: &[
+            "CREATE TYPE mood AS ENUM ('ok', 'sad'); CREATE DOMAIN positive AS int CHECK (VALUE > 0);",
+            "ALTER TYPE mood ADD VALUE 'happy'; CREATE TYPE pair AS (a int, b text);",
+            "CREATE TABLE t (id positive, m mood DEFAULT 'ok', p pair);",
+            "ALTER DOMAIN positive ADD CONSTRAINT small CHECK (VALUE < 1000); ALTER TABLE t ADD COLUMN c pair;",
+        ],
+        lossy: false,
+    },
+    Case {
+        name: "sequences and identity columns",
+        steps: &[
+            "CREATE SEQUENCE s START 10 INCREMENT 5;",
+            "CREATE TABLE a (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int);",
+            "CREATE TABLE b (id serial PRIMARY KEY, n int); ALTER SEQUENCE s MAXVALUE 1000;",
+        ],
+        lossy: false,
+    },
+    Case {
+        name: "views, materialized views, functions and procedures",
+        steps: &[
+            "CREATE TABLE t (id int, n int);",
+            "CREATE VIEW v AS SELECT id FROM public.t; CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';",
+            "CREATE MATERIALIZED VIEW mv AS SELECT n FROM public.t; CREATE INDEX mv_n ON mv (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
+            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t; CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 2';",
+        ],
+        lossy: false,
+    },
+    Case {
+        name: "partitioned tables",
+        steps: &[
+            "CREATE TABLE m (id int, at date) PARTITION BY RANGE (at);",
+            "CREATE TABLE m_2026 PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+            "CREATE TABLE m_2027 PARTITION OF m FOR VALUES FROM ('2027-01-01') TO ('2028-01-01'); CREATE INDEX m_id ON m (id);",
+        ],
+        lossy: false,
+    },
+    Case {
+        name: "drops: tables, columns, enum values, narrowed types",
+        steps: &[
+            "CREATE TYPE mood AS ENUM ('ok', 'sad', 'happy'); CREATE TABLE gone (id int); CREATE TABLE keep (id bigint, n text, price numeric(10,4), m mood, extra int);",
+            "DROP TABLE gone;",
+            "ALTER TABLE keep DROP COLUMN extra; ALTER TABLE keep ALTER COLUMN id TYPE integer;",
+            "ALTER TABLE keep ALTER COLUMN m TYPE text; DROP TYPE mood; CREATE TYPE mood AS ENUM ('ok', 'sad'); ALTER TABLE keep ALTER COLUMN m TYPE mood USING m::mood;",
+        ],
+        lossy: true,
+    },
+];
+
+/// The schema after each of the first `n` files of `steps` (index `n - 1`), from one database that
+/// the files are applied to as they are written.
+fn schemas_by_version(steps: &[&str]) -> Vec<Model> {
+    let env = Env::new(&[], false);
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, sql)| {
+            env.m.write(&format!("{}_m{}.sql", i + 1, i + 1), sql);
+            env.up();
+            env.schema()
+        })
+        .collect()
+}
+
+/// Done when: applying every file and then stepping back one version at a time leaves, at each
+/// version, the schema a database that stopped there has.
+fn round_trip(case: &Case) {
+    let after = schemas_by_version(case.steps);
+    let env = Env::new(case.steps, true);
+    assert_eq!(env.schema(), after[after.len() - 1], "{}: applying the files in one run", case.name);
+    for n in (0..case.steps.len()).rev() {
+        let report = env
+            .down(DownTarget::Steps(1), |d| d.allow_irreversible = case.lossy)
+            .unwrap_or_else(|e| panic!("{}: down to {n}: {e}", case.name));
+        assert!(report.applied, "{}", case.name);
+        let expected = if n == 0 { Options::default().managed(&Model::empty_database()) } else { after[n - 1].clone() };
+        if env.schema() != expected {
+            let d = pgmig::diff(&env.schema(), &expected);
+            panic!("{}: after down to {n} the schema differs from a database that stopped there: {d:?}", case.name);
+        }
+        assert_eq!(env.versions().len(), n, "{}: down to {n} left the history {:?}", case.name, env.versions());
+    }
+}
+
+macro_rules! round_trips {
+    ($($test:ident: $case:expr),* $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                round_trip(&CASES[$case]);
+            }
+        )*
+    };
+}
+
+round_trips! {
+    up_then_down_returns_to_each_version_of_tables_columns_and_constraints: 0,
+    up_then_down_returns_to_each_version_of_enums_domains_and_composites: 1,
+    up_then_down_returns_to_each_version_of_sequences_and_identities: 2,
+    up_then_down_returns_to_each_version_of_views_and_functions: 3,
+    up_then_down_returns_to_each_version_of_partitioned_tables: 4,
+    up_then_down_returns_to_each_version_of_drops_and_narrowed_types: 5,
+}
+
+/// Up, down, up: the same schema again (a template's round trip).
+#[test]
+fn up_down_up_gives_the_same_schema() {
+    let env = Env::new(&CASES[0].steps[..2], true);
+    let first = env.schema();
+    env.down(DownTarget::Version("0".into()), |_| {}).expect("down to nothing");
+    assert_eq!(env.versions(), Vec::<String>::new());
+    env.up();
+    assert_eq!(env.schema(), first);
+}
+
+#[test]
+fn down_to_a_version_and_by_steps() {
+    let steps = ["CREATE TABLE a (id int);", "CREATE TABLE b (id int);", "CREATE TABLE c (id int);"];
+    let env = Env::new(&steps, true);
+    let report = env.down(DownTarget::Version("1_m1.sql".into()), |_| {}).expect("down to 1");
+    assert_eq!((report.from.as_deref(), report.to.as_deref()), (Some("3"), Some("1")));
+    assert_eq!(report.rolled_back.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["3", "2"]);
+    assert_eq!(env.versions(), ["1"]);
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+    // Already there: nothing to do.
+    let again = env.down(DownTarget::Version("1".into()), |_| {}).expect("again");
+    assert!(again.rolled_back.is_empty() && !again.applied && again.plan.is_empty());
+    // More steps than the history has.
+    assert!(matches!(env.down(DownTarget::Steps(2), |_| {}), Err(Error::Options(m)) if m.contains("history has 1")));
+    assert!(matches!(env.down(DownTarget::Steps(0), |_| {}), Err(Error::Options(_))));
+    assert!(env.down(DownTarget::Version("9".into()), |_| {}).is_err());
+}
+
+/// A dry run changes nothing and reports the plan, the checks and what blocks it.
+#[test]
+fn a_dry_run_reports_and_changes_nothing() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], true);
+    env.batch("INSERT INTO b VALUES (1)");
+    let before = env.schema();
+    let report = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry run");
+    assert!(!report.applied && report.dry_run);
+    assert!(report.sql.contains("DROP TABLE"), "{}", report.sql);
+    assert_eq!(kinds(&report), [BlockerKind::DataLoss], "{:?}", report.checks);
+    assert_eq!(env.schema(), before);
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// Done when: a table that holds rows is not dropped.
+#[test]
+fn a_table_with_rows_is_not_dropped() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], true);
+    env.batch("INSERT INTO b VALUES (1)");
+    let err = env.one().expect_err("a table with rows");
+    assert_eq!(blocked(err), [BlockerKind::DataLoss]);
+    assert_eq!(env.versions(), ["1", "2"]);
+    // With the checks off, rows are destroyed.
+    let report = env.down(DownTarget::Steps(1), |d| d.no_checks = true).expect("no checks");
+    assert!(report.checks.is_empty() && report.warnings.iter().any(|w| w.contains("--no-checks")), "{:?}", report.warnings);
+    assert_eq!(env.schema(), schema_after(&["CREATE TABLE a (id int);"], 1));
+}
+
+/// Done when: a column that holds values is not dropped, and one that is all NULL is.
+#[test]
+fn a_column_with_values_is_not_dropped() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "ALTER TABLE a ADD COLUMN n int;"], true);
+    env.batch("INSERT INTO a (id, n) VALUES (1, 7)");
+    let err = env.one().expect_err("a column with values").to_string();
+    assert!(err.contains("the column must be all NULL") && err.contains("public.a.n"), "{err}");
+    env.batch("UPDATE a SET n = NULL");
+    env.one().expect("all NULL");
+    assert_eq!(env.versions(), ["1"]);
+}
+
+#[test]
+fn a_type_that_does_not_convert_back_stops_the_down() {
+    let env = Env::new(&["CREATE TABLE t (id int, n int);", "ALTER TABLE t ALTER COLUMN n TYPE bigint;"], true);
+    env.batch("INSERT INTO t VALUES (1, 5)");
+    // Widening was reversible; narrowing back is fine while every value fits.
+    let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
+    assert!(dry.irreversible.is_empty() && dry.blockers.is_empty(), "{:?} {:?}", dry.irreversible, dry.blockers);
+    env.batch("UPDATE t SET n = 5000000000");
+    let err = env.one().expect_err("does not fit");
+    assert_eq!(blocked(err), [BlockerKind::DataLoss]);
+    assert_eq!(env.versions(), ["1", "2"]);
+    env.batch("UPDATE t SET n = 6");
+    env.one().expect("fits");
+    assert_eq!(env.schema(), schema_after(&["CREATE TABLE t (id int, n int);"], 1));
+}
+
+#[test]
+fn an_enum_value_in_use_stops_the_down() {
+    let steps = ["CREATE TYPE mood AS ENUM ('ok', 'sad'); CREATE TABLE t (m mood);", "ALTER TYPE mood ADD VALUE 'happy';"];
+    let env = Env::new(&steps, true);
+    env.batch("INSERT INTO t VALUES ('happy')");
+    let err = env.one().expect_err("value in use");
+    assert_eq!(blocked(err), [BlockerKind::DataLoss]);
+    env.batch("UPDATE t SET m = 'ok'");
+    env.one().expect("no row has it");
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+}
+
+/// Done when: what a migration destroyed is never presented as undone: the plan says so, the down
+/// is refused, and it runs only when the caller accepts it.
+fn destroyed(kind: &str, base: &str, change: &str) {
+    let steps = [base, change];
+    let env = Env::new(&steps, true);
+    let before = env.schema();
+    let err = env.one().expect_err("refused");
+    assert!(blocked(err).contains(&BlockerKind::Irreversible), "{kind}");
+    assert_eq!((env.schema(), env.versions().len()), (before, 2), "{kind}: a refused down changes nothing");
+    // Accepted: the structure is back, the history steps back, and the report keeps saying so.
+    let done = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect("accepted");
+    assert!(done.irreversible.iter().any(|i| i.kind == kind), "{kind}: {:?}", done.irreversible);
+    assert!(done.sql.contains("-- IRREVERSIBLE"), "the plan says so: {}", done.sql);
+    assert!(done.applied && done.warnings.iter().any(|w| w.contains("irreversible")), "{kind}: {:?}", done.warnings);
+    assert_eq!(env.schema(), schema_after(&steps, 1), "{kind}");
+    assert_eq!(env.versions(), ["1"]);
+}
+
+macro_rules! destroyed {
+    ($($test:ident: $kind:literal, $base:literal, $change:literal;)*) => {
+        $(
+            #[test]
+            fn $test() {
+                destroyed($kind, $base, $change);
+            }
+        )*
+    };
+}
+
+destroyed! {
+    a_dropped_table_is_irreversible: "drop_table", "CREATE TABLE a (id int); CREATE TABLE b (id int);", "DROP TABLE b;";
+    a_dropped_column_is_irreversible: "drop_column", "CREATE TABLE a (id int, n int);", "ALTER TABLE a DROP COLUMN n;";
+    a_narrowed_integer_is_irreversible: "alter_column_type", "CREATE TABLE a (n bigint);", "ALTER TABLE a ALTER COLUMN n TYPE integer;";
+    a_rounded_numeric_is_irreversible: "alter_column_type", "CREATE TABLE a (n numeric(10,4));", "ALTER TABLE a ALTER COLUMN n TYPE numeric(10,2);";
+    a_removed_enum_value_is_irreversible: "remove_enum_value", "CREATE TYPE mood AS ENUM ('ok', 'sad', 'happy');", "DROP TYPE mood; CREATE TYPE mood AS ENUM ('ok', 'sad');";
+    an_insert_is_irreversible: "data_change", "CREATE TABLE a (id int);", "INSERT INTO a VALUES (1);";
+    an_update_is_irreversible: "data_change", "CREATE TABLE a (id int);", "UPDATE a SET id = 2;";
+    a_truncate_is_irreversible: "data_change", "CREATE TABLE a (id int);", "TRUNCATE a;";
+}
+
+/// A dry run reports what blocks the down without refusing.
+#[test]
+fn a_dry_run_lists_the_irreversible_steps() {
+    let env = Env::new(&["CREATE TABLE a (id int, n int);", "ALTER TABLE a DROP COLUMN n;"], true);
+    let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry run");
+    assert_eq!(dry.irreversible.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["drop_column"]);
+    assert_eq!(kinds(&dry), [BlockerKind::Irreversible]);
+    assert!(dry.sql.starts_with("-- IRREVERSIBLE drop_column public.a.n:") && dry.sql.contains("ADD COLUMN"), "{}", dry.sql);
+}
+
+#[test]
+fn a_dropped_generated_column_and_a_widened_type_lose_nothing() {
+    let steps = [
+        "CREATE TABLE a (n int, g int GENERATED ALWAYS AS (n * 2) STORED, v varchar(10), s smallint);",
+        "ALTER TABLE a DROP COLUMN g; ALTER TABLE a ALTER COLUMN v TYPE varchar(20); ALTER TABLE a ALTER COLUMN s TYPE bigint;",
+    ];
+    let env = Env::new(&steps, true);
+    let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
+    assert!(dry.irreversible.is_empty(), "{:?}", dry.irreversible);
+}
+
+/// Done when: a database that is not as the history says is refused.
+#[test]
+fn a_database_that_is_not_as_the_history_says_is_refused() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], true);
+    env.batch("CREATE TABLE stray (id int)");
+    let err = env.one().expect_err("drift");
+    assert_eq!(blocked(err), [BlockerKind::Drift]);
+    assert_eq!(env.versions(), ["1", "2"]);
+    // The flag plans from the live database, so the stray table goes too.
+    let report = env.down(DownTarget::Steps(1), |d| d.allow_drift = true).expect("allowed");
+    assert!(report.warnings.iter().any(|w| w.contains("not as the history says")), "{:?}", report.warnings);
+    assert_eq!(env.schema(), schema_after(&["CREATE TABLE a (id int);"], 1));
+}
+
+#[test]
+fn a_history_that_cannot_be_trusted_is_refused() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], true);
+    // An applied file edited since.
+    env.m.write("2_m2.sql", "CREATE TABLE b (id int, extra int);");
+    let err = env.one().expect_err("changed");
+    assert_eq!(blocked(err), [BlockerKind::History]);
+    // Even with every override.
+    let err = env
+        .down(DownTarget::Steps(1), |d| {
+            d.allow_drift = true;
+            d.allow_irreversible = true;
+            d.no_checks = true;
+        })
+        .expect_err("still refused");
+    assert_eq!(blocked(err), [BlockerKind::History]);
+    // A row with no file.
+    std::fs::remove_file(env.m.path().join("2_m2.sql")).expect("remove");
+    pgmig::migrate_hash(env.m.path()).expect("hash");
+    assert_eq!(blocked(env.one().expect_err("missing")), [BlockerKind::History]);
+}
+
+const PARTIAL: &str = "-- pgmig:txmode none\nCREATE TABLE x (id int);\nCREATE TABLE y (id int);\nINSERT INTO nope VALUES (1);\n";
+
+/// Done when: down after a partial failure restores the earlier state.
+#[test]
+fn down_after_a_partial_failure_restores_the_earlier_state() {
+    let env = Env::new(&["CREATE TABLE a (id int);"], false);
+    env.m.write("2_m2.sql", PARTIAL);
+    migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).expect_err("the file fails part way");
+    assert!(env.schema().tables.len() == 3, "x and y exist: {:?}", env.schema().tables.keys().collect::<Vec<_>>());
+    assert_eq!(env.versions(), ["1", "2"]);
+    // The statements that ran are undone (the INSERT never ran: it is not a data change that ran).
+    let report = env.one().expect("down");
+    assert!(report.rolled_back[0].applied == 2 && !report.rolled_back[0].complete, "{:?}", report.rolled_back);
+    assert_eq!(env.schema(), schema_after(&["CREATE TABLE a (id int);"], 1));
+    assert_eq!(env.versions(), ["1"]);
+    // Fix the file and go up again.
+    env.m.write("2_m2.sql", "CREATE TABLE x (id int); CREATE TABLE y (id int);");
+    env.up();
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+#[test]
+fn down_after_a_failed_transactional_file_drops_its_row_only() {
+    let env = Env::new(&["CREATE TABLE a (id int);"], false);
+    env.m.write("2_m2.sql", "CREATE TABLE x (id int);\nINSERT INTO nope VALUES (1);\n");
+    migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).expect_err("fails");
+    assert_eq!(env.versions(), ["1", "2"]);
+    let report = env.one().expect("down");
+    assert!(report.plan.is_empty(), "{}", report.sql);
+    assert_eq!(env.versions(), ["1"]);
+}
+
+#[test]
+fn down_with_nothing_applied_does_nothing() {
+    let env = Env::new(&["CREATE TABLE a (id int);"], false);
+    let report = env.down(DownTarget::Version("0".into()), |_| {}).expect("nothing");
+    assert!(report.rolled_back.is_empty() && !report.applied);
+    assert!(matches!(env.one(), Err(Error::Options(_))), "no step to take");
+}
+
+/// Statements that cannot run in a transaction are marked in the plan.
+#[test]
+fn the_plan_marks_what_cannot_run_in_a_transaction() {
+    let env = Env::new(&["CREATE TABLE a (id int, n int);", "ALTER TABLE a DROP COLUMN n; CREATE INDEX a_id ON a (id);"], true);
+    let steps = ["CREATE TABLE a (id int, n int);", "ALTER TABLE a DROP COLUMN n; CREATE INDEX a_id ON a (id);"];
+    let opts = Options { concurrent_indexes: true, ..Options::default() };
+    let down = DownOptions { dry_run: true, allow_irreversible: true, ..DownOptions::default() };
+    let report = migrate_down(&env.db.conninfo, env.m.path(), &env.shadow, &opts, &down).expect("dry");
+    assert_eq!(report.plan.non_transactional.len(), 1, "{}", report.sql);
+    assert!(report.sql.contains("pgmig:notx") && report.sql.contains("CONCURRENTLY"), "{}", report.sql);
+    // Run, the history is deleted after the concurrent drop in a transaction of its own.
+    let down = DownOptions { allow_irreversible: true, ..DownOptions::default() };
+    let done = migrate_down(&env.db.conninfo, env.m.path(), &env.shadow, &opts, &down).expect("run");
+    assert_eq!(done.report.map(|r| r.non_transactional), Some(1));
+    assert_eq!(env.versions(), ["1"]);
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+}
+
+/// Re-adding an enum value is a commit point: it is said so.
+#[test]
+fn an_enum_value_added_back_is_a_commit_point() {
+    let steps = ["CREATE TYPE mood AS ENUM ('ok', 'sad', 'happy');", "DROP TYPE mood; CREATE TYPE mood AS ENUM ('ok', 'sad');"];
+    let env = Env::new(&steps, true);
+    let report = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect("down");
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+    assert!(report.sql.contains("ADD VALUE"), "{}", report.sql);
+}
+
+/// The history of a `schema_migrations` table follows the down.
+#[test]
+fn a_schema_migrations_table_follows_the_history() {
+    let env = Env::new(&["CREATE TABLE a (id int);", "CREATE TABLE b (id int);"], false);
+    env.batch("CREATE TABLE public.schema_migrations (version bigint NOT NULL PRIMARY KEY, dirty boolean NOT NULL)");
+    env.up();
+    let version = || env.db.connect().query("SELECT version, dirty FROM public.schema_migrations").expect("query");
+    assert_eq!(version()[0][0].as_deref(), Some("2"));
+    env.one().expect("down");
+    assert_eq!((version()[0][0].as_deref(), version()[0][1].as_deref()), (Some("1"), Some("f")));
+    env.down(DownTarget::Steps(1), |_| {}).expect("down to nothing");
+    assert!(version().is_empty());
+}
+
+#[test]
+fn the_other_down_options_are_checked() {
+    let env = Env::new(&["CREATE TABLE a (id int);"], true);
+    let err = env.down(DownTarget::Steps(1), |d| d.lock_name = Some(String::new())).expect_err("empty lock name");
+    assert!(matches!(err, Error::Options(_)));
+}
+
+#[test]
+fn down_requests_read_from_json() {
+    let req: pgmig::api::MigrateDownRequest =
+        serde_json::from_str(r#"{"target":"h","dir":"m","down":{"to":{"version":"2"},"dry_run":true,"allow_irreversible":true}}"#)
+            .expect("request");
+    assert_eq!(req.down.to, DownTarget::Version("2".into()));
+    assert!(req.down.dry_run && req.down.allow_irreversible && !req.down.no_checks && req.down.lock);
+    assert_eq!(DownOptions::default().to, DownTarget::Steps(1));
+    assert!(serde_json::from_str::<pgmig::api::MigrateDownRequest>(r#"{"target":"h","dir":"m","down":{"force":true}}"#).is_err());
+}

@@ -343,10 +343,45 @@ undo what it applied and `set` the version before it so `apply` runs the file ag
 ### Down migrations
 
 `migrate down` doesn't use hand-written down files. It inspects the database as it is now, replays
-the directory up to the target version in the shadow database, and plans from the current state to
-that one. Because it starts from the real state, it works after a partial failure. Each destructive
-step gets a pre-check (a table must be empty before it's dropped, a column must be all NULL) that
-runs before anything executes (`MIG-15`).
+the directory in the shadow database up to what the revisions table says is applied and up to the
+target version, and plans from the live database to the target state (`MIG-15`). Because it starts
+from the real state, it works after a partial failure: a file that stopped part way is replayed as
+far as its row says it ran, and a failed or stopped file counts as a version to step back over. The
+history rows are deleted in the plan's last transaction (a `schema_migrations` table follows), so
+the history never says more than the schema has. The diff policy (`skip`) is not applied.
+
+A computed down cannot undo what the up migrations destroyed, and it must never look as if it could.
+Four things stop it, each overridden by its own flag and none by another:
+
+- **Irreversible steps.** From the net difference between the target state and the live one: a
+  dropped table or column (not a generated one), a column type that is not known to widen
+  (`smallint` to `integer`, `varchar(n)` to a longer one or `text`, `numeric(p,s)` to a larger `p`
+  and the same `s`, `real` to `double precision`), an enum value removed. From the files being
+  undone, by each statement's first keyword: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`,
+  `MERGE`, `CALL`, `DO`. The plan recreates the structure without the data, says so in a comment,
+  and runs only with `--allow-irreversible`. Statement text is never parsed into the model; the
+  keyword is a conservative test, and a table dropped then created again by the same migrations
+  looks unchanged and is not reported.
+- **Data the plan would destroy.** Before anything executes, each step of the plan that destroys
+  data now present gets a query: a table dropped is empty, a column dropped is all `NULL`, a column
+  whose type changes converts to the old type and back to the same value, a removed enum value is
+  in no row. A failing conversion fails the check. `--no-checks` skips them (an up/down/up test
+  without data needs no flag: the checks pass).
+- **Drift.** The live schema is compared with the replay of the applied files first; a difference
+  means the plan would revert what the migrations did not make, so it is refused without
+  `--allow-drift`, which is also how a down that failed part way is finished.
+- **A history that cannot be trusted.** An applied file edited or missing, a row edited by hand, a
+  statement left in flight, a directory that does not match its sum file: refused, no flag.
+
+Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY` when asked for) and the
+commit point of an added enum value are in the plan as for `schema apply`. A plan of several units
+is not atomic; the history is deleted with the last one, so after a failure the database no longer
+matches it and `--allow-drift` finishes the job.
+
+The `.down.sql` files of the up/down layout are ignored, as before, and `migrate import` leaves them on
+disk. Keeping them as an option (running a hand-written down instead of the computed one) is not
+built; a hand-written down can undo a data change, so it is a decision for the owner and is left
+open.
 
 ## Declarative workflow
 

@@ -22,6 +22,7 @@ mod load;
 mod migrate;
 mod migrate_apply;
 mod migrate_diff;
+mod migrate_down;
 mod migrate_layouts;
 mod migrate_maintain;
 mod migrate_resume;

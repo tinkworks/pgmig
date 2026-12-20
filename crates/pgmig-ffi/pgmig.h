@@ -26,7 +26,8 @@
  *     migrate_new         migrate_apply       migrate_ls
  *     migrate_show        migrate_edit        migrate_rm
  *     migrate_rebase      migrate_baseline    migrate_status
- *     migrate_set         drift_check         config_validate
+ *     migrate_set         migrate_down        drift_check
+ *     config_validate
  *
  * Ownership: every `char*` returned by `pgmig_call` is owned by the caller
  * and must be released exactly once with `pgmig_free`. `pgmig_free(NULL)`

@@ -8,6 +8,12 @@ slow-timeout = { period = "10s", terminate-after = 3 }
 filter = 'test(corpus)'
 slow-timeout = { period = "30s", terminate-after = 6 }
 
+[[profile.default.overrides]]
+# Each `migrate down` inspects three databases and each test steps back through a history, on pgmem
+# built without optimizations.
+filter = 'test(migrate_down)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 retries = 1
@@ -17,6 +23,10 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 [[profile.ci.overrides]]
 filter = 'test(corpus)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.ci.overrides]]
+filter = 'test(migrate_down)'
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"

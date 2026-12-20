@@ -8,6 +8,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig migrate down [N] [--to <version>]` (MIG-15, #70) undoes the newest migrations with SQL
+  computed from the database: the directory is replayed in the shadow database to what the history
+  says is applied and to the target version, and the plan goes from the live database to the
+  latter, so it works after a partial failure. The history rows are deleted in the plan's last
+  transaction. It stops until the caller chooses when a step could lose data: what the undone
+  migrations destroyed (dropped table or column, narrowed type, removed enum value, data
+  statement) is marked `IRREVERSIBLE` and needs `--allow-irreversible`; rows the plan would
+  destroy are checked first (`--no-checks`); a database that is not as the history says needs
+  `--allow-drift`; a history the replay cannot be trusted with is always refused. `--dry-run`
+  prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
+  `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
+  code is `down_blocked`.
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
   step back to an earlier version) on the caller's connection, under the same advisory lock as
   `apply`, so a service that embeds its migrations can apply, read status and fix its history over
