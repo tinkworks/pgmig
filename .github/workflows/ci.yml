@@ -103,10 +103,10 @@ jobs:
           key: ${{ steps.setup.outputs.deps-key }}
 
   # The whole test suite on embedded pgmem, including the corpus and its known-failures ratchet,
-  # split into as many runs as the matrix has entries. nextest's hash partition sends each test to
-  # exactly one run by its name, so the runs together are the whole suite; the count comes from the
-  # matrix (`strategy.job-total`), never from a second number. A run with `test` set (one test to
-  # bisect with) is the first entry only.
+  # split into the runs of the matrix. nextest's count partition (`i/n`, round-robin over the
+  # sorted list of tests) gives each test to exactly one run, so the runs together are the whole
+  # suite; scripts/check-ci-partitions.sh fails the policy job when a matrix lacks one of its
+  # parts. A run with `test` set (one test to bisect with) is the first entry only.
   rust:
     needs: scope
     if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
@@ -115,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6]
+        part: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     steps:
       - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         id: setup
@@ -128,19 +128,18 @@ jobs:
       - if: ${{ !inputs.test || strategy.job-index == 0 }}
         run: |
           if [ -z "$TEST" ]; then
-            set -- --partition "hash:$((JOB_INDEX + 1))/$JOB_TOTAL" -E 'all()'
+            set -- --partition "count:$PART" -E 'all()'
           else
             set -- -E "$TEST"
           fi
           cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
           TEST: ${{ inputs.test }}
-          JOB_INDEX: ${{ strategy.job-index }}
-          JOB_TOTAL: ${{ strategy.job-total }}
+          PART: ${{ matrix.part }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: junit-pgmem-${{ matrix.part }}
+          name: junit-pgmem-${{ strategy.job-index }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
@@ -194,13 +193,15 @@ jobs:
       # The library for a service that brings its own connection and TLS: no TLS stack of pgmig's
       # own without `tls`, and no aws-lc anywhere.
       - run: scripts/check-library-deps.sh
+      # Every part of a partitioned test matrix is listed.
+      - run: scripts/check-ci-partitions.sh
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
       - run: typos
 
   # The same tests against every supported Postgres major version: proves the corpus describes
-  # real Postgres, not just pgmem.
+  # real Postgres, not just pgmem. Each version is split into the parts of the matrix, as in `rust`.
   postgres:
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.only != 'true' && (inputs.job == '' || inputs.job == 'all') }}
@@ -210,6 +211,7 @@ jobs:
       fail-fast: false
       matrix:
         version: ["15", "16", "17", "18"]
+        part: ["1/3", "2/3", "3/3"]
     services:
       postgres:
         image: postgres:${{ matrix.version }}
@@ -230,8 +232,9 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci
+      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci --partition "count:$PART"
         env:
+          PART: ${{ matrix.part }}
           PGMIG_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
