@@ -3,7 +3,7 @@ fail-fast = true
 slow-timeout = { period = "10s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-# A corpus shard replays its cases (every 8th of the 190) in a database of their own one after
+# A corpus shard replays its cases (every 16th of the 190) in a database of their own one after
 # another, so its time grows with the case count, well past the 30 s generic cap.
 filter = 'test(corpus)'
 slow-timeout = { period = "30s", terminate-after = 6 }

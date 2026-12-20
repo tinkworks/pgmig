@@ -175,7 +175,7 @@ fn known_failures() -> BTreeSet<String> {
 /// The corpus runs as `SHARDS` tests, case `i` in shard `i % SHARDS` of the sorted case list, so
 /// nextest runs them side by side: one test over every case was the longest test of the run by far,
 /// and a run that hit its time limit started over from the first case.
-const SHARDS: usize = 8;
+const SHARDS: usize = 16;
 
 /// Every case of shard `shard` against the backend. On Postgres each must pass. On pgmem the failing
 /// cases of the shard must be exactly its entries of `pgmem_known_failures.txt`.
@@ -229,7 +229,24 @@ macro_rules! shards {
     };
 }
 
-shards!(shard_0 = 0, shard_1 = 1, shard_2 = 2, shard_3 = 3, shard_4 = 4, shard_5 = 5, shard_6 = 6, shard_7 = 7);
+shards!(
+    shard_0 = 0,
+    shard_1 = 1,
+    shard_2 = 2,
+    shard_3 = 3,
+    shard_4 = 4,
+    shard_5 = 5,
+    shard_6 = 6,
+    shard_7 = 7,
+    shard_8 = 8,
+    shard_9 = 9,
+    shard_10 = 10,
+    shard_11 = 11,
+    shard_12 = 12,
+    shard_13 = 13,
+    shard_14 = 14,
+    shard_15 = 15,
+);
 
 #[cfg(test)]
 mod tests {

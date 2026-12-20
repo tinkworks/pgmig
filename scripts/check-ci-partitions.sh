@@ -16,7 +16,8 @@ while IFS= read -r line; do
   want=$(seq 1 "$total" | sed "s|\$|/$total|")
   if [ "$parts" != "$want" ]; then
     echo "error: $file: '$line' must list every part 1/$total .. $total/$total in order." >&2
-    echo "  fix: write part: [$(sed 's|.*|"&"|' <<<"$want" | paste -sd, | sed 's/,/, /g')]" >&2
+    fixed=$(printf '"%s", ' $want)
+    echo "  fix: write part: [${fixed%, }]" >&2
     status=1
   fi
 done < <(grep -E '^[[:space:]]+part: \[' "$file")
