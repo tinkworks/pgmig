@@ -217,19 +217,15 @@ jobs:
       matrix:
         version: ["15", "16", "17", "18"]
         part: ["1/3", "2/3", "3/3"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.version }}
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     steps:
+      # Not a service container: those are pulled and started before the first step, one after the
+      # other with the dependency cache. Here the pull runs while the cache restores.
+      - name: Start Postgres
+        run: >-
+          (docker run -d --name pg -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust "postgres:$VERSION"
+          >"$RUNNER_TEMP/pg.log" 2>&1 &)
+        env:
+          VERSION: ${{ matrix.version }}
       - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         id: setup
         with:
@@ -237,6 +233,16 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
+      - name: Wait for Postgres
+        run: |
+          # Over TCP: the entrypoint's init server listens on the Unix socket only.
+          for _ in $(seq 60); do
+            if docker exec pg pg_isready -h localhost -U postgres; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/pg.log"
+          docker logs pg
+          exit 1
       - if: ${{ !inputs.test || matrix.part == '1/3' }}
         run: |
           if [ -z "$TEST" ]; then
