@@ -7,19 +7,22 @@
 //! is undone from exactly the statements that ran. The history rows after the target are deleted in
 //! the plan's last transaction, so the history never says more than the schema has.
 //!
-//! A down destroys data, so it runs without a flag only when every statement of the undone files is of
-//! a kind the model covers and is known to lose nothing (see `down_statements`). What is not, it says,
-//! and nothing runs until the caller has chosen:
+//! A down destroys data, so it runs without a flag only when every statement of the undone files is
+//! on the short list in `down_statements`, each there because the net difference of the two replays,
+//! a data check under a lock, or the absence of data keeps anything from being lost (DESIGN.md gives
+//! the reason for each). What is not on it, it says, and nothing runs until the caller has chosen:
 //!
-//! - **Irreversible** ([`Irreversible`]): what the migrations being undone destroyed or may have.
-//!   A dropped table or column, a type changed with `USING` or to one that may hold less, an enum
-//!   value removed, an attribute of a composite type changed, a dropped sequence, any `DROP ...
-//!   CASCADE`, a data statement (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE`), and what
-//!   cannot be told (`DO`, `CALL`, `SELECT`). The plan recreates the structure, empty or with the
-//!   default; the data is gone. Refused unless [`DownOptions::allow_irreversible`].
-//! - **Unmodelled** ([`Unmodelled`]): a statement of a kind pgmig does not model (a trigger, a policy,
-//!   row security, a grant, a role, ...), and a table that comes back without row security, policies,
-//!   triggers or privileges it had. The plan does not undo them. Refused unless
+//! - **Irreversible** ([`Irreversible`]): what the migrations being undone destroyed or may have. A
+//!   dropped table, column or sequence, a type changed with `USING`, to one that may hold less or more
+//!   than once, a rename (two names swapped leave the data under the other), an identity position, an
+//!   enum value removed, an attribute of a composite type, any `DROP ... CASCADE`, a data statement,
+//!   and what cannot be told (`DO`, `CALL`, `SELECT`, `REFRESH`, `CREATE TABLE AS`). The plan
+//!   recreates the structure, empty or with the default; the data is gone. Refused unless
+//!   [`DownOptions::allow_irreversible`].
+//! - **Unmodelled** ([`Unmodelled`]): a statement not on the list (a trigger, a policy, row security, a
+//!   grant, a role, ...), an object that comes back without privileges (its columns' too), triggers,
+//!   policies or row security it had, an owner the plan cannot know, objects the options leave out,
+//!   and a catalog that could not be read. The plan does not undo them. Refused unless
 //!   [`DownOptions::allow_unmodelled`].
 //! - **Data the plan would destroy** ([`DownCheck`]): before anything runs, each step that destroys
 //!   data that is there now is checked with a query (with `row_security = off`, so hidden rows make
@@ -608,15 +611,20 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::RenameIndex { .. }
             | Change::SetComment { .. }
             | Change::CreateExtension(..)
-            | Change::AlterExtension { .. }
-            | Change::DropExtension(..) => {}
+            | Change::AlterExtension { .. } => {}
+            // The tables an extension owns went with it, with their rows.
+            Change::DropExtension(e) => out.push(Irreversible {
+                kind: "drop_extension".into(),
+                object: e.name.clone(),
+                detail: "the extension's own tables were dropped with it; the plan makes it again".into(),
+            }),
         }
     }
     let net: Vec<&str> = out.iter().map(|o| o.kind.as_str()).collect::<Vec<_>>();
     let net: Vec<String> = net.into_iter().map(str::to_owned).collect();
     let mut unmodelled = Vec::new();
     let mut from_statements: Vec<Irreversible> = Vec::new();
-    let mut type_changes: std::collections::BTreeMap<String, Vec<Irreversible>> = std::collections::BTreeMap::new();
+    let mut repeats: std::collections::BTreeMap<String, Vec<Irreversible>> = std::collections::BTreeMap::new();
     for r in rolled {
         let Some(f) = d.files().iter().find(|f| compare_versions(&f.version, &r.revision.version).is_eq()) else { continue };
         let file = crate::split_migration(d, f)?;
@@ -630,22 +638,39 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
                         object: object.clone(),
                         detail: format!("`{}` {detail}", excerpt(&s.sql)),
                     }),
-                    Effect::TypeChange(key) => type_changes.entry(key.clone()).or_default().push(Irreversible {
-                        kind: "alter_column_type".into(),
+                    Effect::Repeat { kind, key, detail } => repeats.entry(key).or_default().push(Irreversible {
+                        kind: kind.into(),
                         object: object.clone(),
-                        detail: format!(
-                            "`{}` is one of several type changes of column {key}: a value may not survive a narrower type and the way back",
-                            excerpt(&s.sql)
-                        ),
+                        detail: format!("`{}` is {detail}", excerpt(&s.sql)),
                     }),
+                    Effect::CommentOnColumn(relation) => {
+                        // The model holds the comments of the columns of tables and composite types only.
+                        let known =
+                            |m: &Model| m.tables.keys().any(|n| n.name == relation) || m.composites.keys().any(|n| n.name == relation);
+                        if !(known(wanted) || known(live)) {
+                            unmodelled.push(Unmodelled {
+                                object: object.clone(),
+                                detail: format!(
+                                    "`{}`: a comment on a column of {relation:?}, which is no table pgmig knows, is not modelled",
+                                    excerpt(&s.sql)
+                                ),
+                            });
+                        }
+                    }
                     Effect::Unmodelled(what) => unmodelled
                         .push(Unmodelled { object: object.clone(), detail: format!("`{}`: {what} is not modelled", excerpt(&s.sql)) }),
                 }
             }
         }
     }
-    // A column whose type changes once is judged by the net difference; more than once, each change is marked.
-    from_statements.extend(type_changes.into_values().filter(|v| v.len() > 1).flatten());
+    // Something that happens once is judged by the net difference between the two states; the second
+    // time, each is marked: a type narrowed and changed back, names swapped.
+    from_statements.extend(repeats.values().filter(|v| v.len() > 1).flatten().cloned());
+    // A rename moves what a name stands for, so a type change can no longer be followed by the
+    // column's name: every one is marked.
+    if from_statements.iter().any(|i| i.kind == "rename") {
+        from_statements.extend(repeats.values().filter(|v| v.len() == 1).flatten().filter(|i| i.kind == "alter_column_type").cloned());
+    }
     // The net difference may show a statement already (a dropped column); each statement beyond what
     // it shows is marked too, so the list a caller accepts is not shorter than what was done.
     let mut kinds: Vec<&str> = from_statements.iter().map(|i| i.kind.as_str()).collect();
@@ -663,25 +688,23 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
 /// What the undone migrations changed that `--schema`, `--include` and `--exclude` leave out: the
 /// plan is of the managed objects only, so the history row would go while these stay.
 fn left_out(expected_all: &Model, wanted_all: &Model, expected: &Model, wanted: &Model) -> Option<Unmodelled> {
-    let all = pgmig_diff::diff(expected_all, wanted_all);
-    let managed = pgmig_diff::diff(expected, wanted);
-    if all.len() <= managed.len() {
-        return None;
-    }
-    let mut kinds: Vec<&str> = all.iter().map(|c| c.kind().as_str()).collect();
-    for c in &managed {
-        if let Some(i) = kinds.iter().position(|k| *k == c.kind().as_str()) {
-            kinds.remove(i);
+    // The managed model keeps the names of the objects it keeps, so its changes are among all of them.
+    let mut left: Vec<Change> = pgmig_diff::diff(expected_all, wanted_all);
+    for c in pgmig_diff::diff(expected, wanted) {
+        if let Some(i) = left.iter().position(|x| *x == c) {
+            left.remove(i);
         }
     }
-    kinds.sort_unstable();
-    kinds.dedup();
+    if left.is_empty() {
+        return None;
+    }
+    let objects: Vec<String> = left.iter().map(|c| format!("{} {}", c.kind().as_str(), c.object())).collect();
     Some(Unmodelled {
         object: "objects outside the managed ones".into(),
         detail: format!(
             "{} change(s) to objects that --schema, --include or --exclude leave out ({}); the down would not undo them",
-            all.len() - managed.len(),
-            kinds.join(", ")
+            left.len(),
+            objects.join(", ")
         ),
     })
 }
@@ -690,20 +713,22 @@ fn left_out(expected_all: &Model, wanted_all: &Model, expected: &Model, wanted: 
 ///
 /// - every object the plan replaces in place whose privileges differ from those it had;
 /// - every object the plan creates (tables, views, materialized views, functions, procedures,
-///   sequences, types, domains, schemas) that had privileges in the state the down returns to, and
-///   every table that had row security, policies or triggers, and every object the plan drops and
-///   makes again that has privileges in the live database;
-/// - a range or base type the state to return to has and the live database has not.
+///   sequences, types, domains, schemas) that had privileges (on its columns too), triggers, policies
+///   or row security in the state the down returns to, and every object the plan drops and makes again
+///   that has them in the live database;
+/// - an owner: what the plan makes is owned by the role that runs the down, and the database has
+///   objects owned by others;
+/// - a range or base type the state to return to has and the live database has not;
+/// - a catalog that could not be read, which is never taken as nothing to report.
 fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Vec<Unmodelled> {
     let mut made: Vec<(String, Object)> = Vec::new();
     let mut dropped: Vec<(String, Object)> = Vec::new();
     let mut replaced: Vec<(String, Object)> = Vec::new();
-    let table = |n: &QualName| Object::Class(n.to_string(), true);
-    let class = |n: &QualName| Object::Class(n.to_string(), false);
+    let class = |n: &QualName| Object::Class(n.to_string());
     let ty = |n: &QualName| Object::Type(n.to_string());
     for c in changes {
         match c {
-            Change::CreateTable(t) => made.push(("table".into(), table(&t.name))),
+            Change::CreateTable(t) => made.push(("table".into(), class(&t.name))),
             Change::CreateView(v) => made.push(("view".into(), class(&v.name))),
             Change::CreateMaterializedView(v) => made.push(("materialized view".into(), class(&v.name))),
             Change::CreateSequence(v) => made.push(("sequence".into(), class(&v.name))),
@@ -716,7 +741,7 @@ fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Ve
             Change::ReplaceFunction { to, .. } | Change::ReplaceProcedure { to, .. } => {
                 replaced.push(("routine".into(), Object::Routine(to.id().to_string())))
             }
-            Change::DropTable { table: t, .. } => dropped.push(("table".into(), table(&t.name))),
+            Change::DropTable { table: t, .. } => dropped.push(("table".into(), class(&t.name))),
             Change::DropView(v) => dropped.push(("view".into(), class(&v.name))),
             Change::DropMaterializedView(v) => dropped.push(("materialized view".into(), class(&v.name))),
             Change::DropSequence(v) => dropped.push(("sequence".into(), class(&v.name))),
@@ -728,9 +753,10 @@ fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Ve
             _ => {}
         }
     }
+    let mut errors = Vec::new();
     let mut out = Vec::new();
     for (kind, object) in &made {
-        let had = object.extras(shadow);
+        let had = object.extras(shadow, &mut errors);
         if !had.is_empty() {
             out.push(Unmodelled {
                 object: format!("{kind} {}", object.name()),
@@ -738,7 +764,7 @@ fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Ve
             });
         }
         if dropped.iter().any(|(_, d)| d.name() == object.name()) {
-            let had = object.extras(live);
+            let had = object.extras(live, &mut errors);
             if !had.is_empty() {
                 out.push(Unmodelled {
                     object: format!("{kind} {}", object.name()),
@@ -749,7 +775,7 @@ fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Ve
     }
     // `CREATE OR REPLACE` keeps the live object's privileges, not those of the state to return to.
     for (kind, object) in &replaced {
-        let (was, is) = (object.privileges(shadow), object.privileges(live));
+        let (was, is) = (object.privileges(shadow, &mut errors), object.privileges(live, &mut errors));
         if was != is {
             out.push(Unmodelled {
                 object: format!("{kind} {}", object.name()),
@@ -757,27 +783,54 @@ fn comes_back_bare(shadow: &mut Conn, live: &mut Conn, changes: &[Change]) -> Ve
             });
         }
     }
-    let user_types = |conn: &mut Conn| -> BTreeSet<String> {
+    if !made.is_empty() {
+        out.extend(owners(live, &mut errors));
+    }
+    let user_types = |conn: &mut Conn, errors: &mut Vec<String>| -> BTreeSet<String> {
         let sql = "SELECT t.oid::regtype::text FROM pg_type t WHERE t.typtype IN ('r', 'b') AND t.typcategory <> 'A' \
                    AND t.typnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) \
                    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')";
-        conn.query(sql).map(|rows| rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect()).unwrap_or_default()
+        rows(conn, sql, errors).into_iter().filter_map(|r| r.into_iter().next().flatten()).collect()
     };
-    let now = user_types(live);
-    for t in user_types(shadow).difference(&now) {
+    let now = user_types(live, &mut errors);
+    for t in user_types(shadow, &mut errors).difference(&now) {
         out.push(Unmodelled {
             object: format!("type {t}"),
             detail: "a range or base type is not modelled: the plan cannot make it again".into(),
         });
     }
+    out.extend(errors.into_iter().map(|e| Unmodelled {
+        object: "catalog".into(),
+        detail: format!("what the objects had could not be read, so it cannot be said they come back whole: {e}"),
+    }));
     out
+}
+
+/// Objects the plan makes belong to the role that runs the down. When the database's objects belong
+/// to others, the originals were probably theirs (a `SECURITY DEFINER` function of a weak role would
+/// run as the stronger one): the owner of what was dropped is not recorded.
+fn owners(live: &mut Conn, errors: &mut Vec<String>) -> Option<Unmodelled> {
+    let me = conn_text(live, "SELECT current_user", errors);
+    let sql = "SELECT DISTINCT pg_get_userbyid(o) FROM (
+                 SELECT relowner AS o FROM pg_class WHERE relkind IN ('r', 'p', 'v', 'm', 'S')
+                   AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace, 'pg_toast'::regnamespace)
+                 UNION SELECT proowner FROM pg_proc
+                   WHERE pronamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)) x";
+    let others: Vec<String> =
+        rows(live, sql, errors).into_iter().filter_map(|r| r.into_iter().next().flatten()).filter(|o| *o != me).collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(Unmodelled {
+        object: "owners".into(),
+        detail: format!("what the plan makes is owned by {me}, and the database has objects owned by {}", others.join(", ")),
+    })
 }
 
 /// An object the plan makes, for what it has that the model does not hold.
 enum Object {
-    /// A relation, by its (quoted) name; the flag is for a table, which also has row security,
-    /// policies and triggers.
-    Class(String, bool),
+    /// A relation, by its (quoted) name.
+    Class(String),
     Routine(String),
     Type(String),
     Schema(String),
@@ -786,51 +839,61 @@ enum Object {
 impl Object {
     fn name(&self) -> &str {
         match self {
-            Object::Class(n, _) | Object::Routine(n) | Object::Type(n) | Object::Schema(n) => n,
+            Object::Class(n) | Object::Routine(n) | Object::Type(n) | Object::Schema(n) => n,
         }
     }
 
-    /// The privileges of the object in `conn`'s database, as the server prints them; empty when it
-    /// has the default ones or is not there.
-    fn privileges(&self, conn: &mut Conn) -> String {
+    /// The privileges of the object in `conn`'s database, as the server prints them (a relation's
+    /// columns too); empty when it has the default ones or is not there.
+    fn privileges(&self, conn: &mut Conn, errors: &mut Vec<String>) -> String {
         let lit = quote_literal(self.name());
         let sql = match self {
-            Object::Class(..) => format!("SELECT relacl::text FROM pg_class WHERE oid = to_regclass({lit})"),
+            Object::Class(_) => format!(
+                "SELECT coalesce(c.relacl::text, '') || coalesce((SELECT string_agg(a.attname || a.attacl::text, ',' ORDER BY a.attname) \
+                 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL), '') FROM pg_class c WHERE c.oid = to_regclass({lit})"
+            ),
             Object::Routine(_) => format!("SELECT proacl::text FROM pg_proc WHERE oid = to_regprocedure({lit})"),
             Object::Type(_) => format!("SELECT typacl::text FROM pg_type WHERE oid = to_regtype({lit})"),
             Object::Schema(s) => format!("SELECT nspacl::text FROM pg_namespace WHERE nspname = {}", quote_literal(s)),
         };
-        conn_text(conn, &sql)
+        conn_text(conn, &sql, errors)
     }
 
     /// What the object has in `conn`'s database, as words; empty when nothing (or it is not there).
-    fn extras(&self, conn: &mut Conn) -> String {
+    fn extras(&self, conn: &mut Conn, errors: &mut Vec<String>) -> String {
         let lit = quote_literal(self.name());
         let sql = match self {
-            Object::Class(_, table) => {
-                let more = if *table {
-                    "CASE WHEN c.relrowsecurity THEN 'row level security' END, CASE WHEN c.relforcerowsecurity THEN 'forced row level security' END, \
-                     CASE WHEN EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) THEN 'policies' END, \
-                     CASE WHEN EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) THEN 'triggers' END, "
-                } else {
-                    ""
-                };
-                format!(
-                    "SELECT concat_ws(', ', {more}CASE WHEN c.relacl IS NOT NULL THEN 'privileges' END) FROM pg_class c WHERE c.oid = to_regclass({lit})"
-                )
-            }
-            Object::Routine(_) => format!("SELECT 'privileges' FROM pg_proc WHERE oid = to_regprocedure({lit}) AND proacl IS NOT NULL"),
-            Object::Type(_) => format!("SELECT 'privileges' FROM pg_type WHERE oid = to_regtype({lit}) AND typacl IS NOT NULL"),
-            Object::Schema(s) => {
-                format!("SELECT 'privileges' FROM pg_namespace WHERE nspname = {} AND nspacl IS NOT NULL", quote_literal(s))
+            Object::Class(_) => format!(
+                "SELECT concat_ws(', ', CASE WHEN c.relrowsecurity THEN 'row level security' END, \
+                 CASE WHEN c.relforcerowsecurity THEN 'forced row level security' END, \
+                 CASE WHEN c.relacl IS NOT NULL THEN 'privileges' END, \
+                 CASE WHEN EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL) THEN 'column privileges' END, \
+                 CASE WHEN EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) THEN 'policies' END, \
+                 CASE WHEN EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal) THEN 'triggers' END) \
+                 FROM pg_class c WHERE c.oid = to_regclass({lit})"
+            ),
+            _ => {
+                let p = self.privileges(conn, errors);
+                return if p.is_empty() { p } else { "privileges".into() };
             }
         };
-        conn_text(conn, &sql)
+        conn_text(conn, &sql, errors)
     }
 }
 
-fn conn_text(conn: &mut Conn, sql: &str) -> String {
-    conn.query(sql).ok().and_then(|rows| rows.into_iter().next()).and_then(|r| r.into_iter().next()).flatten().unwrap_or_default()
+/// The rows of a query; a failure is kept in `errors`, never taken as an empty answer.
+fn rows(conn: &mut Conn, sql: &str, errors: &mut Vec<String>) -> Vec<Vec<Option<String>>> {
+    match conn.query(sql) {
+        Ok(rows) => rows,
+        Err(e) => {
+            errors.push(e.to_string());
+            Vec::new()
+        }
+    }
+}
+
+fn conn_text(conn: &mut Conn, sql: &str, errors: &mut Vec<String>) -> String {
+    rows(conn, sql, errors).into_iter().next().and_then(|r| r.into_iter().next()).flatten().unwrap_or_default()
 }
 
 fn quoted(labels: &[&String]) -> String {
@@ -964,6 +1027,20 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
                     });
                 }
             }
+            // Dropping an extension drops the tables it owns.
+            Change::DropExtension(e) => probes.push(Probe {
+                kind: "drop_extension",
+                object: e.name.clone(),
+                message: "the extension must own no table".into(),
+                expr: format!(
+                    "EXISTS (SELECT 1 FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE d.classid = 'pg_class'::regclass \
+                     AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e' AND c.relkind IN ('r', 'p') \
+                     AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = {}))",
+                    quote_literal(&e.name)
+                ),
+                tables: Vec::new(),
+                change,
+            }),
             // The other steps destroy nothing a row holds (or are decided by `irreversible`).
             Change::CreateSchema(..)
             | Change::DropSchema(..)
@@ -1037,8 +1114,7 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::RenameIndex { .. }
             | Change::SetComment { .. }
             | Change::CreateExtension(..)
-            | Change::AlterExtension { .. }
-            | Change::DropExtension(..) => {}
+            | Change::AlterExtension { .. } => {}
         }
     }
     probes

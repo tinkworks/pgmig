@@ -175,7 +175,7 @@ const CASES: &[Case] = &[
         steps: &[
             "CREATE TABLE t (id int, n int);",
             "CREATE VIEW v AS SELECT id FROM public.t; CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';",
-            "CREATE MATERIALIZED VIEW mv AS SELECT n FROM public.t; CREATE INDEX mv_n ON mv (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
+            "CREATE MATERIALIZED VIEW mv AS SELECT n FROM public.t WITH NO DATA; CREATE INDEX mv_n ON mv (n); CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';",
             "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t; CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 2';",
         ],
         lossy: false,
@@ -402,9 +402,46 @@ destroyed! {
     a_dropped_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int, b int);", "ALTER TYPE pr DROP ATTRIBUTE b;";
     a_changed_attribute_type_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ALTER ATTRIBUTE a TYPE bigint;";
     a_type_narrowed_and_changed_back_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER ts TYPE timestamp;";
+    a_type_narrowed_and_changed_back_with_a_quoted_column_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER \"ts\" TYPE timestamp;";
+    a_type_narrowed_and_changed_back_with_a_quoted_table_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE \"a\" ALTER ts TYPE date; ALTER TABLE a ALTER TS TYPE timestamp;";
+    a_type_changed_between_two_renames_of_the_column_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME COLUMN ts TO t2; ALTER TABLE a ALTER t2 TYPE timestamp; ALTER TABLE a RENAME COLUMN t2 TO ts;";
+    a_type_changed_between_two_renames_of_the_table_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a RENAME TO b; ALTER TABLE b ALTER ts TYPE timestamp; ALTER TABLE b RENAME TO a;";
+    swapped_tables_are_irreversible: "rename", "CREATE TABLE a (id int); CREATE TABLE b (id int);", "ALTER TABLE a RENAME TO tmp; ALTER TABLE b RENAME TO a; ALTER TABLE tmp RENAME TO b;";
+    swapped_enum_values_are_irreversible: "rename", "CREATE TYPE mood AS ENUM ('a', 'b');", "ALTER TYPE mood RENAME VALUE 'a' TO 'tmp'; ALTER TYPE mood RENAME VALUE 'b' TO 'a'; ALTER TYPE mood RENAME VALUE 'tmp' TO 'b';";
+    a_dropped_and_added_identity_is_irreversible: "drop_sequence", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id DROP IDENTITY; ALTER TABLE a ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY;";
+    an_identity_restarted_with_set_generated_is_irreversible: "sequence_position", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id SET GENERATED ALWAYS RESTART WITH 100;";
+    an_identity_restarted_with_set_cache_is_irreversible: "sequence_position", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id SET CACHE 1 RESTART WITH 100;";
+    a_materialized_view_with_data_is_irreversible: "unknown_effect", "CREATE TABLE a (id int);", "CREATE MATERIALIZED VIEW m AS SELECT id FROM public.a;";
+    a_default_that_calls_a_function_is_irreversible: "unknown_effect", "CREATE TABLE a (id int); CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';", "ALTER TABLE a ADD COLUMN c int DEFAULT f();";
     a_created_table_as_select_is_irreversible: "unknown_effect", "CREATE TABLE a (id int);", "CREATE TABLE w AS SELECT id FROM a;";
     an_identity_restart_is_irreversible: "sequence_position", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id RESTART WITH 10;";
     a_dropped_sequence_is_irreversible: "drop_sequence", "CREATE SEQUENCE s;", "DROP SEQUENCE s;";
+}
+
+/// What the plan cannot leave as it was even when accepted (the order of columns after a swap, a
+/// materialized view that was refreshed): refused without the flag, and the history steps back with it.
+fn refused(kind: &str, base: &str, change: &str) {
+    let env = Env::new(&[base, change], true);
+    let err = env.one().expect_err("refused");
+    assert!(blocked(err).contains(&BlockerKind::Irreversible), "{kind}");
+    assert_eq!(env.versions(), ["1", "2"], "{kind}: a refused down changes nothing");
+    let done = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect("accepted");
+    assert!(done.irreversible.iter().any(|i| i.kind == kind), "{kind}: {:?}", done.irreversible);
+    assert_eq!(env.versions(), ["1"]);
+}
+
+#[test]
+fn swapped_columns_and_a_refresh_are_irreversible() {
+    refused(
+        "rename",
+        "CREATE TABLE a (x int, y int);",
+        "ALTER TABLE a RENAME COLUMN x TO tmp; ALTER TABLE a RENAME COLUMN y TO x; ALTER TABLE a RENAME COLUMN tmp TO y;",
+    );
+    refused(
+        "unknown_effect",
+        "CREATE TABLE a (id int); CREATE MATERIALIZED VIEW m AS SELECT id FROM public.a WITH NO DATA;",
+        "REFRESH MATERIALIZED VIEW m;",
+    );
 }
 
 /// A dry run reports what blocks the down without refusing.
@@ -767,6 +804,10 @@ fn every_dropped_column_is_listed() {
 
 /// What the down makes again comes back without its privileges: said for every kind of object.
 fn comes_back(base: &str, change: &str, after_up: &str, needle: &str) {
+    comes_back_with(base, change, after_up, needle, "privileges");
+}
+
+fn comes_back_with(base: &str, change: &str, after_up: &str, needle: &str, what: &str) {
     let env = Env::new(&[base, change], true);
     if !after_up.is_empty() {
         env.batch(after_up);
@@ -774,7 +815,7 @@ fn comes_back(base: &str, change: &str, after_up: &str, needle: &str) {
     let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
     let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
     assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{needle}");
-    assert!(blockers[0].message.contains(needle) && blockers[0].message.contains("privileges"), "{needle}: {}", blockers[0].message);
+    assert!(blockers[0].message.contains(needle) && blockers[0].message.contains(what), "{needle}: {}", blockers[0].message);
 }
 
 macro_rules! comes_back {
@@ -818,6 +859,7 @@ fn schemas_types_and_column_options_need_real_postgres() {
     comes_back("CREATE SCHEMA s; REVOKE ALL ON SCHEMA s FROM PUBLIC;", "DROP SCHEMA s;", "", "s");
     comes_back("CREATE DOMAIN d AS int; GRANT USAGE ON DOMAIN d TO PUBLIC;", "DROP DOMAIN d;", "", "public.d");
     unmodelled("CREATE TABLE t (a int);", "ALTER TABLE t ALTER COLUMN a SET (n_distinct = 5);");
+    unmodelled("CREATE TABLE t (a int);", "ALTER TABLE t SET (toast.autovacuum_enabled = false);");
 }
 
 /// Done when: what the options leave out and the undone migrations changed is not forgotten: the
@@ -844,7 +886,7 @@ fn objects_the_options_leave_out_are_refused() {
         let err = down(&env, &options, false).expect_err("objects left out");
         let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
         assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
-        assert!(blockers[0].message.contains("leave out"), "{}", blockers[0].message);
+        assert!(blockers[0].message.contains("leave out") && blockers[0].message.contains("other"), "{}", blockers[0].message);
         assert_eq!(env.versions(), ["1", "2"]);
         down(&env, &options, true).expect("accepted");
         assert_eq!(env.versions(), ["1"]);
@@ -865,18 +907,25 @@ impl Rng {
 
 const PG_BASE: &str = "CREATE TYPE r AS RANGE (subtype = int);";
 
-const BASE: &str = "CREATE TABLE t (id int PRIMARY KEY, n int, ts timestamp, price numeric(10,4));
+const BASE: &str = "CREATE TABLE t (id int PRIMARY KEY, n int, k int, ts timestamp, price numeric(10,4));
 CREATE TABLE u (x int);
 CREATE SCHEMA s;
 CREATE TABLE s.x (a int);
 CREATE VIEW v AS SELECT id FROM public.t;
 GRANT SELECT ON v TO PUBLIC;
+GRANT SELECT (id) ON v TO PUBLIC;
 CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';
-REVOKE ALL ON FUNCTION f() FROM PUBLIC;";
+REVOKE ALL ON FUNCTION f() FROM PUBLIC;
+CREATE TYPE mood AS ENUM ('a', 'b');
+CREATE TABLE e (m mood);
+CREATE TABLE i (id int GENERATED ALWAYS AS IDENTITY, v int);";
 
 const POOL: &[&str] = &[
     "ALTER TABLE t ALTER COLUMN ts TYPE date",
     "ALTER TABLE t ALTER COLUMN ts TYPE timestamp",
+    "ALTER TABLE t ALTER ts TYPE date; ALTER TABLE \"t\" ALTER \"ts\" TYPE timestamp",
+    "ALTER TABLE \"t\" ALTER COLUMN \"price\" TYPE numeric(10,2)",
+    "ALTER TABLE T ALTER COLUMN PRICE TYPE numeric(10,4)",
     "ALTER TABLE t ALTER COLUMN price TYPE numeric(10,2)",
     "ALTER TABLE t ALTER COLUMN price TYPE numeric(10,4)",
     "ALTER TABLE t ALTER COLUMN n TYPE bigint",
@@ -884,13 +933,32 @@ const POOL: &[&str] = &[
     "ALTER TABLE t ADD COLUMN c int DEFAULT 1",
     "ALTER TABLE t DROP COLUMN price",
     "ALTER TABLE t DROP COLUMN ts",
+    "ALTER TABLE t RENAME COLUMN n TO m",
+    "ALTER TABLE t RENAME COLUMN m TO n",
+    "ALTER TABLE t RENAME TO t2",
+    "ALTER TABLE t2 RENAME TO t",
+    "ALTER TABLE \"t\" RENAME TO \"t2\"",
+    "ALTER TABLE t RENAME TO tmp; ALTER TABLE u RENAME TO t; ALTER TABLE tmp RENAME TO u",
+    "ALTER TABLE t RENAME COLUMN n TO tmp; ALTER TABLE t RENAME COLUMN k TO n; ALTER TABLE t RENAME COLUMN tmp TO k",
+    "ALTER TYPE mood RENAME VALUE 'a' TO 'tmp'; ALTER TYPE mood RENAME VALUE 'b' TO 'a'; ALTER TYPE mood RENAME VALUE 'tmp' TO 'b'",
+    "ALTER TYPE mood RENAME VALUE 'a' TO 'z'",
+    "ALTER TYPE mood ADD VALUE 'c'",
+    "ALTER TABLE i ALTER COLUMN id DROP IDENTITY",
+    "ALTER TABLE i ALTER COLUMN id DROP IDENTITY; ALTER TABLE i ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
+    "ALTER TABLE i ALTER COLUMN id SET GENERATED ALWAYS RESTART WITH 100",
+    "ALTER TABLE i ALTER COLUMN id SET CACHE 1 RESTART WITH 100",
+    "ALTER TABLE i ALTER COLUMN id SET GENERATED BY DEFAULT",
+    "INSERT INTO i (v) VALUES (3)",
     "DROP VIEW v; CREATE VIEW v AS SELECT id, n FROM public.t",
     "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t",
+    "GRANT SELECT (id) ON v TO PUBLIC",
+    "REVOKE SELECT (id) ON v FROM PUBLIC",
     "DROP FUNCTION f(); CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
     "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 3'",
     "DROP SCHEMA s CASCADE",
     "DROP TABLE s.x",
     "DROP TABLE u",
+    "DROP TABLE e",
     "CREATE TABLE w (y int)",
     "CREATE TABLE w AS SELECT id FROM t",
     "UPDATE t SET n = n + 1",
@@ -908,6 +976,8 @@ const POOL: &[&str] = &[
     "CREATE SEQUENCE q",
     "ALTER TABLE t ADD CONSTRAINT pos CHECK (n > 0)",
     "DO $$ BEGIN DELETE FROM u; END $$",
+    "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA",
 ];
 
 /// The schema, the privileges and the rows of a database, as text.
@@ -922,6 +992,10 @@ fn snapshot(env: &Env) -> String {
          UNION ALL SELECT 'schema ' || nspname || ' ' || coalesce(nspacl::text, '-') FROM pg_namespace WHERE nspname {user} AND nspname NOT LIKE 'pg_%'
          UNION ALL SELECT 'type ' || t.oid::regtype::text || ' ' || t.typtype::text || ' ' || coalesce(t.typacl::text, '-')
               FROM pg_type t WHERE t.typtype IN ('e', 'd', 'r') AND t.typnamespace::regnamespace::text {user}
+         UNION ALL SELECT 'column ' || a.attrelid::regclass::text || '.' || a.attname || ' ' || a.attacl::text FROM pg_attribute a
+              WHERE a.attacl IS NOT NULL AND a.attrelid::regclass::text NOT LIKE 'pg_%'
+         UNION ALL SELECT 'sequence ' || schemaname || '.' || sequencename || ' ' || coalesce(last_value::text, '-') FROM pg_sequences WHERE schemaname {user}
+         UNION ALL SELECT 'enum ' || t.typname || ' ' || string_agg(l.enumlabel, ',' ORDER BY l.enumsortorder) FROM pg_enum l JOIN pg_type t ON t.oid = l.enumtypid GROUP BY t.typname
          UNION ALL SELECT 'policy ' || polname FROM pg_policy
          UNION ALL SELECT 'trigger ' || tgname FROM pg_trigger WHERE NOT tgisinternal
          ORDER BY 1"
@@ -948,16 +1022,16 @@ fn snapshot(env: &Env) -> String {
 /// privileges and rows from before the migration; and a refused or failed one changes nothing.
 #[test]
 fn a_down_either_refuses_or_gives_back_what_was_before() {
-    let (cases, wanted) = if postgres_dsn().is_some() { (60, 15) } else { (16, 3) };
+    let (cases, wanted) = if postgres_dsn().is_some() { (120, 30) } else { (24, 4) };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut ran, mut refused) = (0, 0);
     for case in 0..cases {
         let steps: Vec<&str> =
-            (0..1 + rng.pick(3)).map(|_| POOL[rng.pick(POOL.len())]).filter(|s| *s != "DROP TYPE r" || postgres_dsn().is_some()).collect();
+            (0..1 + rng.pick(4)).map(|_| POOL[rng.pick(POOL.len())]).filter(|s| *s != "DROP TYPE r" || postgres_dsn().is_some()).collect();
         let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
         let base = if postgres_dsn().is_some() { format!("{BASE}\n{PG_BASE}") } else { BASE.to_owned() };
         let env = Env::new(&[&base], true);
-        env.batch("INSERT INTO t VALUES (1, 5, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL); INSERT INTO u VALUES (1)");
+        env.batch("INSERT INTO t VALUES (1, 5, 6, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL, NULL); INSERT INTO u VALUES (1); INSERT INTO e VALUES ('a'), ('b'); INSERT INTO i (v) VALUES (1), (2)");
         let before = snapshot(&env);
         env.m.write("2_m2.sql", &file2);
         if migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).is_err() {
@@ -998,4 +1072,86 @@ fn a_range_type_is_unmodelled() {
         assert!(blockers[0].message.contains(needle), "{change}: {}", blockers[0].message);
         assert_eq!(env.versions(), ["1", "2"]);
     }
+}
+
+/// A type narrowed in one file and changed back in the next, the column spelled differently.
+#[test]
+fn a_type_changed_in_two_files_with_the_column_spelled_differently_is_irreversible() {
+    let steps = ["CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date;", "ALTER TABLE \"a\" ALTER \"ts\" TYPE timestamp;"];
+    let env = Env::new(&steps, true);
+    let err = env.down(DownTarget::Steps(2), |_| {}).expect_err("refused");
+    assert_eq!(blocked(err), [BlockerKind::Irreversible]);
+    assert_eq!(env.versions(), ["1", "2", "3"]);
+}
+
+/// Pins: a type changed once, an enum value renamed once and an index or a constraint renamed need no
+/// flag: the net difference says whether anything is lost.
+#[test]
+fn a_type_changed_once_and_one_enum_value_renamed_need_no_flag() {
+    let env = Env::new(&["CREATE TABLE a (n int);", "ALTER TABLE a ALTER n TYPE bigint;"], true);
+    env.one().expect("widened once");
+    let env = Env::new(&["CREATE TYPE mood AS ENUM ('a', 'b');", "ALTER TYPE mood RENAME VALUE 'a' TO 'z';"], true);
+    let report = env.one().expect("one value renamed");
+    assert!(report.applied && report.irreversible.is_empty(), "{:?}", report.irreversible);
+}
+
+/// Swapped names with rows in both tables: refused, and nothing moves.
+#[test]
+fn swapped_tables_with_rows_are_refused() {
+    let env = Env::new(
+        &[
+            "CREATE TABLE a (id int); CREATE TABLE b (id int);",
+            "ALTER TABLE a RENAME TO tmp; ALTER TABLE b RENAME TO a; ALTER TABLE tmp RENAME TO b;",
+        ],
+        true,
+    );
+    env.batch("INSERT INTO a VALUES (1); INSERT INTO b VALUES (2)");
+    let err = env.one().expect_err("refused");
+    assert!(blocked(err).contains(&BlockerKind::Irreversible));
+    assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// A comment on the column of a view is not in the model; one on a table's column is.
+#[test]
+fn a_comment_on_a_view_column_is_unmodelled() {
+    unmodelled("CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t;", "COMMENT ON COLUMN v.a IS 'x';");
+    let env = Env::new(&["CREATE TABLE t (a int);", "COMMENT ON COLUMN t.a IS 'x';"], true);
+    env.one().expect("a table's column comment is modelled");
+}
+
+/// Column privileges of a view, and the triggers of a view, are not lost when it is made again.
+#[test]
+fn a_view_made_again_keeps_neither_its_column_grants_nor_its_instead_of_triggers_unsaid() {
+    comes_back_with(
+        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t; GRANT SELECT (a) ON v TO PUBLIC;",
+        "CREATE OR REPLACE VIEW v AS SELECT a, b FROM public.t;",
+        "",
+        "public.v",
+        "column privileges",
+    );
+    comes_back_with(
+        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t;
+         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION trg();",
+        "DROP VIEW v; CREATE VIEW v AS SELECT b FROM public.t;",
+        "",
+        "public.v",
+        "triggers",
+    );
+}
+
+/// The owner of what the plan makes again is the role that runs the down. Real Postgres only: pgmem
+/// has no roles.
+#[test]
+fn what_is_made_again_by_another_role_is_said_to_change_owner() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let env = Env::new(&["CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';", "DROP FUNCTION f();"], false);
+    let owner = owner_of(&env);
+    migrate_apply(&owner.conninfo, env.m.path(), &ApplyOptions::default()).expect("apply as the weak role");
+    let err = env.one().expect_err("refused");
+    let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+    assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
+    assert!(blockers[0].message.contains("is owned by postgres") && blockers[0].message.contains(&owner.name), "{}", blockers[0].message);
 }
