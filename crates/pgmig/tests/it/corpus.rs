@@ -172,15 +172,24 @@ fn known_failures() -> BTreeSet<String> {
         .collect()
 }
 
-#[test]
-fn corpus() {
+/// The corpus runs as `SHARDS` tests, case `i` in shard `i % SHARDS` of the sorted case list, so
+/// nextest runs them side by side: one test over every case was the longest test of the run by far,
+/// and a run that hit its time limit started over from the first case.
+const SHARDS: usize = 8;
+
+/// Every case of shard `shard` against the backend. On Postgres each must pass. On pgmem the failing
+/// cases of the shard must be exactly its entries of `pgmem_known_failures.txt`.
+fn run_shard(shard: usize) {
     let cases = cases();
     assert!(!cases.is_empty(), "no corpus cases under {}", root().display());
+    // A shard past the end of a small corpus has nothing to run, which is fine.
+    let mine: Vec<_> = cases.iter().enumerate().filter(|(i, _)| i % SHARDS == shard).map(|(_, case)| case).collect();
 
     let known = known_failures();
     let mut failed = BTreeSet::new();
     let mut report = String::new();
-    for (name, dir) in &cases {
+    for (name, dir) in &mine {
+        println!("corpus case: {name}");
         if let Err(e) = run_case(name, dir, &known) {
             report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
             failed.insert(name.clone());
@@ -191,13 +200,36 @@ fn corpus() {
         assert!(failed.is_empty(), "corpus cases fail on Postgres:{report}");
         return;
     }
+    let mine_names: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     let new: Vec<_> = failed.difference(&known).collect();
-    let fixed: Vec<_> = known.difference(&failed).collect();
+    let fixed: Vec<_> = known.iter().filter(|k| mine_names.contains(k) && !failed.contains(*k)).collect();
     assert!(
         new.is_empty() && fixed.is_empty(),
         "corpus/pgmem_known_failures.txt is out of date.\nnewly failing: {new:?}\nnow passing (remove them): {fixed:?}{report}"
     );
 }
+
+/// An entry of `pgmem_known_failures.txt` that names no case (a renamed or deleted one) is in no
+/// shard's reach, so it is checked here.
+#[test]
+fn known_failures_name_existing_cases() {
+    let names: BTreeSet<String> = cases().into_iter().map(|(name, _)| name).collect();
+    let missing: Vec<_> = known_failures().into_iter().filter(|k| !names.contains(k)).collect();
+    assert!(missing.is_empty(), "corpus/pgmem_known_failures.txt names cases that do not exist: {missing:?}");
+}
+
+macro_rules! shards {
+    ($($name:ident = $n:expr),* $(,)?) => {
+        $(#[test] fn $name() { run_shard($n); })*
+        /// Fails if `SHARDS` and the tests above disagree: a shard without a test would skip its cases.
+        #[test]
+        fn every_shard_has_a_test() {
+            assert_eq!([$($n),*], std::array::from_fn::<usize, SHARDS, _>(|i| i));
+        }
+    };
+}
+
+shards!(shard_0 = 0, shard_1 = 1, shard_2 = 2, shard_3 = 3, shard_4 = 4, shard_5 = 5, shard_6 = 6, shard_7 = 7);
 
 #[cfg(test)]
 mod tests {

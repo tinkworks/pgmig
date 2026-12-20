@@ -72,11 +72,10 @@ jobs:
           args=(scope --base HEAD^1 --head HEAD)
           "$plan" "${args[@]}" | tee -a "$GITHUB_OUTPUT"
 
-  # Format, lint (including the cognitive-complexity gate) and the whole test suite on embedded
-  # pgmem, including the corpus and its known-failures ratchet.
-  rust:
+  # Format and lint (including the cognitive-complexity gate). The tests are in `rust`, in parallel.
+  lint:
     needs: scope
-    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    if: ${{ !cancelled() && inputs.job != 'policy' && !inputs.test && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -86,24 +85,62 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      # Function complexity (threshold in clippy.toml).
+      - run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        run: rm -rf target/tmp
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
+
+  # The whole test suite on embedded pgmem, including the corpus and its known-failures ratchet,
+  # split into as many runs as the matrix has entries. nextest's hash partition sends each test to
+  # exactly one run by its name, so the runs together are the whole suite; the count comes from the
+  # matrix (`strategy.job-total`), never from a second number. A run with `test` set (one test to
+  # bisect with) is the first entry only.
+  rust:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+        id: setup
+        with:
+          sha: ${{ inputs.ref }}
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
-      - if: ${{ !inputs.test }}
-        run: cargo fmt --all --check
-      - if: ${{ !inputs.test }}
-        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
-      # Function complexity (threshold in clippy.toml).
-      - if: ${{ !inputs.test }}
-        run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
       # A filter that matches no test fails the run.
-      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"
+      - if: ${{ !inputs.test || strategy.job-index == 0 }}
+        run: |
+          if [ -z "$TEST" ]; then
+            set -- --partition "hash:$((JOB_INDEX + 1))/$JOB_TOTAL" -E 'all()'
+          else
+            set -- -E "$TEST"
+          fi
+          cargo nextest run --locked --workspace --cargo-profile ci --profile ci "$@"
         env:
           TEST: ${{ inputs.test }}
+          JOB_INDEX: ${{ strategy.job-index }}
+          JOB_TOTAL: ${{ strategy.job-total }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: junit-pgmem
+          name: junit-pgmem-${{ matrix.part }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
@@ -356,7 +393,7 @@ jobs:
   # The one check to require. On main it also lists the merges this run covers.
   ci:
     if: always()
-    needs: [scope, rust, policy, postgres, tls, no-shadow, build]
+    needs: [scope, lint, rust, policy, postgres, tls, no-shadow, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
