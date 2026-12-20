@@ -401,6 +401,9 @@ destroyed! {
     an_added_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ADD ATTRIBUTE b int;";
     a_dropped_attribute_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int, b int);", "ALTER TYPE pr DROP ATTRIBUTE b;";
     a_changed_attribute_type_is_irreversible: "alter_attribute", "CREATE TYPE pr AS (a int);", "ALTER TYPE pr ALTER ATTRIBUTE a TYPE bigint;";
+    a_type_narrowed_and_changed_back_is_irreversible: "alter_column_type", "CREATE TABLE a (ts timestamp);", "ALTER TABLE a ALTER ts TYPE date; ALTER TABLE a ALTER ts TYPE timestamp;";
+    a_created_table_as_select_is_irreversible: "unknown_effect", "CREATE TABLE a (id int);", "CREATE TABLE w AS SELECT id FROM a;";
+    an_identity_restart_is_irreversible: "sequence_position", "CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY);", "ALTER TABLE a ALTER COLUMN id RESTART WITH 10;";
     a_dropped_sequence_is_irreversible: "drop_sequence", "CREATE SEQUENCE s;", "DROP SEQUENCE s;";
 }
 
@@ -605,6 +608,7 @@ unmodelled! {
     row_security_enabled_is_unmodelled: "CREATE TABLE t (a int);", "ALTER TABLE t ENABLE ROW LEVEL SECURITY;";
     a_grant_is_unmodelled: "CREATE TABLE t (a int);", "GRANT SELECT ON t TO PUBLIC;";
     created_statistics_are_unmodelled: "CREATE TABLE t (a int, b int);", "CREATE STATISTICS st ON a, b FROM t;";
+    column_statistics_are_unmodelled: "CREATE TABLE t (a int);", "ALTER TABLE t ALTER COLUMN a SET STATISTICS 100;";
 }
 
 /// Statements that undo something pgmig does not model, in a file that also has modelled ones.
@@ -734,4 +738,264 @@ fn a_down_that_waited_for_the_lock_refuses_when_the_history_moved() {
     let err = second.join().expect("thread").expect_err("the history moved");
     assert_eq!(blocked(err), [BlockerKind::History]);
     assert_eq!(env.versions(), ["1", "2"]);
+}
+
+/// A numeric narrowed in one file and widened back in the next: each change is marked, though the
+/// net difference is none.
+#[test]
+fn a_type_changed_in_two_files_is_irreversible() {
+    let steps = [
+        "CREATE TABLE a (n numeric(10,4));",
+        "ALTER TABLE a ALTER COLUMN n TYPE numeric(10,2);",
+        "ALTER TABLE a ALTER COLUMN n TYPE numeric(10,4);",
+    ];
+    let env = Env::new(&steps, true);
+    let err = env.down(DownTarget::Steps(2), |_| {}).expect_err("refused");
+    assert_eq!(blocked(err), [BlockerKind::Irreversible]);
+    let dry = env.down(DownTarget::Steps(2), |d| d.dry_run = true).expect("dry");
+    assert_eq!(dry.irreversible.len(), 2, "{:?}", dry.irreversible);
+    assert_eq!(env.versions(), ["1", "2", "3"]);
+}
+
+/// Several statements of one kind are each marked, not hidden by the one the net difference shows.
+#[test]
+fn every_dropped_column_is_listed() {
+    let env = Env::new(&["CREATE TABLE a (x int, y int, z int);", "ALTER TABLE a DROP COLUMN x; ALTER TABLE a DROP COLUMN y;"], true);
+    let dry = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry");
+    assert!(dry.irreversible.len() >= 2, "{:?}", dry.irreversible);
+}
+
+/// What the down makes again comes back without its privileges: said for every kind of object.
+fn comes_back(base: &str, change: &str, after_up: &str, needle: &str) {
+    let env = Env::new(&[base, change], true);
+    if !after_up.is_empty() {
+        env.batch(after_up);
+    }
+    let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
+    let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+    assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{needle}");
+    assert!(blockers[0].message.contains(needle) && blockers[0].message.contains("privileges"), "{needle}: {}", blockers[0].message);
+}
+
+macro_rules! comes_back {
+    ($($test:ident: $base:literal, $change:literal, $after:literal, $needle:literal;)*) => {
+        $(
+            #[test]
+            fn $test() {
+                comes_back($base, $change, $after, $needle);
+            }
+        )*
+    };
+}
+
+comes_back! {
+    a_function_made_again_comes_back_without_its_revoke:
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; REVOKE ALL ON FUNCTION f() FROM PUBLIC;",
+        "DROP FUNCTION f();", "", "f()";
+    a_function_replaced_in_place_keeps_the_live_privileges:
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'; REVOKE ALL ON FUNCTION f() FROM PUBLIC;",
+        "DROP FUNCTION f(); CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 2';", "", "f()";
+    a_view_made_again_comes_back_without_its_grants:
+        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t; GRANT SELECT ON v TO PUBLIC;",
+        "DROP VIEW v; CREATE VIEW v AS SELECT b FROM public.t;", "", "public.v";
+    a_view_the_plan_replaces_keeps_nothing_of_the_live_grants:
+        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM public.t;",
+        "DROP VIEW v; CREATE VIEW v AS SELECT b FROM public.t;", "GRANT SELECT ON v TO PUBLIC", "public.v";
+    a_sequence_made_again_comes_back_without_its_grants:
+        "CREATE SEQUENCE q; GRANT USAGE ON SEQUENCE q TO PUBLIC;", "DROP SEQUENCE q;", "", "public.q";
+    a_materialized_view_made_again_comes_back_without_its_grants:
+        "CREATE TABLE t (a int); CREATE MATERIALIZED VIEW m AS SELECT a FROM public.t; GRANT SELECT ON m TO PUBLIC;",
+        "DROP MATERIALIZED VIEW m;", "", "public.m";
+}
+
+/// Real Postgres only: pgmem does not record the privileges of schemas and types, nor take `SET (...)`
+/// on a column or a range type (no issue filed on tinkworks/pgmem: this session files only in pgmig).
+#[test]
+fn schemas_types_and_column_options_need_real_postgres() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    comes_back("CREATE SCHEMA s; REVOKE ALL ON SCHEMA s FROM PUBLIC;", "DROP SCHEMA s;", "", "s");
+    comes_back("CREATE DOMAIN d AS int; GRANT USAGE ON DOMAIN d TO PUBLIC;", "DROP DOMAIN d;", "", "public.d");
+    unmodelled("CREATE TABLE t (a int);", "ALTER TABLE t ALTER COLUMN a SET (n_distinct = 5);");
+}
+
+/// Done when: what the options leave out and the undone migrations changed is not forgotten: the
+/// history row would go while the objects stay.
+#[test]
+fn objects_the_options_leave_out_are_refused() {
+    let files = [
+        "CREATE SCHEMA app; CREATE TABLE app.a (id int);",
+        "CREATE SCHEMA other; CREATE TABLE other.b (id int); CREATE TABLE app.c (id int);",
+    ];
+    let down = |env: &Env, options: &Options, allow: bool| {
+        migrate_down(
+            &env.db.conninfo,
+            env.m.path(),
+            &env.shadow,
+            options,
+            &DownOptions { allow_unmodelled: allow, ..DownOptions::default() },
+        )
+    };
+    let scoped = Options { schema: Some("app".into()), ..Options::default() };
+    let filtered = Options { filter: pgmig::Filter::parse(&[] as &[&str], &["schema:other"]).expect("filter"), ..Options::default() };
+    for options in [scoped, filtered] {
+        let env = Env::new(&files, true);
+        let err = down(&env, &options, false).expect_err("objects left out");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled]);
+        assert!(blockers[0].message.contains("leave out"), "{}", blockers[0].message);
+        assert_eq!(env.versions(), ["1", "2"]);
+        down(&env, &options, true).expect("accepted");
+        assert_eq!(env.versions(), ["1"]);
+    }
+}
+
+/// A small deterministic generator, so a failing case is named by its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn pick(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+const PG_BASE: &str = "CREATE TYPE r AS RANGE (subtype = int);";
+
+const BASE: &str = "CREATE TABLE t (id int PRIMARY KEY, n int, ts timestamp, price numeric(10,4));
+CREATE TABLE u (x int);
+CREATE SCHEMA s;
+CREATE TABLE s.x (a int);
+CREATE VIEW v AS SELECT id FROM public.t;
+GRANT SELECT ON v TO PUBLIC;
+CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';
+REVOKE ALL ON FUNCTION f() FROM PUBLIC;";
+
+const POOL: &[&str] = &[
+    "ALTER TABLE t ALTER COLUMN ts TYPE date",
+    "ALTER TABLE t ALTER COLUMN ts TYPE timestamp",
+    "ALTER TABLE t ALTER COLUMN price TYPE numeric(10,2)",
+    "ALTER TABLE t ALTER COLUMN price TYPE numeric(10,4)",
+    "ALTER TABLE t ALTER COLUMN n TYPE bigint",
+    "ALTER TABLE t ALTER COLUMN n TYPE smallint",
+    "ALTER TABLE t ADD COLUMN c int DEFAULT 1",
+    "ALTER TABLE t DROP COLUMN price",
+    "ALTER TABLE t DROP COLUMN ts",
+    "DROP VIEW v; CREATE VIEW v AS SELECT id, n FROM public.t",
+    "CREATE OR REPLACE VIEW v AS SELECT id, n FROM public.t",
+    "DROP FUNCTION f(); CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+    "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 3'",
+    "DROP SCHEMA s CASCADE",
+    "DROP TABLE s.x",
+    "DROP TABLE u",
+    "CREATE TABLE w (y int)",
+    "CREATE TABLE w AS SELECT id FROM t",
+    "UPDATE t SET n = n + 1",
+    "DELETE FROM u",
+    "INSERT INTO u VALUES (9)",
+    "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE t ALTER COLUMN n SET STATISTICS 100",
+    "DROP TYPE r",
+    "GRANT SELECT ON u TO PUBLIC",
+    "REVOKE ALL ON v FROM PUBLIC",
+    "CREATE INDEX t_n ON t (n)",
+    "ALTER TABLE u ADD COLUMN z text",
+    "ALTER TABLE u RENAME COLUMN x TO y",
+    "COMMENT ON TABLE t IS 'c'",
+    "CREATE SEQUENCE q",
+    "ALTER TABLE t ADD CONSTRAINT pos CHECK (n > 0)",
+    "DO $$ BEGIN DELETE FROM u; END $$",
+];
+
+/// The schema, the privileges and the rows of a database, as text.
+fn snapshot(env: &Env) -> String {
+    let mut conn = env.db.connect();
+    let user = "NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'pgmig')";
+    let facts = format!(
+        "SELECT 'class ' || c.oid::regclass::text || ' ' || coalesce(c.relacl::text, '-') || ' ' || c.relrowsecurity || c.relforcerowsecurity
+              FROM pg_class c WHERE c.relkind IN ('r', 'v', 'm', 'S', 'p') AND c.relnamespace::regnamespace::text {user}
+         UNION ALL SELECT 'proc ' || p.oid::regprocedure::text || ' ' || coalesce(p.proacl::text, '-') || ' ' || p.prosecdef
+              FROM pg_proc p WHERE p.pronamespace::regnamespace::text {user}
+         UNION ALL SELECT 'schema ' || nspname || ' ' || coalesce(nspacl::text, '-') FROM pg_namespace WHERE nspname {user} AND nspname NOT LIKE 'pg_%'
+         UNION ALL SELECT 'type ' || t.oid::regtype::text || ' ' || t.typtype::text || ' ' || coalesce(t.typacl::text, '-')
+              FROM pg_type t WHERE t.typtype IN ('e', 'd', 'r') AND t.typnamespace::regnamespace::text {user}
+         UNION ALL SELECT 'policy ' || polname FROM pg_policy
+         UNION ALL SELECT 'trigger ' || tgname FROM pg_trigger WHERE NOT tgisinternal
+         ORDER BY 1"
+    );
+    let mut out = format!("{:?}\n", env.schema());
+    for row in conn.query(&facts).expect("facts") {
+        out.push_str(&format!("{}\n", row[0].clone().unwrap_or_default()));
+    }
+    let tables = conn
+        .query(&format!(
+            "SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind IN ('r', 'p') AND c.relnamespace::regnamespace::text {user} ORDER BY 1"
+        ))
+        .expect("tables");
+    for t in tables {
+        let t = t[0].clone().unwrap_or_default();
+        for row in conn.query(&format!("SELECT x::text FROM {t} x ORDER BY 1")).expect("rows") {
+            out.push_str(&format!("{t}: {}\n", row[0].clone().unwrap_or_default()));
+        }
+    }
+    out
+}
+
+/// Done when: for a generated migration, a down either refuses, or gives back the exact schema,
+/// privileges and rows from before the migration; and a refused or failed one changes nothing.
+#[test]
+fn a_down_either_refuses_or_gives_back_what_was_before() {
+    let (cases, wanted) = if postgres_dsn().is_some() { (60, 15) } else { (16, 3) };
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut ran, mut refused) = (0, 0);
+    for case in 0..cases {
+        let steps: Vec<&str> =
+            (0..1 + rng.pick(3)).map(|_| POOL[rng.pick(POOL.len())]).filter(|s| *s != "DROP TYPE r" || postgres_dsn().is_some()).collect();
+        let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
+        let base = if postgres_dsn().is_some() { format!("{BASE}\n{PG_BASE}") } else { BASE.to_owned() };
+        let env = Env::new(&[&base], true);
+        env.batch("INSERT INTO t VALUES (1, 5, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL); INSERT INTO u VALUES (1)");
+        let before = snapshot(&env);
+        env.m.write("2_m2.sql", &file2);
+        if migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).is_err() {
+            continue; // an impossible sequence (a column dropped and then used, ...)
+        }
+        let after_up = snapshot(&env);
+        ran += 1;
+        match env.one() {
+            Ok(report) => {
+                assert!(report.applied, "case {case} {steps:?}");
+                assert_eq!(snapshot(&env), before, "case {case} {steps:?}: the down ran and did not give back what was before");
+            }
+            Err(e) => {
+                refused += 1;
+                assert_eq!(snapshot(&env), after_up, "case {case} {steps:?}: the down was refused or failed ({e}) and changed something");
+            }
+        }
+    }
+    assert!(ran >= wanted, "only {ran} of {cases} generated migrations applied");
+    assert!(refused > 0, "no generated migration was refused: the generator is not reaching what a down cannot undo");
+}
+
+/// A range type is not in the model (the server's constructor functions look like ordinary ones), so
+/// a down that undoes its creation or drop is refused and not accepted as undone.
+#[test]
+fn a_range_type_is_unmodelled() {
+    if postgres_dsn().is_none() {
+        return; // pgmem rejects CREATE TYPE ... AS RANGE
+    }
+    for (base, change, needle) in [
+        ("CREATE TABLE t (a int);", "CREATE TYPE r AS RANGE (subtype = int);", "2_m2.sql statement 1"),
+        ("CREATE TYPE r AS RANGE (subtype = int);", "DROP TYPE r;", "type r"),
+    ] {
+        let env = Env::new(&[base, change], true);
+        let err = env.one().expect_err("refused");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        assert_eq!(blockers.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockerKind::Unmodelled], "{change}");
+        assert!(blockers[0].message.contains(needle), "{change}: {}", blockers[0].message);
+        assert_eq!(env.versions(), ["1", "2"]);
+    }
 }

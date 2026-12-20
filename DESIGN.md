@@ -351,13 +351,19 @@ history rows are deleted in the plan's last transaction (a `schema_migrations` t
 the history never says more than the schema has. The diff policy (`skip`) is not applied.
 
 A down destroys data, so the rule is turned around: **a down runs without a flag only when every
-statement of the undone files is of a kind the model covers and is known to lose nothing.** Everything
-else refuses and names its flag. Each statement is classified from its tokens (the splitter's view:
-quoted text and comments are not keywords, so `UPDATE/**/t` and `WITH x AS(DELETE ...)` are seen); it
-is never parsed into the model. A kind is *covered* when the plan undoes it from the catalog: creating
-and altering tables, columns, constraints, indexes, views, materialized views, functions, procedures,
-sequences, types, domains, schemas and extensions, comments on those, and session statements such as
-`SET`. Five things stop a down, each overridden by its own flag and none by another:
+statement of the undone files is on the list of what the model covers and is known to lose nothing.**
+Everything else refuses and names its flag. The list is an allow-list: the statements, the `ALTER`
+subcommands and the forms of `CREATE TYPE` that are covered are named in code (`down_statements`),
+and whatever is not named is not covered. Each statement is classified from its tokens (the
+splitter's view: quoted text and comments are not keywords, so `UPDATE/**/t` and
+`WITH x AS(DELETE ...` are seen); it is never parsed into the model. Covered: `CREATE` of tables,
+indexes, views, functions, procedures, sequences, domains, schemas (the name alone), extensions,
+`TYPE ... AS ENUM` and `AS (...)`; `ALTER TABLE` adding, renaming, validating, attaching and detaching,
+dropping constraints, a column's type, default, `NOT NULL`, identity, generation, storage and
+compression, `SET (...)` of table options, `SET LOGGED`; the matching `ALTER` of views, indexes,
+sequences, enums, domains, functions, schemas and extensions; `DROP` of those; `COMMENT ON` them;
+and `SET`, `LOCK`, `REFRESH` and the like. Six things stop a down, each overridden by its own flag
+and none by another:
 
 - **Irreversible steps.** What the undone files destroyed or may have, which the plan cannot restore:
   - from the net difference between the target state and the live one: a dropped table or column, a
@@ -367,21 +373,36 @@ sequences, types, domains, schemas and extensions, comments on those, and sessio
     values stored in it), a dropped sequence or identity (its position);
   - from the statements, because the net difference can hide them (a column dropped and added again in
     one file): any `DROP TABLE`, any `DROP COLUMN` (a generated one too: the statement is read, not
-    the column), any `USING`, any `DROP ... CASCADE`, `ALTER SEQUENCE ... RESTART`, `INSERT`, `UPDATE`,
-    `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a `WITH` that has one of them;
-  - what cannot be told: `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, a `WITH` without a data keyword
-    (a function can do anything), reported as `unknown_effect`.
+    the column), any `USING`, any `DROP ... CASCADE`, `ALTER SEQUENCE` or an identity `RESTART`,
+    `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a `WITH` that has one of them; every
+    type change of a column that is changed more than once in the undone files (a type narrowed and
+    changed back, within a file or across files, loses what the net difference does not show; a
+    column changed once is judged by the net difference, which says whether the type widens); each
+    statement beyond what the net difference shows, so the list a caller accepts is not shorter than
+    what was done;
+  - what cannot be told: `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, a `WITH` without a data keyword,
+    `CREATE TABLE ... AS`, a materialized view whose query calls a function (a function can do
+    anything), reported as `unknown_effect`.
 
   The plan recreates the structure without the data, says so in a comment, and runs only with
   `--allow-irreversible`. Every kind of change is decided in a `match` with no wildcard, so a new one
   does not compile until it is decided.
-- **What pgmig does not model.** A statement of an undone file that creates or drops a trigger, a
-  policy, a statistics object, a role or anything else not covered, changes row security (enable,
-  disable, force), owner, tablespace or schema of an object, or grants or revokes: the plan does not
-  undo it and the history row would be deleted all the same. Each is named in the output and refused
-  without `--allow-unmodelled`. A table the plan makes again that has row security, policies, triggers
-  or privileges in the state the down returns to comes back without them, and says so under the same
-  flag. An unknown first keyword is unmodelled.
+- **What pgmig does not model.** A statement of an undone file that is not on the list: a trigger, a
+  policy, a statistics object, a role, a range or base type, a schema with elements or an owner, row
+  security (enable, disable, force), an owner, tablespace or schema change, `SET STATISTICS` or `SET
+  (...)` on a column, a grant or revoke, any unknown first keyword. The plan does not undo it and
+  the history row would be deleted all the same; each is named in the output and refused without
+  `--allow-unmodelled`. So are the things the plan can only do without what the object had:
+  - every object the plan creates (tables, views, materialized views, functions, procedures,
+    sequences, types, domains, schemas) that had privileges in the state the down returns to, and
+    every table that had row security, policies or triggers: it comes back without them; an object the
+    plan drops and makes again is also looked at in the live database;
+  - an object the plan replaces in place (`CREATE OR REPLACE`) whose live privileges differ from those
+    it had, since the replacement keeps the live ones;
+  - a range or base type that the state to return to has and the live database has not;
+  - what `--schema`, `--include` and `--exclude` leave out: the two replays are also compared
+    unfiltered, and a difference in what is left out is refused, since the history row would go
+    while those objects stay.
 - **Data the plan would destroy.** Before anything executes, each step of the plan that destroys
   data now present gets a query: a table dropped is empty, a column dropped is all `NULL`, a column
   whose type changes converts to the old type and back to the same value, a removed enum value is
