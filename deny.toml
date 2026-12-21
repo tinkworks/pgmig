@@ -27,6 +27,20 @@ allow = [
 # The bundled Mozilla root certificates (TLS without `sslrootcert`) are published as data.
 exceptions = [
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # The workspace's own crates are FSL-1.1-ALv2, allowed for these crates only, never for a dependency.
+    { crate = "pgmig", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-cli", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-config", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-conn", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-diff", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-ffi", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-inspect", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-lint", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-migrate", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-model", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-plan", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-shadow", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmig-sql", allow = ["FSL-1.1-ALv2"] },
 ]
 
 [bans]
