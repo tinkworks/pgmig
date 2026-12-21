@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### License
+
+- pgmig is now licensed under FSL-1.1-ALv2 (`LICENSE-FSL.md`), not Apache-2.0: the source is available and each version becomes Apache-2.0 two years after its release. Versions already on crates.io (0.1.0, 0.2.0, 0.2.1) keep their Apache-2.0 license.
+
 ### Added
 
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
