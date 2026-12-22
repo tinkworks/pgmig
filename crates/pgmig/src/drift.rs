@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::migrate_status::{StatusIssue, read_status};
 use crate::{
-    Change, Conn, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, check_no_imports, diff_with_casts, inspect, migrate_apply,
-    open_model, plan_with, split_migration,
+    Change, Conn, MigrationDir, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, check_no_imports, diff_with_casts, inspect,
+    migrate_apply, open_model, plan_with, split_migration,
 };
 
 /// What a live database is compared with.
@@ -120,36 +120,8 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
 fn replay_applied(target: &str, dir: &Path, shadow: &ShadowSpec, revisions_schema: &str) -> Result<(DriftHistory, Shadow)> {
     let (status, d, rows) = read_status(target, dir, revisions_schema)?;
     check_no_imports(&d)?;
-    let mut sh = shadow.open()?;
-    let (mut replayed, mut partial) = (Vec::new(), Vec::new());
-    // The files with a row, in the order they ran.
-    let mut ran: Vec<_> = d
-        .files()
-        .iter()
-        .filter_map(|f| rows.iter().find(|s| pgmig_migrate::compare_versions(&s.revision.version, &f.version).is_eq()).map(|row| (f, row)))
-        .collect();
-    if !ran.is_empty() {
-        let mut conn = pgmig_conn::Conn::connect(target)?;
-        if let Some(table) = pgmig_migrate::revisions::Table::open(&mut conn, revisions_schema)? {
-            let order = table.versions_by_execution(&mut conn)?;
-            let position = |v: &str| order.iter().position(|o| pgmig_migrate::compare_versions(o, v).is_eq()).unwrap_or(usize::MAX);
-            // Stable: ties keep version (directory) order.
-            ran.sort_by_key(|(_, row)| position(&row.revision.version));
-        }
-    }
-    for (f, row) in ran {
-        let r = &row.revision;
-        let mut file = split_migration(&d, f)?;
-        if !r.is_complete() {
-            if r.applied == 0 {
-                continue;
-            }
-            file.statements.truncate(r.applied as usize);
-            partial.push(f.name.clone());
-        }
-        migrate_apply::run_file(sh.conn(), &d.path.join(&f.name), &file)?;
-        replayed.push(f.name.clone());
-    }
+    let mut conn = pgmig_conn::Conn::connect(target)?;
+    let (replayed, partial, sh) = replay_rows(&mut conn, &d, &rows, &|_| true, shadow, revisions_schema)?;
     let mut warnings = Vec::new();
     if status.revisions_table.is_none() {
         warnings.push(format!("no revisions table in {revisions_schema}: the expected state is an empty database"));
@@ -173,4 +145,49 @@ fn replay_applied(target: &str, dir: &Path, shadow: &ShadowSpec, revisions_schem
         warnings,
     };
     Ok((history, sh))
+}
+
+/// The files of `d` with a row in `rows` whose version `keep` accepts, replayed in a fresh shadow
+/// database in the order they ran on `conn`'s database: the names replayed, the names of those
+/// replayed only in part, and the shadow. A file with a complete row is replayed whole; one that
+/// stopped part way only up to the statements its row records as applied.
+pub(crate) fn replay_rows(
+    conn: &mut Conn,
+    d: &MigrationDir,
+    rows: &[pgmig_migrate::revisions::Stored],
+    keep: &dyn Fn(&str) -> bool,
+    shadow: &ShadowSpec,
+    revisions_schema: &str,
+) -> Result<(Vec<String>, Vec<String>, Shadow)> {
+    let mut sh = shadow.open()?;
+    let (mut replayed, mut partial) = (Vec::new(), Vec::new());
+    // The files with a row, in the order they ran.
+    let mut ran: Vec<_> = d
+        .files()
+        .iter()
+        .filter_map(|f| rows.iter().find(|s| pgmig_migrate::compare_versions(&s.revision.version, &f.version).is_eq()).map(|row| (f, row)))
+        .filter(|(f, _)| keep(&f.version))
+        .collect();
+    if !ran.is_empty()
+        && let Some(table) = pgmig_migrate::revisions::Table::open(conn, revisions_schema)?
+    {
+        let order = table.versions_by_execution(conn)?;
+        let position = |v: &str| order.iter().position(|o| pgmig_migrate::compare_versions(o, v).is_eq()).unwrap_or(usize::MAX);
+        // Stable: ties keep version (directory) order.
+        ran.sort_by_key(|(_, row)| position(&row.revision.version));
+    }
+    for (f, row) in ran {
+        let r = &row.revision;
+        let mut file = split_migration(d, f)?;
+        if !r.is_complete() {
+            if r.applied == 0 {
+                continue;
+            }
+            file.statements.truncate(r.applied as usize);
+            partial.push(f.name.clone());
+        }
+        migrate_apply::run_file(sh.conn(), &d.path.join(&f.name), &file)?;
+        replayed.push(f.name.clone());
+    }
+    Ok((replayed, partial, sh))
 }

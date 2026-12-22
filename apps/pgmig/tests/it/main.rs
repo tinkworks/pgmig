@@ -13,6 +13,7 @@ mod json;
 mod lint;
 mod lock_safe_constraints;
 mod migrate;
+mod migrate_down;
 mod plan_options;
 mod policy;
 mod rename_hints;

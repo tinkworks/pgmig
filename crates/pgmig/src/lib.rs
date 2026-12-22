@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 
 pub mod api;
 pub mod clean;
+mod down_statements;
 pub mod drift;
 pub mod edit;
 mod files;
 pub mod filter;
 mod hints;
 pub mod migrate_apply;
+pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
 pub mod saved_plan;
@@ -33,6 +35,9 @@ pub use hints::{UnusedHint, rename_hints, renamed_copy};
 pub use migrate_apply::{
     ApplyOptions, ExecOrder, FailedAssertion, FileReport, FileStatus, LockMode, MigrateApplyReport, MigrationOutcome, StatementTiming,
     TxMode, migrate_apply,
+};
+pub use migrate_down::{
+    Blocker, BlockerKind, DownCheck, DownOptions, DownTarget, Irreversible, MigrateDown, RolledBack, Unmodelled, migrate_down,
 };
 pub use migrate_maintain::{
     Guard, ListedMigration, MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateShow, MissingRevision, RebasedFile, RevisionStatus,
@@ -248,6 +253,10 @@ pub enum Error {
     /// `migrate set` would drop or overwrite history that records a complete migration.
     #[error("{table}: `migrate set {version}` would {}; pass --force to do it anyway", .reasons.join("; "))]
     NeedsForce { table: String, version: String, reasons: Vec<String> },
+    /// `migrate down` was not run: the history, the database or the data stand in its way (see
+    /// [`migrate_down`]); nothing was changed.
+    #[error("migrate down was not run: {}", migrate_down::blocker_messages(.blockers))]
+    DownBlocked { blockers: Vec<Blocker> },
     /// `--verify`: the plan, applied in a shadow database to a copy of the current state, leaves
     /// changes to make (other than those the policy skips).
     #[error("{}", verify::remaining_message(.remaining))]
@@ -891,10 +900,19 @@ impl Migrator {
     ///   and finished it by hand;
     /// - `set` to an earlier version is how a service steps its history back after undoing a
     ///   migration by hand (`down`): the later rows are deleted, which needs `force` for rows that
-    ///   record a complete migration, and `apply` then runs those files again. pgmig computes no
-    ///   down SQL yet (`migrate down` is tinkworks/pgmig#70).
+    ///   record a complete migration, and `apply` then runs those files again. [`Migrator::down`]
+    ///   computes that undoing instead.
     pub fn set(&mut self, version: &str, opts: &SetOptions) -> Result<MigrateSet> {
         migrate_status::set_on_conn(&mut self.conn, &self.dir, version, opts)
+    }
+
+    /// Undo the newest embedded migrations with SQL computed from the database: [`migrate_down`]
+    /// without a directory or a conninfo, over the caller's session. `shadow` replays the embedded
+    /// files; `opts` says which objects are managed. A down that is refused (irreversible steps,
+    /// data it would destroy, a database that is not as the history says) is
+    /// [`Error::DownBlocked`]; `DownOptions { dry_run: true, .. }` reports instead of refusing.
+    pub fn down(&mut self, shadow: &ShadowSpec, opts: &Options, down: &DownOptions) -> Result<MigrateDown> {
+        migrate_down::down_on_conn(&mut self.conn, &self.dir, shadow, opts, down)
     }
 
     /// The caller's connection back, as it was given ([`Conn::into_client`] for the client itself).

@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DriftCheck, Error, Expected, Guard, ImportLayout,
-    ImportedMigration, Kept, MigrateApplyReport, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet, MigrateShow,
-    MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source, Suggestion,
-    SumFile, UnusedHint, filter::PatternError,
+    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
+    ImportedMigration, Kept, MigrateApplyReport, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet,
+    MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source,
+    Suggestion, SumFile, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -586,6 +586,24 @@ pub struct MigrateSetRequest {
 
 pub type MigrateSetResponse = MigrateSet;
 
+/// `migrate down`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateDownRequest {
+    pub target: String,
+    pub dir: PathBuf,
+    /// Replays the directory; a fresh embedded or real Postgres shadow database.
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    /// Which objects are managed, and the revisions schema.
+    #[serde(default)]
+    pub options: Options,
+    #[serde(default)]
+    pub down: DownOptions,
+}
+
+pub type MigrateDownResponse = MigrateDown;
+
 /// `drift check`: `target` compared with exactly one of `dir` (the migration directory at the
 /// version the target's revisions table records, in `options.revisions_schema`) and `to` (any
 /// state).
@@ -764,6 +782,9 @@ pub enum ErrorCode {
     SchemaMigrationsVersion,
     /// `migrate set` would drop or overwrite a complete migration's history without `force`.
     NeedsForce,
+    /// `migrate down` was not run: irreversible steps, data it would destroy, a database that is not
+    /// as the history says, or a history it cannot trust. Nothing was changed.
+    DownBlocked,
     /// `verify`: the plan, applied in a shadow database to a copy of the current state, failed or
     /// did not make the desired state; the target was not changed and no migration was written. `verify` says which.
     VerifyFailed,
@@ -832,6 +853,7 @@ impl ErrorCode {
             ErrorCode::SchemaMigrationsConflict => "schema_migrations_conflict",
             ErrorCode::SchemaMigrationsVersion => "schema_migrations_version",
             ErrorCode::NeedsForce => "needs_force",
+            ErrorCode::DownBlocked => "down_blocked",
             ErrorCode::VerifyFailed => "verify_failed",
             ErrorCode::SavedPlan => "saved_plan",
             ErrorCode::PlanStale => "plan_stale",
@@ -1014,6 +1036,7 @@ impl From<&Error> for ApiError {
             Error::SchemaMigrationsConflict { .. } => err(ErrorCode::SchemaMigrationsConflict),
             Error::SchemaMigrationsVersion { path, .. } => err(ErrorCode::SchemaMigrationsVersion).at(path, None),
             Error::NeedsForce { .. } => err(ErrorCode::NeedsForce),
+            Error::DownBlocked { .. } => err(ErrorCode::DownBlocked),
             Error::VerifyFailed { remaining } => {
                 let mut e = err(ErrorCode::VerifyFailed);
                 e.verify =
@@ -1253,6 +1276,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::SchemaMigrationsConflict { .. }
         | Error::SchemaMigrationsVersion { .. }
         | Error::NeedsForce { .. }
+        | Error::DownBlocked { .. }
         | Error::VerifyFailed { .. }
         | Error::VerifyStatement { .. }
         | Error::VerifySetup { .. }
@@ -1384,6 +1408,11 @@ pub fn migrate_baseline(req: &MigrateBaselineRequest) -> Result<MigrateBaselineR
 /// [`crate::migrate_status`].
 pub fn migrate_status(req: &MigrateStatusRequest) -> Result<MigrateStatusResponse, ApiError> {
     Ok(crate::migrate_status(&req.target, &req.dir, &req.revisions_schema)?)
+}
+
+/// [`crate::migrate_down`].
+pub fn migrate_down(req: &MigrateDownRequest) -> Result<MigrateDownResponse, ApiError> {
+    Ok(crate::migrate_down(&req.target, &req.dir, &req.shadow, &req.options, &req.down)?)
 }
 
 /// [`crate::migrate_set`].
@@ -1750,6 +1779,7 @@ mod tests {
             SchemaMigrationsConflict,
             SchemaMigrationsVersion,
             NeedsForce,
+            DownBlocked,
         ] {
             assert_eq!(serde_json::to_string(&code).expect("serialize"), format!("\"{}\"", code.as_str()));
         }
