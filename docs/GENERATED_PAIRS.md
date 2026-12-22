@@ -16,10 +16,21 @@ It runs on pgmem by default and on Postgres when `PGMIG_TEST_DSN` is set, like e
 
 ## Running it
 
-In CI the pairs are part of the test suite: `generated::shard_0` to `shard_7` run 48 pairs from
-seed 226000 (about 6 pairs per shard at roughly 2 s each in the unoptimized test build on pgmem,
-far less on Postgres), in the `rust` job on pgmem and in the `postgres` job on every Postgres
-version it runs.
+In CI the pairs are part of the test suite: `generated::shard_0` to `shard_7` run 48 fixed pairs
+(about 6 pairs per shard at roughly 2 s each in the unoptimized test build on pgmem, far less on
+Postgres), in the `rust` job on pgmem and in the `postgres` job on every Postgres version it runs.
+Of these, 44 (`CI_SEEDS`) were chosen because they pass and because together they have every kind of
+change that at least 2 of 2,000 random pairs have; a unit test fails when they no longer do. They
+must pass: a known failure among them counts as new. The other 4 (`CI_REFUSED_SEEDS`) are one plan
+the planner refuses for each documented limit.
+
+A change to the generator changes what every seed means. Choose CI's pairs again then, and paste
+what it prints over the two lists:
+
+```bash
+cargo nextest run --cargo-profile release --profile generated -p pgmig --features shadow \
+  --test it --run-ignored only -E 'test(=generated::pick_ci_pairs)' --success-output final
+```
 
 By hand, with a seed and a count of your own (pair `i` has seed `PGMIG_GEN_SEED + i`):
 
@@ -42,8 +53,8 @@ gh workflow run ci.yml -f job=all -f test='test(/^generated::shard_/)' -f gen_se
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `PGMIG_GEN_SEED` | seed of the first pair | 226000 |
-| `PGMIG_GEN_COUNT` | number of pairs, over the 8 shards | 48 |
+| `PGMIG_GEN_SEED` | seed of the first pair | 226000; with no count either, CI's pairs |
+| `PGMIG_GEN_COUNT` | number of pairs, over the 8 shards | 48; with no seed either, CI's pairs |
 | `PGMIG_GEN_SHRINK_SECS` | time to shrink the first failing pair of each kind; 0 turns shrinking off | 60 |
 
 Replay one pair with `PGMIG_GEN_SEED=<its seed> PGMIG_GEN_COUNT=1`: it runs in `shard_0`.
@@ -52,10 +63,12 @@ Replay one pair with `PGMIG_GEN_SEED=<its seed> PGMIG_GEN_COUNT=1`: it runs in `
 
 A failing pair prints its seed, the plan options (as a corpus case's `options.toml`), `from.sql`,
 `to.sql`, the plan and the error. Then it is shrunk: whole objects are removed from both sides, an
-object is made the same on both sides, and columns, constraints, partitions, defaults, `NOT NULL`
-and comments are removed, one at a time, keeping each step that still fails the same way (the
-same stage, and the same message with names and numbers blanked). The smallest pair is printed
-after the first. Pairs that fail the same way are counted, with their seeds, not printed again.
+object is made the same on both sides, and columns, constraints, partitions, defaults, `NOT NULL`,
+identities and comments are removed, one at a time, keeping each step that still fails the same way
+(the same stage, and the same first line of the message with numbers blanked). When only the
+fingerprint differs, that line names the kinds of object that differ, and the lines after it say
+how. The smallest pair is printed after the first. Pairs that fail the same way are counted, with
+their seeds, not printed again.
 
 A failure is one of:
 
@@ -64,9 +77,10 @@ A failure is one of:
 - **known**: it matches an entry of `KNOWN` in `generated.rs`, an open issue with a test that tells
   its failures apart (pgmem-only entries count on pgmem only). Counted under the issue; the test
   passes. When the issue is fixed, remove its entry.
-- **refused**: the planner declined with `unsupported changes` and a reason (a domain's base type,
-  a composite attribute in use, an enum value in use, a table's partitioning). That is a
-  documented limit, not a broken round trip. Counted; the test passes.
+- **refused**: the planner declined with `unsupported changes` for one of four documented limits
+  (`LIMITS`: a domain's base type, a composite attribute in use, an enum value in use, a table's
+  partitioning), and the pair has that change. Counted; the test passes. A refusal for any other
+  reason is a failure.
 
 A failure on pgmem that passes on Postgres is pgmem's: file it on tinkworks/pgmem and add a
 pgmem-only `KNOWN` entry with its number.
@@ -83,7 +97,8 @@ Two schemas, `public` and `app` (created when something is in it), and in them:
   the column's type) and foreign keys to a table's single-column primary key, with `ON DELETE`
   actions; named or left to Postgres to name;
 - **indexes**: b-tree on 1 to 3 columns, `DESC`, unique, hash, `lower(text)` expressions, partial;
-- **sequences**: `AS` type, start, increment, cache, `CYCLE`, `OWNED BY`;
+- **sequences**: `AS` type, start, increment, cache, `CYCLE`, `OWNED BY` a column in the same schema
+  (half of those in `from` are also that column's default, as `serial` makes them);
 - **enums**, **domains** (base type, default, `NOT NULL`, check) and **composite types**;
 - **views** over a table's columns, with or without a `WHERE`;
 - **functions** in SQL of one argument (`integer`, `bigint`, `text`), with volatility, `STRICT`, and
@@ -91,10 +106,11 @@ Two schemas, `public` and `app` (created when something is in it), and in them:
 - **partitioned tables**, by range or list on an integer column, with partitions and a default
   partition.
 
-Edits add, drop or change any of these, and move an object to the other schema. A reference to
-an object that is gone (a foreign key to a dropped table, an index on a dropped column, a column of
-a dropped enum's type) drops the feature that holds it, or falls back to `text` for a type, so
-every edited schema loads.
+Edits add, drop or change any of these, and move an object to the other schema. When a column or
+table that owns a sequence goes, the sequence goes too in half of the pairs and stays in the
+others. A reference to an object that is gone (a foreign key to a dropped table, an index on a
+dropped column, a column of a dropped enum's type) drops the feature that holds it, or falls back to
+`text` for a type, so every edited schema loads.
 
 The plan options `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints` and
 `set_not_null_via_check` are each on for about one pair in five.

@@ -5,27 +5,36 @@
 //!
 //! The pairs run as `SHARDS` tests (`generated::shard_N`, pair `i` in shard `i % SHARDS`).
 //! `PGMIG_GEN_SEED` and `PGMIG_GEN_COUNT` choose the pairs (pair `i` has seed `PGMIG_GEN_SEED + i`, so
-//! `PGMIG_GEN_SEED=<seed> PGMIG_GEN_COUNT=1` replays one); without them CI's fixed seed runs.
+//! `PGMIG_GEN_SEED=<seed> PGMIG_GEN_COUNT=1` replays one); without them CI's fixed pairs run.
 //! A failing pair is shrunk for up to `PGMIG_GEN_SHRINK_SECS` seconds.
 //!
 //! A failure that is an open bug listed in [`KNOWN`] is counted under its issue, and a plan the planner
-//! refuses (`unsupported changes`) is counted as refused: neither fails the run, so it reports new
-//! bugs only.
+//! refuses for a documented limit ([`LIMITS`]) is counted as refused: neither fails a run by hand, so it
+//! reports new bugs only. CI's pairs were chosen to pass, or for such a refusal: there both fail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use pgmig::{PlanOptions, diff, diff_with_casts, fingerprint, inspect, plan_with};
+use pgmig::{Model, PlanOptions, diff, diff_with_casts, fingerprint, inspect, plan_with};
+use pgmig_model::canonical;
+use pgmig_plan::Error;
 
 use crate::support::{TestDb, backend_name, postgres_dsn, shadow};
 
-/// CI's fixed seed (the issue that asked for the generator).
+/// The first seed of a run by hand without one (the issue that asked for the generator).
 const DEFAULT_SEED: u64 = 226_000;
-/// Pairs CI runs on pgmem: each costs about 2 s in the unoptimized test build.
-const DEFAULT_COUNT_PGMEM: u64 = 48;
-/// Pairs CI runs on each Postgres version.
-const DEFAULT_COUNT_POSTGRES: u64 = 48;
+const DEFAULT_COUNT: u64 = 48;
+/// The pairs CI runs: seeds whose pairs pass, chosen by `pick_ci_pairs` so that together they have
+/// every kind of change ([`kinds`]) that random pairs often have. A change to the generator changes
+/// what a seed means: pick again then.
+const CI_SEEDS: &[u64] = &[
+    226_001, 226_006, 226_087, 226_103, 226_106, 226_122, 226_123, 226_134, 226_175, 226_233, 226_260, 226_377, 226_411, 226_424, 226_487,
+    226_533, 226_586, 226_678, 226_686, 226_730, 226_816, 226_872, 226_926, 226_972, 227_082, 227_154, 227_158, 227_201, 227_202, 227_218,
+    227_239, 227_259, 227_351, 227_416, 227_511, 227_525, 227_526, 227_568, 227_640, 227_723, 227_733, 227_859, 227_948, 227_984,
+];
+/// One pair for each documented limit ([`LIMITS`]), also run by CI: the planner must refuse no other.
+const CI_REFUSED_SEEDS: &[u64] = &[226_000, 226_162, 226_205, 226_828];
 const DEFAULT_SHRINK_SECS: u64 = 60;
 
 // ---------------------------------------------------------------------------------------------
@@ -505,12 +514,9 @@ impl Render<'_> {
         }
         for (k, o) in &s.objs {
             if let Obj::Sequence(sq) = o
-                && let Some((tk, col)) = &sq.owned_by
-                && let Some(t) = s.table(tk)
-                && t.schema == sq.schema
-                && t.cols.iter().any(|c| &c.name == col)
+                && let Some((tk, col)) = self.sequence_owner(sq)
             {
-                self.line(&format!("ALTER SEQUENCE {} OWNED BY {}.{col};", q(sq.schema, k), q(t.schema, tk)));
+                self.line(&format!("ALTER SEQUENCE {} OWNED BY {}.{col};", q(sq.schema, k), q(sq.schema, tk)));
             }
         }
         for (k, o) in &s.objs {
@@ -544,35 +550,45 @@ impl Render<'_> {
         self.out
     }
 
+    fn identity(c: &Column) -> Option<bool> {
+        c.identity.filter(|_| matches!(c.ty, Ty::Int2 | Ty::Int4 | Ty::Int8))
+    }
+
+    /// The default a column renders with: none beside an identity, or when it doesn't fit the type.
+    fn default(&self, c: &Column) -> Option<String> {
+        if Self::identity(c).is_some() {
+            return None;
+        }
+        let kind = self.ty(&c.ty).1;
+        match c.default.as_ref()? {
+            ColDefault::Literal(v) => Self::literal(&kind, *v),
+            ColDefault::Next(seq) => match self.s.objs.get(seq) {
+                Some(Obj::Sequence(sq)) if kind == Kind::Int => Some(format!("nextval('{}')", q(sq.schema, seq))),
+                _ => None,
+            },
+        }
+    }
+
+    /// The table (by key) and column that own a sequence, when both exist and Postgres allows it.
+    fn sequence_owner<'t>(&self, sq: &'t Sequence) -> Option<(&'t String, &'t String)> {
+        let (tk, col) = sq.owned_by.as_ref()?;
+        let t = self.s.table(tk)?;
+        (t.schema == sq.schema && t.cols.iter().any(|c| &c.name == col)).then_some((tk, col))
+    }
+
     fn table(&mut self, key: &str, t: &Table) {
         let name = q(t.schema, key);
         let mut items = Vec::new();
         for c in &t.cols {
-            let (ty, kind) = self.ty(&c.ty);
-            let mut sql = format!("{} {ty}", c.name);
-            let identity = c.identity.filter(|_| matches!(c.ty, Ty::Int2 | Ty::Int4 | Ty::Int8));
-            if let Some(always) = identity {
+            let mut sql = format!("{} {}", c.name, self.ty(&c.ty).0);
+            if let Some(always) = Self::identity(c) {
                 sql.push_str(if always { " GENERATED ALWAYS AS IDENTITY" } else { " GENERATED BY DEFAULT AS IDENTITY" });
             }
             if c.not_null {
                 sql.push_str(" NOT NULL");
             }
-            if identity.is_none() {
-                match &c.default {
-                    Some(ColDefault::Literal(v)) => {
-                        if let Some(lit) = Self::literal(&kind, *v) {
-                            let _ = write!(sql, " DEFAULT {lit}");
-                        }
-                    }
-                    Some(ColDefault::Next(seq)) => {
-                        if let Some(Obj::Sequence(sq)) = self.s.objs.get(seq)
-                            && kind == Kind::Int
-                        {
-                            let _ = write!(sql, " DEFAULT nextval('{}')", q(sq.schema, seq));
-                        }
-                    }
-                    None => {}
-                }
+            if let Some(d) = self.default(c) {
+                let _ = write!(sql, " DEFAULT {d}");
             }
             items.push(sql);
         }
@@ -627,23 +643,25 @@ impl Render<'_> {
         }
     }
 
+    /// The schema and column a foreign key references, when it can.
+    fn fk_target(&self, t: &Table, fk: &Fk) -> Option<(&'static str, String)> {
+        let col = t.cols.iter().find(|c| c.name == fk.col)?;
+        let (rcol, rty) = self.single_pk(&fk.table)?;
+        let (ty, kind) = self.ty(&col.ty);
+        let compatible = ty == rty || (kind == Kind::Int && ["smallint", "integer", "bigint"].contains(&rty.as_str()));
+        compatible.then_some((self.s.table(&fk.table)?.schema, rcol))
+    }
+
     fn foreign_keys(&mut self, key: &str, t: &Table) {
         for fk in &t.fks {
-            let Some(col) = t.cols.iter().find(|c| c.name == fk.col) else { continue };
-            let Some(rt) = self.s.table(&fk.table) else { continue };
-            let Some((rcol, rty)) = self.single_pk(&fk.table) else { continue };
-            let (ty, kind) = self.ty(&col.ty);
-            let compatible = ty == rty || (kind == Kind::Int && ["smallint", "integer", "bigint"].contains(&rty.as_str()));
-            if !compatible {
-                continue;
-            }
+            let Some((rschema, rcol)) = self.fk_target(t, fk) else { continue };
             let name = if fk.named { format!(" CONSTRAINT {}", fk.id) } else { String::new() };
             let action = ["", " ON DELETE CASCADE", " ON DELETE SET NULL", " ON DELETE RESTRICT"][usize::from(fk.on_delete % 4)];
             self.line(&format!(
                 "ALTER TABLE {} ADD{name} FOREIGN KEY ({}) REFERENCES {} ({rcol}){action};",
                 q(t.schema, key),
                 fk.col,
-                q(rt.schema, &fk.table)
+                q(rschema, &fk.table)
             ));
         }
     }
@@ -688,6 +706,216 @@ fn render(s: &Schema) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Which kinds of change a pair has, to choose CI's pairs by and to check what the edits do.
+
+/// What a schema renders to, as facts: `(kind, id)` to the id of the object the fact is about and a
+/// value. References that are left out when rendering are left out here too.
+type Facts = BTreeMap<(&'static str, String), (Option<(&'static str, String)>, String)>;
+
+fn facts(s: &Schema) -> Facts {
+    let r = Render { s, out: String::new() };
+    let mut out = Facts::new();
+    let mut put = |kind, id: String, of: Option<(&'static str, String)>, value: String| {
+        out.insert((kind, id), (of, value));
+    };
+    for (k, o) in &s.objs {
+        let (kind, parts): (&'static str, Vec<(&'static str, String)>) = match o {
+            Obj::Enum { labels, .. } => ("enum", vec![("enum values", labels.join(" "))]),
+            Obj::Domain(d) => {
+                let mut v = vec![("domain base", r.ty(&d.base).0)];
+                v.extend(d.not_null.then(|| ("domain not null", String::new())));
+                v.extend(d.default.and_then(|v| Render::literal(&r.ty(&d.base).1, v)).map(|v| ("domain default", v)));
+                v.extend(d.check.map(|c| ("domain check", Render::check_expr("VALUE", &r.ty(&d.base).1, c))));
+                ("domain", v)
+            }
+            Obj::Composite { attrs, .. } => {
+                for (a, ty) in r.composite_attrs(attrs) {
+                    put("attribute", format!("{k}.{a}"), Some(("composite", k.clone())), String::new());
+                    put("attribute type", format!("{k}.{a}"), Some(("attribute", format!("{k}.{a}"))), ty);
+                }
+                ("composite", vec![])
+            }
+            Obj::Sequence(sq) => {
+                let mut v = vec![
+                    ("sequence type", r.ty(&sq.ty).0),
+                    ("sequence start", sq.start.to_string()),
+                    ("sequence increment", sq.increment.to_string()),
+                    ("sequence cache", sq.cache.to_string()),
+                ];
+                v.extend(sq.cycle.then(|| ("sequence cycle", String::new())));
+                v.extend(r.sequence_owner(sq).map(|(t, c)| ("sequence owner", format!("{t}.{c}"))));
+                ("sequence", v)
+            }
+            Obj::Function(f) => {
+                let mut v = vec![
+                    ("function body", f.body.to_string()),
+                    ("function volatility", (f.volatility % 3).to_string()),
+                    ("function argument", r.ty(&f.arg).0),
+                    ("function result", r.ty(&f.ret).0),
+                ];
+                v.extend(f.strict.then(|| ("function strict", String::new())));
+                ("function", v)
+            }
+            Obj::Index(ix) => {
+                let mut one = Render { s, out: String::new() };
+                one.index(k, ix);
+                if one.out.is_empty() {
+                    continue;
+                }
+                let mut v = vec![("index columns", ix.cols.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(" "))];
+                for (part, sql) in
+                    [("index unique", " UNIQUE "), ("index partial", " WHERE "), ("index expression", "lower("), ("index desc", " DESC")]
+                {
+                    v.extend(one.out.contains(sql).then(|| (part, String::new())));
+                }
+                ("index", v)
+            }
+            Obj::View(w) => {
+                if s.table(&w.table).is_none() {
+                    continue;
+                }
+                let mut v = vec![("view columns", w.cols.join(" "))];
+                v.extend(w.filter.then(|| ("view filter", String::new())));
+                ("view", v)
+            }
+            Obj::Table(t) => {
+                table_facts(&r, k, t, &mut put);
+                ("table", t.comment.iter().map(|c| ("table comment", c.to_string())).collect())
+            }
+        };
+        put(kind, k.clone(), None, String::new());
+        for (part, value) in parts {
+            put(part, k.clone(), Some((kind, k.clone())), value);
+        }
+        if let Some(schema) = o.clone().schema_mut() {
+            put("schema of an object", k.clone(), Some((kind, k.clone())), (*schema).to_owned());
+        }
+    }
+    out
+}
+
+fn table_facts(r: &Render<'_>, k: &str, t: &Table, put: &mut impl FnMut(&'static str, String, Option<(&'static str, String)>, String)) {
+    let table = Some(("table", k.to_owned()));
+    let part = r.partition_key(t);
+    let key = t.pk.as_ref().and_then(|pk| r.key_cols(t, &pk.cols));
+    for c in &t.cols {
+        let id = format!("{k}.{}", c.name);
+        let col = Some(("column", id.clone()));
+        put("column", id.clone(), table.clone(), String::new());
+        put("column type", id.clone(), col.clone(), r.ty(&c.ty).0);
+        let identity = Render::identity(c);
+        if c.not_null || identity.is_some() || key.iter().flatten().any(|n| n == &c.name) {
+            put("not null", id.clone(), col.clone(), String::new());
+        }
+        if let Some(d) = r.default(c) {
+            put("default", id.clone(), col.clone(), d);
+        }
+        if let Some(always) = identity {
+            put("identity", id.clone(), col.clone(), always.to_string());
+        }
+        if let Some(v) = c.comment {
+            put("column comment", id, col, v.to_string());
+        }
+    }
+    if let Some(cols) = key {
+        put("primary key", k.to_owned(), table.clone(), cols.join(" "));
+    }
+    for u in &t.uniques {
+        if let Some(cols) = r.key_cols(t, &u.cols) {
+            put("unique", u.id.clone(), table.clone(), cols.join(" "));
+        }
+    }
+    for c in &t.checks {
+        if let Some(kind) = r.col_kind(t, &c.col) {
+            put("check", c.id.clone(), table.clone(), Render::check_expr(&c.col, &kind, c.variant));
+        }
+    }
+    for fk in &t.fks {
+        if r.fk_target(t, fk).is_some() {
+            put("foreign key", fk.id.clone(), table.clone(), format!("{}", fk.on_delete % 4));
+        }
+    }
+    if let Some(p) = part {
+        put("partitioning", k.to_owned(), table, format!("{:?} {}", p.kind, p.key));
+        for x in &p.parts {
+            put("partition", x.name.clone(), Some(("partitioning", k.to_owned())), format!("{:?}", x.bound));
+        }
+    }
+}
+
+/// The kinds of change between the two sides: a kind of fact and whether it is added, dropped or
+/// changed. Facts of an object only one side has are left out: they come and go with it. Then some
+/// changes that depend on each other, and plan options that change how a change is made.
+fn kinds(pair: &(Schema, Schema), opts: &PlanOptions) -> BTreeSet<String> {
+    let (a, b) = (facts(&pair.0), facts(&pair.1));
+    let mut out = BTreeSet::new();
+    let mut add = |on: bool, what: &str| {
+        if on {
+            out.insert(what.to_owned());
+        }
+    };
+    let gone = |kind, id: &str| a.contains_key(&(kind, id.to_owned())) && !b.contains_key(&(kind, id.to_owned()));
+    let new = |kind, id: &str| b.contains_key(&(kind, id.to_owned())) && !a.contains_key(&(kind, id.to_owned()));
+    let changed = |kind, id: &str| {
+        let key = (kind, id.to_owned());
+        a.get(&key).zip(b.get(&key)).is_some_and(|(x, y)| x.1 != y.1)
+    };
+    for key in a.keys().chain(b.keys()) {
+        let (kind, id) = (key.0, key.1.as_str());
+        let of = a.get(key).or(b.get(key)).and_then(|f| f.0.clone());
+        if of.is_some_and(|of| !a.contains_key(&of) || !b.contains_key(&of)) {
+            continue;
+        }
+        add(gone(kind, id), &format!("{kind} dropped"));
+        add(new(kind, id), &format!("{kind} added"));
+        add(changed(kind, id), &format!("{kind} changed"));
+        if let (Some(Obj::Enum { labels: old, .. }), Some(Obj::Enum { labels: new, .. })) = (pair.0.objs.get(id), pair.1.objs.get(id))
+            && kind == "enum values"
+        {
+            let kept = old.iter().filter(|l| new.contains(l)).count();
+            add(kept < old.len() && new.len() < old.len(), "enum value dropped");
+            add(kept < old.len() && new.len() == old.len(), "enum value renamed");
+            add(kept == old.len() && new.len() > old.len() && new.last() == old.last(), "enum value added before another");
+        }
+        if kind == "column type" && changed(kind, id) {
+            add(gone("default", id) || new("default", id) || changed("default", id), "column type and default changed");
+        }
+        add(kind == "not null" && new(kind, id) && opts.set_not_null_via_check, "not null added through a check");
+        add(kind == "index" && new(kind, id) && opts.concurrent_indexes, "index added concurrently");
+        add(kind == "index" && gone(kind, id) && opts.concurrent_indexes, "index dropped concurrently");
+        add(["check", "foreign key"].contains(&kind) && new(kind, id) && opts.not_valid_constraints, "constraint added not valid");
+    }
+    for (k, o) in &pair.0.objs {
+        match o {
+            Obj::View(v) => add(gone("view", k) && gone("table", &v.table), "view dropped with its table"),
+            Obj::Sequence(q) => {
+                if let Some((t, c)) = (Render { s: &pair.0, out: String::new() }).sequence_owner(q) {
+                    let lost = if gone("table", t) {
+                        "table"
+                    } else if gone("column", &format!("{t}.{c}")) {
+                        "column"
+                    } else {
+                        continue;
+                    };
+                    add(true, &format!("{lost} dropped, sequence it owns {}", if gone("sequence", k) { "too" } else { "kept" }));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (s, there, what) in [(&pair.0, &gone as &dyn Fn(&'static str, &str) -> bool, "dropped"), (&pair.1, &new, "added")] {
+        for o in s.objs.values() {
+            let Obj::Table(t) = o else { continue };
+            for fk in &t.fks {
+                let key = there("primary key", &fk.table) && !there("table", &fk.table);
+                add(there("foreign key", &fk.id) && key, &format!("foreign key {what} with the key it references"));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // Generation and edits.
 
 struct Gen {
@@ -724,7 +952,7 @@ impl Gen {
 
     fn column(&mut self, s: &Schema) -> Column {
         let ty = self.ty(s);
-        let identity = (matches!(ty, Ty::Int4 | Ty::Int8) && self.rng.chance(10)).then(|| self.rng.chance(50));
+        let identity = (matches!(ty, Ty::Int4 | Ty::Int8) && self.rng.chance(20)).then(|| self.rng.chance(50));
         let default = if self.rng.chance(30) {
             let seqs = s.keys_where(|o| matches!(o, Obj::Sequence(_)));
             match self.rng.pick(&seqs) {
@@ -837,20 +1065,60 @@ impl Gen {
         })
     }
 
-    fn sequence(&mut self, s: &Schema) -> Sequence {
-        let owned_by = if self.rng.chance(30) {
-            self.rng.pick(&s.tables()).and_then(|tk| s.table(&tk).and_then(|t| self.rng.pick(&t.cols)).map(|c| (tk, c.name)))
-        } else {
-            None
-        };
+    /// A column to own a sequence of schema `schema`: Postgres wants the table in the same one.
+    fn owner(&mut self, s: &Schema, schema: &str) -> Option<(String, String)> {
+        let tables: Vec<String> = s.tables().into_iter().filter(|k| s.table(k).is_some_and(|t| t.schema == schema)).collect();
+        let tk = self.rng.pick(&tables)?;
+        let c = self.rng.pick(&s.table(&tk)?.cols)?;
+        Some((tk, c.name))
+    }
+
+    /// Give some of the sequences an owner, and half of those columns the sequence as their default,
+    /// as `serial` does. Called once the tables exist.
+    fn own_sequences(&mut self, s: &mut Schema) {
+        for k in s.keys_where(|o| matches!(o, Obj::Sequence(_))) {
+            let Some(Obj::Sequence(mut q)) = s.objs.get(&k).cloned() else { continue };
+            if !self.rng.chance(60) {
+                continue;
+            }
+            q.owned_by = self.owner(s, q.schema);
+            if let Some((tk, col)) = &q.owned_by
+                && self.rng.chance(50)
+                && let Some(Obj::Table(t)) = s.objs.get_mut(tk)
+                && let Some(c) = t.cols.iter_mut().find(|c| &c.name == col)
+            {
+                c.default = Some(ColDefault::Next(k.clone()));
+            }
+            s.objs.insert(k, Obj::Sequence(q));
+        }
+    }
+
+    /// After an edit: a sequence whose owner is gone goes too, half the time. Otherwise the plan has to
+    /// free it from the column first, or Postgres drops it with the column.
+    fn drop_orphans(&mut self, s: &mut Schema) {
+        for k in s.keys_where(|o| matches!(o, Obj::Sequence(_))) {
+            let Some(Obj::Sequence(q)) = s.objs.get_mut(&k) else { continue };
+            let Some((tk, col)) = q.owned_by.clone() else { continue };
+            if s.table(&tk).is_some_and(|t| t.cols.iter().any(|c| c.name == col)) {
+                continue;
+            }
+            if self.rng.chance(50) {
+                s.objs.remove(&k);
+            } else if let Some(Obj::Sequence(q)) = s.objs.get_mut(&k) {
+                q.owned_by = None;
+            }
+        }
+    }
+
+    fn sequence(&mut self) -> Sequence {
         Sequence {
             schema: self.schema_name(),
             ty: self.rng.pick(&[Ty::Int2, Ty::Int4, Ty::Int8]).unwrap_or(Ty::Int8),
             start: self.rng.small() + 1,
             increment: self.rng.small() + 1,
             cache: self.rng.small() + 1,
-            cycle: self.rng.chance(20),
-            owned_by,
+            cycle: self.rng.chance(35),
+            owned_by: None,
         }
     }
 
@@ -940,13 +1208,14 @@ impl Gen {
             self.insert(&mut s, "ct", c);
         }
         for _ in 0..self.rng.range(0, 2) {
-            let q = self.sequence(&s);
+            let q = self.sequence();
             self.insert(&mut s, "s", Obj::Sequence(q));
         }
         for _ in 0..self.rng.range(1, 4) {
             let t = self.table(&s);
             self.insert(&mut s, "t", Obj::Table(t));
         }
+        self.own_sequences(&mut s);
         for tk in s.tables() {
             if self.rng.chance(35) {
                 let mut t = s.table(&tk).cloned().unwrap_or_else(|| unreachable!());
@@ -988,7 +1257,10 @@ impl Gen {
                         self.insert(s, "e", Obj::Enum { schema, labels });
                     }
                     3 => {
-                        let q = self.sequence(s);
+                        let mut q = self.sequence();
+                        if self.rng.chance(30) {
+                            q.owned_by = self.owner(s, q.schema);
+                        }
                         self.insert(s, "s", Obj::Sequence(q));
                     }
                     4 => {
@@ -1017,6 +1289,7 @@ impl Gen {
             1 => {
                 let Some(k) = self.rng.pick(&keys) else { return false };
                 s.objs.remove(&k);
+                self.drop_orphans(s);
                 true
             }
             2 => {
@@ -1031,6 +1304,7 @@ impl Gen {
                 let mut t = s.table(&k).cloned().unwrap_or_else(|| unreachable!());
                 let done = self.edit_table(s, &mut t);
                 s.objs.insert(k, Obj::Table(t));
+                self.drop_orphans(s);
                 done
             }
             _ => {
@@ -1052,7 +1326,16 @@ impl Gen {
                 t.cols.push(c);
             }
             1 if n > 1 => {
-                t.cols.remove(self.rng.below(n));
+                // Often a column that owns a sequence, which the plan has to keep or let go with it.
+                let owns = |c: &Column| {
+                    s.objs.values().any(|o| matches!(o, Obj::Sequence(q) if q.owned_by.as_ref().is_some_and(|(_, col)| col == &c.name)))
+                };
+                let owners: Vec<usize> = (0..n).filter(|i| owns(&t.cols[*i])).collect();
+                let i = match self.rng.pick(&owners) {
+                    Some(i) if self.rng.chance(50) => i,
+                    _ => self.rng.below(n),
+                };
+                t.cols.remove(i);
             }
             2 if n > 0 => {
                 // A new type, except for the partition key, which Postgres cannot alter.
@@ -1075,9 +1358,15 @@ impl Gen {
                     _ => Some(ColDefault::Literal(self.rng.small())),
                 };
             }
-            5 if n > 0 => {
-                let i = self.rng.below(n);
+            5 | 13 if n > 0 => {
+                // Mostly an identity column when there is one: few columns are.
+                let ids: Vec<usize> = (0..n).filter(|i| t.cols[*i].identity.is_some()).collect();
+                let i = match self.rng.pick(&ids) {
+                    Some(i) if self.rng.chance(70) => i,
+                    _ => self.rng.below(n),
+                };
                 t.cols[i].identity = match t.cols[i].identity {
+                    Some(always) if self.rng.chance(60) => Some(!always),
                     Some(_) => None,
                     None => Some(self.rng.chance(50)),
                 };
@@ -1191,7 +1480,7 @@ impl Gen {
                     a.1 = ty;
                 }
             },
-            Obj::Sequence(q) => match self.rng.below(6) {
+            Obj::Sequence(q) => match self.rng.below(8) {
                 0 => q.start = self.rng.small() + 1,
                 1 => q.increment = self.rng.small() + 1,
                 2 => q.cache = self.rng.small() + 1,
@@ -1199,11 +1488,8 @@ impl Gen {
                 4 => q.ty = self.rng.pick(&[Ty::Int2, Ty::Int4, Ty::Int8]).unwrap_or(Ty::Int8),
                 _ => {
                     q.owned_by = match q.owned_by {
-                        Some(_) => None,
-                        None => {
-                            let tk = self.rng.pick(&s.tables());
-                            tk.and_then(|tk| s.table(&tk).and_then(|t| self.rng.pick(&t.cols)).map(|c| (tk, c.name)))
-                        }
+                        Some(_) if self.rng.chance(50) => None,
+                        _ => self.owner(s, q.schema),
                     }
                 }
             },
@@ -1281,13 +1567,14 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // A dependent of a column whose type changes (here a view) is not dropped and recreated.
+    // A dependent of a column whose type changes (here a view) is not dropped and recreated; and the
+    // cycle of a view that is replaced while an enum its columns use is recreated.
     Known {
         issue: "tinkworks/pgmig#45",
         on: On::Both,
         matches: |f, _| {
             f.detail.starts_with("cannot alter type of a column used by a view or rule")
-                || (f.stage == "plan" && f.detail.starts_with("the changes depend on each other in a cycle") && f.detail.contains(" VIEW "))
+                || cycle(f).is_some_and(|c| c.contains("CREATE OR REPLACE VIEW ") && c.contains("_pgmig_new AS ENUM "))
         },
     },
     // A type change with no cast between the types is planned as `USING col::type`, or without
@@ -1329,22 +1616,35 @@ const KNOWN: &[Known] = &[
         },
     },
     // A self-referencing foreign key added or dropped with the primary key it references.
-    Known {
-        issue: "tinkworks/pgmig#251",
-        on: On::Both,
-        matches: |f, pair| f.stage == "plan" && f.detail.starts_with("the changes depend on each other in a cycle") && self_fk(pair),
-    },
+    Known { issue: "tinkworks/pgmig#251", on: On::Both, matches: |f, pair| cycle(f).is_some_and(|c| self_fk_cycle(c, pair)) },
     // A constraint dropped from a partitioned table stays on its partitions (fixed in pgmem 0.2.1).
-    Known {
-        issue: "tinkworks/pgmem#337",
-        on: On::Pgmem,
-        matches: |f, pair| matches!(f.stage, "apply" | "left to change") && alters_partitioned(f, pair, "DROP CONSTRAINT"),
-    },
+    Known { issue: "tinkworks/pgmem#337", on: On::Pgmem, matches: stays_on_partitions },
     // `DROP IDENTITY` on a partitioned table does not reach its partitions.
     Known {
         issue: "tinkworks/pgmem#473",
         on: On::Pgmem,
-        matches: |f, pair| f.stage == "left to change" && alters_partitioned(f, pair, "ALTER COLUMN") && f.plan.contains(" DROP IDENTITY"),
+        matches: |f, pair| {
+            (f.stage == "left to change" || (f.stage == "apply" && f.detail.starts_with("identity column type must be ")))
+                && alters_partitioned(f, pair, "ALTER COLUMN")
+                && f.plan.contains(" DROP IDENTITY")
+        },
+    },
+    // `OWNED BY` an identity column records the sequence as the identity's own (`pg_depend.deptype`
+    // `i`, not `a`), so inspecting that side misses it: the plan creates or drops a sequence that both
+    // sides have.
+    Known {
+        issue: "tinkworks/pgmem#477",
+        on: On::Pgmem,
+        matches: |f, pair| {
+            matches!(f.stage, "apply" | "left to change")
+                && pair.0.objs.iter().any(|(k, o)| {
+                    let (Obj::Sequence(a), Some(Obj::Sequence(b))) = (o, pair.1.objs.get(k)) else { return false };
+                    let planned = |what: &str| f.plan.lines().any(|l| l.starts_with(what) && l.contains(&format!(" {}", q(a.schema, k))));
+                    a.schema == b.schema
+                        && ((owned_by_identity(&pair.0, a) && planned("CREATE SEQUENCE "))
+                            || (owned_by_identity(&pair.1, b) && planned("DROP SEQUENCE ")))
+                })
+        },
     },
     // A doubled quote earlier in a batch makes `ON ONLY <table>` a syntax error.
     Known {
@@ -1371,8 +1671,84 @@ const KNOWN: &[Known] = &[
     },
 ];
 
-fn self_fk(pair: &(Schema, Schema)) -> bool {
-    [&pair.0, &pair.1].iter().any(|s| s.objs.iter().any(|(k, o)| matches!(o, Obj::Table(t) if t.fks.iter().any(|fk| &fk.table == k))))
+fn owned_by_identity(s: &Schema, sq: &Sequence) -> bool {
+    let owner = Render { s, out: String::new() }.sequence_owner(sq);
+    owner.and_then(|(t, c)| s.table(t)?.cols.iter().find(|x| &x.name == c)).is_some_and(|c| Render::identity(c).is_some())
+}
+
+/// The statements of the cycle a plan failed with.
+fn cycle(f: &Failure) -> Option<&str> {
+    f.detail.strip_prefix("the changes depend on each other in a cycle: ").filter(|_| f.stage == "plan")
+}
+
+/// Whether a cycle is constraints of one table, all added or all dropped, and the table has a foreign
+/// key to itself (that is among those added).
+fn self_fk_cycle(statements: &str, pair: &(Schema, Schema)) -> bool {
+    let steps: Vec<Vec<&str>> = statements.split("; ").map(|s| s.split_whitespace().take(5).collect()).collect();
+    let [first, others @ ..] = steps.as_slice() else { return false };
+    let ["ALTER", "TABLE", table, what @ ("ADD" | "DROP"), "CONSTRAINT"] = first.as_slice() else { return false };
+    let references_itself = |s: &Schema| {
+        s.objs.iter().any(|(k, o)| matches!(o, Obj::Table(t) if q(t.schema, k) == *table && t.fks.iter().any(|fk| &fk.table == k)))
+    };
+    !others.is_empty()
+        && others.iter().all(|o| o == first)
+        && (*what == "DROP" || statements.contains(&format!(" REFERENCES {table}(")))
+        && (references_itself(&pair.0) || references_itself(&pair.1))
+}
+
+/// Whether what failed is a constraint that stayed on partitions after the plan dropped it from their
+/// table: it is all that is left to change, or a later statement of the unit runs into it.
+fn stays_on_partitions(f: &Failure, pair: &(Schema, Schema)) -> bool {
+    if !alters_partitioned(f, pair, "DROP CONSTRAINT") {
+        return false;
+    }
+    let first = f.detail.lines().next().unwrap_or("");
+    match f.stage {
+        "left to change" => {
+            let partitions = partitions(&pair.1);
+            let mut drops = f.detail.lines().skip(1).take_while(|l| !l.starts_with('[')).peekable();
+            drops.peek().is_some()
+                && drops.all(|l| {
+                    let table = l.strip_prefix("ALTER TABLE ").and_then(|l| l.split_once(" DROP CONSTRAINT ")).map(|(t, _)| t);
+                    table.is_some_and(|t| partitions.iter().any(|p| p == t))
+                })
+        }
+        "apply" if first.contains(" is in a primary key ") => true,
+        // A check that stayed doesn't fit the column's new type.
+        "apply" if first.ends_with("(SQLSTATE 42883)") || first.ends_with("(SQLSTATE 22P02)") => pair.0.objs.iter().any(|(k, o)| {
+            matches!(o, Obj::Table(t) if t.partition.is_some() && !t.checks.is_empty()
+                && f.plan.contains(&format!("ALTER TABLE {} DROP CONSTRAINT ", q(t.schema, k)))
+                && f.plan.lines().any(|l| l.starts_with(&format!("ALTER TABLE {} ALTER COLUMN ", q(t.schema, k))) && l.contains(" TYPE ")))
+        }),
+        "apply" if first.ends_with(" already exists (SQLSTATE 42710)") || first.starts_with("multiple primary keys for table ") => {
+            partitions(&pair.0).iter().any(|p| {
+                let name = p.split_once('.').map_or(p.as_str(), |(_, n)| n);
+                first.contains(&format!("relation \"{name}\"")) || first.contains(&format!("table \"{name}\""))
+            })
+        }
+        // The object that cannot be dropped, after the constraint was dropped from the table.
+        "apply" if first.starts_with("cannot drop ") && first.contains("because other objects depend on it") => {
+            let object = first.split_whitespace().nth(3).unwrap_or("");
+            let drops = |l: &&str| l.contains("DROP ");
+            let failing = |l: &str| l.contains(object);
+            f.detail.lines().filter(drops).take_while(|l| !failing(l)).any(|l| {
+                let table = l.strip_prefix("ALTER TABLE ").and_then(|l| l.split_once(" DROP CONSTRAINT ")).map(|(t, _)| t);
+                table.is_some_and(|t| {
+                    pair.0.objs.iter().any(|(k, o)| matches!(o, Obj::Table(x) if x.partition.is_some() && q(x.schema, k) == t))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The partitions of a schema's tables, with their schema.
+fn partitions(s: &Schema) -> Vec<String> {
+    let of = |o: &Obj| match o {
+        Obj::Table(t) => t.partition.iter().flat_map(|p| p.parts.iter().map(|x| q(t.schema, &x.name))).collect(),
+        _ => Vec::new(),
+    };
+    s.objs.values().flat_map(of).collect()
 }
 
 /// Whether the plan drops a partition of `from`.
@@ -1398,23 +1774,28 @@ fn known_issue(f: &Failure, pair: &(Schema, Schema)) -> Option<&'static str> {
     KNOWN.iter().find(|k| (k.on == On::Both || k.on == here) && (k.matches)(f, pair)).map(|k| k.issue)
 }
 
-/// A plan the planner refuses with a reason (`unsupported changes`) is a documented limit, not a
-/// broken round trip: counted, by the kind of object and change, and not a failure.
-fn refusal(f: &Failure) -> Option<String> {
-    let rest = f.detail.strip_prefix("unsupported changes: ").filter(|_| f.stage == "plan")?;
-    // "composite type public.ct3: attribute a4 cannot change type from ..." -> "composite: attribute cannot change"
-    let kind = rest.split_whitespace().next().unwrap_or("");
-    let what = rest.split_once(": ").map_or(rest, |(_, w)| w);
-    let mut words = Vec::new();
-    for w in what.split_whitespace() {
-        if !w.contains(['.', '\'', '(']) && !w.chars().any(|c| c.is_ascii_digit()) {
-            words.push(w);
-        }
-        if matches!(w, "change" | "become") {
-            break;
-        }
-    }
-    Some(format!("{kind}: {}", words.join(" ")))
+/// The planner's documented limits: what a reason to refuse a plan starts with (the object's kind,
+/// then what it says after the name), and the change of the pair it answers.
+const LIMITS: &[(&str, &str, &str)] = &[
+    ("composite type", "attribute ", "attribute type changed"),
+    ("domain", "the base type cannot change from ", "domain base changed"),
+    ("enum", "values (", "enum values changed"),
+    ("table", "the partitioning cannot change from ", "partitioning"),
+];
+
+/// The documented limits a plan was refused for, or `None` when any of its reasons is another one or
+/// the pair has no such change: then the refusal is a failure like any other.
+fn refusal(f: &Failure, pair: &(Schema, Schema)) -> Option<BTreeSet<&'static str>> {
+    let kinds = kinds(pair, &PlanOptions::default());
+    let limit = |reason: &String| {
+        let (object, what) = reason.split_once(": ")?;
+        let (kind, _name) = object.rsplit_once(' ')?;
+        LIMITS
+            .iter()
+            .find(|(k, starts, change)| *k == kind && what.starts_with(starts) && kinds.iter().any(|c| c.starts_with(change)))
+            .map(|(k, _, _)| *k)
+    };
+    if f.refused.is_empty() { None } else { f.refused.iter().map(limit).collect() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1425,6 +1806,8 @@ struct Failure {
     stage: &'static str,
     detail: String,
     plan: String,
+    /// The reasons of a plan the planner refuses (`unsupported changes`).
+    refused: Vec<String>,
 }
 
 impl Failure {
@@ -1450,7 +1833,7 @@ impl Failure {
 }
 
 fn fail(stage: &'static str, detail: impl ToString, plan: &str) -> Failure {
-    Failure { stage, detail: detail.to_string(), plan: plan.to_owned() }
+    Failure { stage, detail: detail.to_string(), plan: plan.to_owned(), refused: Vec::new() }
 }
 
 /// Load `from` into a target and `to` into a shadow, plan, apply, and check nothing is left.
@@ -1465,7 +1848,10 @@ fn round_trip(from_sql: &str, to_sql: &str, opts: &PlanOptions) -> Result<(), Fa
     sh.load(to_sql).map_err(|e| fail("load to (generator bug)", e, ""))?;
     let b = inspect(sh.conn()).map_err(|e| fail("inspect to", e, ""))?;
     let changes = diff_with_casts(&a, &b, sh.conn());
-    let planned = plan_with(&changes, opts).map_err(|e| fail("plan", e, ""))?;
+    let planned = plan_with(&changes, opts).map_err(|e| {
+        let refused = if let Error::Unsupported(reasons) = &e { reasons.clone() } else { Vec::new() };
+        Failure { refused, ..fail("plan", e, "") }
+    })?;
     let sql = planned.to_sql();
     for unit in planned.units() {
         let script = planned.unit_sql(&unit);
@@ -1481,11 +1867,27 @@ fn round_trip(from_sql: &str, to_sql: &str, opts: &PlanOptions) -> Result<(), Fa
         let kinds: Vec<String> = left.iter().map(|c| format!("{c:?}").split(['(', ' ', '{']).next().unwrap_or("").to_owned()).collect();
         return Err(fail("left to change", format!("{}\n{again}{left:#?}", kinds.join(", ")), &sql));
     }
-    let (fa, fb) = (fingerprint(&applied), fingerprint(&b));
-    if fa != fb {
-        return Err(fail("fingerprint", format!("after apply {fa}, to {fb}"), &sql));
+    match fingerprint_difference(&applied, &b) {
+        Some(detail) => Err(fail("fingerprint", detail, &sql)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// How two models' fingerprints differ. The first line, which is the failure's signature, names the
+/// kinds of object only: with the hashes in it no smaller pair would fail the same way.
+fn fingerprint_difference(applied: &Model, to: &Model) -> Option<String> {
+    let (fa, fb) = (fingerprint(applied), fingerprint(to));
+    if fa == fb {
+        return None;
+    }
+    let (ca, cb) = (canonical(applied), canonical(to));
+    let (la, lb): (BTreeSet<&str>, BTreeSet<&str>) = (ca.lines().collect(), cb.lines().collect());
+    let kinds: BTreeSet<&str> = la.symmetric_difference(&lb).filter_map(|l| l.split_whitespace().next()).collect();
+    let mut detail = format!("differs in: {}\nafter apply {fa}, to {fb}", kinds.into_iter().collect::<Vec<_>>().join(", "));
+    for (side, lines) in [("after apply", la.difference(&lb)), ("to", lb.difference(&la))] {
+        lines.for_each(|l| _ = write!(detail, "\n  {side}: {l}"));
+    }
+    Some(detail)
 }
 
 /// The plan options of a seed: each policy on for about one pair in five.
@@ -1562,7 +1964,13 @@ fn candidates(pair: &(Schema, Schema)) -> Vec<(Schema, Schema)> {
                     .chain(t.fks.iter().map(|f| f.id.clone()))
                     .chain(t.pk.iter().map(|p| p.id.clone()))
                     .chain(t.partition.iter().flat_map(|p| p.parts.iter().map(|p| p.name.clone())))
-                    .chain(["(partition)".to_owned(), "(comments)".to_owned(), "(defaults)".to_owned(), "(not null)".to_owned()])
+                    .chain([
+                        "(partition)".to_owned(),
+                        "(comments)".to_owned(),
+                        "(defaults)".to_owned(),
+                        "(not null)".to_owned(),
+                        "(identity)".to_owned(),
+                    ])
             })
             .collect();
         for name in names {
@@ -1588,6 +1996,7 @@ fn strip(t: &mut Table, name: &str) {
             t.cols.iter_mut().for_each(|c| c.comment = None);
         }
         "(defaults)" => t.cols.iter_mut().for_each(|c| c.default = None),
+        "(identity)" => t.cols.iter_mut().for_each(|c| c.identity = None),
         "(not null)" => t.cols.iter_mut().for_each(|c| c.not_null = false),
         _ => {
             t.cols.retain(|c| c.name != name);
@@ -1636,8 +2045,9 @@ fn shrink(pair: (Schema, Schema), opts: &PlanOptions, signature: &str, budget: D
 // The tests.
 
 struct Config {
-    seed: u64,
-    count: u64,
+    seeds: Vec<u64>,
+    /// CI's pairs, which were chosen to pass: a known failure or another refusal is new there.
+    fixed: bool,
     shrink: Duration,
 }
 
@@ -1648,10 +2058,16 @@ fn env_u64(name: &str) -> Option<u64> {
 
 impl Config {
     fn from_env() -> Config {
-        let default_count = if postgres_dsn().is_some() { DEFAULT_COUNT_POSTGRES } else { DEFAULT_COUNT_PGMEM };
+        let (seed, count) = (env_u64("PGMIG_GEN_SEED"), env_u64("PGMIG_GEN_COUNT"));
+        let fixed = seed.is_none() && count.is_none();
+        let first = seed.unwrap_or(DEFAULT_SEED);
         Config {
-            seed: env_u64("PGMIG_GEN_SEED").unwrap_or(DEFAULT_SEED),
-            count: env_u64("PGMIG_GEN_COUNT").unwrap_or(default_count),
+            seeds: if fixed {
+                [CI_SEEDS, CI_REFUSED_SEEDS].concat()
+            } else {
+                (0..count.unwrap_or(DEFAULT_COUNT)).map(|i| first.wrapping_add(i)).collect()
+            },
+            fixed,
             shrink: Duration::from_secs(env_u64("PGMIG_GEN_SHRINK_SECS").unwrap_or(DEFAULT_SHRINK_SECS)),
         }
     }
@@ -1676,11 +2092,11 @@ fn run_shard(shard: u64) {
     let started = Instant::now();
     let mut passed = 0u64;
     let mut known = BTreeMap::<&str, Vec<u64>>::new();
-    let mut refused = BTreeMap::<String, u64>::new();
+    let mut refused = BTreeMap::<String, Vec<u64>>::new();
     // Failures by signature: the seeds, and the report of the first (shrunk when cheap).
     let mut failures: BTreeMap<String, (Vec<u64>, String)> = BTreeMap::new();
-    for i in (shard..cfg.count).step_by(usize::try_from(SHARDS).unwrap_or(1)) {
-        let seed = cfg.seed.wrapping_add(i);
+    let of_shard = (0..SHARDS).cycle().zip(&cfg.seeds).filter(|(s, _)| *s == shard);
+    for seed in of_shard.map(|(_, seed)| *seed) {
         let pair = generate(seed);
         let opts = options(seed);
         let f = match check(&pair, &opts) {
@@ -1690,12 +2106,13 @@ fn run_shard(shard: u64) {
             }
             Err(f) => f,
         };
-        if let Some(issue) = known_issue(&f, &pair) {
+        if let Some(issue) = known_issue(&f, &pair).filter(|_| !cfg.fixed) {
             known.entry(issue).or_default().push(seed);
             continue;
         }
-        if let Some(why) = refusal(&f) {
-            *refused.entry(why).or_default() += 1;
+        if let Some(limits) = refusal(&f, &pair).filter(|_| !cfg.fixed || CI_REFUSED_SEEDS.contains(&seed)) {
+            let limits = limits.into_iter().collect::<Vec<_>>().join(", ");
+            refused.entry(limits).or_default().push(seed);
             continue;
         }
         let sig = f.signature();
@@ -1713,20 +2130,21 @@ fn run_shard(shard: u64) {
     }
     let failed: usize = failures.values().map(|(s, _)| s.len()).sum();
     println!(
-        "generated pairs, shard {shard}/{SHARDS} on {}: seed {} count {}: {passed} passed, {} known, {} refused, {failed} failed, in {:.1?}",
+        "generated pairs, shard {shard}/{SHARDS} on {}: {} of {} pairs{}: {passed} passed, {} known, {} refused, {failed} failed, in {:.1?}",
         backend_name(),
-        cfg.seed,
-        cfg.count,
+        cfg.seeds.iter().skip(usize::try_from(shard).unwrap_or(0)).step_by(usize::try_from(SHARDS).unwrap_or(1)).count(),
+        cfg.seeds.len(),
+        if cfg.fixed { " (CI's)" } else { "" },
         known.values().map(Vec::len).sum::<usize>(),
-        refused.values().sum::<u64>(),
+        refused.values().map(Vec::len).sum::<usize>(),
         started.elapsed()
     );
     for (issue, seeds) in &known {
         let shown: Vec<String> = seeds.iter().take(5).map(u64::to_string).collect();
         println!("  known {issue}: {} (seeds {})", seeds.len(), shown.join(" "));
     }
-    for (why, n) in &refused {
-        println!("  refused {n} x {why}");
+    for (why, seeds) in &refused {
+        println!("  refused {} x {why}", seeds.len());
     }
     let mut summary = String::new();
     for (sig, (seeds, _)) in &failures {
@@ -1752,6 +2170,78 @@ macro_rules! shards {
 
 shards!(shard_0 = 0, shard_1 = 1, shard_2 = 2, shard_3 = 3, shard_4 = 4, shard_5 = 5, shard_6 = 6, shard_7 = 7);
 
+/// How many random pairs [`CI_SEEDS`] are chosen from and measured against, and in how many of those a kind of change
+/// must be for CI's pairs to need it.
+const SAMPLE: u64 = 2_000;
+const OFTEN: usize = 2;
+
+/// The kinds of change of a pair, by seed.
+fn kinds_of(seed: u64) -> BTreeSet<String> {
+    kinds(&generate(seed), &options(seed))
+}
+
+/// The kinds of change that are often in random pairs.
+fn often() -> BTreeSet<String> {
+    let mut n = BTreeMap::<String, usize>::new();
+    for k in (0..SAMPLE).flat_map(|i| kinds_of(DEFAULT_SEED + i)) {
+        *n.entry(k).or_default() += 1;
+    }
+    n.into_iter().filter(|(_, n)| *n >= OFTEN).map(|(k, _)| k).collect()
+}
+
+/// Choose [`CI_SEEDS`] and [`CI_REFUSED_SEEDS`] again, after a change to the generator: from the sample,
+/// take the pair that adds most for its size, if it passes, until there are 44, then the first pair
+/// refused for each limit. A kind of change counts for up to three pairs, less each time.
+#[test]
+#[ignore = "run by hand after a change to the generator"]
+fn pick_ci_pairs() {
+    let often = often();
+    let sample = || (0..SAMPLE).map(|i| DEFAULT_SEED + i);
+    let mut pool: Vec<(u64, usize, BTreeSet<String>)> = sample()
+        // Postgres refuses to drop a partition of a table a foreign key references, and pgmem drops it
+        // (tinkworks/pgmig#254).
+        .filter(|seed| {
+            let (from, to) = generate(*seed);
+            let foreign_keys = from
+                .objs
+                .values()
+                .any(|o| matches!(o, Obj::Table(t) if t.fks.iter().any(|fk| from.table(&fk.table).is_some_and(|t| t.partition.is_some()))));
+            !foreign_keys || partitions(&from).iter().all(|p| partitions(&to).contains(p))
+        })
+        .map(|seed| (seed, render(&generate(seed).1).len() + 400, kinds_of(seed)))
+        .collect();
+    let mut have = BTreeMap::<String, usize>::new();
+    let mut picked = Vec::new();
+    while picked.len() < 44 && !pool.is_empty() {
+        let worth = |k: &String| [900, 90, 30].get(have.get(k).copied().unwrap_or(0)).copied().unwrap_or(0);
+        let gain = |k: &BTreeSet<String>| k.iter().filter(|k| often.contains(*k)).map(worth).sum::<usize>();
+        let best = (0..pool.len()).max_by_key(|i| gain(&pool[*i].2) * 1000 / pool[*i].1).unwrap_or(0);
+        let (seed, _, kinds) = pool.swap_remove(best);
+        if check(&generate(seed), &options(seed)).is_ok() {
+            kinds.into_iter().for_each(|k| *have.entry(k).or_default() += 1);
+            picked.push(seed);
+        }
+    }
+    picked.sort_unstable();
+    let mut refused = BTreeMap::new();
+    for seed in sample() {
+        let pair = generate(seed);
+        let could = |(kind, _, change): &(&'static str, _, &str)| {
+            !refused.contains_key(kind) && kinds_of(seed).iter().any(|k| k.starts_with(change))
+        };
+        if LIMITS.iter().any(could)
+            && let Err(f) = check(&pair, &options(seed))
+        {
+            for limit in refusal(&f, &pair).into_iter().flatten() {
+                refused.entry(limit).or_insert(seed);
+            }
+        }
+    }
+    println!("CI_SEEDS: {picked:?}\nCI_REFUSED_SEEDS: {:?}", refused.values().collect::<BTreeSet<_>>());
+    let missing: Vec<&String> = often.iter().filter(|k| !have.contains_key(*k)).collect();
+    println!("in no pair that passes: {missing:?}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1760,6 +2250,36 @@ mod tests {
     fn a_seed_is_one_pair() {
         assert_eq!(generate(7), generate(7));
         assert_ne!(generate(7), generate(8));
+    }
+
+    /// What the generator says it makes, it makes: without this, `from` once had no owned sequence.
+    #[test]
+    fn edits_reach_owned_sequences_and_identities() {
+        let mut n = BTreeMap::<String, usize>::new();
+        for k in (0..SAMPLE).flat_map(kinds_of) {
+            *n.entry(k).or_default() += 1;
+        }
+        for kind in [
+            "sequence owner added",
+            "sequence owner changed",
+            "sequence owner dropped",
+            "column dropped, sequence it owns kept",
+            "column dropped, sequence it owns too",
+            "table dropped, sequence it owns kept",
+            "table dropped, sequence it owns too",
+            "identity added",
+            "identity changed",
+            "identity dropped",
+        ] {
+            assert!(n.get(kind).is_some_and(|n| *n >= 3), "{kind}: {:?} of {SAMPLE} pairs", n.get(kind));
+        }
+    }
+
+    #[test]
+    fn ci_pairs_have_every_kind_of_change_that_is_often_in_random_pairs() {
+        let have: BTreeSet<String> = CI_SEEDS.iter().chain(CI_REFUSED_SEEDS).copied().flat_map(kinds_of).collect();
+        let missing: Vec<String> = often().into_iter().filter(|k| !have.contains(k)).collect();
+        assert!(missing.is_empty(), "no pair of CI_SEEDS has: {missing:?}; run pick_ci_pairs (docs/GENERATED_PAIRS.md)");
     }
 
     /// The SplitMix64 sequence is part of what a seed means: a seed printed by one run replays the same
@@ -1812,16 +2332,33 @@ mod tests {
     }
 
     #[test]
-    fn refusals_are_grouped_by_kind_and_change() {
-        let f = fail(
-            "plan",
-            "unsupported changes: composite type public.ct3: attribute a4 cannot change type from text to integer while column public.t1.c2 uses the type",
-            "",
-        );
-        assert_eq!(refusal(&f).as_deref(), Some("composite: attribute cannot change"));
-        let f = fail("plan", "unsupported changes: enum public.e1: values ('a', 'b') cannot become ('a'): composite type uses it", "");
-        assert_eq!(refusal(&f).as_deref(), Some("enum: values cannot become"));
-        assert_eq!(refusal(&fail("apply", "unsupported changes: x", "")), None);
+    fn fingerprint_failures_of_different_pairs_have_one_signature() {
+        let model = |name: &str| {
+            let schema = pgmig_model::Schema { name: name.into(), comment: None };
+            Model { schemas: BTreeMap::from([(name.to_owned(), schema)]), ..Model::default() }
+        };
+        let signature =
+            |a: &str, b: &str| fail("fingerprint", fingerprint_difference(&model(a), &model(b)).unwrap_or_default(), "").signature();
+        assert_eq!(signature("s1", "s2"), "fingerprint: differs in: schema");
+        assert_eq!(signature("s3", "s4"), signature("s1", "s2"));
+        assert_eq!(fingerprint_difference(&model("s1"), &model("s1")), None);
+    }
+
+    #[test]
+    fn only_documented_refusals_of_the_pairs_own_changes_are_accepted() {
+        let refused = |reasons: &[&str]| Failure { refused: reasons.iter().map(|r| (*r).to_owned()).collect(), ..fail("plan", "", "") };
+        let domain = |base| {
+            let d = Domain { schema: "public", base, not_null: false, default: None, check: None };
+            Schema { objs: BTreeMap::from([("d1".to_owned(), Obj::Domain(d))]) }
+        };
+        let pair = (domain(Ty::Int4), domain(Ty::Text));
+        let base = "domain public.d1: the base type cannot change from integer to text; Postgres cannot change it in place";
+        assert_eq!(refusal(&refused(&[base]), &pair), Some(BTreeSet::from(["domain"])));
+        // Not when the pair changes no domain, nor next to a reason that is not documented.
+        assert_eq!(refusal(&refused(&[base]), &(domain(Ty::Text), domain(Ty::Text))), None);
+        assert_eq!(refusal(&refused(&[base, "table public.t1: column c1 cannot become NOT NULL"]), &pair), None);
+        assert_eq!(refusal(&refused(&["domain public.d1: NOT NULL cannot be added"]), &pair), None);
+        assert_eq!(refusal(&fail("plan", "another error", ""), &pair), None);
     }
 
     #[test]
@@ -1837,7 +2374,12 @@ mod tests {
         let plain = fail("apply", "cannot cast type bigint to timestamp with time zone", "ALTER TABLE t ALTER COLUMN c TYPE timestamptz;");
         assert_eq!(known_issue(&plain, &pair), None);
         // A cycle without a self-referencing foreign key is not #251.
-        let cycle = fail("plan", "the changes depend on each other in a cycle: ALTER TABLE a ADD CONSTRAINT x", "");
+        let cycle = fail(
+            "plan",
+            "the changes depend on each other in a cycle: ALTER TABLE public.t1 ADD CONSTRAINT pk1 PRIMARY KEY (c); \
+             ALTER TABLE public.t1 ADD CONSTRAINT fk1 FOREIGN KEY (c) REFERENCES public.t1(c)",
+            "",
+        );
         assert_eq!(known_issue(&cycle, &pair), None);
         let mut s = Schema::default();
         s.objs.insert(
@@ -1853,7 +2395,44 @@ mod tests {
                 comment: None,
             }),
         );
-        assert_eq!(known_issue(&cycle, &(s.clone(), Schema::default())), Some("tinkworks/pgmig#251"));
+        let pair = (s, Schema::default());
+        assert_eq!(known_issue(&cycle, &pair), Some("tinkworks/pgmig#251"));
+        // Nor is another cycle in a schema that has one, and a view in a cycle is not enough for #45.
+        for other in [
+            "ALTER TABLE public.t2 ADD CONSTRAINT x; ALTER TABLE public.t2 ADD CONSTRAINT y",
+            "CREATE VIEW public.v1 AS SELECT c FROM public.t1",
+        ] {
+            assert_eq!(known_issue(&fail("plan", format!("the changes depend on each other in a cycle: {other}"), ""), &pair), None);
+        }
+    }
+
+    /// A key that cannot be dropped because its foreign key stayed on the partitions is pgmem's bug; one
+    /// the plan drops before that foreign key is pgmig's.
+    #[test]
+    fn a_wrong_order_on_a_partitioned_table_is_not_a_constraint_that_stayed() {
+        let id = Column { name: "c1".into(), ty: Ty::Int4, not_null: true, default: None, identity: None, comment: None };
+        let table = Table {
+            schema: "public",
+            cols: vec![id],
+            pk: Some(Key { id: "pk1".into(), named: true, cols: vec!["c1".into()] }),
+            uniques: vec![],
+            checks: vec![],
+            fks: vec![Fk { id: "fk1".into(), named: true, col: "c1".into(), table: "t1".into(), on_delete: 0 }],
+            partition: Some(PartitionBy {
+                kind: PartKind::List,
+                key: "c1".into(),
+                parts: vec![Part { name: "p1".into(), bound: Some(1) }],
+            }),
+            comment: None,
+        };
+        let pair = (Schema { objs: BTreeMap::from([("t1".to_owned(), Obj::Table(table))]) }, Schema::default());
+        let (fk, pk) = ("ALTER TABLE public.t1 DROP CONSTRAINT fk1;", "ALTER TABLE public.t1 DROP CONSTRAINT pk1;");
+        let failure = |plan: String| {
+            let error = "cannot drop constraint pk1 on table public.t1 because other objects depend on it (SQLSTATE 2BP01)";
+            fail("apply", format!("{error}\n-- in the unit\n{plan}"), &plan)
+        };
+        assert!(stays_on_partitions(&failure(format!("{fk}\n{pk}\n")), &pair));
+        assert!(!stays_on_partitions(&failure(format!("{pk}\n{fk}\n")), &pair));
     }
 
     #[test]
