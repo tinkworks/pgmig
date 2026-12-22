@@ -92,6 +92,92 @@ pub fn split(text: &str) -> Result<File, Error> {
     Splitter::new(text).run()
 }
 
+/// The tokens of one statement's text, for deciding what kind of statement it is without parsing it:
+/// a bare word or number is upper-cased, a quoted identifier is `"` and its name, a string literal
+/// (of any form, a dollar-quoted body included) is the single token `'`, a comment is skipped and any
+/// other character is a token of its own. So `a "Where"` and `'where'` never read as the keyword.
+pub fn tokens(sql: &str) -> Vec<String> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let at = |j: usize| b.get(j).copied();
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'-' && at(i + 1) == Some(b'-') {
+            i = sql[i..].find('\n').map_or(b.len(), |n| i + n);
+        } else if c == b'/' && at(i + 1) == Some(b'*') {
+            let mut depth = 1;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                match (b[i], at(i + 1)) {
+                    (b'/', Some(b'*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    (b'*', Some(b'/')) => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+        } else if c == b'\'' || c == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < b.len() {
+                if b[i] == c {
+                    if at(i + 1) == Some(c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let end = i.min(b.len());
+            i += 1;
+            out.push(if c == b'"' { format!("\"{}", sql[start..end].replace("\"\"", "\"")) } else { "'".to_owned() });
+        } else if c == b'$' {
+            let mut j = i + 1;
+            while j < b.len() && is_ident_char(b[j]) && b[j] != b'$' {
+                j += 1;
+            }
+            if at(j) == Some(b'$') && !at(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                let tag = &sql[i..=j];
+                i = sql[j + 1..].find(tag).map_or(b.len(), |n| j + 1 + n + tag.len());
+                out.push("'".to_owned());
+            } else {
+                out.push("$".to_owned());
+                i += 1;
+            }
+        } else if is_ident_start(c) || c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && (is_ident_char(b[i])) {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("e") && at(i) == Some(b'\'') {
+                // An escape string: a backslash escapes the quote.
+                i += 1;
+                while i < b.len() && b[i] != b'\'' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                out.push("'".to_owned());
+            } else {
+                out.push(word.to_ascii_uppercase());
+            }
+        } else {
+            let n = sql[i..].chars().next().map_or(1, char::len_utf8);
+            out.push(sql[i..i + n].to_owned());
+            i += n;
+        }
+    }
+    out
+}
+
 struct Splitter<'a> {
     text: &'a str,
     b: &'a [u8],
@@ -363,6 +449,13 @@ mod tests {
 
     fn pos(line: u32, col: u32) -> Pos {
         Pos { line, col }
+    }
+
+    #[test]
+    fn tokens_skip_what_is_not_a_keyword() {
+        let t = tokens("with /* c */ x as (delete from \"Delete\" where a = 'delete;' -- delete\n) select $f$ delete $f$, E'a\\'b', $1");
+        assert_eq!(t.join(" "), "WITH X AS ( DELETE FROM \"Delete WHERE A = ' ) SELECT ' , ' , $ 1");
+        assert_eq!(tokens("a.b"), ["A", ".", "B"]);
     }
 
     #[test]

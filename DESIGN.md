@@ -343,10 +343,120 @@ undo what it applied and `set` the version before it so `apply` runs the file ag
 ### Down migrations
 
 `migrate down` doesn't use hand-written down files. It inspects the database as it is now, replays
-the directory up to the target version in the shadow database, and plans from the current state to
-that one. Because it starts from the real state, it works after a partial failure. Each destructive
-step gets a pre-check (a table must be empty before it's dropped, a column must be all NULL) that
-runs before anything executes (`MIG-15`).
+the directory in the shadow database up to what the revisions table says is applied and up to the
+target version, and plans from the live database to the target state (`MIG-15`). Because it starts
+from the real state, it works after a partial failure: a file that stopped part way is replayed as
+far as its row says it ran, and a failed or stopped file counts as a version to step back over. The
+history rows are deleted in the plan's last transaction (a `schema_migrations` table follows), so
+the history never says more than the schema has. The diff policy (`skip`) is not applied.
+
+A down destroys data, so the rule fails closed: **a down runs without a flag only when every statement
+of the undone files, and every step of the plan that undoes them, can run no user code at all (an event trigger made by a kept file is the one exception: it runs on every
+statement of the down, and is the user's own; no
+function, operator, cast, domain, index expression, default, check or generated column of a user can
+run while it executes), adopts no object that existed before the up, and what it undoes is shown by
+the net difference between the two replays, stopped by a data check under a lock, or holds no data.**
+Everything else refuses and names its flag. The list is an allow-list in code (`down_statements`):
+what is not named is not covered, and what cannot be argued is `unknown_effect`. An extra mark costs a
+flag; a missing one costs data. Statements are classified from their tokens (quoted text and comments
+are not keywords, a quoted name is folded as the server folds it), never parsed into the model. A name
+that is not a type of the server in a column definition may be a domain; a call or an operator may be
+a user's; so neither is covered, and the server's own functions are not told apart from a user's.
+What is covered, with its reason in one line:
+
+| Statement | Why it runs no user code and loses nothing |
+| --- | --- |
+| `BEGIN`, `COMMIT`, `END`, `START`, `ROLLBACK`, `LOCK`; `SET`/`RESET` of `search_path`, the timeouts, `client_min_messages`, `check_function_bodies`; `RESET ALL` | Run nothing and store nothing. Any other `SET` (`ROLE`, `SESSION AUTHORIZATION`, `default_tablespace`) changes who owns an object or where it is, and is unmodelled. |
+| `CREATE TABLE` (not `AS`, `PARTITION OF`, `INHERITS`, `TABLESPACE`, `USING`, TOAST options) | The table is new and empty: no default, check or generated expression has a row to run on. Undoing it drops it after a check that it is empty. |
+| `CREATE INDEX` on plain columns | No expression, predicate, operator class or collation: only the built-in comparison of the columns' types runs over the rows. Dropping it holds no rows. |
+| `CREATE VIEW`, `CREATE SEQUENCE`, `CREATE DOMAIN`, `CREATE TYPE AS ENUM`/`AS (...)`, `CREATE SCHEMA name` | New objects nothing uses yet; a view's query runs when it is read, a domain's checks when a column uses it. |
+| `CREATE FUNCTION`/`PROCEDURE` in `sql` or `plpgsql` | The body is parsed, not run. Any other language loads code. |
+| `ALTER TABLE ... ADD [COLUMN]` of a type of the server with `NOT NULL`, a literal default, a key or a reference | A literal default and `NOT NULL` run nothing; any other type may be a domain whose default and checks run, any other default or a `CHECK` or `GENERATED` runs an expression over every row. The new column is dropped after a check that it is all `NULL`. |
+| `ALTER TABLE ... ADD` `PRIMARY KEY`, `UNIQUE` on plain columns, `FOREIGN KEY` on plain columns, a `CHECK` that is `NOT VALID` | An index on plain columns; a foreign key is checked with the equality of the columns' types; a `NOT VALID` check is not evaluated until a `VALIDATE`, which is marked. |
+| `ALTER TABLE ... DROP CONSTRAINT`, `RENAME CONSTRAINT`, `ALTER CONSTRAINT`, `DETACH PARTITION`, `REPLICA IDENTITY`, `SET (...)`/`RESET (...)` (not `toast.`) | Rules and flags; no row is read or rewritten. |
+| `ALTER TABLE ... ALTER COLUMN` `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP EXPRESSION`, `SET STORAGE`, `SET COMPRESSION`, `ADD GENERATED`, `SET GENERATED`, identity options other than `RESTART` | A default is stored, not run; a null scan runs no code; the others are settings. |
+| `ALTER INDEX ... RENAME`/`ATTACH PARTITION`; `ALTER TYPE ... ADD VALUE` and one `RENAME VALUE`; `ALTER DOMAIN ... SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `DROP CONSTRAINT`; `ALTER VIEW ... SET`/`RESET (...)`; `ALTER SEQUENCE` options other than `RESTART`; `ALTER FUNCTION`/`PROCEDURE` attributes | Settings of an object that holds no rows, compared by the net difference. Undoing `ADD VALUE` removes a value, checked to be in no row. |
+| `DROP INDEX`, `VIEW`, `FUNCTION`, `PROCEDURE`, `TYPE`, `DOMAIN`, `SCHEMA` (without `CASCADE`) | They hold no rows. The plan makes them again, and its own steps are judged by the same rules (an index over an expression made again is marked). |
+| `COMMENT ON` a table, a column of a table or composite type, a constraint, an index, a view, a sequence, a type, a domain, a function, a procedure, a schema | A comment runs no code; the model holds it. |
+
+Not covered, and so marked, with no exception for built-in names: a call (`now()` included), an operator, a cast, a `CHECK`,
+an index over an expression or with a predicate, `ALTER COLUMN TYPE`, `SET EXPRESSION`, `ATTACH PARTITION`, `SET LOGGED`/`UNLOGGED`
+(a rewrite rebuilds the indexes), `VALIDATE CONSTRAINT`, `ALTER DOMAIN ... ADD`/`VALIDATE`, `ANALYZE`, `VACUUM`, `REINDEX`
+(they evaluate index expressions), `CREATE EXTENSION` (its script), every statement on a materialized view, and any `CREATE` or
+`ALTER` with `IF NOT EXISTS` or `OR REPLACE`, which may adopt an object that existed before the up and would be dropped or
+replaced by the down. The up does not record that an object was new, so a flag is the only way to undo one of these.
+
+Everything else is not covered. Marked `--allow-irreversible`:
+- `DROP TABLE`, `DROP COLUMN` (a generated one too), `DROP SEQUENCE`, `DROP ... CASCADE`, `DROP
+  EXTENSION` (its tables), any `USING`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY`, `MERGE` and a
+  `WITH` that has one; `DO`, `CALL`, `SELECT`, `VALUES`, `EXECUTE`, `ALTER EXTENSION UPDATE`,
+  `CREATE TABLE AS`, everything in "Not covered" above, and every statement on a materialized view (`CREATE`, with or without data, `REFRESH`,
+  `DROP`, `ALTER`): it runs its query when it is made, refreshed or made again, and the query may call a
+  function, or read a view that does, that changes rows (a function can do anything);
+- every `RENAME` of a table, column, schema, sequence, view, function, procedure, type or domain, and a
+  second renamed enum value: swapping two names leaves the data under the other name, and the net
+  difference of the two states is none;
+- an identity or sequence `RESTART` (anywhere in the subcommand), `DROP IDENTITY` (its position goes
+  with it), a composite type's attribute added, dropped or changed;
+- from the net difference of the two replays, a dropped table or column, a type not known to widen
+  (`smallint` to `integer`, `varchar(n)` to a longer one or `text`, `numeric(p,s)` to a larger `p` and the
+  same `s`, `real` to `double precision`) or changed with `USING`, an enum value removed, a dropped
+  sequence or identity, a dropped extension;
+- each statement beyond what the net difference already shows, so the list a caller accepts is not
+  shorter than what was done.
+
+Every kind of change is decided in a `match` with no wildcard, so a new one does not compile until it
+is decided.
+
+Marked `--allow-unmodelled`:
+- every statement or `ALTER` subcommand not on the list: a trigger, a policy, a statistics object, a
+  role, a range or base type, a schema with elements or an owner, row security (enable, disable,
+  force), an owner, tablespace or schema change, `SET STATISTICS` or `SET (...)` on a column, TOAST
+  options, a grant or revoke, `SET ROLE`, a comment on an extension or on a column of a view, any
+  unknown first keyword; the history row would be deleted all the same;
+- what the two replays hold differently that the model does not hold: the owner, privileges (a
+  relation's columns' too), row security, policies and non-internal triggers (an `INSTEAD OF` trigger
+  of a view too) of every relation, routine, type and schema, compared between the replay of all the
+  applied files and the replay to return to. A view dropped and made again by the undone files has the
+  same definition, so the plan is empty, and it has lost its grants, its owner and its trigger; an
+  object the plan makes has them in the state to return to; both are named. The owner of a role is
+  compared as `<me>` for the role the session runs as, so a replay is compared with a replay;
+- an owner the plan cannot know: what the plan makes belongs to the role that runs the down, and when
+  the database has objects owned by others the original owner, which is not recorded, was probably
+  one of them;
+- a range or base type that the state to return to has and the live database has not;
+- what `--schema`, `--include` and `--exclude` leave out: the changes of the two replays unfiltered
+  that the filtered ones do not hold, since the history row would go while those objects stay;
+- a catalog query that failed: never read as nothing to report.
+
+Five things stop a down, each overridden by its own flag and none by another: the first two are above, and:
+
+- **Data the plan would destroy.** Before anything executes, each step of the plan that destroys
+  data now present gets a query: a table dropped is empty, a column dropped is all `NULL`, a column
+  whose type changes converts to the old type and back to the same value, a removed enum value is
+  in no row. A failing conversion fails the check, and only a query that answers "nothing to lose"
+  passes. The queries run with `row_security = off`, so a table whose policies hide its rows from the
+  owner makes the server refuse the query and the check fail, not pass. The transaction that runs a
+  destroying step then takes `ACCESS EXCLUSIVE` locks on its tables and repeats the checks, so a row
+  inserted since is not lost; the step fails and rolls back. `--no-checks` skips both (an up/down/up
+  test without data needs no flag: the checks pass).
+- **Drift.** The live schema is compared with the replay of the applied files first; a difference
+  means the plan would revert what the migrations did not make, so it is refused without
+  `--allow-drift`, which is also how a down that failed part way is finished.
+- **A history that cannot be trusted.** An applied file edited or missing, a row edited by hand, a
+  statement left in flight, a directory that does not match its sum file, or a newest version that
+  changed while the down waited for the lock (another down ran first): refused, no flag. Two downs
+  at once undo one version, not two.
+
+Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY` when asked for) and the
+commit point of an added enum value are in the plan as for `schema apply`. A plan of several units
+is not atomic; the history is deleted with the last one, so after a failure the database no longer
+matches it and `--allow-drift` finishes the job.
+
+The `.down.sql` files of the up/down layout are ignored, as before, and `migrate import` leaves them on
+disk. Keeping them as an option (running a hand-written down instead of the computed one) is not
+built; a hand-written down can undo a data change, so it is a decision for the owner and is left
+open.
 
 ## Declarative workflow
 
@@ -440,7 +550,9 @@ All packages call the `pgmig` facade, whose inputs and outputs are serde types.
   each with the pgmem issue it waits on. CI fails if the list is out of date in either direction.
 - **Apply engine.** Fault injection (fail statement *k*, kill the connection) to test resume and the
   revisions table.
-- **Property tests.** Random schemas from a generator, random edits, round-trip invariant.
+- **Generated pairs.** Random schemas from a seeded generator, random edits, the round-trip
+  invariant and the target's fingerprint, shrunk to a small pair on failure. See
+  [docs/GENERATED_PAIRS.md](docs/GENERATED_PAIRS.md).
 
 ## Open questions
 

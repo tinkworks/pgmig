@@ -101,6 +101,7 @@ fn dispatch(method: &str, params: Value) -> Result<Value, ApiError> {
         "migrate_baseline" => call(params, api::migrate_baseline),
         "migrate_status" => call(params, api::migrate_status),
         "migrate_set" => call(params, api::migrate_set),
+        "migrate_down" => call(params, api::migrate_down),
         "drift_check" => call(params, api::drift_check),
         "config_validate" => call(params, api::config_validate),
         _ => Err(ApiError::usage(format!("unknown method {method:?}"))),
@@ -336,6 +337,7 @@ mod tests {
             "migrate_baseline",
             "migrate_status",
             "migrate_set",
+            "migrate_down",
             "drift_check",
             "config_validate",
         ] {

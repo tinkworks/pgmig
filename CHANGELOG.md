@@ -12,6 +12,31 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig migrate down [N] [--to <version>]` (MIG-15, #70) undoes the newest migrations with SQL
+  computed from the database: the directory is replayed in the shadow database to what the history
+  says is applied and to the target version, and the plan goes from the live database to the
+  latter, so it works after a partial failure. The history rows are deleted in the plan's last
+  transaction. It fails closed: it runs without a flag only when every statement of the undone files and every
+  step of its plan can run no user code at all (no function, operator, cast, domain, index expression,
+  default, check or generated column of a user), adopts nothing that existed before the up, and what it
+  undoes is shown by the net difference, stopped by a data check under a lock, or holds no data (DESIGN.md
+  gives the reason for each statement on the short list). The rest stops it, each kind under its own
+  flag: what the undone migrations destroyed or may have, or may run code of a user (any dropped table,
+  column or sequence, `USING`, any rename of a table, column or schema, an identity `RESTART` or `DROP
+  IDENTITY`, a data statement, `DO`, `SELECT`, `CREATE TABLE AS`, any statement on a materialized view,
+  an index over an expression, a default, check or generated column that is not a literal, a type
+  change, `REINDEX`, `ANALYZE`, `IF NOT EXISTS`, `OR REPLACE`) is marked `IRREVERSIBLE` and needs
+  `--allow-irreversible`; what pgmig does not model (triggers, policies, row security,
+  grants, roles, statistics, range types, objects the undone files made again or the plan makes without
+  their owner, privileges, column privileges, row security, policies or triggers, objects left out by
+  `--schema` or `--include`) needs
+  `--allow-unmodelled`; rows the plan would destroy are checked first with row security off, and again
+  under a table lock in the transaction that destroys them (`--no-checks`); a database that is not as
+  the history says needs `--allow-drift`; a history the replay cannot be trusted with, or one that moved while the
+  down waited for the lock, is always refused. `--dry-run`
+  prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
+  `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
+  code is `down_blocked`.
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
   step back to an earlier version) on the caller's connection, under the same advisory lock as
   `apply`, so a service that embeds its migrations can apply, read status and fix its history over
