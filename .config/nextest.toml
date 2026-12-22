@@ -9,6 +9,12 @@ filter = 'test(corpus)'
 slow-timeout = { period = "30s", terminate-after = 6 }
 
 [[profile.default.overrides]]
+# A generated-pairs shard (crates/pgmig/tests/it/generated.rs) runs its share of the pairs one after
+# another, and shrinks a failing one for up to a minute.
+filter = 'test(/^generated::shard_/)'
+slow-timeout = { period = "30s", terminate-after = 6 }
+
+[[profile.default.overrides]]
 # The generated migrations apply and step back a few dozen times.
 filter = 'test(a_down_either_refuses_or_gives_back_what_was_before)'
 slow-timeout = { period = "60s", terminate-after = 10 }
@@ -30,6 +36,10 @@ filter = 'test(corpus)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 [[profile.ci.overrides]]
+filter = 'test(/^generated::shard_/)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.ci.overrides]]
 filter = 'test(a_down_either_refuses_or_gives_back_what_was_before)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 
@@ -39,3 +49,15 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# A run by hand of many generated pairs (`PGMIG_GEN_COUNT`, docs/GENERATED_PAIRS.md): no time limit,
+# every shard runs to the end, and a failure is not retried.
+[profile.generated]
+fail-fast = false
+slow-timeout = { period = "300s" }
+failure-output = "immediate-final"
+
+# The default profile's overrides apply here too, and before the profile's own `slow-timeout`.
+[[profile.generated.overrides]]
+filter = 'test(/^generated::shard_/)'
+slow-timeout = { period = "300s" }

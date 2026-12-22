@@ -15,6 +15,7 @@ mod filters;
 mod fingerprint;
 mod fork;
 mod functions;
+mod generated;
 mod import;
 mod inspect;
 mod library;

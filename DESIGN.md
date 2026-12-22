@@ -550,7 +550,9 @@ All packages call the `pgmig` facade, whose inputs and outputs are serde types.
   each with the pgmem issue it waits on. CI fails if the list is out of date in either direction.
 - **Apply engine.** Fault injection (fail statement *k*, kill the connection) to test resume and the
   revisions table.
-- **Property tests.** Random schemas from a generator, random edits, round-trip invariant.
+- **Generated pairs.** Random schemas from a seeded generator, random edits, the round-trip
+  invariant and the target's fingerprint, shrunk to a small pair on failure. See
+  [docs/GENERATED_PAIRS.md](docs/GENERATED_PAIRS.md).
 
 ## Open questions
 
