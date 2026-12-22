@@ -19,3 +19,7 @@ CREATE VIEW app.barrier WITH (security_barrier) AS SELECT t.id FROM t JOIN u ON 
 CREATE VIEW checked AS SELECT id, s FROM t WHERE id > 0 WITH CASCADED CHECK OPTION;
 CREATE MATERIALIZED VIEW stored AS SELECT t.id, t.price FROM t JOIN u ON u.t_id = t.id;
 CREATE VIEW over_stored AS SELECT price FROM stored;
+CREATE TYPE app.mood AS ENUM ('good', 'bad');
+CREATE TABLE felt (t_id int, m app.mood);
+CREATE VIEW enum_joined AS SELECT t.id FROM t JOIN felt ON felt.t_id = t.id WHERE felt.m = 'good';
+CREATE VIEW enum_listed AS SELECT t.id FROM t JOIN felt ON felt.t_id = t.id WHERE felt.m IN ('good', 'bad');

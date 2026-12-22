@@ -183,9 +183,9 @@ text the target's server printed, with what it reads, and is taken as unchanged 
 there as it prints the desired one, with the same columns and called functions. pgmem's column types
 are trusted only while everything the view reads has the same types on both sides. Anything else is a
 change. A view that could not be made there is a change too and is reported, since it may be none; so is one that
-pgmem prints like another view: it prints functions (tinkworks/pgmem#282) and system relations without their
+pgmem prints like another view: it prints functions (tinkworks/pgmem#282) and system relations (tinkworks/pgmem#482) without their
 schema, and may read its own text of the desired view as something else. What pgmem drops from the desired view's own
-text, such as `ROLLUP`, cannot be seen. A Postgres shadow is not looked at again: use the target's major version. Nor
+text, such as `ROLLUP` (tinkworks/pgmem#482), cannot be seen. A Postgres shadow is not looked at again: use the target's major version. Nor
 are two databases, which are compared by their text.
 
 ## Planner

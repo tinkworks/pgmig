@@ -1,12 +1,18 @@
+ALTER SEQUENCE public.moved_id_seq RENAME TO moved_id_seq_pgmig_old;
+CREATE SEQUENCE public.moved_id_seq AS integer START WITH 1000;
+SELECT setval('public.moved_id_seq', last_value, is_called) FROM public.moved_id_seq_pgmig_old WHERE last_value >= 1000;
 ALTER SEQUENCE public.t_id_seq RENAME TO t_id_seq_pgmig_old;
 CREATE SEQUENCE public.t_id_seq AS integer;
 SELECT setval('public.t_id_seq', last_value, is_called) FROM public.t_id_seq_pgmig_old;
 ALTER SEQUENCE public.wrapped_id_seq RENAME TO wrapped_id_seq_pgmig_old;
 CREATE SEQUENCE public.wrapped_id_seq AS integer MAXVALUE 10 START WITH 5 CYCLE;
 SELECT setval('public.wrapped_id_seq', last_value, is_called) FROM public.wrapped_id_seq_pgmig_old;
+ALTER TABLE public.moved ALTER COLUMN id DROP IDENTITY;
 ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY;
 ALTER TABLE public.wrapped ALTER COLUMN id DROP IDENTITY;
+ALTER TABLE public.moved ALTER COLUMN id SET DEFAULT nextval('public.moved_id_seq'::regclass);
 ALTER TABLE public.t ALTER COLUMN id SET DEFAULT nextval('public.t_id_seq'::regclass);
 ALTER TABLE public.wrapped ALTER COLUMN id SET DEFAULT nextval('public.wrapped_id_seq'::regclass);
+ALTER SEQUENCE public.moved_id_seq OWNED BY public.moved.id;
 ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;
 ALTER SEQUENCE public.wrapped_id_seq OWNED BY public.wrapped.id;

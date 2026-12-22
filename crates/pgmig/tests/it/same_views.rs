@@ -13,7 +13,8 @@ const TABLES: &str = "CREATE SCHEMA s1; CREATE SCHEMA s2; \
     CREATE FUNCTION s2.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
     CREATE FUNCTION s1.lower(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
     CREATE FUNCTION public.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
-    CREATE TABLE codes (id int PRIMARY KEY, code varchar(20));";
+    CREATE TYPE s1.mood AS ENUM ('a', 'b'); \
+    CREATE TABLE codes (id int PRIMARY KEY, code varchar(20), m s1.mood);";
 
 fn on_pgmem(sql: &str) -> Model {
     let mut sh = Shadow::pgmem().expect("pgmem");
@@ -73,6 +74,17 @@ fn a_view_two_servers_print_differently_is_the_same() {
             "SELECT c.id FROM codes c JOIN t ON t.id = c.id WHERE c.code IN ('a', 'b')",
             " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  \
              WHERE c.code::text = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[]);",
+            &["integer"],
+        ),
+        // pgmem records the use of the enum type for the text Postgres prints, not for the file's.
+        (
+            "SELECT c.id FROM codes c JOIN t ON t.id = c.id WHERE c.m = 'a'",
+            " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  WHERE c.m = 'a'::s1.mood;",
+            &["integer"],
+        ),
+        (
+            "SELECT c.id FROM codes c JOIN t ON t.id = c.id WHERE c.m IN ('a', 'b')",
+            " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  WHERE c.m = ANY (ARRAY['a'::s1.mood, 'b'::s1.mood]);",
             &["integer"],
         ),
         (
@@ -202,6 +214,7 @@ fn a_view_that_cannot_be_compared_is_a_change_and_is_reported() {
     let message = same.uncompared[0].to_string();
     assert!(message.starts_with("view public.v: planned as changed, but it may be the same"), "{message}");
     assert!(message.contains("plperl"), "{message}");
+    assert!(message.contains("use a Postgres shadow of the target's major version (--shadow <url>)"), "{message}");
 }
 
 /// What pgmem prints alike for two views is no proof that they are the same, so an unchanged view of
@@ -210,7 +223,17 @@ fn a_view_that_cannot_be_compared_is_a_change_and_is_reported() {
 fn a_view_pgmem_prints_like_another_is_a_change_and_is_reported() {
     let cases = [
         ("SELECT s1.g(s2.g(id)) AS x FROM t", " SELECT s1.g(s2.g(id)) AS x\n   FROM public.t;", "it calls both s1.g and s2.g"),
-        ("SELECT s1.lower(s) AS x FROM t", " SELECT s1.lower(s) AS x\n   FROM public.t;", "it calls s1.lower, there is a built-in"),
+        (
+            "SELECT s1.lower(s) AS x FROM t",
+            " SELECT s1.lower(s) AS x\n   FROM public.t;",
+            "it calls lower, there are s1.lower and a built-in",
+        ),
+        // It calls the built-in one, and pgmem's record names the user's.
+        (
+            "SELECT upper(s) AS x FROM t",
+            " SELECT upper(t.s) AS x\n   FROM public.t;",
+            "it calls upper, there are public.upper and a built-in",
+        ),
         (
             "WITH tables AS (SELECT id AS x FROM t) SELECT x FROM tables",
             " WITH tables AS (\n         SELECT t.id AS x\n           FROM public.t\n        )\n SELECT tables.x\n   FROM tables;",

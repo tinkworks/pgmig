@@ -24,7 +24,7 @@
 //! What is left stays a change. One that may be no change at all is also reported ([`UncomparedView`]): a
 //! view that has the same words but cannot be made in pgmem, or that pgmem prints like another view
 //! (`printed_like_another`: two functions of one name, say). What pgmem drops from the desired
-//! state's own text, such as `ROLLUP`, is lost before this module sees it.
+//! state's own text, such as `ROLLUP` (tinkworks/pgmem#482), is lost before this module sees it.
 //!
 //! All this is for a desired state that pgmem printed. Two databases are compared by their text
 //! (`same_views_in`), and with a Postgres shadow ([`ShadowSpec::Postgres`]) nothing is looked at again:
@@ -51,7 +51,7 @@ impl std::fmt::Display for UncomparedView {
         write!(
             f,
             "view {}: planned as changed, but it may be the same: the servers print it differently, and it could not be compared in the \
-             shadow database: {}",
+             shadow database: {}. To compare it, use a Postgres shadow of the target's major version (--shadow <url>)",
             self.view, self.reason
         )
     }
@@ -211,16 +211,19 @@ impl Found<'_> {
     fn compare(&mut self, name: &QualName) -> bool {
         let (Some(from), Some(to), Some(old)) = (view(self.from, name), view(self.to, name), self.old.get(name)) else { return false };
         let wanted = Printed::of(&to);
-        // The desired view's own record of what it uses, not its second printing's: a call has lost its
-        // schema in the text that one is made from.
-        if old.uses != wanted.uses || old.routines != wanted.routines {
+        // As the desired view was made, or as its text says when read again: pgmem records an enum type only
+        // where the text names it, as in `'a'::mood`. The called functions are those of
+        // the view as it was made, since a call has lost its schema in the text.
+        let uses_differ = old.uses != wanted.uses && self.new.get(name).is_none_or(|new| old.uses != new.uses);
+        if uses_differ || old.routines != wanted.routines {
             return false;
         }
         let mut reason = old.ambiguous.clone();
         if !old.alike(&wanted) {
             let Some(new) = self.new.get(name).filter(|new| old.alike(new)) else { return false };
             // Reading its text again, pgmem may only move casts. If more differs, the text says something
-            // else than the view: pgmem prints `(a || b) COLLATE "C"` as `(a || b COLLATE "C")`.
+            // else than the view: pgmem prints `(a || b) COLLATE "C"` as `(a || b COLLATE "C")`
+            // (tinkworks/pgmem#482).
             if without_casts(&wanted.definition) != without_casts(&new.definition) {
                 reason.get_or_insert_with(|| "pgmem reads its own text of the desired view as another view".into());
             }
@@ -319,18 +322,21 @@ fn made(bare: &Model, names: &BTreeSet<QualName>) -> Result<std::result::Result<
 ///
 /// - Functions (tinkworks/pgmem#282). The record says which functions the view calls, not where, so two of
 ///   one name can trade places. Of a built-in function it says nothing, and for a call without a schema it
-///   names the user's function of that name, where the built-in one runs.
-/// - Relations of `pg_catalog` and `information_schema`, which look like a `WITH` query of that name.
+///   names the user's function of that name, where the built-in one runs (tinkworks/pgmem#482).
+/// - Relations of `pg_catalog` and `information_schema`, which look like a `WITH` query of that name
+///   (tinkworks/pgmem#482).
 fn printed_like_another(conn: &mut Conn, v: &Body) -> Result<Option<String>> {
     for r in v.routines {
         let name = &r.name;
-        if let Some(other) = v.routines.iter().find(|o| o.name.name == name.name && o.name.schema != name.schema) {
-            return Ok(Some(format!("it calls both {name} and {}, and pgmem prints no schema (tinkworks/pgmem#282)", other.name)));
-        }
+        // First, since the record may name a function of the user's that the view does not call.
         if is_built_in(conn, &name.name)? {
             return Ok(Some(format!(
-                "it calls {name}, there is a built-in function of that name, and pgmem prints no schema (tinkworks/pgmem#282)"
+                "it calls {}, there are {name} and a built-in function of that name, and pgmem prints no schema (tinkworks/pgmem#282)",
+                quote_ident(&name.name)
             )));
+        }
+        if let Some(other) = v.routines.iter().find(|o| o.name.name == name.name && o.name.schema != name.schema) {
+            return Ok(Some(format!("it calls both {name} and {}, and pgmem prints no schema (tinkworks/pgmem#282)", other.name)));
         }
     }
     let queries = with_queries(v.definition);
@@ -344,7 +350,9 @@ fn printed_like_another(conn: &mut Conn, v: &Body) -> Result<Option<String>> {
         list.join(", ")
     );
     let found = conn.query(&sql)?.into_iter().flatten().flatten().next();
-    Ok(found.map(|name| format!("its WITH query {name} has the name of a system relation, which pgmem prints without its schema")))
+    Ok(found.map(|name| {
+        format!("its WITH query {name} has the name of a system relation, which pgmem prints without its schema (tinkworks/pgmem#482)")
+    }))
 }
 
 /// Whether `pg_catalog` has a function `name`. pgmem's `pg_proc` lists only the user's functions, so this
