@@ -98,7 +98,8 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     let b = inspect(sh.conn()).map_err(|e| format!("inspecting the shadow: {e}"))?;
 
     let to_sql = read_opt(&dir.join("to.sql"));
-    let changes = changes_with_hints(&a, &b, &to_sql, &mut sh)?;
+    let same = same_as(&a, &b)?;
+    let changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let planned = plan_with(&changes, &case_options(dir)?).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
@@ -123,7 +124,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         conn.batch(&script).map_err(|e| format!("applying the plan: {e}\n{sql}"))?;
     }
     let applied = inspect(&mut conn).map_err(|e| format!("inspecting after apply: {e}"))?;
-    let left = diff(&applied, &b);
+    let left = diff(&applied, &same_as(&applied, &b)?);
     if !left.is_empty() {
         return Err(format!("changes left after applying the plan: {left:?}"));
     }
@@ -131,6 +132,12 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         return Err("diff of the desired state with itself is not empty".into());
     }
     conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+}
+
+/// `b` with the views `a` already has, as `schema diff` compares them on this backend.
+fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
+    let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
+    pgmig::same_views(a, b, b, &spec).map(|s| s.to).map_err(|e| format!("comparing views: {e}"))
 }
 
 /// The changes from `a` to `b` (loaded into `sh` from `to_sql`) with the hints `to_sql` carries.
@@ -222,14 +229,17 @@ fn known_failures_name_existing_cases() {
 
 /// The default setup is a pgmem shadow and a Postgres target, which the shards never combine: every
 /// case's `to.sql`, loaded into both, must diff as empty, or each apply changes it again. The cases
-/// that differ must be exactly those of `corpus/pgmem_shadow_drift.txt`. Needs a real Postgres, 16 or
-/// later: 15 prints `SELECT t.id FROM t` for a view where pgmem prints `SELECT id FROM t`, as 18 does.
+/// that differ must be exactly those of `corpus/pgmem_shadow_drift.txt`. Needs a real Postgres.
 #[cfg(feature = "shadow")]
 #[test]
 fn a_pgmem_shadow_leaves_nothing_to_change_on_postgres() {
-    if postgres_dsn().is_none() || !crate::support::prints_views_like_pgmem() {
+    if postgres_dsn().is_none() {
         return;
     }
+    let drift = |on_postgres: &Model, on_pgmem: &Model| {
+        let same = pgmig::same_views(on_postgres, on_pgmem, on_pgmem, &ShadowSpec::Pgmem).expect("compare views");
+        diff(on_postgres, &same.to)
+    };
     let known: BTreeSet<String> = listed("pgmem_shadow_drift.txt");
     let mut report = String::new();
     let mut drifting = BTreeSet::new();
@@ -242,7 +252,7 @@ fn a_pgmem_shadow_leaves_nothing_to_change_on_postgres() {
         let mut shadow = pgmig::Shadow::pgmem().expect("pgmem shadow");
         let outcome = match shadow.load(&sql) {
             Err(e) => format!("pgmem cannot load to.sql: {e}"),
-            Ok(()) => match diff(&on_postgres, &inspect(shadow.conn()).expect("inspect pgmem")) {
+            Ok(()) => match drift(&on_postgres, &inspect(shadow.conn()).expect("inspect pgmem")) {
                 changes if changes.is_empty() => continue,
                 changes => format!("{changes:?}"),
             },

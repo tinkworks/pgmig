@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::migrate_status::{StatusIssue, read_status};
 use crate::{
-    Change, Conn, MigrationDir, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, check_no_imports, diff_with_casts, inspect,
-    migrate_apply, open_model, plan_with, split_migration,
+    Change, Conn, MigrationDir, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView, check_no_imports,
+    diff_with_casts, inspect, migrate_apply, open_model, plan_with, same_views, split_migration,
 };
 
 /// What a live database is compared with.
@@ -58,6 +58,9 @@ pub struct DriftCheck {
     /// One message per change the planner cannot plan; they are in `changes` too.
     #[serde(default)]
     pub unsupported: Vec<String>,
+    /// Views counted as changed because they could not be compared ([`same_views`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_views: Vec<UncomparedView>,
     /// With a migration directory: what its history says. Null for any other expected state.
     pub history: Option<DriftHistory>,
 }
@@ -90,10 +93,8 @@ pub struct DriftHistory {
 /// Only reads the target.
 pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts: &Options) -> Result<DriftCheck> {
     opts.validate()?;
-    let live = {
-        let mut conn = Conn::connect(target)?;
-        opts.managed(&inspect(&mut conn)?)
-    };
+    let live_full = inspect(&mut Conn::connect(target)?)?;
+    let live = opts.managed(&live_full);
     let (history, (model, mut conn)) = match expected {
         Expected::Source(source) => (None, open_model(source, shadow)?),
         Expected::Applied(dir) => {
@@ -102,7 +103,8 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
             (Some(history), (model, crate::Loaded::Shadow(sh)))
         }
     };
-    let model = opts.managed(&model);
+    let same = same_views(&live_full, &model, &opts.managed(&model), shadow)?;
+    let model = same.to;
     let names = opts.qualified_plan_options();
     let (changes, skipped) = opts.apply_policy(&diff_with_casts(&live, &model, conn.conn()), &names);
     drop(conn);
@@ -112,7 +114,7 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
         Err(e) => return Err(e.into()),
     };
     let drifted = !changes.is_empty() || history.as_ref().is_some_and(|h| !h.issues.is_empty());
-    Ok(DriftCheck { drifted, sql: plan.to_sql(), changes, skipped, plan, unsupported, history })
+    Ok(DriftCheck { drifted, sql: plan.to_sql(), changes, skipped, plan, unsupported, uncompared_views: same.uncompared, history })
 }
 
 /// The directory at `dir` replayed in a fresh shadow database as far as the revisions table of the

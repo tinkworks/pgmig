@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::down_statements::{Effect, classify, classify_plan};
 use crate::migrate_status::{IssueKind, status_with_conn};
-use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect};
+use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect, same_views};
 
 /// How far back a down goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,12 +367,15 @@ fn locked(
         .collect();
 
     // The state the history says, and the state to return to.
-    let live = opts.managed(&inspect(conn)?);
+    let live_all = inspect(conn)?;
+    let live = opts.managed(&live_all);
     let schema = &opts.revisions_schema;
     let (_, _, mut current) = crate::drift::replay_rows(conn, d, &rows, &|_| true, shadow, schema)?;
     let expected_all = crate::without_schema(&inspect(current.conn())?, schema);
     let expected = opts.managed(&expected_all);
-    let drift = diff_with_casts(&live, &expected, current.conn());
+    let same = same_views(&live_all, &expected_all, &expected, shadow)?;
+    let mut uncompared = same.uncompared;
+    let drift = diff_with_casts(&live, &same.to, current.conn());
     let mut catalog_errors = Vec::new();
     let expected_facts = facts(current.conn(), schema, &mut catalog_errors);
     drop(current);
@@ -380,7 +383,9 @@ fn locked(
         crate::drift::replay_rows(conn, d, &rows, &|v| kept.iter().any(|k| compare_versions(k, v).is_eq()), shadow, schema)?;
     let wanted_all = crate::without_schema(&inspect(target.conn())?, schema);
     let wanted = opts.managed(&wanted_all);
-    let changes = diff_with_casts(&live, &wanted, target.conn());
+    let same = same_views(&live_all, &wanted_all, &wanted, shadow)?;
+    uncompared.extend(same.uncompared);
+    let changes = diff_with_casts(&live, &same.to, target.conn());
     let target_facts = facts(target.conn(), schema, &mut catalog_errors);
     let live_facts = facts(conn, schema, &mut catalog_errors);
     let target_types = user_types(target.conn(), &mut catalog_errors);
@@ -388,6 +393,9 @@ fn locked(
     out.unmodelled.extend(left_out(&expected_all, &wanted_all, &expected, &wanted));
     drop(target);
 
+    uncompared.sort_by(|x, y| x.view.cmp(&y.view));
+    uncompared.dedup();
+    out.warnings.extend(uncompared.iter().map(ToString::to_string));
     if !drift.is_empty() {
         let kinds: BTreeSet<_> = drift.iter().map(|c| c.kind().as_str()).collect();
         let message = format!(

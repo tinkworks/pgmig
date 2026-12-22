@@ -140,7 +140,8 @@
 //! # Views and materialized views
 //!
 //! Views are compared by their printed definition (`pg_get_viewdef(c.oid, true)`), columns,
-//! options (`security_barrier`, `security_invoker`, `check_option`) and comment. A changed body
+//! options (`security_barrier`, `security_invoker`, `check_option`) and comment. Two servers may print
+//! one view differently: `pgmig::same_views` settles that before the diff. A changed body
 //! plans `CREATE OR REPLACE VIEW` when the existing columns keep their names and types and new
 //! columns only appear at the end ([`ViewColumn::replaceable`]); otherwise the view is dropped
 //! and created again, and its comment is set again when it has one. An option change on an

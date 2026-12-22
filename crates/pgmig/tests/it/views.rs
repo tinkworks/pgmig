@@ -181,17 +181,16 @@ fn views_and_matviews_follow_filters_and_schema_scope() {
 }
 
 /// The default setup, a pgmem shadow for a live target: an unchanged view is left alone, so its
-/// grants stay. pgmem types the columns of a view over a table `text` during inspection, and each
-/// apply dropped and created the view again.
+/// grants stay. On pgmem as the target too: there the two sides are printed alike, and the test is
+/// about the column types. Against Postgres (CI's `postgres` job) the two servers print the views.
 #[cfg(feature = "shadow")]
 #[test]
 fn a_pgmem_shadow_leaves_unchanged_views_and_their_grants_alone() {
-    if !crate::support::prints_views_like_pgmem() {
-        return;
-    }
     let sql = "CREATE TYPE mood AS ENUM ('sad', 'ok'); \
                CREATE TABLE t (id int PRIMARY KEY, s text, price numeric(10,2), at timestamptz, m mood, tags text[]); \
                CREATE VIEW v AS SELECT id, s, price, at, m, tags FROM t; \
+               CREATE VIEW joined AS SELECT a.id, b.price FROM t a JOIN t b ON a.id = b.id; \
+               CREATE VIEW over AS SELECT price FROM joined; \
                CREATE VIEW computed AS SELECT count(*) AS n, sum(price) AS total, max(at) AS latest, id + 1 AS next FROM t GROUP BY id;";
     let db = target(sql);
     let mut conn = db.connect();

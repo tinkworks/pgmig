@@ -3,6 +3,3 @@
 # CI fails when this list is out of date in either direction.
 extensions/create_and_use  # tinkworks/pgmem#344
 extensions/into_new_schema  # tinkworks/pgmem#341
-functions/view_uses_function  # tinkworks/pgmem#282
-views/view_over_view_typmod  # tinkworks/pgmem#464
-views/view_with_join  # tinkworks/pgmem#413

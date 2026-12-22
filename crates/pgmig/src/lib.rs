@@ -23,6 +23,7 @@ pub mod migrate_apply;
 pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
+pub mod same_views;
 pub mod saved_plan;
 mod schema_migrations;
 pub mod verify;
@@ -69,6 +70,7 @@ pub use pgmig_migrate::{Dir as MigrationDir, SUM_FILE, SumFile, SumLine, Validat
 pub use pgmig_model::{Model, fingerprint};
 pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
+pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
@@ -988,6 +990,8 @@ pub struct MigrateDiff {
     pub unused_hints: Vec<UnusedHint>,
     /// Orders the desired state asks of tables that Postgres cannot reorder (not planned).
     pub warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared ([`same_views`]).
+    pub uncompared_views: Vec<UncomparedView>,
     /// The plan from the replayed directory to the desired state.
     pub plan: Plan,
     /// The file's contents: [`Plan::to_sql`], or what the editor saved. For several files, the plan
@@ -1080,10 +1084,10 @@ fn migrate_diff_at(
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
         (clean::with_needs(&full, &a), a, verify_shadow)
     };
-    let (b, loaded, hints) = open_model_hinted(to, shadow)?;
-    let b = opts.managed(&b);
+    let (full, loaded, hints) = open_model_hinted(to, shadow)?;
+    let b = opts.managed(&full);
     let names = opts.qualified_plan_options();
-    let desired = hints::Desired { source: to, shadow, opts };
+    let desired = hints::Desired { source: to, full: &full, shadow, opts };
     let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
@@ -1122,6 +1126,7 @@ fn migrate_diff_at(
         hints: found.suggestions,
         unused_hints: found.unused,
         warnings: found.warnings,
+        uncompared_views: found.uncompared,
         plan,
         sql,
         edited,
@@ -1388,6 +1393,9 @@ struct Diffed {
     to: Model,
     /// The fingerprint of `from`'s managed objects, as inspected for this diff.
     from_fingerprint: String,
+    /// The fingerprint of `to`, with the views `from` already has as `from`'s server prints them
+    /// ([`same_views`]).
+    to_fingerprint: String,
     /// The rename hints of `to`'s files (`--verify` looks for those a skipped rename leaves).
     renames: Vec<Rename>,
     /// Hints to consider: drops and adds that look like renames.
@@ -1396,6 +1404,8 @@ struct Diffed {
     unused_hints: Vec<UnusedHint>,
     /// Tables whose desired column order differs (not planned; Postgres cannot reorder columns).
     warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared.
+    uncompared_views: Vec<UncomparedView>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
@@ -1414,10 +1424,10 @@ fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &O
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
-    let (b, loaded, hints) = open_model_hinted(to, shadow)?;
-    let b = opts.managed(&b);
+    let (full, loaded, hints) = open_model_hinted(to, shadow)?;
+    let b = opts.managed(&full);
     let from_fingerprint = pgmig_model::fingerprint(&a);
-    let desired = hints::Desired { source: to, shadow, opts };
+    let desired = hints::Desired { source: to, full: &full, shadow, opts };
     let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     let plan = plan_with(&changes, names)?;
@@ -1429,10 +1439,12 @@ fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &O
         current,
         to: b,
         from_fingerprint,
+        to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,
         suggestions: found.suggestions,
         unused_hints: found.unused,
         warnings: found.warnings,
+        uncompared_views: found.uncompared,
     })
 }
 
@@ -1468,7 +1480,8 @@ pub fn schema_inspect(source: &Source, shadow: &ShadowSpec, opts: &Options) -> R
 }
 
 /// `schema fingerprint`: the fingerprint ([`pgmig_model::fingerprint`]) of the objects `opts`
-/// manages in `source`. A database and a shadow replay of the same schema give the same value.
+/// manages in `source`. A database and a shadow replay of the same schema give the same value, unless
+/// the two servers print a view differently ([`same_views`]): the fingerprint is of what they print.
 pub fn schema_fingerprint(source: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<String> {
     opts.validate()?;
     Ok(pgmig_model::fingerprint(&opts.managed(&load_model(source, shadow)?)))

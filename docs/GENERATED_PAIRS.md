@@ -6,7 +6,8 @@ builds a schema (`from`) and a copy of it with one to four random edits (`to`). 
 test (`crates/pgmig/tests/it/generated.rs`):
 
 1. loads `from` into a target database and `to` into a shadow, and inspects both;
-2. diffs them (with the cast probe `schema diff` uses) and plans with random plan options;
+2. diffs them (with the cast probe and the comparison of views `schema diff` uses) and plans with
+   random plan options;
 3. applies the plan to the target as the corpus does: one transaction per transactional unit, a
    non-transactional statement (`CREATE INDEX CONCURRENTLY`) on its own;
 4. inspects the target again and diffs it with `to`: nothing may be left to change, and the target
@@ -100,7 +101,9 @@ Two schemas, `public` and `app` (created when something is in it), and in them:
 - **sequences**: `AS` type, start, increment, cache, `CYCLE`, `OWNED BY` a column in the same schema
   (half of those in `from` are also that column's default, as `serial` makes them);
 - **enums**, **domains** (base type, default, `NOT NULL`, check) and **composite types**;
-- **views** over a table's columns, with or without a `WHERE`;
+- **views** and **materialized views** over a table or another view: some of its columns, `SELECT *`,
+  casts to `text`, `GROUP BY` with `count(*)`, or a join or left join with another table or view; with
+  or without a `WHERE`, and plain views with or without `security_barrier`;
 - **functions** in SQL of one argument (`integer`, `bigint`, `text`), with volatility, `STRICT`, and
   overloads of the same name;
 - **partitioned tables**, by range or list on an integer column, with partitions and a default
@@ -119,13 +122,15 @@ The plan options `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constr
 
 - rows in the tables (data-dependent failures: a type change of a value that does not convert, a
   new `NOT NULL` over nulls, a unique over duplicates), and checks that data survives;
-- materialized views, triggers, policies, procedures, extensions, grants, rules;
+- triggers, policies, procedures, extensions, grants, rules;
 - exclusion constraints, `NULLS NOT DISTINCT`, `INCLUDE`, `DEFERRABLE`, `NOT VALID` in `to`,
   generated columns, collations, storage parameters, `UNLOGGED`, identity sequence options;
 - hash partitioning, sub-partitions, partition-level indexes and constraints, attach and detach;
 - a change of a partition key column's type (Postgres cannot alter it; the generator does not
   try);
 - functions in other languages, with more than one argument, or called from defaults, checks,
-  indexes or views; views over views or joins;
+  indexes or views; views with subqueries, `WITH` or `UNION`, check options, indexes on materialized
+  views;
 - rename hints (`-- pgmig:rename`) and `matview_no_data`;
-- a pgmem shadow against a Postgres target: both sides run on the same backend.
+- a pgmem shadow against a Postgres target: both sides run on the same backend. The corpus test
+  `a_pgmem_shadow_leaves_nothing_to_change_on_postgres` compares the two.

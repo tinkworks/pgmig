@@ -58,13 +58,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - With the default pgmem shadow and a Postgres target, every `schema apply` dropped and created every
-  view over a table again, and with it the view's grants: pgmem gives such a view's columns the type
-  `text` during inspection. pgmig now reads their types itself (#241). Still changed by every apply until
-  pgmem prints them as Postgres does: a view with a join (tinkworks/pgmem#413) or a call of a user function
-  (tinkworks/pgmem#282), which is replaced in place (a materialized view is dropped and created), and a view
-  over another view's `numeric(p,s)` or `varchar(n)` column (tinkworks/pgmem#464), dropped and created.
-  Postgres 15 also prints most views differently from pgmem, so there too each is replaced in place. A real
-  Postgres of the target's version as `--shadow` has none of these.
+  view over a table again, and with it the view's grants (#241): pgmem gives such a view's columns the
+  type `text` during inspection. pgmig now reads their types itself. A view that the two servers print
+  differently (Postgres 15's `SELECT t.id FROM t` (#203), a join (tinkworks/pgmem#413), a call of a function in a
+  user schema (#204, tinkworks/pgmem#282)) or whose `numeric(p,s)` or `varchar(n)` pgmem loses (tinkworks/pgmem#464) is made
+  from Postgres' text in a second pgmem shadow and compared there. One that cannot be made there stays a change, with a
+  warning (`uncompared_views` in the JSON output). `schema diff`, `schema plan`, `schema apply`, `migrate diff`,
+  `migrate down`, `drift check` and `--verify` all do this. Still replaced by every apply: a view pgmem prints in
+  other words, such as one that calls `substring(s, 1, 2)` (tinkworks/pgmem#413).
 - Changing a `serial` column to an identity, or an identity to `serial`, restarted the numbers at 1, so
   the next insert repeated a key. The new sequence now goes on from the old one's position, read when
   the plan runs (#242).

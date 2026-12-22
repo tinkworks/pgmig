@@ -14,7 +14,10 @@ use pgmig_diff::CommentTarget;
 use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApplyReport, Change, ColumnOrderWarning, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UnusedHint};
+use crate::{
+    ApplyReport, Change, ColumnOrderWarning, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UncomparedView,
+    UnusedHint,
+};
 
 /// The version of the file layout, `format` in the file. A file with another number is refused.
 pub const FORMAT: u32 = 1;
@@ -52,6 +55,9 @@ pub struct SavedPlan {
     /// columns, so no change is planned for them). Notes for the reader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared. Notes for the reader.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_views: Vec<UncomparedView>,
     /// What is managed and how: the plan and both fingerprints are relative to these options.
     pub options: Options,
     /// The statements to run, schema-qualified, with their transaction units.
@@ -166,11 +172,12 @@ pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, op
         format: FORMAT,
         pgmig_version: env!("CARGO_PKG_VERSION").to_owned(),
         from: d.from_fingerprint,
-        to: pgmig_model::fingerprint(&d.to),
+        to: d.to_fingerprint,
         skipped: d.skipped,
         hints: d.suggestions,
         unused_hints: d.unused_hints,
         warnings: d.warnings,
+        uncompared_views: d.uncompared_views,
         options: opts.clone(),
         sql: d.plan.to_sql(),
         plan: d.plan,
@@ -366,6 +373,7 @@ mod tests {
             hints: Vec::new(),
             unused_hints: Vec::new(),
             warnings: Vec::new(),
+            uncompared_views: Vec::new(),
             options: Options::default(),
             sql: plan.to_sql(),
             plan,

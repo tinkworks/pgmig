@@ -33,6 +33,8 @@ mod policy;
 mod quoting;
 mod rename_hints;
 mod revisions;
+#[cfg(feature = "shadow")]
+mod same_views;
 mod saved_plan;
 mod schema_migrations;
 mod search_path;

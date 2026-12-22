@@ -155,6 +155,8 @@ fn verify_units_in(mut sh: Shadow, units: &[Unit], to: &Model, renames: &[Rename
     let after = opts.managed(&full);
     // A rename the plan left out is still to be made: it remains, as the change it is.
     let (mut left, after) = crate::hints::renamed_state(&full, after, to, renames, shadow, opts)?;
+    // A view that cannot be compared stays among the changes left.
+    let to = &crate::same_views(&after, to, to, shadow)?.to;
     left.extend(diff(&after, to));
     let names = PlanOptions::default();
     let (remaining, _expected) = opts.apply_policy(&left, &names);

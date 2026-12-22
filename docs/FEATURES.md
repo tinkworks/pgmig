@@ -47,7 +47,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | INS-1 | Inspect a live database into pgmig's schema model using catalog queries. The same queries run against pgmem and real Postgres. | M1 |
 | INS-2 | Print a schema as deterministic, dependency-ordered SQL that recreates it. | M1 |
 | INS-3 | Print a schema as JSON. | M1 |
-| INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay. | M2 |
+| INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay, unless the two servers print a view differently. | M2 |
 | INS-5 | `schema validate`: load the desired state into the shadow database and report errors with file and line. | M1 |
 | INS-6 | `schema fmt`: rewrite schema files in a canonical SQL format. | M6 |
 | INS-7 | Schema statistics (object counts, table and index sizes) in OpenMetrics format. | M7 |

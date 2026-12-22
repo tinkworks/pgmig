@@ -1,0 +1,189 @@
+//! Views printed by two servers ([`pgmig::same_views`]). The current state is a model as Postgres
+//! prints it, written here by hand, so these tests need no server; the same shapes printed by a real one are
+//! compared in `corpus::a_pgmem_shadow_leaves_nothing_to_change_on_postgres`.
+
+use pgmig::{Change, Model, SameViews, Shadow, ShadowSpec, diff, inspect, same_views};
+use pgmig_model::{Extension, QualName, ViewColumn};
+
+const TABLES: &str = "CREATE SCHEMA s1; CREATE SCHEMA s2; \
+    CREATE TABLE t (id int PRIMARY KEY, s text, price numeric(10,2)); \
+    CREATE TABLE u (id bigint PRIMARY KEY, t_id int, s text); \
+    CREATE TABLE s1.t (id int); CREATE TABLE s2.t (id int); \
+    CREATE FUNCTION s1.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
+    CREATE FUNCTION s2.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1';";
+
+fn on_pgmem(sql: &str) -> Model {
+    let mut sh = Shadow::pgmem().expect("pgmem");
+    sh.load(sql).unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    inspect(sh.conn()).expect("inspect")
+}
+
+/// `m` with a view's definition and column types as Postgres prints them.
+fn printed(mut m: Model, name: &str, definition: &str, types: &[&str]) -> Model {
+    let name = QualName::new("public", name);
+    let set = |d: &mut String, columns: &mut Vec<ViewColumn>| {
+        assert_eq!(columns.len(), types.len(), "{name}");
+        *d = definition.to_owned();
+        columns.iter_mut().zip(types).for_each(|(c, t)| c.type_name = (*t).to_owned());
+    };
+    match m.views.get_mut(&name) {
+        Some(v) => set(&mut v.definition, &mut v.columns),
+        None => {
+            let v = m.materialized_views.get_mut(&name).expect("a view of that name");
+            set(&mut v.definition, &mut v.columns);
+        }
+    }
+    m
+}
+
+fn compared(from: &Model, to: &Model) -> (Vec<Change>, SameViews) {
+    let same = same_views(from, to, to, &ShadowSpec::Pgmem).expect("compare");
+    (diff(from, &same.to), same)
+}
+
+#[test]
+fn a_view_two_servers_print_differently_is_the_same() {
+    // What the desired state says, how Postgres prints it, and its column types there.
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "SELECT u.id, t.price FROM u JOIN t ON t.id = u.t_id",
+            " SELECT u.id,\n    t.price\n   FROM public.u\n     JOIN public.t ON t.id = u.t_id;",
+            &["bigint", "numeric(10,2)"],
+        ),
+        (
+            "SELECT t.id FROM t LEFT JOIN u ON u.t_id = t.id AND u.id > 3",
+            " SELECT t.id\n   FROM public.t\n     LEFT JOIN public.u ON u.t_id = t.id AND u.id > 3;",
+            &["integer"],
+        ),
+        // Postgres 15 qualifies the columns of a view over one table.
+        ("SELECT * FROM t", " SELECT t.id,\n    t.s,\n    t.price\n   FROM public.t;", &["integer", "text", "numeric(10,2)"]),
+        (
+            "SELECT id FROM t WHERE s = 'it''s (a.b)' AND id IN (1, 2)",
+            " SELECT t.id\n   FROM public.t\n  WHERE t.s = 'it''s (a.b)'::text AND (t.id = ANY (ARRAY[1, 2]));",
+            &["integer"],
+        ),
+        ("SELECT s2.g(id) AS x FROM t", " SELECT s2.g(id) AS x\n   FROM public.t;", &["integer"]),
+        ("SELECT price::numeric(12,2) AS p FROM t", " SELECT price::numeric(12,2) AS p\n   FROM public.t;", &["numeric(12,2)"]),
+    ];
+    for (query, definition, types) in cases {
+        for kind in ["VIEW", "MATERIALIZED VIEW"] {
+            let to = on_pgmem(&format!("{TABLES} CREATE {kind} v AS {query}"));
+            let from = printed(to.clone(), "v", definition, types);
+            assert_ne!(diff(&from, &to), [], "{kind} {query}: the servers print it alike");
+            let (changes, same) = compared(&from, &to);
+            assert_eq!(changes, [], "{kind} {query}: {:?}", same.uncompared);
+            assert_eq!(same.uncompared, []);
+            assert_eq!(pgmig::fingerprint(&same.to), pgmig::fingerprint(&from), "{query}");
+        }
+    }
+}
+
+/// pgmem gives a view over another view's `numeric(10,2)` column the type `numeric`
+/// (tinkworks/pgmem#464), however deep.
+#[test]
+fn a_view_over_a_view_is_the_same_while_what_it_reads_has_the_same_types() {
+    let sql = |price: &str| {
+        format!(
+            "CREATE TABLE t (id int, price numeric({price})); CREATE VIEW a AS SELECT id, price FROM t; \
+             CREATE VIEW b AS SELECT price FROM a; CREATE VIEW c AS SELECT price FROM b;"
+        )
+    };
+    let on_postgres = |price: &str| {
+        let ty = format!("numeric({price})");
+        let m = printed(on_pgmem(&sql(price)), "b", " SELECT price\n   FROM public.a;", &[&ty]);
+        printed(m, "c", " SELECT price\n   FROM public.b;", &[&ty])
+    };
+    let (changes, _) = compared(&on_postgres("10,2"), &on_pgmem(&sql("10,2")));
+    assert_eq!(changes, []);
+    // The column's type changes, and pgmem shows it only in the first view.
+    let (_, same) = compared(&on_postgres("10,2"), &on_pgmem(&sql("12,2")));
+    for v in ["b", "c"] {
+        assert_eq!(same.to.views[&QualName::new("public", v)].columns[0].type_name, "numeric", "{v} was taken as the same");
+    }
+}
+
+#[test]
+fn a_real_change_is_still_found() {
+    let cases = [
+        // The words are the same but for qualifiers and parentheses.
+        ("SELECT u.s FROM u JOIN t ON t.id = u.t_id", " SELECT t.s\n   FROM public.u\n     JOIN public.t ON t.id = u.t_id;"),
+        ("SELECT id AS x FROM s1.t", " SELECT id AS x\n   FROM s2.t;"),
+        ("SELECT s1.g(id) AS x FROM t", " SELECT s2.g(id) AS x\n   FROM public.t;"),
+        ("SELECT (id + 1) * 2 AS x FROM t", " SELECT id + 1 * 2 AS x\n   FROM public.t;"),
+        // pgmem leaves the cast out when it prints this one.
+        ("SELECT id AS x FROM t WHERE ROW(id, s) IS NULL", " SELECT id AS x\n   FROM public.t\n  WHERE ROW(id, s)::text IS NULL;"),
+        ("SELECT id AS x FROM t WHERE s = 'a b'", " SELECT id AS x\n   FROM public.t\n  WHERE s = 'a  b'::text;"),
+        ("SELECT id AS x FROM t WHERE s = '(a)'", " SELECT id AS x\n   FROM public.t\n  WHERE s = 'a'::text;"),
+        ("SELECT id AS x FROM t WHERE id > 1", " SELECT id AS x\n   FROM public.t\n  WHERE id > 2;"),
+    ];
+    for (query, definition) in cases {
+        let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS {query}"));
+        let v = &to.views[&QualName::new("public", "v")];
+        let ty = v.columns[0].type_name.clone();
+        // The dependencies of `from` are those of its own text.
+        let from = on_pgmem(&format!("{TABLES} CREATE VIEW v AS {definition}"));
+        let from = printed(from, "v", definition, &[&ty]);
+        let from = Model { views: from.views, ..to.clone() }; // the tables are the same
+        let (changes, _) = compared(&from, &to);
+        assert!(matches!(changes[..], [Change::ReplaceView { .. }] | [Change::DropView(_), Change::CreateView(_)]), "{query}: {changes:?}");
+    }
+}
+
+/// The text of the view stays the same when a column it reads changes its type, but the view's column
+/// is another one: Postgres refuses the change of the column while the view is there.
+#[test]
+fn a_column_type_that_changes_under_a_view_changes_the_view() {
+    let sql = |ty: &str| format!("CREATE TABLE t (id {ty}, n int); CREATE VIEW v AS SELECT id FROM t;");
+    let from = printed(on_pgmem(&sql("int")), "v", " SELECT t.id\n   FROM public.t;", &["integer"]);
+    let (changes, _) = compared(&from, &on_pgmem(&sql("bigint")));
+    assert!(changes.iter().any(|c| matches!(c, Change::DropView(_))), "{changes:?}");
+}
+
+#[test]
+fn options_of_a_view_printed_differently_are_still_compared() {
+    let sql = |with: &str| format!("{TABLES} CREATE VIEW v {with} AS SELECT u.id FROM u JOIN t ON t.id = u.t_id;");
+    let definition = " SELECT u.id\n   FROM public.u\n     JOIN public.t ON t.id = u.t_id;";
+    let from = printed(on_pgmem(&sql("")), "v", definition, &["bigint"]);
+    let (changes, _) = compared(&from, &on_pgmem(&sql("WITH (security_barrier)")));
+    assert!(matches!(changes[..], [Change::AlterViewOptions { .. }]), "{changes:?}");
+}
+
+/// A view that cannot be made in pgmem stays a change, and the reason is reported; the others are
+/// compared all the same.
+#[test]
+fn a_view_that_cannot_be_compared_is_a_change_and_is_reported() {
+    let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS SELECT s1.g(id) AS x FROM t; CREATE VIEW w AS SELECT s2.g(id) AS x FROM t;"));
+    let from = printed(to.clone(), "v", " SELECT s1.g(id) AS x\n   FROM public.t;", &["integer"]);
+    let mut from = printed(from, "w", " SELECT s2.g(id) AS x\n   FROM public.t;", &["integer"]);
+    let g = from.functions.values_mut().find(|f| f.name.schema == "s1").expect("s1.g");
+    g.language = "plperl".into();
+    let (changes, same) = compared(&from, &to);
+    let views: Vec<_> =
+        changes.iter().filter_map(|c| if let Change::ReplaceView { to, .. } = c { Some(to.name.name.as_str()) } else { None }).collect();
+    assert_eq!(views, ["v"]);
+    assert_eq!(same.uncompared.len(), 1, "{:?}", same.uncompared);
+    let message = same.uncompared[0].to_string();
+    assert!(message.starts_with("view public.v: planned as changed, but it may be the same"), "{message}");
+    assert!(message.contains("plperl"), "{message}");
+}
+
+/// The target may have an extension pgmem lacks and the desired state doesn't name.
+#[test]
+fn an_extension_pgmem_lacks_does_not_leave_the_views_uncompared() {
+    let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS SELECT id FROM t;"));
+    let mut from = printed(to.clone(), "v", " SELECT t.id\n   FROM public.t;", &["integer"]);
+    let name = "no_such_extension".to_owned();
+    from.extensions.insert(name.clone(), Extension { name, schema: "public".into(), version: "1.0".into() });
+    let same = same_views(&from, &to, &to, &ShadowSpec::Pgmem).expect("compare");
+    assert_eq!(same.uncompared, []);
+    assert_eq!(same.to.views, from.views);
+}
+
+/// A Postgres shadow is not asked again, whatever the views.
+#[test]
+fn a_postgres_shadow_is_not_looked_at_again() {
+    let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS SELECT id FROM t;"));
+    let from = printed(to.clone(), "v", " SELECT t.id\n   FROM public.t;", &["integer"]);
+    let same = same_views(&from, &to, &to, &ShadowSpec::Postgres("host=nowhere".into())).expect("no connection is made");
+    assert_eq!(same.to, to);
+}
