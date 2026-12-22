@@ -19,10 +19,10 @@ It runs on pgmem by default and on Postgres when `PGMIG_TEST_DSN` is set, like e
 In CI the pairs are part of the test suite: `generated::shard_0` to `shard_7` run 48 fixed pairs
 (about 6 pairs per shard at roughly 2 s each in the unoptimized test build on pgmem, far less on
 Postgres), in the `rust` job on pgmem and in the `postgres` job on every Postgres version it runs.
-Of these, 44 (`CI_SEEDS`) were chosen because they pass and because together they have every kind of
-change that at least 2 of 2,000 random pairs have; a unit test fails when they no longer do. They
+Of these, 44 (`CI_SEEDS`) were chosen because they pass and for the kinds of change they have. They
 must pass: a known failure among them counts as new. The other 4 (`CI_REFUSED_SEEDS`) are one plan
-the planner refuses for each documented limit.
+the planner refuses for each documented limit. A unit test fails when the 48 together no longer have
+every kind of change that at least 2 of 2,000 random pairs have.
 
 A change to the generator changes what every seed means. Choose CI's pairs again then, and paste
 what it prints over the two lists:
