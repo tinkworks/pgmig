@@ -6,7 +6,7 @@ Postgres. Feature IDs refer to [FEATURES.md](FEATURES.md); architecture is in [.
 ## M0: Workspace
 
 - Cargo workspace (`crates/`, `apps/pgmig`, `bindings/`), toolchain, rustfmt, clippy, deny, nextest
-  and bacon configs, Makefile, `AGENTS.md`, Apache-2.0 `LICENSE`.
+  and bacon configs, Makefile, `AGENTS.md`, Apache-2.0 `LICENSE` (now `LICENSE-FSL.md`).
 - CI: fmt, clippy, deny, tests on pgmem, tests on real Postgres (version matrix), SHA-pinned actions.
 - pgmem from crates.io, behind `pgmig-conn`.
 - Corpus test harness with the round-trip check and the pgmem known-failures ratchet.

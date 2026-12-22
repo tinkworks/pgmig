@@ -4,7 +4,7 @@ What pgmig does and will do, grouped by area. Each feature has an ID (used in is
 and the milestone it lands in (see [ROADMAP.md](ROADMAP.md)). Implemented features are recorded in
 [CHANGELOG.md](../CHANGELOG.md); this list covers both shipped and planned work.
 
-Everything is open source under Apache-2.0. Nothing needs a hosted service: anything that would
+Everything is source-available under FSL-1.1-ALv2 (each version becomes Apache-2.0 two years after its release). Nothing needs a hosted service: anything that would
 usually live in a hosted service (plan storage, drift history, migration registries) is a file in
 your repository or a URL you control.
 
