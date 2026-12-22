@@ -733,7 +733,7 @@ fn left_out(expected_all: &Model, wanted_all: &Model, expected: &Model, wanted: 
 
 /// What pgmig does not model, of every relation, routine, type and schema, as the server holds it: the
 /// owner (`<me>` for the role the session runs as, so two replays compare), privileges, columns'
-/// privileges, row security, policies and triggers. Keyed by kind and name.
+/// privileges, row security, policies, triggers, and of a view its rules (but `_RETURN`) and column defaults. Keyed by kind and name.
 fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> BTreeMap<String, String> {
     let hidden = quote_literal(revisions_schema);
     let owner = |column: &str| {
@@ -748,13 +748,17 @@ fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> B
                   WHERE a.attrelid = c.oid AND c.relkind IN ('v', 'm') AND a.attnum > 0 AND col_description(a.attrelid, a.attnum) IS NOT NULL), '-')
              || ' policies=' || coalesce((SELECT string_agg(p.polname, ',' ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid = c.oid), '-')
              || ' triggers=' || coalesce((SELECT string_agg(pg_get_triggerdef(g.oid), ',' ORDER BY g.tgname) FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal), '-')
+             || ' rules=' || coalesce((SELECT string_agg(pg_get_ruledef(r.oid), ',' ORDER BY r.rulename) FROM pg_rewrite r
+                  WHERE r.ev_class = c.oid AND c.relkind IN ('v', 'm') AND r.rulename <> '_RETURN'), '-')
+             || ' defaults=' || coalesce((SELECT string_agg(a.attname || '=' || pg_get_expr(d.adbin, d.adrelid), ',' ORDER BY a.attname) FROM pg_attrdef d
+                  JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = c.oid AND c.relkind IN ('v', 'm')), '-')
          FROM pg_class c JOIN pg_namespace cn ON cn.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND c.relnamespace {system}
              AND c.relnamespace <> coalesce((SELECT oid FROM pg_namespace WHERE nspname = {hidden}), 0)
          UNION ALL SELECT 'routine ' || quote_ident(pn.nspname) || '.' || quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')', {} || ' acl=' || coalesce(p.proacl::text, '-')
          FROM pg_proc p JOIN pg_namespace pn ON pn.oid = p.pronamespace WHERE p.pronamespace {system}
              AND p.pronamespace <> coalesce((SELECT oid FROM pg_namespace WHERE nspname = {hidden}), 0)
          UNION ALL SELECT 'type ' || quote_ident(tn.nspname) || '.' || quote_ident(t.typname), {} || ' acl=' || coalesce(t.typacl::text, '-')
-         FROM pg_type t JOIN pg_namespace tn ON tn.oid = t.typnamespace WHERE t.typtype IN ('e', 'd', 'r') AND t.typnamespace {system}
+         FROM pg_type t JOIN pg_namespace tn ON tn.oid = t.typnamespace WHERE (t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')) AND t.typnamespace {system}
          UNION ALL SELECT 'schema ' || quote_ident(n.nspname), {} || ' acl=' || coalesce(n.nspacl::text, '-')
          FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND n.nspname <> {hidden}",
         owner("c.relowner"),
@@ -781,7 +785,7 @@ fn unrestored(
 ) -> Vec<Unmodelled> {
     let default = |name: &str| {
         if name.starts_with("relation ") {
-            "owner=<me> acl=- rls=falsefalse columns=- comments=- policies=- triggers=-"
+            "owner=<me> acl=- rls=falsefalse columns=- comments=- policies=- triggers=- rules=- defaults=-"
         } else {
             "owner=<me> acl=-"
         }

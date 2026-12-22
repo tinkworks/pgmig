@@ -972,7 +972,12 @@ GRANT ALL ON SCHEMA public TO {role};
 ALTER FUNCTION f() OWNER TO {role};
 GRANT SELECT ON t TO {role};
 ALTER VIEW v OWNER TO {role};
-ALTER TABLE e OWNER TO {role};";
+ALTER TABLE e OWNER TO {role};
+CREATE VIEW vr AS SELECT id FROM public.t;
+CREATE RULE vr_nodel AS ON DELETE TO vr DO INSTEAD NOTHING;
+ALTER VIEW vr ALTER COLUMN id SET DEFAULT 7;
+CREATE TYPE ct AS (a int, b text);
+GRANT USAGE ON TYPE ct TO PUBLIC;";
 
 const POOL: &[&str] = &[
     "ALTER TABLE t ALTER COLUMN ts TYPE date",
@@ -1433,5 +1438,39 @@ fn a_comment_on_a_views_column_is_not_lost_unsaid() {
             "{change}: {}",
             blockers[0].message
         );
+    }
+}
+
+/// Real Postgres only (pgmem has no `CREATE RULE`): a view's rules and column defaults are not in the
+/// model, so a view dropped, or dropped and made again, comes back without them, said; so does the
+/// privilege on a composite type.
+#[test]
+fn a_views_rules_defaults_and_a_composite_types_grants_are_not_lost_unsaid() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let cases = [
+        (
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodel AS ON DELETE TO v DO INSTEAD NOTHING;",
+            "DROP VIEW v;",
+            "rules=CREATE RULE nodel",
+        ),
+        (
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodel AS ON DELETE TO v DO INSTEAD NOTHING;",
+            "DROP VIEW v; CREATE VIEW v AS SELECT a FROM public.t;",
+            "rules=CREATE RULE nodel",
+        ),
+        (
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; ALTER VIEW v ALTER COLUMN a SET DEFAULT 5;",
+            "DROP VIEW v;",
+            "defaults=a=5",
+        ),
+        ("CREATE TYPE ct AS (a int); GRANT USAGE ON TYPE ct TO PUBLIC;", "DROP TYPE ct;", "type public.ct"),
+    ];
+    for (base, change, wanted) in cases {
+        let env = Env::new(&[base, change], true);
+        let err = env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect_err("refused");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        assert!(blockers.iter().any(|b| b.kind == BlockerKind::Unmodelled && b.message.contains(wanted)), "{change}: {blockers:?}");
     }
 }

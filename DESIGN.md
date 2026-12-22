@@ -351,7 +351,8 @@ history rows are deleted in the plan's last transaction (a `schema_migrations` t
 the history never says more than the schema has. The diff policy (`skip`) is not applied.
 
 A down destroys data, so the rule fails closed: **a down runs without a flag only when every statement
-of the undone files, and every step of the plan that undoes them, can run no user code at all (no
+of the undone files, and every step of the plan that undoes them, can run no user code at all (an event trigger made by a kept file is the one exception: it runs on every
+statement of the down, and is the user's own; no
 function, operator, cast, domain, index expression, default, check or generated column of a user can
 run while it executes), adopts no object that existed before the up, and what it undoes is shown by
 the net difference between the two replays, stopped by a data check under a lock, or holds no data.**
