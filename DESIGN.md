@@ -177,13 +177,16 @@ from what pgmig models, so a hint that applies to a schema with objects pgmig do
 
 ### Views from two servers
 
-With a pgmem shadow, a view both sides have that differs, but only in the qualifiers of names, in
+When the desired state was read from a pgmem shadow, a view both sides have that differs, but only in the qualifiers of names, in
 parentheses or in column types, is looked at again (`pgmig::same_views`). It is made in a new pgmem shadow from the
 text the target's server printed, with what it reads, and is taken as unchanged when pgmem prints it
 there as it prints the desired one, with the same columns and called functions. pgmem's column types
 are trusted only while everything the view reads has the same types on both sides. Anything else is a
-change; a view that could not be made there is a change too and is reported, since it may be none. A Postgres shadow
-is not looked at again: use the target's major version.
+change. A view that could not be made there is a change too and is reported, since it may be none; so is one that
+pgmem prints like another view: it prints functions (tinkworks/pgmem#282) and system relations without their
+schema, and may read its own text of the desired view as something else. What pgmem drops from the desired view's own
+text, such as `ROLLUP`, cannot be seen. A Postgres shadow is not looked at again: use the target's major version. Nor
+are two databases, which are compared by their text.
 
 ## Planner
 

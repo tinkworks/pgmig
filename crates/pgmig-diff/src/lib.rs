@@ -542,7 +542,7 @@ pub enum Change {
         /// The new sequence of the column's new `nextval` default, created to go on from the
         /// identity's position.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        continued_by: Option<QualName>,
+        continued_by: Option<ContinuedSequence>,
     },
     /// Created without `OWNED BY`; a [`Change::SetSequenceOwner`] follows when it has one.
     CreateSequence(Sequence),
@@ -1170,7 +1170,8 @@ fn partition_indexes(b: &Model, table: &QualName, index: &Index) -> Vec<Partitio
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// The sequence an added identity goes on from ([`Change::AddIdentity`]).
+/// The sequence an added identity goes on from ([`Change::AddIdentity`]), or the one that goes on
+/// from a dropped identity ([`Change::DropIdentity`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContinuedSequence {
@@ -1178,6 +1179,10 @@ pub struct ContinuedSequence {
     /// `OWNED BY` the column itself, as `serial` makes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owned: bool,
+    /// Both sequences have the same `START`: a position on its wrong side (one that cycled, or was set)
+    /// is where the numbers go on too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_start: bool,
 }
 
 /// A table both models have whose desired column order differs from the order the target has (or
@@ -1364,6 +1369,7 @@ fn continue_sequences(a: &Model, b: &Model, changes: &mut [Change]) {
     fn column<'m>(m: &'m Model, table: &QualName, name: &str) -> Option<&'m Column> {
         m.tables.get(table).and_then(|t| t.column(name))
     }
+    let owned_by = |seq: &Sequence, t: &QualName, c: &str| seq.owned_by.as_ref().is_some_and(|o| o.table == *t && o.column == c);
     let same_direction = |x: &SequenceOptions, y: &SequenceOptions| (x.increment > 0) == (y.increment > 0);
     let mut replaced: BTreeMap<QualName, usize> = BTreeMap::new();
     for change in changes.iter_mut() {
@@ -1374,7 +1380,8 @@ fn continue_sequences(a: &Model, b: &Model, changes: &mut [Change]) {
                     .filter(|seq| same_direction(&seq.options, &identity.options))
                     .map(|seq| ContinuedSequence {
                         name: seq.name.clone(),
-                        owned: seq.owned_by.as_ref().is_some_and(|o| o.table == *table && o.column == *c),
+                        owned: owned_by(seq, table, c),
+                        same_start: seq.options.start == identity.options.start,
                     });
             }
             Change::DropIdentity { table, column: c, continued_by, .. } => {
@@ -1383,9 +1390,13 @@ fn continue_sequences(a: &Model, b: &Model, changes: &mut [Change]) {
                     .and_then(|new| b.sequences.get(plain_nextval(new)?))
                     .filter(|seq| !a.sequences.contains_key(&seq.name))
                     .filter(|seq| old.is_some_and(|old| same_direction(&old.options, &seq.options)))
-                    .map(|seq| seq.name.clone());
-                if let Some(name) = continued_by {
-                    *replaced.entry(name.clone()).or_default() += 1;
+                    .map(|seq| ContinuedSequence {
+                        name: seq.name.clone(),
+                        owned: owned_by(seq, table, c),
+                        same_start: old.is_some_and(|old| old.options.start == seq.options.start),
+                    });
+                if let Some(new) = continued_by {
+                    *replaced.entry(new.name.clone()).or_default() += 1;
                 }
             }
             _ => {}
@@ -1393,7 +1404,7 @@ fn continue_sequences(a: &Model, b: &Model, changes: &mut [Change]) {
     }
     for change in changes {
         if let Change::DropIdentity { continued_by, .. } = change
-            && continued_by.as_ref().is_some_and(|name| replaced[name] > 1)
+            && continued_by.as_ref().is_some_and(|new| replaced[&new.name] > 1)
         {
             *continued_by = None;
         }

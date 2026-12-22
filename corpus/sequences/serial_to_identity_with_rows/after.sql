@@ -17,3 +17,6 @@ INSERT INTO expected_backwards VALUES (-3);
 CREATE TABLE expected_quoted (id int REFERENCES "Quoted");
 INSERT INTO "Quoted" (v) VALUES ('new');
 INSERT INTO expected_quoted VALUES (3);
+CREATE TABLE expected_wrapped (id int REFERENCES wrapped);
+INSERT INTO wrapped (v) VALUES ('new');
+INSERT INTO expected_wrapped VALUES (3);

@@ -25,9 +25,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::migrate_status::{StatusIssue, read_status};
+use crate::same_views::same_views_in;
 use crate::{
     Change, Conn, MigrationDir, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView, check_no_imports,
-    diff_with_casts, inspect, migrate_apply, open_model, plan_with, same_views, split_migration,
+    diff_with_casts, inspect, migrate_apply, open_model, plan_with, split_migration,
 };
 
 /// What a live database is compared with.
@@ -58,7 +59,7 @@ pub struct DriftCheck {
     /// One message per change the planner cannot plan; they are in `changes` too.
     #[serde(default)]
     pub unsupported: Vec<String>,
-    /// Views counted as changed because they could not be compared ([`same_views`]).
+    /// Views counted as changed because they could not be compared ([`crate::same_views`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncompared_views: Vec<UncomparedView>,
     /// With a migration directory: what its history says. Null for any other expected state.
@@ -103,7 +104,7 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
             (Some(history), (model, crate::Loaded::Shadow(sh)))
         }
     };
-    let same = same_views(&live_full, &model, &opts.managed(&model), shadow)?;
+    let same = same_views_in(conn.read_from(), &live_full, &model, &opts.managed(&model), shadow)?;
     let model = same.to;
     let names = opts.qualified_plan_options();
     let (changes, skipped) = opts.apply_policy(&diff_with_casts(&live, &model, conn.conn()), &names);

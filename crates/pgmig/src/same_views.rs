@@ -21,16 +21,21 @@
 //! servers' types differ they are only trusted while everything the view reads has the same types in
 //! both states.
 //!
-//! What is left stays a change. A view that has the same words but cannot be made in pgmem is one too,
-//! and is reported ([`UncomparedView`]): it may be no change at all. With a Postgres shadow
-//! ([`ShadowSpec::Postgres`]) nothing is looked at again: use one of the target's major version.
+//! What is left stays a change. One that may be no change at all is also reported ([`UncomparedView`]): a
+//! view that has the same words but cannot be made in pgmem, or that pgmem prints like another view
+//! (`printed_like_another`: two functions of one name, say). What pgmem drops from the desired
+//! state's own text, such as `ROLLUP`, is lost before this module sees it.
+//!
+//! All this is for a desired state that pgmem printed. Two databases are compared by their text
+//! (`same_views_in`), and with a Postgres shadow ([`ShadowSpec::Postgres`]) nothing is looked at again:
+//! use one of the target's major version.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_model::{Dependency, Model, QualName, RoutineId, Table, View, ViewColumn, ViewOptions};
+use pgmig_model::{Dependency, Model, QualName, RoutineId, Table, View, ViewColumn, ViewOptions, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, ShadowSpec, inspect, verify};
+use crate::{Conn, Error, ReadFrom, Result, ShadowSpec, inspect, verify};
 
 /// A view planned as changed because it could not be compared, not because it is known to differ.
 /// Serialized as `{"view", "reason"}`.
@@ -62,6 +67,15 @@ pub struct SameViews {
     pub uncompared: Vec<UncomparedView>,
 }
 
+/// [`same_views`] for a desired state `read_from` a shadow or a database. From a database it is left as
+/// that server printed it: pgmem has no part in either text then, and could only hide a difference.
+pub(crate) fn same_views_in(read_from: ReadFrom, from: &Model, to_full: &Model, to: &Model, shadow: &ShadowSpec) -> Result<SameViews> {
+    match read_from {
+        ReadFrom::Shadow => same_views(from, to_full, to, shadow),
+        ReadFrom::Database => Ok(SameViews { to: to.clone(), uncompared: Vec::new() }),
+    }
+}
+
 /// `to` (the desired state's managed objects) with the views `from` already has as `from` has them
 /// (see the module doc). `from` and `to_full` hold also what the views need, managed or not.
 pub fn same_views(from: &Model, to_full: &Model, to: &Model, shadow: &ShadowSpec) -> Result<SameViews> {
@@ -83,14 +97,14 @@ pub fn same_views(from: &Model, to_full: &Model, to: &Model, shadow: &ShadowSpec
     if candidates.is_empty() {
         return Ok(out);
     }
-    let (old, mut failed) = reprint(from, to_full, &candidates)?;
-    let mut found = Found { from, to, to_full, old: &old, new: BTreeMap::new(), same: BTreeMap::new() };
+    let (old, uncompared) = reprint(from, to_full, &candidates)?;
+    let mut found = Found { from, to, to_full, old: &old, new: BTreeMap::new(), same: BTreeMap::new(), uncompared };
     // pgmem may not print the text it printed as it printed it, so the desired text gets a second
     // printing too, only when the first did not settle it.
     let open: BTreeSet<QualName> = old.keys().filter(|n| !found.same(n)).cloned().collect();
     if !open.is_empty() {
         let (new, failures) = reprint(to_full, to_full, &open)?;
-        failed.extend(failures);
+        found.uncompared.extend(failures);
         found.new = new;
         found.same.clear();
     }
@@ -102,7 +116,7 @@ pub fn same_views(from: &Model, to_full: &Model, to: &Model, shadow: &ShadowSpec
             if let (Some(v), Some(o)) = (out.to.materialized_views.get_mut(name), from.materialized_views.get(name)) {
                 (v.definition, v.columns) = (o.definition.clone(), o.columns.clone());
             }
-        } else if let Some(reason) = failed.remove(name) {
+        } else if let Some(reason) = found.uncompared.remove(name) {
             out.uncompared.push(UncomparedView { view: name.clone(), reason });
         }
     }
@@ -146,13 +160,14 @@ fn names(columns: &[ViewColumn]) -> impl Iterator<Item = &str> {
 }
 
 /// A view as a pgmem shadow prints it.
-#[derive(PartialEq, Eq)]
 struct Printed {
     definition: String,
     columns: Vec<ViewColumn>,
     /// What pgmem says the query uses.
     uses: BTreeSet<QualName>,
     routines: BTreeSet<RoutineId>,
+    /// Why pgmem may print another view the same ([`printed_like_another`]).
+    ambiguous: Option<String>,
 }
 
 impl Printed {
@@ -162,7 +177,12 @@ impl Printed {
             columns: b.columns.to_vec(),
             uses: b.dependencies.iter().map(|d| d.name.clone()).collect(),
             routines: b.routines.iter().cloned().collect(),
+            ambiguous: None,
         }
+    }
+
+    fn alike(&self, other: &Printed) -> bool {
+        self.definition == other.definition && self.columns == other.columns
     }
 }
 
@@ -174,6 +194,8 @@ struct Found<'a> {
     old: &'a BTreeMap<QualName, Printed>,
     new: BTreeMap<QualName, Printed>,
     same: BTreeMap<QualName, bool>,
+    /// Why the views that could not be compared were not.
+    uncompared: BTreeMap<QualName, String>,
 }
 
 impl Found<'_> {
@@ -188,8 +210,31 @@ impl Found<'_> {
 
     fn compare(&mut self, name: &QualName) -> bool {
         let (Some(from), Some(to), Some(old)) = (view(self.from, name), view(self.to, name), self.old.get(name)) else { return false };
-        let printed_alike = *old == Printed::of(&to) || self.new.get(name).is_some_and(|new| old == new);
-        printed_alike && (from.columns == to.columns || self.reads_the_same_types(from.dependencies))
+        let wanted = Printed::of(&to);
+        // The desired view's own record of what it uses, not its second printing's: a call has lost its
+        // schema in the text that one is made from.
+        if old.uses != wanted.uses || old.routines != wanted.routines {
+            return false;
+        }
+        let mut reason = old.ambiguous.clone();
+        if !old.alike(&wanted) {
+            let Some(new) = self.new.get(name).filter(|new| old.alike(new)) else { return false };
+            // Reading its text again, pgmem may only move casts. If more differs, the text says something
+            // else than the view: pgmem prints `(a || b) COLLATE "C"` as `(a || b COLLATE "C")`.
+            if without_casts(&wanted.definition) != without_casts(&new.definition) {
+                reason.get_or_insert_with(|| "pgmem reads its own text of the desired view as another view".into());
+            }
+        }
+        if reason.is_none() && from.columns != to.columns && !self.reads_the_same_types(from.dependencies) {
+            let below = from.dependencies.iter().find(|d| self.uncompared.contains_key(&d.name));
+            let Some(below) = below else { return false };
+            reason = Some(format!("it reads {}, which could not be compared", below.name));
+        }
+        let same = reason.is_none();
+        if let Some(reason) = reason {
+            self.uncompared.insert(name.clone(), reason);
+        }
+        same
     }
 
     /// Whether everything in `dependencies` gives the same column types in both states.
@@ -221,17 +266,16 @@ fn reprint(m: &Model, shadow: &Model, names: &BTreeSet<QualName>) -> Result<(BTr
     bare.extensions.retain(|name, _| shadow.extensions.contains_key(name));
     let mut printed = BTreeMap::new();
     let mut failed = BTreeMap::new();
-    match made(&bare, names)? {
-        Ok(found) => printed = found,
-        // One view that cannot be made does not leave the others uncompared.
-        Err(_) => {
-            for name in names {
-                match made(&bare, &BTreeSet::from([name.clone()]))? {
-                    Ok(found) => printed.extend(found),
-                    Err(reason) => {
-                        failed.insert(name.clone(), reason);
-                    }
-                }
+    let mut groups = vec![names.iter().cloned().collect::<Vec<_>>()];
+    while let Some(mut group) = groups.pop() {
+        match made(&bare, &group.iter().cloned().collect())? {
+            Ok(found) => printed.extend(found),
+            Err(reason) if group.len() == 1 => failed.extend(group.pop().map(|name| (name, reason))),
+            // One view that cannot be made does not leave the others uncompared, nor make each cost a
+            // shadow: the half without it is made at once.
+            Err(_) => {
+                groups.push(group.split_off(group.len() / 2));
+                groups.push(group);
             }
         }
     }
@@ -260,7 +304,61 @@ fn made(bare: &Model, names: &BTreeSet<QualName>) -> Result<std::result::Result<
         Err(e) => return Ok(Err(e.to_string())),
     }
     let m = inspect(sh.conn())?;
-    Ok(Ok(names.iter().filter_map(|n| Some((n.clone(), Printed::of(&view(&m, n)?)))).collect()))
+    let mut printed = BTreeMap::new();
+    for name in names {
+        if let Some(v) = view(&m, name) {
+            let ambiguous = printed_like_another(sh.conn(), &v)?;
+            printed.insert(name.clone(), Printed { ambiguous, ..Printed::of(&v) });
+        }
+    }
+    Ok(Ok(printed))
+}
+
+/// Why pgmem may print another view as it prints `v`, with the same record of what it uses. It prints two
+/// kinds of names without their schema:
+///
+/// - Functions (tinkworks/pgmem#282). The record says which functions the view calls, not where, so two of
+///   one name can trade places. Of a built-in function it says nothing, and for a call without a schema it
+///   names the user's function of that name, where the built-in one runs.
+/// - Relations of `pg_catalog` and `information_schema`, which look like a `WITH` query of that name.
+fn printed_like_another(conn: &mut Conn, v: &Body) -> Result<Option<String>> {
+    for r in v.routines {
+        let name = &r.name;
+        if let Some(other) = v.routines.iter().find(|o| o.name.name == name.name && o.name.schema != name.schema) {
+            return Ok(Some(format!("it calls both {name} and {}, and pgmem prints no schema (tinkworks/pgmem#282)", other.name)));
+        }
+        if is_built_in(conn, &name.name)? {
+            return Ok(Some(format!(
+                "it calls {name}, there is a built-in function of that name, and pgmem prints no schema (tinkworks/pgmem#282)"
+            )));
+        }
+    }
+    let queries = with_queries(v.definition);
+    if queries.is_empty() {
+        return Ok(None);
+    }
+    let list: Vec<String> = queries.iter().map(|q| quote_literal(q)).collect();
+    let sql = format!(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname IN ('pg_catalog', 'information_schema') AND c.relname IN ({}) LIMIT 1",
+        list.join(", ")
+    );
+    let found = conn.query(&sql)?.into_iter().flatten().flatten().next();
+    Ok(found.map(|name| format!("its WITH query {name} has the name of a system relation, which pgmem prints without its schema")))
+}
+
+/// Whether `pg_catalog` has a function `name`. pgmem's `pg_proc` lists only the user's functions, so this
+/// casts the name: one function of it is a value, several are an error, and none is error 42883.
+fn is_built_in(conn: &mut Conn, name: &str) -> Result<bool> {
+    let sql = format!("SELECT {}::regproc", quote_literal(&format!("pg_catalog.{}", quote_ident(name))));
+    match conn.query(&sql) {
+        Ok(_) => Ok(true),
+        Err(e) => match e.code.as_deref() {
+            Some("42883") => Ok(false),
+            Some(_) => Ok(true),
+            None => Err(e.into()),
+        },
+    }
 }
 
 /// `m` without what no view's text or column types depend on, so that less can fail to be made.
@@ -303,9 +401,60 @@ fn bare(m: &Model) -> Model {
     m
 }
 
-/// The words of a definition: names, numbers, strings and operators in order, without white space,
-/// parentheses, and the qualifiers of names (`public.t.id` is `id`).
+/// The words of a definition: its [`tokens`] without the parentheses.
 fn words(definition: &str) -> Vec<&str> {
+    let mut words = tokens(definition);
+    words.retain(|t| !matches!(*t, "(" | ")"));
+    words
+}
+
+/// The [`tokens`] of a definition without its casts (`::character varying(20)[]`).
+fn without_casts(definition: &str) -> Vec<&str> {
+    let all = tokens(definition);
+    let mut out = Vec::new();
+    let mut rest = all.as_slice();
+    while let [first, tail @ ..] = rest {
+        let [":", ":", _, after @ ..] = rest else {
+            out.push(*first);
+            rest = tail;
+            continue;
+        };
+        rest = after;
+        loop {
+            rest = match rest {
+                ["varying" | "precision" | "with" | "without" | "time" | "zone", after @ ..] | ["[", "]", after @ ..] => after,
+                ["(", n, ")", after @ ..] | ["(", n, ",", _, ")", after @ ..] if n.starts_with(|c: char| c.is_ascii_digit()) => after,
+                _ => break,
+            };
+        }
+    }
+    out
+}
+
+/// The names of the `WITH` queries of a definition (and of its named windows, written alike):
+/// `name AS (`, `name(a, b) AS MATERIALIZED (`.
+fn with_queries(definition: &str) -> BTreeSet<String> {
+    let all = tokens(definition);
+    let mut out = BTreeSet::new();
+    for (i, _) in all.iter().enumerate().filter(|(_, t)| **t == "AS") {
+        let body = all[i + 1..].iter().find(|t| !matches!(**t, "NOT" | "MATERIALIZED"));
+        let mut before = &all[..i];
+        if before.last() == Some(&")") {
+            before = &before[..before.iter().rposition(|t| *t == "(").unwrap_or(0)];
+        }
+        if let (Some(&"("), Some(name)) = (body, before.last()) {
+            out.insert(match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+                Some(quoted) => quoted.replace("\"\"", "\""),
+                None => (*name).to_owned(),
+            });
+        }
+    }
+    out
+}
+
+/// Names, numbers, strings, operators and parentheses in order, without white space and the qualifiers of
+/// names (`public.t.id` is `id`).
+fn tokens(definition: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     let mut rest = definition.trim_start();
     // Whether the last word can be a qualifier: a name, or `x.y` seen as a name so far.
@@ -326,7 +475,7 @@ fn words(definition: &str) -> Vec<&str> {
         rest = &rest[len..];
         if after_name && word == "." && !rest.starts_with(['.', '*']) {
             out.pop();
-        } else if word != "(" && word != ")" {
+        } else {
             out.push(word);
         }
         after_name = name && !word.ends_with('\'');
@@ -357,4 +506,48 @@ fn quoted(s: &str, at: usize) -> usize {
         }
     }
     s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database(definition: &str) -> Model {
+        let name = QualName::new("public", "v");
+        let view = View {
+            name: name.clone(),
+            definition: definition.to_owned(),
+            columns: vec![ViewColumn { name: "x".into(), type_name: "integer".into(), type_ref: None }],
+            comment: None,
+            options: ViewOptions::default(),
+            dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
+        };
+        Model { views: BTreeMap::from([(name, view)]), ..Model::empty_database() }
+    }
+
+    /// Also without the `shadow` feature, where opening a pgmem shadow is an error.
+    #[test]
+    fn a_desired_state_from_a_database_is_left_as_it_is_printed() {
+        let (from, to) = (database(" SELECT 1 + 2 * 3 AS x;"), database(" SELECT (1 + 2) * 3 AS x;"));
+        let same = same_views_in(ReadFrom::Database, &from, &to, &to, &ShadowSpec::Pgmem).expect("no shadow is opened");
+        assert_eq!(same, SameViews { to, uncompared: Vec::new() });
+    }
+
+    #[test]
+    fn casts_are_left_out_with_their_whole_type() {
+        let same = |a: &str, b: &str| assert_eq!(without_casts(a), without_casts(b), "{a}");
+        same("ARRAY['a'::character varying(20), b]::text[] AND c", "ARRAY['a', b::s1.\"T\"::text] AND c");
+        same("(a::numeric(10,2) + b::double precision)::timestamp(3) without time zone", "(a + b)");
+        for (a, b) in [("(a || b) COLLATE c", "a || (b COLLATE c)"), ("a::int + (b)", "a::int + b"), ("a::int", "b::int"), ("a", "a:b")] {
+            assert_ne!(without_casts(a), without_casts(b), "{a}");
+        }
+    }
+
+    #[test]
+    fn with_queries_are_found_by_their_names() {
+        let sql = " WITH RECURSIVE a AS (\n SELECT 1 AS n), \"b\"\"c\"(x, y) AS NOT MATERIALIZED (SELECT 1, (2) AS z) SELECT n AS m FROM a, public.d AS e";
+        assert_eq!(with_queries(sql), BTreeSet::from(["a".to_owned(), "b\"c".to_owned()]));
+        assert_eq!(with_queries(" SELECT (a.id) AS id\n FROM public.t AS a\n WHERE (a.id > 1)"), BTreeSet::new());
+    }
 }

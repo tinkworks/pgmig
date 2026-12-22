@@ -99,7 +99,7 @@ pub(crate) struct Hinted {
     /// Tables whose desired column order differs (not planned).
     pub warnings: Vec<ColumnOrderWarning>,
     /// The desired state the diff was made with: `b` with the views the current state already has
-    /// as its server prints them ([`crate::same_views`]).
+    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's.
     pub to: Model,
     /// Views planned as changed because they could not be compared.
     pub uncompared: Vec<crate::UncomparedView>,
@@ -123,6 +123,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     let mut a = a;
     let mut renamed = Vec::new();
     let mut renamed_full = None;
+    let read_from = loaded.read_from();
     let mut loaded = Some(loaded);
     if !resolution.applied.is_empty() {
         renamed = resolution.applied.iter().map(|(_, c)| c.clone()).collect();
@@ -132,7 +133,8 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
         renamed_full = Some(renamed_copy(current, &renamed, desired.shadow)?);
         a = renamed_full.as_ref().map_or(a, |m| desired.opts.managed(m));
     }
-    let same = crate::same_views(renamed_full.as_ref().unwrap_or(current), desired.full, b, desired.shadow)?;
+    let from = renamed_full.as_ref().unwrap_or(current);
+    let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
     let b = &same.to;
     let mut reopen_failed = None;
     let mut probe = |from: &str, to: &str| {

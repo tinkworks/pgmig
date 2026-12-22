@@ -10,7 +10,10 @@ const TABLES: &str = "CREATE SCHEMA s1; CREATE SCHEMA s2; \
     CREATE TABLE u (id bigint PRIMARY KEY, t_id int, s text); \
     CREATE TABLE s1.t (id int); CREATE TABLE s2.t (id int); \
     CREATE FUNCTION s1.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
-    CREATE FUNCTION s2.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1';";
+    CREATE FUNCTION s2.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
+    CREATE FUNCTION s1.lower(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
+    CREATE FUNCTION public.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
+    CREATE TABLE codes (id int PRIMARY KEY, code varchar(20));";
 
 fn on_pgmem(sql: &str) -> Model {
     let mut sh = Shadow::pgmem().expect("pgmem");
@@ -63,6 +66,21 @@ fn a_view_two_servers_print_differently_is_the_same() {
             &["integer"],
         ),
         ("SELECT s2.g(id) AS x FROM t", " SELECT s2.g(id) AS x\n   FROM public.t;", &["integer"]),
+        // One function twice, and the other schema's function of that name nowhere.
+        ("SELECT s1.g(s1.g(id)) AS x FROM t", " SELECT s1.g(s1.g(id)) AS x\n   FROM public.t;", &["integer"]),
+        // pgmem moves the casts of this list when it reads its own text again.
+        (
+            "SELECT c.id FROM codes c JOIN t ON t.id = c.id WHERE c.code IN ('a', 'b')",
+            " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  \
+             WHERE c.code::text = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[]);",
+            &["integer"],
+        ),
+        (
+            "WITH x AS (SELECT id FROM t) SELECT x.id FROM x",
+            " WITH x AS (\n         SELECT t.id\n           FROM public.t\n        )\n SELECT x.id\n   FROM x;",
+            &["integer"],
+        ),
+        ("SELECT (s || s) COLLATE \"C\" AS x FROM t", " SELECT (s || s) COLLATE \"C\" AS x\n   FROM public.t;", &["text"]),
         ("SELECT price::numeric(12,2) AS p FROM t", " SELECT price::numeric(12,2) AS p\n   FROM public.t;", &["numeric(12,2)"]),
     ];
     for (query, definition, types) in cases {
@@ -109,6 +127,25 @@ fn a_real_change_is_still_found() {
         ("SELECT u.s FROM u JOIN t ON t.id = u.t_id", " SELECT t.s\n   FROM public.u\n     JOIN public.t ON t.id = u.t_id;"),
         ("SELECT id AS x FROM s1.t", " SELECT id AS x\n   FROM s2.t;"),
         ("SELECT s1.g(id) AS x FROM t", " SELECT s2.g(id) AS x\n   FROM public.t;"),
+        // Two functions of one name trade places.
+        ("SELECT s1.g(s2.g(id)) AS x FROM t", " SELECT s2.g(s1.g(id)) AS x\n   FROM public.t;"),
+        ("SELECT s1.g(id) + 2 * s2.g(id) AS x FROM t", " SELECT s2.g(id) + 2 * s1.g(id) AS x\n   FROM public.t;"),
+        ("SELECT s1.lower(s) AS x, lower(s) AS y FROM t", " SELECT lower(s) AS x,\n    s1.lower(s) AS y\n   FROM public.t;"),
+        // The built-in function, and the user's of that name. (The other way round pgmem prints the desired
+        // view exactly as Postgres prints the current one: tinkworks/pgmem#282.)
+        ("SELECT lower(s) AS x FROM t", " SELECT s1.lower(s) AS x\n   FROM public.t;"),
+        ("SELECT upper(s) AS x FROM t", " SELECT public.upper(s) AS x\n   FROM public.t;"),
+        // pgmem prints the first without its parentheses, and then reads it as the second.
+        ("SELECT (s || s) COLLATE \"C\" AS x FROM t", " SELECT s || (s COLLATE \"C\") AS x\n   FROM public.t;"),
+        // A WITH query and the system relation of that name.
+        (
+            "WITH tables AS (SELECT 'x'::name AS n) SELECT count(*) AS x FROM tables",
+            " WITH tables AS (\n         SELECT 'x'::name AS n\n        )\n SELECT count(*) AS x\n   FROM information_schema.tables;",
+        ),
+        (
+            "WITH pg_class(n) AS (SELECT 'x'::name) SELECT count(*) AS x FROM pg_catalog.pg_class",
+            " WITH pg_class(n) AS (\n         SELECT 'x'::name\n        )\n SELECT count(*) AS x\n   FROM pg_class;",
+        ),
         ("SELECT (id + 1) * 2 AS x FROM t", " SELECT id + 1 * 2 AS x\n   FROM public.t;"),
         // pgmem leaves the cast out when it prints this one.
         ("SELECT id AS x FROM t WHERE ROW(id, s) IS NULL", " SELECT id AS x\n   FROM public.t\n  WHERE ROW(id, s)::text IS NULL;"),
@@ -119,10 +156,10 @@ fn a_real_change_is_still_found() {
     for (query, definition) in cases {
         let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS {query}"));
         let v = &to.views[&QualName::new("public", "v")];
-        let ty = v.columns[0].type_name.clone();
+        let types: Vec<&str> = v.columns.iter().map(|c| c.type_name.as_str()).collect();
         // The dependencies of `from` are those of its own text.
         let from = on_pgmem(&format!("{TABLES} CREATE VIEW v AS {definition}"));
-        let from = printed(from, "v", definition, &[&ty]);
+        let from = printed(from, "v", definition, &types);
         let from = Model { views: from.views, ..to.clone() }; // the tables are the same
         let (changes, _) = compared(&from, &to);
         assert!(matches!(changes[..], [Change::ReplaceView { .. }] | [Change::DropView(_), Change::CreateView(_)]), "{query}: {changes:?}");
@@ -165,6 +202,54 @@ fn a_view_that_cannot_be_compared_is_a_change_and_is_reported() {
     let message = same.uncompared[0].to_string();
     assert!(message.starts_with("view public.v: planned as changed, but it may be the same"), "{message}");
     assert!(message.contains("plperl"), "{message}");
+}
+
+/// What pgmem prints alike for two views is no proof that they are the same, so an unchanged view of
+/// that kind stays a change, with the reason; so does a view whose column types depend on one.
+#[test]
+fn a_view_pgmem_prints_like_another_is_a_change_and_is_reported() {
+    let cases = [
+        ("SELECT s1.g(s2.g(id)) AS x FROM t", " SELECT s1.g(s2.g(id)) AS x\n   FROM public.t;", "it calls both s1.g and s2.g"),
+        ("SELECT s1.lower(s) AS x FROM t", " SELECT s1.lower(s) AS x\n   FROM public.t;", "it calls s1.lower, there is a built-in"),
+        (
+            "WITH tables AS (SELECT id AS x FROM t) SELECT x FROM tables",
+            " WITH tables AS (\n         SELECT t.id AS x\n           FROM public.t\n        )\n SELECT tables.x\n   FROM tables;",
+            "its WITH query tables has the name of a system relation",
+        ),
+    ];
+    for (query, definition, reason) in cases {
+        let to = on_pgmem(&format!("{TABLES} CREATE VIEW v AS {query}"));
+        let ty = to.views[&QualName::new("public", "v")].columns[0].type_name.clone();
+        let from = printed(to.clone(), "v", definition, &[&ty]);
+        let (changes, same) = compared(&from, &to);
+        assert!(matches!(changes[..], [Change::ReplaceView { .. }]), "{query}: {changes:?}");
+        assert!(matches!(&same.uncompared[..], [v] if v.reason.starts_with(reason)), "{query}: {:?}", same.uncompared);
+    }
+    let sql = "CREATE SCHEMA s1; CREATE TABLE t (id int, s text, price numeric(10,2)); \
+               CREATE FUNCTION s1.lower(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
+               CREATE VIEW a AS SELECT s1.lower(s) AS l, price FROM t; CREATE VIEW b AS SELECT price FROM a;";
+    let from = printed(on_pgmem(sql), "a", " SELECT s1.lower(s) AS l,\n    price\n   FROM public.t;", &["text", "numeric(10,2)"]);
+    let from = printed(from, "b", " SELECT price\n   FROM public.a;", &["numeric(10,2)"]);
+    let (_, same) = compared(&from, &on_pgmem(sql));
+    let reasons: Vec<_> = same.uncompared.iter().map(|u| (u.view.name.as_str(), u.reason.as_str())).collect();
+    assert!(matches!(reasons[..], [("a", _), ("b", "it reads public.a, which could not be compared")]), "{reasons:?}");
+}
+
+/// The views that can be made are compared, wherever those that cannot are among them.
+#[test]
+fn several_views_that_cannot_be_made_leave_the_others_compared() {
+    let views: String = (0..7).map(|i| format!(" CREATE VIEW v{i} AS SELECT {}(id) AS x FROM t;", ["s1.g", "s2.g"][i % 2])).collect();
+    let to = on_pgmem(&format!("{TABLES}{views}"));
+    let mut from = to.clone();
+    for i in 0..7 {
+        let f = if i == 2 || i == 5 { "s3.g" } else { ["s1.g", "s2.g"][i % 2] };
+        from = printed(from, &format!("v{i}"), &format!(" SELECT {f}(id) AS x\n   FROM public.t;"), &["integer"]);
+    }
+    let same = same_views(&from, &to, &to, &ShadowSpec::Pgmem).expect("compare");
+    let left: Vec<_> = to.views.keys().filter(|n| same.to.views[*n] != from.views[*n]).map(|n| n.name.as_str()).collect();
+    assert_eq!(left, ["v2", "v5"]);
+    let reported: Vec<_> = same.uncompared.iter().map(|u| u.view.name.as_str()).collect();
+    assert_eq!(reported, left);
 }
 
 /// The target may have an extension pgmem lacks and the desired state doesn't name.

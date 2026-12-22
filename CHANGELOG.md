@@ -62,13 +62,21 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   type `text` during inspection. pgmig now reads their types itself. A view that the two servers print
   differently (Postgres 15's `SELECT t.id FROM t` (#203), a join (tinkworks/pgmem#413), a call of a function in a
   user schema (#204, tinkworks/pgmem#282)) or whose `numeric(p,s)` or `varchar(n)` pgmem loses (tinkworks/pgmem#464) is made
-  from Postgres' text in a second pgmem shadow and compared there. One that cannot be made there stays a change, with a
-  warning (`uncompared_views` in the JSON output). `schema diff`, `schema plan`, `schema apply`, `migrate diff`,
+  from Postgres' text in a second pgmem shadow and compared there. One that cannot be made there, or that pgmem
+  prints like another view (one that calls two functions of one name in two schemas, or a function named like a
+  built-in one), stays a change, with a warning (`uncompared_views` in the JSON output). Two databases are compared by
+  their text, as before. `schema diff`, `schema plan`, `schema apply`, `migrate diff`,
   `migrate down`, `drift check` and `--verify` all do this. Still replaced by every apply: a view pgmem prints in
-  other words, such as one that calls `substring(s, 1, 2)` (tinkworks/pgmem#413).
+  other words, such as one that calls `substring(s, 1, 2)` (tinkworks/pgmem#413). Still not seen: a change to
+  something pgmem leaves out of the desired view's own text, which are `ROLLUP`, `CUBE`, `GROUPING SETS`, `WITH TIES`,
+  `FOR UPDATE`, `TABLESAMPLE`, `ORDER BY ... USING`, the `::text` of a `ROW(...)`, which table the column of a `RIGHT
+  JOIN ... USING` comes from, and the schema of a function where the current view calls the built-in one of that name;
+  use a Postgres shadow for these. A view that is now left alone no longer hides
+  #45: changing the type of a column it reads can fail when the plan runs, where dropping every view let it pass.
 - Changing a `serial` column to an identity, or an identity to `serial`, restarted the numbers at 1, so
   the next insert repeated a key. The new sequence now goes on from the old one's position, read when
-  the plan runs (#242).
+  the plan runs (#242). If the plan also changes the sequence's start, a position that the new start is already
+  past is not copied.
 
 ## [0.2.1] - 2026-12-16
 

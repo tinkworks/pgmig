@@ -30,9 +30,9 @@
 //! A column going from `serial` to an identity, or back, gets a new sequence that goes on from the
 //! old one's position. The position is read when the plan runs, not when it is made: the old
 //! sequence is renamed out of the way (which also stops `nextval` on it), the new one is created
-//! under its own name, `setval` copies the position, and the old one is dropped. A position the
-//! new sequence's start is already past is not copied, so a new `START WITH` holds; one outside its
-//! bounds fails to apply. See [`Continued`].
+//! under its own name, `setval` copies the position, and the old one is dropped. When the start
+//! changes, a position the new start is already past is not copied, so a new `START WITH` holds. A copied
+//! position outside the new sequence's bounds fails to apply. See [`Continued`].
 //!
 //! # Constraints
 //!
@@ -537,8 +537,8 @@ pub(crate) struct Continued<'a> {
     /// The name each old sequence has from the creation of the new one until its own drop.
     /// A sequence that several identities go on from, or that the plan keeps, is not renamed.
     renamed: BTreeMap<&'a QualName, QualName>,
-    /// New sequences and the identity's sequence each goes on from.
-    created: BTreeMap<&'a QualName, &'a QualName>,
+    /// New sequences, the identity's sequence each goes on from, and whether both have the same start.
+    created: BTreeMap<&'a QualName, (&'a QualName, bool)>,
 }
 
 impl<'a> Continued<'a> {
@@ -557,7 +557,7 @@ impl<'a> Continued<'a> {
                 }
                 Change::AddIdentity { continues: Some(from), .. } => *added.entry(&from.name).or_default() += 1,
                 Change::DropIdentity { sequence, continued_by: Some(to), .. } => {
-                    created.insert(to, sequence);
+                    created.insert(&to.name, (sequence, to.same_start));
                 }
                 _ => {}
             }
@@ -566,7 +566,7 @@ impl<'a> Continued<'a> {
         let once = added.into_iter().filter(|(name, n)| *n == 1 && dropped.contains(name)).map(|(name, _)| name);
         let mut renamed = BTreeMap::new();
         let mut taken = BTreeSet::new();
-        for name in once.chain(created.values().copied()) {
+        for name in once.chain(created.values().map(|(from, _)| *from)) {
             let mut n = 1;
             let old = loop {
                 let suffix = if n == 1 { "_pgmig_old".to_owned() } else { format!("_pgmig_old{n}") };
@@ -603,7 +603,7 @@ impl<'a> Continued<'a> {
                 }
             },
             Change::CreateSequence(s) => {
-                if let Some((from, old)) = self.created.get(&s.name).and_then(|from| Some((from, self.renamed.get(from)?))) {
+                if let Some((from, old)) = self.created.get(&s.name).and_then(|(from, _)| Some((from, self.renamed.get(from)?))) {
                     d.drops.push(sequence(from));
                     d.releases.push(sequence(old));
                 }
@@ -621,10 +621,11 @@ impl<'a> Continued<'a> {
     fn steps(&self, change: &Change, opts: &PlanOptions) -> Option<Vec<Step>> {
         let n = |q: &QualName| opts.name(q);
         let rename = |from: &QualName, to: &QualName| format!("ALTER SEQUENCE {} RENAME TO {}", n(from), quote_ident(&to.name));
-        // Nothing is copied when the new start is already past the old position.
-        let copy = |new: String, options: &SequenceOptions, from: &QualName| {
+        // Nothing is copied when a changed start is already past the old position.
+        let copy = |new: String, options: &SequenceOptions, from: &QualName, same_start: bool| {
+            let sql = format!("SELECT setval({new}, last_value, is_called) FROM {}", n(from));
             let reached = if options.increment > 0 { ">=" } else { "<=" };
-            format!("SELECT setval({new}, last_value, is_called) FROM {} WHERE last_value {reached} {}", n(from), options.start)
+            if same_start { sql } else { format!("{sql} WHERE last_value {reached} {}", options.start) }
         };
         let sql = match change {
             Change::AddIdentity { table, column, identity, continues: Some(from), .. } => {
@@ -638,16 +639,16 @@ impl<'a> Continued<'a> {
                 sql.extend(old.map(|old| rename(&from.name, old)));
                 sql.push(statement(change, opts));
                 let new = format!("pg_get_serial_sequence({}, {})", quote_literal(&n(table)), quote_literal(column));
-                sql.push(copy(new, &identity.options, old.unwrap_or(&from.name)));
+                sql.push(copy(new, &identity.options, old.unwrap_or(&from.name), from.same_start));
                 if from.owned && old.is_none() {
                     sql.push(owned_by(&format!("{}.{}", n(table), quote_ident(column))));
                 }
                 sql
             }
             Change::CreateSequence(s) => {
-                let from = *self.created.get(&s.name)?;
+                let (from, same_start) = *self.created.get(&s.name)?;
                 let old = self.renamed.get(from)?;
-                vec![rename(from, old), statement(change, opts), copy(quote_literal(&n(&s.name)), &s.options, old)]
+                vec![rename(from, old), statement(change, opts), copy(quote_literal(&n(&s.name)), &s.options, old, same_start)]
             }
             Change::DropSequence(s) => {
                 let old = self.renamed.get(&s.name)?;
@@ -3537,7 +3538,7 @@ mod tests {
             column: "id".into(),
             type_name: "integer".into(),
             identity: Identity { generated: Generated::Always, options: options(7), sequence: Some(QualName::new("public", seq)) },
-            continues: Some(pgmig_diff::ContinuedSequence { name: QualName::new("public", seq), owned: true }),
+            continues: Some(pgmig_diff::ContinuedSequence { name: QualName::new("public", seq), owned: true, same_start: false }),
         };
         let drop = |seq: &str| Change::DropSequence(sequence(seq, "integer", opts("integer", 1)));
         assert_eq!(

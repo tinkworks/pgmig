@@ -653,7 +653,21 @@ enum Loaded {
     Database(Conn),
 }
 
+/// Which kind of [`Loaded`] a model was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadFrom {
+    Shadow,
+    Database,
+}
+
 impl Loaded {
+    fn read_from(&self) -> ReadFrom {
+        match self {
+            Loaded::Shadow(_) => ReadFrom::Shadow,
+            Loaded::Database(_) => ReadFrom::Database,
+        }
+    }
+
     fn conn(&mut self) -> &mut Conn {
         match self {
             Loaded::Shadow(sh) => sh.conn(),

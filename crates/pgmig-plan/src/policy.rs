@@ -786,7 +786,7 @@ mod tests {
                 column: "id".into(),
                 type_name: "integer".into(),
                 identity: pgmig_model::Identity { generated: pgmig_model::Generated::Always, options, sequence: Some(seq.clone()) },
-                continues: Some(pgmig_diff::ContinuedSequence { name: seq.clone(), owned: true }),
+                continues: Some(pgmig_diff::ContinuedSequence { name: seq.clone(), owned: true, same_start: true }),
             },
             Change::DropSequence(sequence.clone()),
         ];
@@ -799,13 +799,18 @@ mod tests {
             [
                 "ALTER SEQUENCE public.t_id_seq OWNED BY NONE",
                 "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
-                "SELECT setval(pg_get_serial_sequence('public.t', 'id'), last_value, is_called) FROM public.t_id_seq WHERE last_value >= 1",
+                "SELECT setval(pg_get_serial_sequence('public.t', 'id'), last_value, is_called) FROM public.t_id_seq",
                 "ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id",
             ]
         );
         let to_serial = [
             Change::CreateSequence(sequence),
-            Change::DropIdentity { table: t, column: "id".into(), sequence: seq.clone(), continued_by: Some(seq) },
+            Change::DropIdentity {
+                table: t,
+                column: "id".into(),
+                sequence: seq.clone(),
+                continued_by: Some(pgmig_diff::ContinuedSequence { name: seq, owned: true, same_start: true }),
+            },
         ];
         let (kept, _) = skip(&to_serial, &kinds(&[ChangeKind::DropIdentity]), &PlanOptions::default());
         assert_eq!(kept, []);
