@@ -278,6 +278,74 @@ enum MigrateCommand {
         #[arg(long)]
         exit_code: bool,
     },
+    /// Undo the newest migrations with SQL computed from the database: replay the directory in the
+    /// shadow database to what the history says is applied and to the version to return to, and
+    /// plan from the live database to the latter. Steps back one version (a failed or stopped
+    /// file included, so a dirty state is undone to the state before it); N steps, or --to VERSION
+    /// (`0`: all). The history rows go in the plan's last transaction. Holds `migrate apply`'s
+    /// advisory lock.
+    ///
+    /// Nothing runs unless every statement of the undone files is of a kind the model covers and is
+    /// known to lose nothing; the rest is refused, each kind under a flag of its own. What the
+    /// undone migrations destroyed or may have (a dropped table or column, any USING, a narrowed
+    /// type, a removed enum value, a composite type's attribute, a dropped sequence, a data
+    /// statement, a DO block or a function call) cannot come back, so the plan is marked
+    /// IRREVERSIBLE and refused without --allow-irreversible; what pgmig does not model (a trigger,
+    /// a policy, row security, a grant, a role, statistics, ...) is not undone by the plan and is
+    /// refused without --allow-unmodelled; data the plan would destroy (rows in a table to drop,
+    /// values in a column to drop, a value that does not convert back) is checked first, and again
+    /// under a lock in the transaction that destroys it, and refused without --no-checks; a database
+    /// that is not as the history says is refused without --allow-drift.
+    /// Statements that cannot run in a transaction are marked in the printed plan.
+    Down {
+        /// Undo this many versions (default 1).
+        #[arg(value_name = "N", conflicts_with = "to")]
+        n: Option<u32>,
+        /// Undo every version after VERSION (an exact version or file name); `0` undoes all.
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
+        /// The database to change (config: `url`).
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        dir: DirArg,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Skip the data checks: rows the plan destroys are destroyed.
+        #[arg(long)]
+        no_checks: bool,
+        /// Run although the undone migrations destroyed data the plan cannot restore.
+        #[arg(long)]
+        allow_irreversible: bool,
+        /// Run although an undone migration did what pgmig does not model (a trigger, a policy, row
+        /// security, a grant, a role, ...): the plan does not undo it.
+        #[arg(long)]
+        allow_unmodelled: bool,
+        /// Plan from the live database although it is not as the history says (it also reverts what
+        /// the migrations did not make). Needed to finish a down that failed part way.
+        #[arg(long)]
+        allow_drift: bool,
+        /// The advisory lock's name (default `pgmig:<revisions schema>`).
+        #[arg(long, value_name = "NAME")]
+        lock_name: Option<String>,
+        /// Which advisory lock key to take, as for `migrate apply`.
+        #[arg(long, value_enum, conflicts_with_all = ["lock_name", "no_lock"])]
+        lock_mode: Option<LockModeArg>,
+        /// How long to wait for the lock: `500ms`, `10s` (default), `2m`; `0` tries once.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        lock_timeout: Option<u64>,
+        /// Do not take the advisory lock.
+        #[arg(long, conflicts_with_all = ["lock_name", "lock_timeout"])]
+        no_lock: bool,
+        /// Print the plan and run the checks; change nothing and take no lock. Exits 1 when
+        /// something would stop the down.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        format: FormatArg,
+    },
     /// Fix up the revisions table by hand, running nothing: make the history exactly the files up
     /// to and including VERSION. Files without a row are recorded as applied; rows not complete
     /// (failed, stopped part way, a statement left in flight) are recorded as complete; rows edited
@@ -983,6 +1051,7 @@ impl Cli {
                 | MigrateCommand::Apply { format, .. }
                 | MigrateCommand::Status { format, .. }
                 | MigrateCommand::Set { format, .. }
+                | MigrateCommand::Down { format, .. }
                 | MigrateCommand::Ls { format, .. }
                 | MigrateCommand::Show { format, .. }
                 | MigrateCommand::Edit { format, .. }
@@ -1123,6 +1192,56 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                 },
             };
             return migrate_set(&req, &shown, format);
+        }
+        Command::Migrate(MigrateCommand::Down {
+            n,
+            to,
+            url,
+            dir,
+            shadow,
+            scope,
+            no_checks,
+            allow_irreversible,
+            allow_unmodelled,
+            allow_drift,
+            lock_name,
+            lock_mode,
+            lock_timeout,
+            no_lock,
+            dry_run,
+            format: _,
+        }) => {
+            let s = settings;
+            let (target, shown) = target(url, loaded)?;
+            let lock_mode = match lock_mode {
+                Some(LockModeArg::Pgmig) => pgmig::LockMode::Pgmig,
+                Some(LockModeArg::GolangMigrate) => pgmig::LockMode::GolangMigrate,
+                None => s.migrations_lock_mode.as_deref().and_then(pgmig::LockMode::parse).unwrap_or_default(),
+            };
+            let req = api::MigrateDownRequest {
+                target,
+                dir: need(dir.dir, s.migrations_dir.clone().map(PathBuf::from), "--dir", "migrations.dir")?,
+                shadow: shadow.spec(s),
+                options: scope.options(s)?,
+                down: pgmig::DownOptions {
+                    to: match to {
+                        Some(version) => pgmig::DownTarget::Version(version),
+                        None => pgmig::DownTarget::Steps(n.unwrap_or(1)),
+                    },
+                    dry_run,
+                    no_checks,
+                    allow_irreversible,
+                    allow_unmodelled,
+                    allow_drift,
+                    lock: !no_lock,
+                    lock_name: lock_name.or_else(|| s.migrations_lock_name.clone()),
+                    lock_mode,
+                    lock_timeout_ms: lock_timeout
+                        .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
+                        .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS),
+                },
+            };
+            return migrate_down(&req, &shown, format);
         }
         Command::Migrate(command) => return migrate(command, settings, format),
         Command::Drift(DriftCommand::Check { url, dir, to, shadow, scope, skip, format: _ }) => {
@@ -1427,8 +1546,8 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             return Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS });
         }
         // Handled by `run`, which knows where `url` came from.
-        MigrateCommand::Apply { .. } | MigrateCommand::Status { .. } | MigrateCommand::Set { .. } => {
-            unreachable!("migrate apply, status and set are run by `run`")
+        MigrateCommand::Apply { .. } | MigrateCommand::Status { .. } | MigrateCommand::Set { .. } | MigrateCommand::Down { .. } => {
+            unreachable!("migrate apply, status, set and down are run by `run`")
         }
         MigrateCommand::Validate { dir: d, shadow, format: _ } => {
             // The config file's `shadow` turns the replay on too.
@@ -1791,6 +1910,57 @@ fn migrate_set(req: &api::MigrateSetRequest, target: &Target, format: Format) ->
         (false, false) => eprintln!("history now ends at {end}"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `migrate down`: the plan on stdout, marked where it cannot undo or cannot run in a transaction;
+/// what was found, on stderr. A dry run that something would stop exits 1.
+fn migrate_down(req: &api::MigrateDownRequest, target: &Target, format: Format) -> anyhow::Result<ExitCode> {
+    if format == Format::Text {
+        eprintln!("Target: {} (from {})", target.display, target.source);
+    }
+    let res = api::migrate_down(req)?;
+    let code = if res.blockers.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    if format == Format::Json {
+        print_json(&TargetOutput { target, result: &res })?;
+        return Ok(code);
+    }
+    for r in &res.rolled_back {
+        let state = if r.complete { String::new() } else { format!(" (stopped after {} of {} statements)", r.applied, r.total) };
+        eprintln!("undo {}{state}", r.file.as_deref().unwrap_or(&r.version));
+    }
+    print!("{}", res.sql);
+    std::io::stdout().flush()?;
+    for i in &res.irreversible {
+        eprintln!("irreversible: {} {}: {}", i.kind, i.object, i.detail);
+    }
+    for u in &res.unmodelled {
+        eprintln!("unmodelled: {}: {}", u.object, u.detail);
+    }
+    for c in &res.checks {
+        match (&c.error, c.passed) {
+            (Some(e), _) => eprintln!("check failed: {}: {}: {e}", c.object, c.message),
+            (None, false) => eprintln!("check failed: {}: {}", c.object, c.message),
+            (None, true) => {}
+        }
+    }
+    for w in &res.warnings {
+        eprintln!("warning: {w}");
+    }
+    for b in &res.blockers {
+        eprintln!("not run: {}\n  {}", b.message, b.hint);
+    }
+    let end = res.to.as_deref().unwrap_or("none");
+    match (res.rolled_back.is_empty(), res.applied, res.dry_run) {
+        (true, ..) => eprintln!("history already ends at {end}: nothing to undo"),
+        (_, true, _) => {
+            let n = res.report.map_or(0, |r| r.non_transactional);
+            let outside = if n > 0 { format!(" ({n} statement(s) ran outside a transaction)") } else { String::new() };
+            eprintln!("history now ends at {end}{outside}");
+        }
+        (_, _, true) => eprintln!("dry run: nothing changed"),
+        _ => {}
+    }
+    Ok(code)
 }
 
 /// The database `schema apply` changes, as shown: password redacted, and where it was set.

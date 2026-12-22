@@ -203,3 +203,24 @@ fn declarative_plan_and_apply_over_the_callers_client() {
     let again = pgmig::schema_diff_conn(&mut conn, &desired, &ShadowSpec::Pgmem, &Options::default()).expect("diff");
     assert!(again.is_empty(), "{}", again.to_sql());
 }
+
+/// `Migrator::down` undoes the embedded files over the caller's client, and the plan it refuses is
+/// refused there too.
+#[test]
+fn migrator_computes_a_down_over_the_callers_client() {
+    let server = pgmem::Server::start().expect("start pgmem");
+    let mut migrator = embedded(&server);
+    migrator.apply(&ApplyOptions::default()).expect("apply");
+    let down = pgmig::DownOptions::default();
+    // The posts table is empty, so the default one step goes.
+    let report = migrator.down(&ShadowSpec::Pgmem, &Options::default(), &down).expect("down");
+    assert!(report.applied && report.rolled_back.len() == 1, "{report:?}");
+    let status = migrator.status(DEFAULT_SCHEMA).expect("status");
+    assert_eq!(status.pending, [B]);
+    // Everything is undone, then there is nothing to step back over.
+    migrator
+        .down(&ShadowSpec::Pgmem, &Options::default(), &pgmig::DownOptions { to: pgmig::DownTarget::Version("0".into()), ..down })
+        .expect("all");
+    assert!(matches!(migrator.down(&ShadowSpec::Pgmem, &Options::default(), &pgmig::DownOptions::default()), Err(Error::Options(_))));
+    migrator.apply(&ApplyOptions::default()).expect("up again");
+}

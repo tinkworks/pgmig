@@ -14,6 +14,17 @@ slow-timeout = { period = "30s", terminate-after = 6 }
 filter = 'test(/^generated::shard_/)'
 slow-timeout = { period = "30s", terminate-after = 6 }
 
+[[profile.default.overrides]]
+# The generated migrations apply and step back a few dozen times.
+filter = 'test(a_down_either_refuses_or_gives_back_what_was_before)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.default.overrides]]
+# Each `migrate down` inspects three databases and each test steps back through a history, on pgmem
+# built without optimizations.
+filter = 'test(migrate_down)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 retries = 1
@@ -27,6 +38,14 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 [[profile.ci.overrides]]
 filter = 'test(/^generated::shard_/)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.ci.overrides]]
+filter = 'test(a_down_either_refuses_or_gives_back_what_was_before)'
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = 'test(migrate_down)'
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"
