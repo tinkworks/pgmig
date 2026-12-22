@@ -31,8 +31,8 @@ PGMIG_GEN_SEED=1000 PGMIG_GEN_COUNT=10000 \
 
 Add `PGMIG_TEST_DSN="host=127.0.0.1 port=5432 user=postgres"` to run them on Postgres. The
 `generated` nextest profile has no time limit per test. The release build matters: pgmem's
-inspection is several times faster optimized. With pgmem 0.2.0, 10,000 pairs take about 15 minutes
-on four cores; on Postgres a pair takes about 0.4 s.
+inspection is several times faster optimized. On four cores, 10,000 pairs take about 30 minutes on
+pgmem 0.2.0 and about 20 on Postgres 18.
 
 In CI, by hand (any branch; `gen_count` also lifts the jobs' time limits):
 
