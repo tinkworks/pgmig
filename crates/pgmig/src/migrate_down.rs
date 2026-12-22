@@ -731,6 +731,11 @@ fn left_out(expected_all: &Model, wanted_all: &Model, expected: &Model, wanted: 
     })
 }
 
+const VIEW_FACTS: &str = ", ' rules=', coalesce((SELECT string_agg(pg_get_ruledef(r.oid), ',' ORDER BY r.rulename) FROM pg_rewrite r
+                      WHERE r.ev_class = c.oid AND c.relkind IN ('v', 'm') AND r.rulename <> '_RETURN'), '-')
+                 , ' defaults=', coalesce((SELECT string_agg(a.attname || '=' || pg_get_expr(d.adbin, d.adrelid), ',' ORDER BY a.attname) FROM pg_attrdef d
+                      JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = c.oid AND c.relkind IN ('v', 'm')), '-')";
+
 /// What pgmig does not model, of every relation, routine, type and schema, as the server holds it: the
 /// owner (`<me>` for the role the session runs as, so two replays compare), privileges, columns'
 /// privileges, row security, policies, triggers, and of a view its rules (but `_RETURN`) and column defaults. Keyed by kind and name.
@@ -740,18 +745,19 @@ fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> B
         format!("'owner=' || CASE WHEN pg_get_userbyid({column}) = current_user THEN '<me>' ELSE pg_get_userbyid({column}) END")
     };
     let system = "NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace, 'pg_toast'::regnamespace)";
+    // pgmem has no `pg_get_ruledef` and no `CREATE RULE`: with nothing to read there is nothing to compare.
+    let mut probe = Vec::new();
+    rows(conn, "SELECT pg_get_ruledef(0::oid)", &mut probe);
+    let view_facts = if probe.is_empty() { VIEW_FACTS } else { ", ' rules=-', ' defaults=-'" };
     let sql = format!(
-        "SELECT 'relation ' || quote_ident(cn.nspname) || '.' || quote_ident(c.relname), {} || ' acl=' || coalesce(c.relacl::text, '-')
-             || ' rls=' || c.relrowsecurity::text || c.relforcerowsecurity::text
-             || ' columns=' || coalesce((SELECT string_agg(a.attname || a.attacl::text, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL), '-')
-             || ' comments=' || coalesce((SELECT string_agg(a.attname || '=' || col_description(a.attrelid, a.attnum), ',' ORDER BY a.attname) FROM pg_attribute a
+        "SELECT 'relation ' || quote_ident(cn.nspname) || '.' || quote_ident(c.relname), concat({}, ' acl=', coalesce(c.relacl::text, '-')
+             , ' rls=', c.relrowsecurity::text, c.relforcerowsecurity::text
+             , ' columns=', coalesce((SELECT string_agg(a.attname || a.attacl::text, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL), '-')
+             , ' comments=', coalesce((SELECT string_agg(a.attname || '=' || col_description(a.attrelid, a.attnum), ',' ORDER BY a.attname) FROM pg_attribute a
                   WHERE a.attrelid = c.oid AND c.relkind IN ('v', 'm') AND a.attnum > 0 AND col_description(a.attrelid, a.attnum) IS NOT NULL), '-')
-             || ' policies=' || coalesce((SELECT string_agg(p.polname, ',' ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid = c.oid), '-')
-             || ' triggers=' || coalesce((SELECT string_agg(pg_get_triggerdef(g.oid), ',' ORDER BY g.tgname) FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal), '-')
-             || ' rules=' || coalesce((SELECT string_agg(pg_get_ruledef(r.oid), ',' ORDER BY r.rulename) FROM pg_rewrite r
-                  WHERE r.ev_class = c.oid AND c.relkind IN ('v', 'm') AND r.rulename <> '_RETURN'), '-')
-             || ' defaults=' || coalesce((SELECT string_agg(a.attname || '=' || pg_get_expr(d.adbin, d.adrelid), ',' ORDER BY a.attname) FROM pg_attrdef d
-                  JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = c.oid AND c.relkind IN ('v', 'm')), '-')
+             , ' policies=', coalesce((SELECT string_agg(p.polname, ',' ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid = c.oid), '-')
+             , ' triggers=', coalesce((SELECT string_agg(pg_get_triggerdef(g.oid), ',' ORDER BY g.tgname) FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal), '-')
+             {view_facts})
          FROM pg_class c JOIN pg_namespace cn ON cn.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND c.relnamespace {system}
              AND c.relnamespace <> coalesce((SELECT oid FROM pg_namespace WHERE nspname = {hidden}), 0)
          UNION ALL SELECT 'routine ' || quote_ident(pn.nspname) || '.' || quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')', {} || ' acl=' || coalesce(p.proacl::text, '-')
