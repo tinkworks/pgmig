@@ -974,7 +974,7 @@ GRANT SELECT ON t TO {role};
 ALTER VIEW v OWNER TO {role};
 ALTER TABLE e OWNER TO {role};
 CREATE VIEW vr AS SELECT id FROM public.t;
-CREATE RULE vr_nodel AS ON DELETE TO vr DO INSTEAD NOTHING;
+CREATE RULE vr_nodelete AS ON DELETE TO vr DO INSTEAD NOTHING;
 ALTER VIEW vr ALTER COLUMN id SET DEFAULT 7;
 CREATE TYPE ct AS (a int, b text);
 GRANT USAGE ON TYPE ct TO PUBLIC;";
@@ -1451,14 +1451,14 @@ fn a_views_rules_defaults_and_a_composite_types_grants_are_not_lost_unsaid() {
     }
     let cases = [
         (
-            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodel AS ON DELETE TO v DO INSTEAD NOTHING;",
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodelete AS ON DELETE TO v DO INSTEAD NOTHING;",
             "DROP VIEW v;",
-            "rules=CREATE RULE nodel",
+            "rules=CREATE RULE nodelete",
         ),
         (
-            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodel AS ON DELETE TO v DO INSTEAD NOTHING;",
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; CREATE RULE nodelete AS ON DELETE TO v DO INSTEAD NOTHING;",
             "DROP VIEW v; CREATE VIEW v AS SELECT a FROM public.t;",
-            "rules=CREATE RULE nodel",
+            "rules=CREATE RULE nodelete",
         ),
         (
             "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM public.t; ALTER VIEW v ALTER COLUMN a SET DEFAULT 5;",
