@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use pgmig::api::{self, DiffRequest, ErrorCode, PlanApplyRequest};
 use pgmig::{ChangeKind, Error, Filter, Options, ShadowSpec, Source, apply};
 
-use crate::support::{TestDb, backend_name, postgres_dsn};
+use crate::support::{TestDb, postgres_dsn};
 
 /// A temporary directory, removed on drop.
 struct Tmp(PathBuf);
@@ -562,14 +562,8 @@ fn a_column_hint_renames_its_serial_sequence_so_the_next_value_carries_on() {
         verify: true,
     })
     .expect("plan, verified");
-    let mut statements = res.plan.statements.clone();
-    if backend_name() == "pgmem" {
-        // pgmem keeps the old column as the sequence's owner after RENAME COLUMN (tinkworks/pgmem#306), so
-        // the diff adds an OWNED BY that Postgres does not need.
-        statements.retain(|s| !s.contains("OWNED BY"));
-    }
     assert_eq!(
-        statements,
+        res.plan.statements,
         ["ALTER SEQUENCE public.users_id_seq RENAME TO users_user_id_seq", "ALTER TABLE public.users RENAME COLUMN id TO user_id"]
     );
     apply(&db.conninfo, &res.plan).expect("apply");

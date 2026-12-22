@@ -179,3 +179,33 @@ fn views_and_matviews_follow_filters_and_schema_scope() {
     let full = pgmig::schema_diff(&from.source(), &to.source(), &shadow, &Options::default()).expect("diff");
     assert_eq!(full.statements.len(), 2, "{:?}", full.statements);
 }
+
+/// The default setup, a pgmem shadow for a live target: an unchanged view is left alone, so its
+/// grants stay. On pgmem as the target too: there the two sides are printed alike, and the test is
+/// about the column types. Against Postgres (CI's `postgres` job) the two servers print the views.
+#[cfg(feature = "shadow")]
+#[test]
+fn a_pgmem_shadow_leaves_unchanged_views_and_their_grants_alone() {
+    let sql = "CREATE TYPE mood AS ENUM ('sad', 'ok'); \
+               CREATE TABLE t (id int PRIMARY KEY, s text, price numeric(10,2), at timestamptz, m mood, tags text[]); \
+               CREATE VIEW v AS SELECT id, s, price, at, m, tags FROM t; \
+               CREATE VIEW joined AS SELECT a.id, b.price FROM t a JOIN t b ON a.id = b.id; \
+               CREATE VIEW over AS SELECT price FROM joined; \
+               CREATE VIEW computed AS SELECT count(*) AS n, sum(price) AS total, max(at) AS latest, id + 1 AS next FROM t GROUP BY id;";
+    let db = target(sql);
+    let mut conn = db.connect();
+    conn.batch("GRANT SELECT ON v TO PUBLIC").expect("grant");
+    let desired = SqlFile::new(sql);
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &ShadowSpec::Pgmem, &Options::default()).expect("plan");
+    assert!(plan.is_empty(), "{:?}", plan.statements);
+
+    // A new column at the end replaces the view in place, and then nothing is left.
+    let desired = SqlFile::new(&sql.replace("m, tags FROM", "m, tags, id * 2 AS twice FROM"));
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &ShadowSpec::Pgmem, &Options::default()).expect("plan the change");
+    assert_eq!(plan.statements.len(), 1, "{:?}", plan.statements);
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &ShadowSpec::Pgmem, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "{:?}", again.statements);
+    let granted = conn.query("SELECT count(*) FROM pg_class WHERE relname = 'v' AND relacl IS NOT NULL").expect("grants");
+    assert_eq!(granted[0][0].as_deref(), Some("1"));
+}

@@ -1,0 +1,5 @@
+# Corpus cases whose to.sql, loaded into a pgmem shadow and into Postgres, is not the same schema: with the
+# default shadow each `schema apply` to Postgres changes it again. One per line: `<area>/<case>  # <pgmem issue>`.
+# CI fails when this list is out of date in either direction.
+extensions/create_and_use  # tinkworks/pgmem#344
+extensions/into_new_schema  # tinkworks/pgmem#341

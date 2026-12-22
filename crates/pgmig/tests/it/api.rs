@@ -48,6 +48,71 @@ fn diff_returns_the_plan_and_its_changes() {
     assert!(matches!(res.changes.as_slice(), [Change::SetNotNull { column, .. }] if column == "id"), "{:?}", res.changes);
 }
 
+/// Two databases are compared by what their server prints, whatever the shadow setting: a pgmem shadow has
+/// no part in it, so a build without one (CI's `no-shadow` job) compares them too.
+#[test]
+fn two_databases_are_compared_by_their_text() {
+    let database = |x: &str| {
+        let db = TestDb::new();
+        let views =
+            format!("CREATE TABLE t (s text); CREATE VIEW a AS SELECT s || s AS x FROM t; CREATE VIEW v AS SELECT {x} AS x FROM t;");
+        db.connect().batch(&views).expect("views");
+        db
+    };
+    let (from, to) = (database("s || (s COLLATE \"C\")"), database("(s || s) COLLATE \"C\""));
+    let (from, to) = (Source::Database(from.conninfo.clone()), (Source::Database(to.conninfo.clone()), from, to));
+    let (to, live, _wanted) = to;
+    let diff = |to: &Source| {
+        let req = api::DiffRequest { from: from.clone(), to: to.clone(), shadow: ShadowSpec::Pgmem, options: Options::default() };
+        api::schema_diff(&req).expect("diff")
+    };
+    let changed = diff(&to);
+    assert!(matches!(&changed.changes[..], [Change::ReplaceView { to, .. }] if to.name.name == "v"), "{:?}", changed.changes);
+    assert_eq!(changed.uncompared_views, [], "they were compared on pgmem");
+    let same = diff(&from);
+    assert_eq!((same.changes, same.uncompared_views), (vec![], vec![]));
+
+    let drift = pgmig::drift_check(&live.conninfo, &pgmig::Expected::Source(to), &ShadowSpec::Pgmem, &Options::default()).expect("drift");
+    assert_eq!((drift.changes, drift.uncompared_views), (changed.changes, vec![]));
+}
+
+/// As above, for what pgmem prints alike: functions of one name (tinkworks/pgmem#282), and grouping sets, which it
+/// leaves out. So only where the databases are Postgres'.
+#[test]
+fn two_postgres_databases_differ_where_pgmem_prints_alike() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let database = |views: &str| {
+        let db = TestDb::new();
+        let functions = "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE t (id int, n int); \
+                         CREATE FUNCTION s1.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
+                         CREATE FUNCTION s2.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1';";
+        db.connect().batch(&format!("{functions} {views}")).expect("views");
+        db
+    };
+    let from = database(
+        "CREATE VIEW calls AS SELECT s1.g(s2.g(id)) AS x FROM t; \
+         CREATE VIEW sets AS SELECT id, n FROM t GROUP BY GROUPING SETS ((id, n), ()); \
+         CREATE VIEW rolled AS SELECT id, n FROM t GROUP BY ROLLUP (id, n);",
+    );
+    let to = database(
+        "CREATE VIEW calls AS SELECT s2.g(s1.g(id)) AS x FROM t; \
+         CREATE VIEW sets AS SELECT id, n FROM t GROUP BY GROUPING SETS ((id), (n), ()); \
+         CREATE VIEW rolled AS SELECT id, n FROM t GROUP BY ROLLUP ((id, n));",
+    );
+    let req = api::DiffRequest {
+        from: Source::Database(from.conninfo.clone()),
+        to: Source::Database(to.conninfo.clone()),
+        shadow: ShadowSpec::Pgmem,
+        options: Options::default(),
+    };
+    let changes = api::schema_diff(&req).expect("diff").changes;
+    let views: Vec<_> =
+        changes.iter().filter_map(|c| if let Change::ReplaceView { to, .. } = c { Some(to.name.name.as_str()) } else { None }).collect();
+    assert_eq!(views, ["calls", "rolled", "sets"], "{changes:?}");
+}
+
 #[test]
 fn inspect_returns_the_managed_model() {
     let file = File::new("CREATE SCHEMA app;\nCREATE TABLE app.t (id int);\nCREATE TABLE public.u (id int);\n");

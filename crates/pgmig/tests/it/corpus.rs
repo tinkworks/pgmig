@@ -3,7 +3,8 @@
 //! For each case: load `from` into a target and `to` into a shadow, diff, compare the plan with
 //! `plan.sql` (`PGMIG_BLESS=1` rewrites it), apply the plan to the target (one transaction per
 //! transactional [`pgmig::Plan::units`] entry, each non-transactional statement on its own outside
-//! one), and check that nothing is left to change.
+//! one), and check that nothing is left to change. Then run `after.sql`, if the case has one, on the
+//! target: it uses the migrated data, and an error in it fails the case.
 //!
 //! A `-- pgmig:rename` hint in `to.sql` is applied as `schema diff` applies it: the plan starts with
 //! the renames, and the rest is diffed against `from` as it is once they ran (see
@@ -97,7 +98,8 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     let b = inspect(sh.conn()).map_err(|e| format!("inspecting the shadow: {e}"))?;
 
     let to_sql = read_opt(&dir.join("to.sql"));
-    let changes = changes_with_hints(&a, &b, &to_sql, &mut sh)?;
+    let same = same_as(&a, &b)?;
+    let changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let planned = plan_with(&changes, &case_options(dir)?).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
@@ -122,14 +124,20 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         conn.batch(&script).map_err(|e| format!("applying the plan: {e}\n{sql}"))?;
     }
     let applied = inspect(&mut conn).map_err(|e| format!("inspecting after apply: {e}"))?;
-    let left = diff(&applied, &b);
+    let left = diff(&applied, &same_as(&applied, &b)?);
     if !left.is_empty() {
         return Err(format!("changes left after applying the plan: {left:?}"));
     }
     if !diff(&b, &b).is_empty() {
         return Err("diff of the desired state with itself is not empty".into());
     }
-    Ok(())
+    conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+}
+
+/// `b` with the views `a` already has, as `schema diff` compares them on this backend.
+fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
+    let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
+    pgmig::same_views(a, b, b, &spec).map(|s| s.to).map_err(|e| format!("comparing views: {e}"))
 }
 
 /// The changes from `a` to `b` (loaded into `sh` from `to_sql`) with the hints `to_sql` carries.
@@ -165,11 +173,12 @@ fn should_write_plan(on_postgres: bool, case: &str, known: &BTreeSet<String>) ->
 }
 
 fn known_failures() -> BTreeSet<String> {
-    read_opt(&root().join("pgmem_known_failures.txt"))
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim().to_owned())
-        .filter(|l| !l.is_empty())
-        .collect()
+    listed("pgmem_known_failures.txt")
+}
+
+/// The cases a list in `corpus/` names, one per line with a `#` comment after it.
+fn listed(file: &str) -> BTreeSet<String> {
+    read_opt(&root().join(file)).lines().map(|l| l.split('#').next().unwrap_or("").trim().to_owned()).filter(|l| !l.is_empty()).collect()
 }
 
 /// The corpus runs as `SHARDS` tests, case `i` in shard `i % SHARDS` of the sorted case list, so
@@ -216,6 +225,47 @@ fn known_failures_name_existing_cases() {
     let names: BTreeSet<String> = cases().into_iter().map(|(name, _)| name).collect();
     let missing: Vec<_> = known_failures().into_iter().filter(|k| !names.contains(k)).collect();
     assert!(missing.is_empty(), "corpus/pgmem_known_failures.txt names cases that do not exist: {missing:?}");
+}
+
+/// The default setup is a pgmem shadow and a Postgres target, which the shards never combine: every
+/// case's `to.sql`, loaded into both, must diff as empty, or each apply changes it again. The cases
+/// that differ must be exactly those of `corpus/pgmem_shadow_drift.txt`. Needs a real Postgres.
+#[cfg(feature = "shadow")]
+#[test]
+fn a_pgmem_shadow_leaves_nothing_to_change_on_postgres() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let drift = |on_postgres: &Model, on_pgmem: &Model| {
+        let same = pgmig::same_views(on_postgres, on_pgmem, on_pgmem, &ShadowSpec::Pgmem).expect("compare views");
+        diff(on_postgres, &same.to)
+    };
+    let known: BTreeSet<String> = listed("pgmem_shadow_drift.txt");
+    let mut report = String::new();
+    let mut drifting = BTreeSet::new();
+    for (name, dir) in cases() {
+        let sql = read_opt(&dir.join("to.sql"));
+        let target = TestDb::new();
+        let mut conn = target.connect();
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{name}: loading to.sql into Postgres: {e}"));
+        let on_postgres = inspect(&mut conn).expect("inspect Postgres");
+        let mut shadow = pgmig::Shadow::pgmem().expect("pgmem shadow");
+        let outcome = match shadow.load(&sql) {
+            Err(e) => format!("pgmem cannot load to.sql: {e}"),
+            Ok(()) => match drift(&on_postgres, &inspect(shadow.conn()).expect("inspect pgmem")) {
+                changes if changes.is_empty() => continue,
+                changes => format!("{changes:?}"),
+            },
+        };
+        report.push_str(&format!("\n== {name}\n{outcome}\n"));
+        drifting.insert(name);
+    }
+    let new: Vec<_> = drifting.difference(&known).collect();
+    let fixed: Vec<_> = known.difference(&drifting).collect();
+    assert!(
+        new.is_empty() && fixed.is_empty(),
+        "corpus/pgmem_shadow_drift.txt is out of date.\nnewly drifting: {new:?}\nno longer drifting (remove them): {fixed:?}{report}"
+    );
 }
 
 macro_rules! shards {

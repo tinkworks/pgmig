@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use pgmig::{Model, PlanOptions, diff, diff_with_casts, fingerprint, inspect, plan_with};
+use pgmig::{Model, PlanOptions, ShadowSpec, diff, diff_with_casts, fingerprint, inspect, plan_with};
 use pgmig_model::canonical;
 use pgmig_plan::Error;
 
@@ -29,12 +29,12 @@ const DEFAULT_COUNT: u64 = 48;
 /// every kind of change ([`kinds`]) that random pairs often have. A change to the generator changes
 /// what a seed means: pick again then.
 const CI_SEEDS: &[u64] = &[
-    226_001, 226_006, 226_087, 226_103, 226_106, 226_122, 226_123, 226_134, 226_175, 226_233, 226_260, 226_377, 226_411, 226_424, 226_487,
-    226_533, 226_586, 226_678, 226_686, 226_730, 226_816, 226_872, 226_926, 226_972, 227_082, 227_154, 227_158, 227_201, 227_202, 227_218,
-    227_239, 227_259, 227_351, 227_416, 227_511, 227_525, 227_526, 227_568, 227_640, 227_723, 227_733, 227_859, 227_948, 227_984,
+    226_109, 226_122, 226_188, 226_213, 226_219, 226_233, 226_260, 226_288, 226_341, 226_377, 226_410, 226_416, 226_424, 226_563, 226_686,
+    226_725, 226_803, 226_926, 226_941, 226_948, 226_972, 227_028, 227_032, 227_037, 227_052, 227_054, 227_082, 227_098, 227_126, 227_154,
+    227_218, 227_278, 227_351, 227_410, 227_413, 227_414, 227_494, 227_526, 227_536, 227_568, 227_640, 227_859, 227_910, 227_921,
 ];
 /// One pair for each documented limit ([`LIMITS`]), also run by CI: the planner must refuse no other.
-const CI_REFUSED_SEEDS: &[u64] = &[226_000, 226_162, 226_205, 226_828];
+const CI_REFUSED_SEEDS: &[u64] = &[226_000, 226_214, 226_828, 227_867];
 const DEFAULT_SHRINK_SECS: u64 = 60;
 
 // ---------------------------------------------------------------------------------------------
@@ -225,9 +225,29 @@ struct Function {
 #[derive(Clone, Debug, PartialEq)]
 struct View {
     schema: &'static str,
-    table: String,
+    materialized: bool,
+    /// `security_barrier`; a plain view's only.
+    barrier: bool,
+    /// The table or view it reads.
+    from: String,
+    shape: Shape,
     cols: Vec<String>,
     filter: bool,
+}
+
+/// What a view selects.
+#[derive(Clone, Debug, PartialEq)]
+enum Shape {
+    /// `View::cols`.
+    Columns,
+    /// `SELECT *`.
+    Star,
+    /// `View::cols`, each cast to text.
+    Casts,
+    /// The first of `View::cols`, and `count(*)`.
+    Grouped,
+    /// `View::cols`, and the first column of another table or view joined with it.
+    Join { with: String, left: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,6 +295,93 @@ impl Schema {
 
     fn tables(&self) -> Vec<String> {
         self.keys_where(|o| matches!(o, Obj::Table(_)))
+    }
+
+    /// The columns of a table or view as [`render`] writes it; `None` for a view it leaves out.
+    fn columns(&self, key: &str) -> Option<Vec<String>> {
+        let v = match self.objs.get(key)? {
+            Obj::Table(t) => return Some(t.cols.iter().map(|c| c.name.clone()).collect()),
+            Obj::View(v) => v,
+            _ => return None,
+        };
+        let of = self.columns(&v.from)?;
+        let mut cols: Vec<String> = Vec::new();
+        for c in &v.cols {
+            if of.contains(c) && !cols.contains(c) {
+                cols.push(c.clone());
+            }
+        }
+        let first = cols.first()?.clone();
+        Some(match &v.shape {
+            Shape::Columns | Shape::Casts => cols,
+            Shape::Star => of,
+            Shape::Grouped => vec![first, format!("n_{key}")],
+            Shape::Join { with, .. } => {
+                self.columns(with)?;
+                cols.push(format!("j_{key}"));
+                cols
+            }
+        })
+    }
+
+    /// The query of a view; `None` for a view that is left out, as what it reads is gone.
+    fn query(&self, key: &str) -> Option<String> {
+        let Some(Obj::View(v)) = self.objs.get(key) else { return None };
+        let of = self.columns(&v.from)?;
+        let mine = self.columns(key)?;
+        let first = v.cols.iter().find(|c| of.contains(c))?;
+        let name = |k: &str| match self.objs.get(k) {
+            Some(Obj::Table(t)) => q(t.schema, k),
+            Some(Obj::View(v)) => q(v.schema, k),
+            _ => k.to_owned(),
+        };
+        let from = name(&v.from);
+        let filter = |c: &str| if v.filter { format!(" WHERE {c} IS NOT NULL") } else { String::new() };
+        Some(match &v.shape {
+            Shape::Columns => format!("SELECT {} FROM {from}{}", mine.join(", "), filter(first)),
+            Shape::Star => format!("SELECT * FROM {from}{}", filter(first)),
+            Shape::Casts => {
+                let casts: Vec<String> = mine.iter().map(|c| format!("{c}::text AS {c}")).collect();
+                format!("SELECT {} FROM {from}{}", casts.join(", "), filter(first))
+            }
+            Shape::Grouped => format!("SELECT {first}, count(*) AS {} FROM {from}{} GROUP BY {first}", mine[1], filter(first)),
+            Shape::Join { with, left } => {
+                let theirs = self.columns(with)?.first()?.clone();
+                let (last, cols) = mine.split_last()?;
+                let cols: Vec<String> = cols.iter().map(|c| format!("a.{c}")).collect();
+                let join = if *left { "LEFT JOIN" } else { "JOIN" };
+                format!(
+                    "SELECT {}, b.{theirs} AS {last} FROM {from} a {join} {} b ON a.{first}::text = b.{theirs}::text{}",
+                    cols.join(", "),
+                    name(with),
+                    filter(&format!("a.{first}"))
+                )
+            }
+        })
+    }
+
+    /// The views in the order they were made: one reads only what was there before it.
+    fn views(&self) -> Vec<(&String, &View)> {
+        let mut out: Vec<_> = self.objs.iter().filter_map(|(k, o)| if let Obj::View(v) = o { Some((k, v)) } else { None }).collect();
+        out.sort_by_key(|(k, _)| (k.len(), *k));
+        out
+    }
+
+    /// What the view `key` reads, through other views too.
+    fn read_by(&self, key: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut next = vec![key.to_owned()];
+        while let Some(k) = next.pop() {
+            if let Some(Obj::View(v)) = self.objs.get(&k) {
+                let with = if let Shape::Join { with, .. } = &v.shape { Some(with) } else { None };
+                for r in [Some(&v.from), with].into_iter().flatten() {
+                    if out.insert(r.clone()) {
+                        next.push(r.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -529,22 +636,14 @@ impl Render<'_> {
                 self.index(k, ix);
             }
         }
-        for (k, o) in &s.objs {
-            if let Obj::View(v) = o
-                && let Some(t) = s.table(&v.table)
-            {
-                let mut seen = BTreeSet::new();
-                let cols: Vec<&String> = v.cols.iter().filter(|c| t.cols.iter().any(|tc| &tc.name == *c) && seen.insert(*c)).collect();
-                if let Some(first) = cols.first() {
-                    let list: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
-                    let filter = if v.filter { format!(" WHERE {first} IS NOT NULL") } else { String::new() };
-                    self.line(&format!(
-                        "CREATE VIEW {} AS SELECT {} FROM {}{filter};",
-                        q(v.schema, k),
-                        list.join(", "),
-                        q(t.schema, &v.table)
-                    ));
-                }
+        for (k, v) in s.views() {
+            if let Some(query) = s.query(k) {
+                let (kind, with) = match (v.materialized, v.barrier) {
+                    (true, _) => ("MATERIALIZED VIEW", ""),
+                    (false, true) => ("VIEW", " WITH (security_barrier)"),
+                    (false, false) => ("VIEW", ""),
+                };
+                self.line(&format!("CREATE {kind} {}{with} AS {query};", q(v.schema, k)));
             }
         }
         self.out
@@ -771,12 +870,19 @@ fn facts(s: &Schema) -> Facts {
                 ("index", v)
             }
             Obj::View(w) => {
-                if s.table(&w.table).is_none() {
-                    continue;
-                }
-                let mut v = vec![("view columns", w.cols.join(" "))];
+                let Some(cols) = s.columns(k) else { continue };
+                let shape = match &w.shape {
+                    Shape::Columns => "columns",
+                    Shape::Star => "star",
+                    Shape::Casts => "casts",
+                    Shape::Grouped => "grouped",
+                    Shape::Join { left: false, .. } => "join",
+                    Shape::Join { left: true, .. } => "left join",
+                };
+                let mut v = vec![("view columns", cols.join(" ")), ("view shape", shape.to_owned())];
                 v.extend(w.filter.then(|| ("view filter", String::new())));
-                ("view", v)
+                v.extend((w.barrier && !w.materialized).then(|| ("view option", String::new())));
+                (if w.materialized { "materialized view" } else { "view" }, v)
             }
             Obj::Table(t) => {
                 table_facts(&r, k, t, &mut put);
@@ -887,7 +993,11 @@ fn kinds(pair: &(Schema, Schema), opts: &PlanOptions) -> BTreeSet<String> {
     }
     for (k, o) in &pair.0.objs {
         match o {
-            Obj::View(v) => add(gone("view", k) && gone("table", &v.table), "view dropped with its table"),
+            Obj::View(v) => {
+                let dropped = |k: &str| ["table", "view", "materialized view"].iter().any(|kind| gone(kind, k));
+                add(dropped(k) && gone("table", &v.from), "view dropped with its table");
+                add(dropped(k) && dropped(&v.from) && !gone("table", &v.from), "view dropped with the view it reads");
+            }
             Obj::Sequence(q) => {
                 if let Some((t, c)) = (Render { s: &pair.0, out: String::new() }).sequence_owner(q) {
                     let lost = if gone("table", t) {
@@ -1181,9 +1291,47 @@ impl Gen {
     }
 
     fn view(&mut self, s: &Schema) -> Option<View> {
-        let table = self.rng.pick(&s.tables())?;
-        let cols = self.some_cols(s.table(&table)?, 3);
-        Some(View { schema: self.schema_name(), table, cols, filter: self.rng.chance(30) })
+        let from = self.relation(s)?;
+        let cols = self.view_cols(s, &from)?;
+        let shape = self.shape(s);
+        Some(View {
+            schema: self.schema_name(),
+            materialized: self.rng.chance(20),
+            barrier: self.rng.chance(20),
+            from,
+            shape,
+            cols,
+            filter: self.rng.chance(30),
+        })
+    }
+
+    /// A table, or in a third of the cases a view if there is one.
+    fn relation(&mut self, s: &Schema) -> Option<String> {
+        let views: Vec<String> = s.views().into_iter().map(|(k, _)| k.clone()).filter(|k| s.columns(k).is_some()).collect();
+        if self.rng.chance(33)
+            && let Some(v) = self.rng.pick(&views)
+        {
+            return Some(v);
+        }
+        self.rng.pick(&s.tables())
+    }
+
+    fn view_cols(&mut self, s: &Schema, from: &str) -> Option<Vec<String>> {
+        let of = s.columns(from)?;
+        Some((0..self.rng.range(1, 3)).filter_map(|_| self.rng.pick(&of)).collect())
+    }
+
+    fn shape(&mut self, s: &Schema) -> Shape {
+        match self.rng.below(8) {
+            0 => Shape::Star,
+            1 => Shape::Casts,
+            2 => Shape::Grouped,
+            3 | 4 => match self.relation(s) {
+                Some(with) => Shape::Join { with, left: self.rng.chance(50) },
+                None => Shape::Columns,
+            },
+            _ => Shape::Columns,
+        }
     }
 
     fn insert(&mut self, s: &mut Schema, prefix: &str, o: Obj) {
@@ -1232,10 +1380,13 @@ impl Gen {
             let f = self.function(&s);
             self.insert(&mut s, "fn", Obj::Function(f));
         }
-        if self.rng.chance(30)
-            && let Some(v) = self.view(&s)
-        {
-            self.insert(&mut s, "v", Obj::View(v));
+        for chance in [35, 50, 50] {
+            if !self.rng.chance(chance) {
+                break;
+            }
+            if let Some(v) = self.view(&s) {
+                self.insert(&mut s, "v", Obj::View(v));
+            }
         }
         s
     }
@@ -1514,14 +1665,21 @@ impl Gen {
                     ix.cols = cols.into_iter().map(|c| (c, false)).collect();
                 }
             },
-            Obj::View(v) => {
-                if self.rng.chance(50) {
-                    v.filter = !v.filter;
-                } else {
-                    let Some(t) = s.table(&v.table) else { return false };
-                    v.cols = self.some_cols(t, 3);
+            Obj::View(v) => match self.rng.below(5) {
+                0 => v.filter = !v.filter,
+                1 => v.barrier = !v.barrier,
+                2 => {
+                    // A view it could read may read it.
+                    let tables = Schema {
+                        objs: s.objs.iter().filter(|(_, o)| matches!(o, Obj::Table(_))).map(|(k, o)| (k.clone(), o.clone())).collect(),
+                    };
+                    v.shape = self.shape(&tables);
                 }
-            }
+                _ => {
+                    let Some(cols) = self.view_cols(s, &v.from) else { return false };
+                    v.cols = cols;
+                }
+            },
             Obj::Table(_) => return false,
         }
         true
@@ -1567,13 +1725,15 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // A dependent of a column whose type changes (here a view) is not dropped and recreated; and the
-    // cycle of a view that is replaced while an enum its columns use is recreated.
+    // A dependent of a column whose type changes (here a view) is not dropped and recreated, nor is one of
+    // a view that is, or a materialized view of an enum that is; and the cycle of a view that is replaced
+    // while an enum its columns use is recreated.
     Known {
         issue: "tinkworks/pgmig#45",
         on: On::Both,
-        matches: |f, _| {
+        matches: |f, pair| {
             f.detail.starts_with("cannot alter type of a column used by a view or rule")
+                || view_stays_in_the_way(f, pair)
                 || cycle(f).is_some_and(|c| c.contains("CREATE OR REPLACE VIEW ") && c.contains("_pgmig_new AS ENUM "))
         },
     },
@@ -1646,7 +1806,8 @@ const KNOWN: &[Known] = &[
                 })
         },
     },
-    // A doubled quote earlier in a batch makes `ON ONLY <table>` a syntax error.
+    // A doubled quote earlier in a batch makes `ON ONLY <table>` a syntax error, and the `WITH DATA` of a
+    // materialized view.
     Known {
         issue: "tinkworks/pgmem#475",
         on: On::Pgmem,
@@ -1654,7 +1815,8 @@ const KNOWN: &[Known] = &[
             f.stage == "apply"
                 && f.detail.starts_with("syntax error at or near")
                 && f.detail.contains("''")
-                && f.detail.contains(" ON ONLY ")
+                && (f.detail.contains(" ON ONLY ")
+                    || (f.detail.starts_with("syntax error at or near \"WITH\"") && f.detail.contains("CREATE MATERIALIZED VIEW ")))
         },
     },
     // `RENAME VALUE` leaves column defaults naming the old value.
@@ -1674,6 +1836,49 @@ const KNOWN: &[Known] = &[
 fn owned_by_identity(s: &Schema, sq: &Sequence) -> bool {
     let owner = Render { s, out: String::new() }.sequence_owner(sq);
     owner.and_then(|(t, c)| s.table(t)?.cols.iter().find(|x| &x.name == c)).is_some_and(|c| Render::identity(c).is_some())
+}
+
+/// Whether the plan drops a view that another view of `from` reads and leaves that one alone (with
+/// `CASCADE` it is gone then) or only replaces it (a cycle), or recreates an enum in a schema with a
+/// materialized view.
+fn view_stays_in_the_way(f: &Failure, pair: &(Schema, Schema)) -> bool {
+    let views = pair.0.views();
+    let plan = cycle(f).map_or_else(|| f.plan.clone(), |c| c.replace("; ", "\n"));
+    let dropped = |k: &str, v: &View| {
+        let name = q(v.schema, k);
+        plan.lines().any(|l| {
+            l.starts_with("DROP ")
+                && l.contains("VIEW ")
+                && l.trim_end_matches(';').trim_end_matches(" CASCADE").ends_with(&format!(" {name}"))
+        })
+    };
+    // The views the plan drops and forgot what reads them, by key.
+    let forgot = |wanted: &str| {
+        views.iter().any(|(k, v)| {
+            (wanted.is_empty() || *k == wanted)
+                && dropped(k, v)
+                && views.iter().any(|(reader, r)| pair.0.read_by(reader).contains(*k) && !dropped(reader, r))
+        })
+    };
+    let first = f.detail.lines().next().unwrap_or("");
+    match f.stage {
+        "plan" => cycle(f).is_some() && plan.contains("CREATE OR REPLACE VIEW ") && forgot(""),
+        "left to change" => {
+            plan.contains(" CASCADE;") && first.split(", ").all(|c| ["CreateView", "CreateMaterializedView"].contains(&c)) && forgot("")
+        }
+        "apply" if first.contains(" because other objects depend on it") => {
+            let view = first.strip_prefix("cannot drop view ").or_else(|| first.strip_prefix("cannot drop materialized view "));
+            match view.and_then(|l| l.split_whitespace().next()) {
+                Some(name) => forgot(name.rsplit('.').next().unwrap_or(name)),
+                None => {
+                    first.starts_with("cannot drop type ")
+                        && plan.contains("_pgmig_new RENAME TO ")
+                        && views.iter().any(|(_, v)| v.materialized)
+                }
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The statements of the cycle a plan failed with.
@@ -1847,7 +2052,10 @@ fn round_trip(from_sql: &str, to_sql: &str, opts: &PlanOptions) -> Result<(), Fa
     let (mut sh, _shadow_db) = shadow();
     sh.load(to_sql).map_err(|e| fail("load to (generator bug)", e, ""))?;
     let b = inspect(sh.conn()).map_err(|e| fail("inspect to", e, ""))?;
-    let changes = diff_with_casts(&a, &b, sh.conn());
+    // As `schema diff` compares views on this backend.
+    let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
+    let same = |from: &Model| pgmig::same_views(from, &b, &b, &spec);
+    let changes = diff_with_casts(&a, &same(&a).map_err(|e| fail("compare views", e, ""))?.to, sh.conn());
     let planned = plan_with(&changes, opts).map_err(|e| {
         let refused = if let Error::Unsupported(reasons) = &e { reasons.clone() } else { Vec::new() };
         Failure { refused, ..fail("plan", e, "") }
@@ -1861,6 +2069,7 @@ fn round_trip(from_sql: &str, to_sql: &str, opts: &PlanOptions) -> Result<(), Fa
         }
     }
     let applied = inspect(&mut conn).map_err(|e| fail("inspect after apply", e, &sql))?;
+    let b = same(&applied).map_err(|e| fail("compare views", e, &sql))?.to;
     let left = diff(&applied, &b);
     if !left.is_empty() {
         let again = plan_with(&left, &PlanOptions::default()).map(|p| p.to_sql()).unwrap_or_default();
@@ -2191,7 +2400,8 @@ fn often() -> BTreeSet<String> {
 
 /// Choose [`CI_SEEDS`] and [`CI_REFUSED_SEEDS`] again, after a change to the generator: from the sample,
 /// take the pair that adds most for its size, if it passes, until there are 44, then the first pair
-/// refused for each limit. A kind of change counts for up to three pairs, less each time.
+/// refused for each limit. A kind of change counts for up to three pairs, and by far the most the first
+/// time: 44 pairs are few for all the kinds.
 #[test]
 #[ignore = "run by hand after a change to the generator"]
 fn pick_ci_pairs() {
@@ -2213,7 +2423,7 @@ fn pick_ci_pairs() {
     let mut have = BTreeMap::<String, usize>::new();
     let mut picked = Vec::new();
     while picked.len() < 44 && !pool.is_empty() {
-        let worth = |k: &String| [900, 90, 30].get(have.get(k).copied().unwrap_or(0)).copied().unwrap_or(0);
+        let worth = |k: &String| [5000, 90, 30].get(have.get(k).copied().unwrap_or(0)).copied().unwrap_or(0);
         let gain = |k: &BTreeSet<String>| k.iter().filter(|k| often.contains(*k)).map(worth).sum::<usize>();
         let best = (0..pool.len()).max_by_key(|i| gain(&pool[*i].2) * 1000 / pool[*i].1).unwrap_or(0);
         let (seed, _, kinds) = pool.swap_remove(best);
@@ -2404,6 +2614,42 @@ mod tests {
         ] {
             assert_eq!(known_issue(&fail("plan", format!("the changes depend on each other in a cycle: {other}"), ""), &pair), None);
         }
+    }
+
+    /// A view the plan cannot drop is #45 only when a view that reads it is one the plan leaves.
+    #[test]
+    fn a_view_in_the_way_is_a_known_failure_only_when_the_plan_forgot_it() {
+        let view = |from: &str| {
+            Obj::View(View {
+                schema: "public",
+                materialized: false,
+                barrier: false,
+                from: from.into(),
+                shape: Shape::Columns,
+                cols: vec!["c1".into()],
+                filter: false,
+            })
+        };
+        let mut s = Schema::default();
+        s.objs.insert("v1".into(), view("t1"));
+        s.objs.insert("v2".into(), view("v1"));
+        let pair = (s, Schema::default());
+        let failure = |plan: &str| fail("apply", "cannot drop view v1 because other objects depend on it (SQLSTATE 2BP01)", plan);
+        assert_eq!(known_issue(&failure("DROP VIEW public.v1;"), &pair), Some("tinkworks/pgmig#45"));
+        assert_eq!(known_issue(&failure("DROP VIEW public.v1;\nDROP VIEW public.v2;"), &pair), None, "a wrong order");
+        let left = |plan: &str| fail("left to change", "CreateView\nCREATE VIEW public.v2", plan);
+        assert_eq!(known_issue(&left("DROP VIEW public.v1 CASCADE;"), &pair), Some("tinkworks/pgmig#45"));
+        assert_eq!(known_issue(&left("DROP VIEW public.v1;"), &pair), None, "nothing took v2 along");
+        let replaced = fail("left to change", "ReplaceView\n", "DROP VIEW public.v1 CASCADE;");
+        assert_eq!(known_issue(&replaced, &pair), None, "a view that drifts");
+        let cycle = |reader: &str| {
+            let steps = format!("CREATE VIEW public.v1 AS SELECT 1; CREATE OR REPLACE VIEW {reader} AS SELECT 2; DROP VIEW public.v1");
+            fail("plan", format!("the changes depend on each other in a cycle: {steps}"), "")
+        };
+        assert_eq!(known_issue(&cycle("public.v2"), &pair), Some("tinkworks/pgmig#45"));
+        assert_eq!(known_issue(&cycle("public.v2"), &(Schema::default(), Schema::default())), None);
+        let ty = |plan: &str| fail("apply", "cannot drop type e1 because other objects depend on it (SQLSTATE 2BP01)", plan);
+        assert_eq!(known_issue(&ty("ALTER TYPE public.e1_pgmig_new RENAME TO e1;"), &pair), None, "no materialized view");
     }
 
     /// A key that cannot be dropped because its foreign key stayed on the partitions is pgmem's bug; one

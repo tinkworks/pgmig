@@ -19,7 +19,7 @@ use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
     ImportedMigration, Kept, MigrateApplyReport, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet,
     MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source,
-    Suggestion, SumFile, UnusedHint, filter::PatternError,
+    Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -55,6 +55,9 @@ pub struct DiffResponse {
     /// cannot be reordered, so no change is planned).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared ([`crate::same_views`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_views: Vec<UncomparedView>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -157,6 +160,9 @@ pub struct PlanApplyResponse {
     /// cannot be reordered, so no change is planned).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared ([`crate::same_views`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_views: Vec<UncomparedView>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -388,6 +394,9 @@ pub struct MigrateDiffResponse {
     /// cannot be reordered, so no change is planned).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ColumnOrderWarning>,
+    /// Views planned as changed because they could not be compared ([`crate::same_views`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_views: Vec<UncomparedView>,
     /// The new file's contents: `plan` rendered as a SQL script ([`Plan::to_sql`]), or with
     /// `editor`, what the editor saved. With several files, the plan as one script; the files hold
     /// its units.
@@ -1299,6 +1308,7 @@ pub fn schema_diff(req: &DiffRequest) -> Result<DiffResponse, ApiError> {
         hints: d.suggestions,
         unused_hints: d.unused_hints,
         warnings: d.warnings,
+        uncompared_views: d.uncompared_views,
     })
 }
 
@@ -1354,6 +1364,7 @@ pub fn migrate_diff(req: &MigrateDiffRequest) -> Result<MigrateDiffResponse, Api
         hints: res.hints,
         unused_hints: res.unused_hints,
         warnings: res.warnings,
+        uncompared_views: res.uncompared_views,
         edited: res.edited,
     })
 }
@@ -1447,6 +1458,7 @@ pub fn schema_plan_apply(req: &PlanApplyRequest) -> Result<PlanApplyResponse, Ap
         hints: d.suggestions,
         unused_hints: d.unused_hints,
         warnings: d.warnings,
+        uncompared_views: d.uncompared_views,
     })
 }
 
@@ -1644,6 +1656,7 @@ mod tests {
             hints: hints.clone(),
             unused_hints: unused_hints.clone(),
             warnings: vec![],
+            uncompared_views: vec![],
         });
         assert!(
             json.contains(r#""hints":[{"directive":"-- pgmig:rename column public.t.a b","message":"column public.t.a is dropped"#)
@@ -1657,7 +1670,16 @@ mod tests {
         round_trip(&InspectResponse { plan: plan(), sql: plan().to_sql(), model: Model::empty_database() });
         let fp = FingerprintResponse { fingerprint: crate::fingerprint(&Model::empty_database()) };
         assert_eq!(round_trip(&fp), format!(r#"{{"fingerprint":"{}"}}"#, fp.fingerprint));
-        round_trip(&PlanApplyResponse { plan: plan(), sql: plan().to_sql(), changes, skipped, hints, unused_hints, warnings: vec![] });
+        round_trip(&PlanApplyResponse {
+            plan: plan(),
+            sql: plan().to_sql(),
+            changes,
+            skipped,
+            hints,
+            unused_hints,
+            warnings: vec![],
+            uncompared_views: vec![],
+        });
         round_trip(&ApplyReport { batches: 2, statements: 5, non_transactional: 1 });
         round_trip(&MigrateDiffResponse {
             file: Some("m/1_a.sql".into()),
@@ -1670,6 +1692,7 @@ mod tests {
             hints: vec![],
             unused_hints: vec![],
             warnings: vec![],
+            uncompared_views: vec![],
             edited: true,
         });
         round_trip(&EditPlanResponse { plan: plan(), sql: plan().to_sql() });
@@ -1920,6 +1943,7 @@ mod tests {
             hints: vec![],
             unused_hints: vec![],
             warnings: vec![],
+            uncompared_views: vec![],
         })
         .expect("serialize");
         assert_eq!(json["sql"], "CREATE SCHEMA app;\n");

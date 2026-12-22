@@ -47,7 +47,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | INS-1 | Inspect a live database into pgmig's schema model using catalog queries. The same queries run against pgmem and real Postgres. | M1 |
 | INS-2 | Print a schema as deterministic, dependency-ordered SQL that recreates it. | M1 |
 | INS-3 | Print a schema as JSON. | M1 |
-| INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay. | M2 |
+| INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay, unless the two servers print a view differently. | M2 |
 | INS-5 | `schema validate`: load the desired state into the shadow database and report errors with file and line. | M1 |
 | INS-6 | `schema fmt`: rewrite schema files in a canonical SQL format. | M6 |
 | INS-7 | Schema statistics (object counts, table and index sizes) in OpenMetrics format. | M7 |
@@ -233,7 +233,7 @@ Every object kind below is in scope. "Model" is when pgmig can inspect and diff 
 | Columns | type, collation, default, nullability, identity and its sequence options, serial, stored and virtual generated columns, storage and compression. Column order can't be altered; pgmig warns. | M1 |
 | Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX` | M1 |
 | Indexes | every method, expressions, partial, `INCLUDE`, operator classes, collation, ordering, storage parameters | M1 |
-| Sequences | type and options, `OWNED BY`; current value is never diffed | M1 |
+| Sequences | type and options, `OWNED BY`; current value is never diffed; `serial` to identity and back keeps it | M1 |
 | Enums | add, position, rename values | M1 |
 | Extensions | create, drop, version update, schema | M1 |
 | Comments | every object kind | M1 |

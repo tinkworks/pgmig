@@ -98,11 +98,18 @@ pub(crate) struct Hinted {
     pub unused: Vec<UnusedHint>,
     /// Tables whose desired column order differs (not planned).
     pub warnings: Vec<ColumnOrderWarning>,
+    /// The desired state the diff was made with: `b` with the views the current state already has
+    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's.
+    pub to: Model,
+    /// Views planned as changed because they could not be compared.
+    pub uncompared: Vec<crate::UncomparedView>,
 }
 
 /// Where the desired state comes from, for diffing again once the current one has been copied.
 pub(crate) struct Desired<'a> {
     pub source: &'a Source,
+    /// Its model, unmanaged objects included.
+    pub full: &'a Model,
     pub shadow: &'a ShadowSpec,
     pub opts: &'a Options,
 }
@@ -115,14 +122,20 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     let resolution = resolve(&a, b, &renames);
     let mut a = a;
     let mut renamed = Vec::new();
+    let mut renamed_full = None;
+    let read_from = loaded.read_from();
     let mut loaded = Some(loaded);
     if !resolution.applied.is_empty() {
         renamed = resolution.applied.iter().map(|(_, c)| c.clone()).collect();
         // A real Postgres shadow holds one database at a time: `b`'s goes before the copy is made.
         // It comes back if a type change needs the server's answer about its cast.
         loaded = None;
-        a = desired.opts.managed(&renamed_copy(current, &renamed, desired.shadow)?);
+        renamed_full = Some(renamed_copy(current, &renamed, desired.shadow)?);
+        a = renamed_full.as_ref().map_or(a, |m| desired.opts.managed(m));
     }
+    let from = renamed_full.as_ref().unwrap_or(current);
+    let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
+    let b = &same.to;
     let mut reopen_failed = None;
     let mut probe = |from: &str, to: &str| {
         if loaded.is_none() {
@@ -152,7 +165,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
             UnusedHint { directive: h.rename.directive(), file: h.path.clone(), line: h.pos.line, column: h.pos.col, reason }
         })
         .collect();
-    Ok(Hinted { changes, suggestions, unused, warnings })
+    Ok(Hinted { changes, suggestions, unused, warnings, to: same.to, uncompared: same.uncompared })
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that

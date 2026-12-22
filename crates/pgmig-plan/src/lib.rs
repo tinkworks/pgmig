@@ -27,6 +27,13 @@
 //! `nextval` default, then `ALTER SEQUENCE ... OWNED BY`. Plans never `RESTART` a sequence: a
 //! sequence whose current value falls outside new bounds fails to apply.
 //!
+//! A column going from `serial` to an identity, or back, gets a new sequence that goes on from the
+//! old one's position. The position is read when the plan runs, not when it is made: the old
+//! sequence is renamed out of the way (which also stops `nextval` on it), the new one is created
+//! under its own name, `setval` copies the position, and the old one is dropped. When the start
+//! changes, a position the new start is already past is not copied, so a new `START WITH` holds. A copied
+//! position outside the new sequence's bounds fails to apply. See [`Continued`].
+//!
 //! # Constraints
 //!
 //! A new table's primary key, unique, check and exclusion constraints are written in its `CREATE
@@ -189,8 +196,7 @@
 //! materialized view (and its columns) and are dropped before it. `CREATE MATERIALIZED VIEW`
 //! creates the view `WITH NO DATA` when its desired populated state is false or
 //! [`PlanOptions::matview_no_data`] is set, and `WITH DATA` otherwise. Comments wait for the
-//! view or materialized view to exist (`COMMENT ON MATERIALIZED VIEW` is correct Postgres, but
-//! pgmem rejects it: tinkworks/pgmem#374).
+//! view or materialized view to exist.
 //!
 //! # Functions and procedures
 //!
@@ -248,7 +254,7 @@ use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
-    OwnedBy, QualName, ReplicaIdentity, Routine, RoutineId, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key,
+    OwnedBy, QualName, ReplicaIdentity, Routine, RoutineId, Sequence, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key,
     is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
@@ -474,7 +480,7 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
             _ => None,
         })
         .collect();
-    let tables = Tables { whole, rekeyed, partitions: Partitions::of(changes) };
+    let tables = Tables { whole, rekeyed, partitions: Partitions::of(changes), continued: Continued::of(changes) };
     // Hinted renames run first, whatever else is planned: every other change names the objects as
     // they are called once the renames are made (see [`pgmig_diff::rename`]). A detached
     // partition's renames of its copies of its parent's indexes are sorted with the rest: they
@@ -522,6 +528,136 @@ struct Tables<'a> {
     /// Tables that lose a primary key or unique constraint (see [`plan_with`]).
     rekeyed: BTreeSet<&'a QualName>,
     partitions: Partitions<'a>,
+    continued: Continued<'a>,
+}
+
+/// The sequences a plan replaces with new ones that go on from their position: a `serial` column's
+/// when it becomes an identity, an identity's when it becomes `serial`.
+pub(crate) struct Continued<'a> {
+    /// The name each old sequence has from the creation of the new one until its own drop.
+    /// A sequence that several identities go on from, or that the plan keeps, is not renamed.
+    renamed: BTreeMap<&'a QualName, QualName>,
+    /// New sequences, the identity's sequence each goes on from, and whether both have the same start.
+    created: BTreeMap<&'a QualName, (&'a QualName, bool)>,
+}
+
+impl<'a> Continued<'a> {
+    pub(crate) fn of(changes: &'a [Change]) -> Continued<'a> {
+        let mut dropped = BTreeSet::new();
+        let mut new = BTreeSet::new();
+        let mut added: BTreeMap<&QualName, usize> = BTreeMap::new();
+        let mut created = BTreeMap::new();
+        for c in changes {
+            match c {
+                Change::DropSequence(s) => {
+                    dropped.insert(&s.name);
+                }
+                Change::CreateSequence(s) => {
+                    new.insert(&s.name);
+                }
+                Change::AddIdentity { continues: Some(from), .. } => *added.entry(&from.name).or_default() += 1,
+                Change::DropIdentity { sequence, continued_by: Some(to), .. } => {
+                    created.insert(&to.name, (sequence, to.same_start));
+                }
+                _ => {}
+            }
+        }
+        created.retain(|to, _| new.contains(to));
+        let once = added.into_iter().filter(|(name, n)| *n == 1 && dropped.contains(name)).map(|(name, _)| name);
+        let mut renamed = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        for name in once.chain(created.values().map(|(from, _)| *from)) {
+            let mut n = 1;
+            let old = loop {
+                let suffix = if n == 1 { "_pgmig_old".to_owned() } else { format!("_pgmig_old{n}") };
+                // Postgres cuts identifiers to 63 bytes.
+                let mut end = name.name.len().min(63 - suffix.len());
+                while !name.name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let old = QualName::new(name.schema.clone(), format!("{}{suffix}", &name.name[..end]));
+                if taken.insert(old.clone()) {
+                    break old;
+                }
+                n += 1;
+            };
+            renamed.insert(name, old);
+        }
+        Continued { renamed, created }
+    }
+
+    /// Orders the statements of [`Continued::steps`]: the step that renames the old sequence frees
+    /// its name, and the drop of the old sequence comes after it.
+    fn deps(&self, change: &Change, d: &mut Deps) {
+        let sequence = |name: &QualName| Object::Sequence(name.clone());
+        match change {
+            Change::AddIdentity { continues: Some(from), .. } => match self.renamed.get(&from.name) {
+                Some(old) => {
+                    d.drops.push(sequence(&from.name));
+                    d.releases.push(sequence(old));
+                }
+                None => {
+                    // The old sequence still has its name; the identity's gets another.
+                    d.creates.retain(|o| *o != sequence(&from.name));
+                    d.releases.push(sequence(&from.name));
+                }
+            },
+            Change::CreateSequence(s) => {
+                if let Some((from, old)) = self.created.get(&s.name).and_then(|(from, _)| Some((from, self.renamed.get(from)?))) {
+                    d.drops.push(sequence(from));
+                    d.releases.push(sequence(old));
+                }
+            }
+            Change::DropSequence(Sequence { name, .. }) | Change::DropIdentity { sequence: name, .. } => {
+                if let Some(old) = self.renamed.get(name) {
+                    d.drops = vec![sequence(old)];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The statements of a change that creates a sequence going on from another, or drops that one.
+    fn steps(&self, change: &Change, opts: &PlanOptions) -> Option<Vec<Step>> {
+        let n = |q: &QualName| opts.name(q);
+        let rename = |from: &QualName, to: &QualName| format!("ALTER SEQUENCE {} RENAME TO {}", n(from), quote_ident(&to.name));
+        // Nothing is copied when a changed start is already past the old position.
+        let copy = |new: String, options: &SequenceOptions, from: &QualName, same_start: bool| {
+            let sql = format!("SELECT setval({new}, last_value, is_called) FROM {}", n(from));
+            let reached = if options.increment > 0 { ">=" } else { "<=" };
+            if same_start { sql } else { format!("{sql} WHERE last_value {reached} {}", options.start) }
+        };
+        let sql = match change {
+            Change::AddIdentity { table, column, identity, continues: Some(from), .. } => {
+                let owned_by = |owner: &str| format!("ALTER SEQUENCE {} OWNED BY {owner}", n(&from.name));
+                let mut sql = Vec::new();
+                // `pg_get_serial_sequence` finds an owned sequence as well as the identity's.
+                if from.owned {
+                    sql.push(owned_by("NONE"));
+                }
+                let old = self.renamed.get(&from.name);
+                sql.extend(old.map(|old| rename(&from.name, old)));
+                sql.push(statement(change, opts));
+                let new = format!("pg_get_serial_sequence({}, {})", quote_literal(&n(table)), quote_literal(column));
+                sql.push(copy(new, &identity.options, old.unwrap_or(&from.name), from.same_start));
+                if from.owned && old.is_none() {
+                    sql.push(owned_by(&format!("{}.{}", n(table), quote_ident(column))));
+                }
+                sql
+            }
+            Change::CreateSequence(s) => {
+                let (from, same_start) = *self.created.get(&s.name)?;
+                let old = self.renamed.get(from)?;
+                vec![rename(from, old), statement(change, opts), copy(quote_literal(&n(&s.name)), &s.options, old, same_start)]
+            }
+            Change::DropSequence(s) => {
+                let old = self.renamed.get(&s.name)?;
+                vec![statement(&Change::DropSequence(Sequence { name: old.clone(), ..s.clone() }), opts)]
+            }
+            _ => return None,
+        };
+        Some(sql.into_iter().map(|sql| Step { sql, non_transactional: false }).collect())
+    }
 }
 
 /// The partitions a plan detaches and attaches, which order the changes to their parents (see
@@ -613,6 +749,9 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     // the transaction that holds the change's place in the order.
     if matches!(change, Change::RecreateEnum { .. }) {
         return recreate_statements(change, opts).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
+    }
+    if let Some(steps) = tables.continued.steps(change, opts) {
+        return steps;
     }
     let whole = &tables.whole;
     if opts.not_valid_constraints
@@ -844,8 +983,10 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 }
 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
-    let nodes: Vec<Node> =
-        changes.iter().map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions) }).collect();
+    let nodes: Vec<Node> = changes
+        .iter()
+        .map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions, &tables.continued) })
+        .collect();
     match graph::sort(&nodes) {
         Ok(order) => Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
         Err(graph::Cycle(steps)) => Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect())),
@@ -997,7 +1138,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
     }
 }
 
-fn deps(change: &Change, partitions: &Partitions) -> Deps {
+fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps {
     let mut d = partition_deps(change, partitions).unwrap_or_else(|| object_deps(change));
     if let Some(t) = inherited_by_partitions(change)
         && partitions.parents.contains(t)
@@ -1007,6 +1148,7 @@ fn deps(change: &Change, partitions: &Partitions) -> Deps {
     if let Some(t) = partitions.copy_of(change) {
         d.requires.push(Object::Detached(t.clone()));
     }
+    continued.deps(change, &mut d);
     // Tables, sequences and indexes share the relation namespace (see [`Object::Relation`]).
     let relations = |objects: &[Object]| -> Vec<Object> {
         objects
@@ -1192,7 +1334,7 @@ fn object_deps(change: &Change) -> Deps {
             requires: vec![in_table(table)],
             ..Deps::default()
         },
-        Change::DropIdentity { table, column: c, sequence } => Deps {
+        Change::DropIdentity { table, column: c, sequence, .. } => Deps {
             drops: vec![Object::Sequence(sequence.clone())],
             alters: vec![column(table, c)],
             requires: vec![in_table(table)],
@@ -2515,7 +2657,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             Some(o) => format!("ALTER SEQUENCE {} OWNED BY {}.{}", n(name), n(&o.table), quote_ident(&o.column)),
             None => format!("ALTER SEQUENCE {} OWNED BY NONE", n(name)),
         },
-        Change::AddIdentity { table, column, type_name, identity } => {
+        Change::AddIdentity { table, column, type_name, identity, .. } => {
             format!("ALTER TABLE {} ALTER COLUMN {} ADD {}", n(table), quote_ident(column), identity_clause(type_name, identity))
         }
         Change::DropIdentity { table, column, .. } => {
@@ -3372,7 +3514,7 @@ mod tests {
         let seq = QualName::new("public", "t_id_seq");
         let identity = Identity { generated: Generated::Always, options: opts("integer", 1), sequence: None };
         let changes = [
-            Change::AddIdentity { table: t.clone(), column: "id".into(), type_name: "integer".into(), identity },
+            Change::AddIdentity { table: t.clone(), column: "id".into(), type_name: "integer".into(), identity, continues: None },
             Change::DropSequence(sequence("t_id_seq", "integer", opts("integer", 1))),
             Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], ancestors: vec![] },
         ];
@@ -3384,6 +3526,39 @@ mod tests {
                 "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
             ]
         );
+    }
+
+    /// The old sequence is renamed out of the way, so the identity's gets its usual name; two long
+    /// names cut to the same 63 bytes still get names of their own.
+    #[test]
+    fn an_identity_goes_on_from_the_dropped_sequence() {
+        let options = |start| SequenceOptions { start, ..opts("integer", 1) };
+        let add = |table: &str, seq: &str| Change::AddIdentity {
+            table: QualName::new("public", table),
+            column: "id".into(),
+            type_name: "integer".into(),
+            identity: Identity { generated: Generated::Always, options: options(7), sequence: Some(QualName::new("public", seq)) },
+            continues: Some(pgmig_diff::ContinuedSequence { name: QualName::new("public", seq), owned: true, same_start: false }),
+        };
+        let drop = |seq: &str| Change::DropSequence(sequence(seq, "integer", opts("integer", 1)));
+        assert_eq!(
+            sql(&[drop("t_id_seq"), add("t", "t_id_seq")]),
+            [
+                "ALTER SEQUENCE public.t_id_seq OWNED BY NONE",
+                "ALTER SEQUENCE public.t_id_seq RENAME TO t_id_seq_pgmig_old",
+                "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (START WITH 7)",
+                "SELECT setval(pg_get_serial_sequence('public.t', 'id'), last_value, is_called) FROM public.t_id_seq_pgmig_old WHERE last_value >= 7",
+                "DROP SEQUENCE public.t_id_seq_pgmig_old",
+            ]
+        );
+        // 62 bytes, cut inside a two-byte character.
+        let long = |end: &str| format!("{}{end}", "é".repeat(30));
+        let (a, b) = (long("a_"), long("b_"));
+        let planned = sql(&[drop(&a), drop(&b), add("t", &a), add("u", &b)]);
+        let cut = "é".repeat(26);
+        for name in [format!("DROP SEQUENCE public.\"{cut}_pgmig_old\""), format!("DROP SEQUENCE public.\"{cut}_pgmig_old2\"")] {
+            assert!(planned.contains(&name), "{name}: {planned:?}");
+        }
     }
 
     #[test]
@@ -3402,7 +3577,7 @@ mod tests {
                 functions: Vec::new(),
             },
             Change::SetSequenceOwner { name: seq, owned_by: Some(OwnedBy { table: t.clone(), column: "id".into() }), old: None },
-            Change::DropIdentity { table: t, column: "id".into(), sequence: QualName::new("public", "t_id_seq") },
+            Change::DropIdentity { table: t, column: "id".into(), sequence: QualName::new("public", "t_id_seq"), continued_by: None },
         ];
         assert_eq!(
             sql(&changes),
@@ -3446,7 +3621,12 @@ mod tests {
             ["ALTER TABLE public.t ADD COLUMN id integer GENERATED ALWAYS AS IDENTITY (INCREMENT BY 5 START WITH 10) NOT NULL"]
         );
         assert_eq!(
-            sql(&[Change::DropIdentity { table: t, column: "id".into(), sequence: QualName::new("public", "t_id_seq") }]),
+            sql(&[Change::DropIdentity {
+                table: t,
+                column: "id".into(),
+                sequence: QualName::new("public", "t_id_seq"),
+                continued_by: None
+            }]),
             ["ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY"]
         );
     }
@@ -3494,7 +3674,7 @@ mod tests {
         let name = QualName::new("public", truncated.clone());
         let changes = [
             Change::CreateSequence(sequence(&truncated, "integer", opts("integer", 1))),
-            Change::DropIdentity { table: t.clone(), column: "b".repeat(30), sequence: name },
+            Change::DropIdentity { table: t.clone(), column: "b".repeat(30), sequence: name, continued_by: None },
         ];
         let planned = sql(&changes);
         assert!(planned[0].ends_with("DROP IDENTITY"), "{planned:?}");
@@ -3504,7 +3684,13 @@ mod tests {
         let identity =
             Identity { generated: Generated::Always, options: opts("integer", 1), sequence: Some(QualName::new("public", "t_id_seq1")) };
         let changes = [
-            Change::AddIdentity { table: QualName::new("public", "t"), column: "id".into(), type_name: "integer".into(), identity },
+            Change::AddIdentity {
+                table: QualName::new("public", "t"),
+                column: "id".into(),
+                type_name: "integer".into(),
+                identity,
+                continues: None,
+            },
             Change::DropSequence(sequence("t_id_seq1", "integer", opts("integer", 1))),
         ];
         assert_eq!(sql(&changes)[0], "DROP SEQUENCE public.t_id_seq1");

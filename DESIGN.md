@@ -43,7 +43,9 @@ milestones refer to [docs/ROADMAP.md](docs/ROADMAP.md).
 2. **Inspect.** One inspector reads the catalog of the shadow database and of the target, producing
    two `Model`s. Because both go through the same queries and the same server-side deparsers
    (`pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`,
-   `pg_get_functiondef`, `pg_get_triggerdef`, `format_type`), equal schemas produce equal models.
+   `pg_get_functiondef`, `pg_get_triggerdef`, `format_type`), equal schemas produce equal models. The
+   exception is a view, which pgmem and Postgres (and Postgres 15 and later versions) do not always
+   print alike: see "Views from two servers" below.
 3. **Diff.** `diff(A, B)` compares models object by object and returns a list of `Change`s.
 4. **Plan.** The planner turns changes into ordered SQL statements, applies the diff policy (lock-safe
    rewrites, skips, concurrency), and groups statements into transactional and non-transactional units.
@@ -172,6 +174,19 @@ change to the object is a rename followed by the usual alter. A hint that does n
 and ignored, so it can stay in the files after it ran. The copy is built like the `--verify` copy,
 from what pgmig models, so a hint that applies to a schema with objects pgmig does not model
 (a default calling a function, say) fails with a clear error instead of a guess.
+
+### Views from two servers
+
+When the desired state was read from a pgmem shadow, a view both sides have that differs, but only in the qualifiers of names, in
+parentheses or in column types, is looked at again (`pgmig::same_views`). It is made in a new pgmem shadow from the
+text the target's server printed, with what it reads, and is taken as unchanged when pgmem prints it
+there as it prints the desired one, with the same columns and called functions. pgmem's column types
+are trusted only while everything the view reads has the same types on both sides. Anything else is a
+change. A view that could not be made there is a change too and is reported, since it may be none; so is one that
+pgmem prints like another view: it prints functions (tinkworks/pgmem#282) and system relations (tinkworks/pgmem#482) without their
+schema, and may read its own text of the desired view as something else. What pgmem drops from the desired view's own
+text, such as `ROLLUP` (tinkworks/pgmem#482), cannot be seen. A Postgres shadow is not looked at again: use the target's major version. Nor
+are two databases, which are compared by their text.
 
 ## Planner
 
