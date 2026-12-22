@@ -83,7 +83,7 @@ use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
-use crate::{Partitions, PlanOptions, deps, is_unsupported, statement};
+use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, statement};
 
 /// A change the policy left out. Serialized as `{"kind", "object", "statement", "because"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +125,8 @@ pub fn skip(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         return (changes.to_vec(), Vec::new());
     }
     let partitions = Partitions::of(changes);
-    let deps: Vec<Deps> = changes.iter().map(|c| deps(c, &partitions)).collect();
+    let continued = Continued::of(changes);
+    let deps: Vec<Deps> = changes.iter().map(|c| deps(c, &partitions, &continued)).collect();
     let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c)).then(|| statement(c, opts))).collect();
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
@@ -192,6 +193,8 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
                 return true;
             }
         }
+        // An identity not dropped keeps its sequence, whose name the new one may need.
+        Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
         // An enum value not added (or not renamed): what names it as a literal waits with it.
         Change::AddEnumValue { name, value: label, .. } | Change::RenameEnumValue { name, to: label, .. }
             if statement.is_some_and(|st| mentions_label(st, name, label)) =>
@@ -747,7 +750,12 @@ mod tests {
                 sequences: vec![seq.clone()],
                 owned_sequences: vec![seq.clone()],
             },
-            Change::DropIdentity { table: t.clone(), column: "id".into(), sequence: QualName::new("public", "t_id_seq") },
+            Change::DropIdentity {
+                table: t.clone(),
+                column: "id".into(),
+                sequence: QualName::new("public", "t_id_seq"),
+                continued_by: None,
+            },
             Change::DropNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
             Change::DropColumn { table: t, column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
         ];
@@ -763,6 +771,46 @@ mod tests {
             ]
         );
     }
+
+    /// Serial to identity and back without the change that drops the old sequence, or the one that
+    /// goes on from it: no position is lost and no name is taken twice.
+    #[test]
+    fn a_skipped_change_keeps_the_sequence_another_goes_on_from() {
+        let t = QualName::new("public", "t");
+        let seq = QualName::new("public", "t_id_seq");
+        let options = pgmig_model::SequenceOptions::defaults("integer", 1).expect("integer");
+        let sequence = pgmig_model::Sequence { name: seq.clone(), data_type: "integer".into(), options, owned_by: None, comment: None };
+        let to_identity = vec![
+            Change::AddIdentity {
+                table: t.clone(),
+                column: "id".into(),
+                type_name: "integer".into(),
+                identity: pgmig_model::Identity { generated: pgmig_model::Generated::Always, options, sequence: Some(seq.clone()) },
+                continues: Some(pgmig_diff::ContinuedSequence { name: seq.clone(), owned: true }),
+            },
+            Change::DropSequence(sequence.clone()),
+        ];
+        let (kept, _) = skip(&to_identity, &kinds(&[ChangeKind::AddIdentity]), &PlanOptions::default());
+        assert_eq!(kept, []);
+        let (kept, _) = skip(&to_identity, &kinds(&[ChangeKind::DropSequence]), &PlanOptions::default());
+        assert_eq!(kept, to_identity[..1]);
+        assert_eq!(
+            crate::plan(&kept).expect("plan").statements,
+            [
+                "ALTER SEQUENCE public.t_id_seq OWNED BY NONE",
+                "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
+                "SELECT setval(pg_get_serial_sequence('public.t', 'id'), last_value, is_called) FROM public.t_id_seq WHERE last_value >= 1",
+                "ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id",
+            ]
+        );
+        let to_serial = [
+            Change::CreateSequence(sequence),
+            Change::DropIdentity { table: t, column: "id".into(), sequence: seq.clone(), continued_by: Some(seq) },
+        ];
+        let (kept, _) = skip(&to_serial, &kinds(&[ChangeKind::DropIdentity]), &PlanOptions::default());
+        assert_eq!(kept, []);
+    }
+
     #[test]
     fn a_skipped_drop_index_keeps_its_replacement_and_the_columns_it_uses() {
         let t = QualName::new("public", "t");

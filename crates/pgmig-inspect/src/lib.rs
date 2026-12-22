@@ -11,7 +11,7 @@ use pgmig_model::{
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
     ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
     StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
-    quote_literal,
+    quote_ident, quote_literal,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +85,9 @@ fn not_owned_by_extension(class: &str, oid: &str) -> String {
     )
 }
 
+/// The `search_path` of an inspection (see [`inspect`]).
+const INSPECTION_PATH: &str = "pg_catalog";
+
 /// The model of the database `conn` is connected to.
 ///
 /// Server functions (`format_type`, `pg_get_expr`, `pg_get_constraintdef`, `regclass` output) leave
@@ -95,8 +98,9 @@ fn not_owned_by_extension(class: &str, oid: &str) -> String {
 /// also when a query fails. It opens no transaction, so a transaction the session is in (one a
 /// desired-state file left open, say) keeps its work.
 pub fn inspect(conn: &mut Conn) -> Result<Model> {
-    let mut guard = SearchPath::set(conn, "pg_catalog")?;
-    let model = inspect_catalog(guard.conn);
+    let mut guard = SearchPath::set(conn, INSPECTION_PATH)?;
+    let session_path = guard.saved.clone().unwrap_or_default();
+    let model = inspect_catalog(guard.conn, &session_path);
     let restored = guard.restore();
     let model = model?;
     restored?;
@@ -131,12 +135,52 @@ impl Drop for SearchPath<'_> {
     }
 }
 
+/// What to read the columns of views from: `pg_attribute`, or on pgmem its rows for them as a
+/// `VALUES` list.
+///
+/// pgmem works out a view's column types each time they are read, resolving the names in the
+/// view's query on the reading session's `search_path` instead of the view's own, and prints `text`
+/// for a query it cannot resolve. Under inspection's `search_path` that is every view over a user
+/// table, so there the types are read with the session's own path and the user schemas on it, and
+/// only printed under inspection's (#241; pgmem 0.2.3 still does this).
+fn view_attributes(conn: &mut Conn, model: &Model, session_path: &str) -> Result<String> {
+    let what = "view column types";
+    let all = || Ok("pg_attribute".to_owned());
+    if model.views.is_empty() {
+        return all();
+    }
+    let version = run(conn, what, "SELECT version()")?;
+    if !version.iter().flatten().flatten().any(|v| v.contains("(pgmem)")) {
+        return all();
+    }
+    let session = Some(session_path.to_owned()).filter(|p| !p.trim().is_empty());
+    let path: Vec<String> = session.into_iter().chain(model.schemas.keys().map(|s| quote_ident(s))).collect();
+    set_search_path(conn, &path.join(", "))?;
+    let rows = run(
+        conn,
+        what,
+        "SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod, a.attnum FROM pg_attribute a \
+         JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('v', 'm') AND a.attnum > 0 AND NOT a.attisdropped",
+    )?;
+    set_search_path(conn, INSPECTION_PATH)?;
+    if rows.is_empty() {
+        return all();
+    }
+    let mut values = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let n = |i| number(row, i, what);
+        values.push(format!("({}::oid, {}, {}::oid, {}, {}, false)", n(0)?, quote_literal(&text(row, 1, what)?), n(2)?, n(3)?, n(4)?));
+    }
+    Ok(format!("(SELECT * FROM (VALUES {}) v (attrelid, attname, atttypid, atttypmod, attnum, attisdropped))", values.join(", ")))
+}
+
 fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
     let sql = format!("SELECT set_config('search_path', {}, false)", quote_literal(value));
     run(conn, "search path", &sql).map(drop)
 }
 
-fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
+/// `session_path` is the session's own `search_path`, not the one set for inspection.
+fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     let mut model = Model::default();
 
     // `plpgsql` is installed in every database (Postgres and pgmem alike) and is not managed:
@@ -419,7 +463,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
         t.inherited.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     }
 
-    inspect_views(conn, &mut model, &mut attnames)?;
+    inspect_views(conn, &mut model, &mut attnames, session_path)?;
     inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
@@ -453,7 +497,12 @@ fn has_objects_in_schema(model: &Model, schema: &str) -> bool {
 ///
 /// `attnames` gains the views' and materialized views' columns, so indexes on materialized views
 /// resolve their columns like tables' indexes.
-fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(QualName, String), String>) -> Result<()> {
+fn inspect_views(
+    conn: &mut Conn,
+    model: &mut Model,
+    attnames: &mut BTreeMap<(QualName, String), String>,
+    session_path: &str,
+) -> Result<()> {
     let what = "views";
     let owned = not_owned_by_extension("pg_class", "c.oid");
     let views = format!(
@@ -507,10 +556,11 @@ fn inspect_views(conn: &mut Conn, model: &mut Model, attnames: &mut BTreeMap<(Qu
         model.materialized_views.insert(name, mv);
     }
 
+    let attributes = view_attributes(conn, model, session_path)?;
     let what = "view columns";
     let columns = format!(
         "SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), tn.nspname, COALESCE(e.typname, t.typname), a.attnum \
-         FROM pg_attribute a \
+         FROM {attributes} a \
          JOIN pg_class c ON c.oid = a.attrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_type t ON t.oid = a.atttypid \

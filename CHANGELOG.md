@@ -28,6 +28,21 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `require`, `verify-ca` and `verify-full`, and a service brings its TLS through its own
   `postgres::Client` and `Conn::from_client`. CI checks that `aws-lc-rs` is in no configuration's
   dependency tree (`scripts/check-library-deps.sh`).
+- pgmem 0.2.2, which lifts seven of the gaps listed in `corpus/pgmem_known_failures.txt`.
+
+### Fixed
+
+- With the default pgmem shadow and a Postgres target, every `schema apply` dropped and created every
+  view over a table again, and with it the view's grants: pgmem gives such a view's columns the type
+  `text` during inspection. pgmig now reads their types itself (#241). Still changed by every apply until
+  pgmem prints them as Postgres does: a view with a join (tinkworks/pgmem#413) or a call of a user function
+  (tinkworks/pgmem#282), which is replaced in place (a materialized view is dropped and created), and a view
+  over another view's `numeric(p,s)` or `varchar(n)` column (tinkworks/pgmem#464), dropped and created.
+  Postgres 15 also prints most views differently from pgmem, so there too each is replaced in place. A real
+  Postgres of the target's version as `--shadow` has none of these.
+- Changing a `serial` column to an identity, or an identity to `serial`, restarted the numbers at 1, so
+  the next insert repeated a key. The new sequence now goes on from the old one's position, read when
+  the plan runs (#242).
 
 ## [0.2.1] - 2026-12-16
 

@@ -57,7 +57,11 @@
 //! (`owned_sequences`), so the planner runs what still uses it first. A `serial` column is its default plus its owned
 //! sequence, both compared as they are stored. Identity columns compare `GENERATED ALWAYS` / `BY
 //! DEFAULT` and their sequence's options ([`Change::AddIdentity`], [`Change::AlterIdentity`],
-//! [`Change::DropIdentity`]).
+//! [`Change::DropIdentity`]). A column going from a `nextval` default to an identity, or back, gets
+//! a new sequence, which goes on from the old one's position ([`Change::AddIdentity`]'s
+//! `continues`, [`Change::DropIdentity`]'s `continued_by`) so the next insert does not repeat a
+//! value. Not when the default is more than one plain `nextval` call, when the two count in
+//! opposite directions, or when one new sequence replaces several identities.
 //!
 //! # Constraints
 //!
@@ -150,8 +154,7 @@
 //! indexes. `pg_matviews.ispopulated` selects `WITH [NO] DATA` when the view is created (or
 //! `PlanOptions::matview_no_data` forces `WITH NO DATA`); it is data state, so a difference only
 //! in it between two kept materialized views is not a schema change and does not enter the
-//! fingerprint. Comments plan `COMMENT ON VIEW` / `COMMENT ON MATERIALIZED VIEW`; materialized
-//! view comments fail on pgmem (tinkworks/pgmem#374).
+//! fingerprint. Comments plan `COMMENT ON VIEW` / `COMMENT ON MATERIALIZED VIEW`.
 //!
 //! # Functions and procedures
 //!
@@ -229,7 +232,7 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
-    Sequence, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
 };
 
 mod partitions;
@@ -514,6 +517,11 @@ pub enum Change {
         column: String,
         type_name: String,
         identity: Identity,
+        /// The sequence the column's dropped `nextval` default used: the identity goes on from its
+        /// position, read when the plan runs. `None` when there is none to go on from (see the
+        /// module doc).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<ContinuedSequence>,
     },
     /// `SET GENERATED` and `SET <option>` for what changed. `type_changed` when the column's type
     /// changes too: Postgres may then reset the sequence's bounds, so both are set again.
@@ -530,6 +538,10 @@ pub enum Change {
         table: QualName,
         column: String,
         sequence: QualName,
+        /// The new sequence of the column's new `nextval` default, created to go on from the
+        /// identity's position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continued_by: Option<QualName>,
     },
     /// Created without `OWNED BY`; a [`Change::SetSequenceOwner`] follows when it has one.
     CreateSequence(Sequence),
@@ -1157,6 +1169,16 @@ fn partition_indexes(b: &Model, table: &QualName, index: &Index) -> Vec<Partitio
     found.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The sequence an added identity goes on from ([`Change::AddIdentity`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinuedSequence {
+    pub name: QualName,
+    /// `OWNED BY` the column itself, as `serial` makes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
+}
+
 /// A table both models have whose desired column order differs from the order the target has (or
 /// would have after the plan's `ADD COLUMN`s, which Postgres appends at the end). Postgres cannot
 /// reorder a table's columns, so the diff never plans a rewrite; this reports it instead.
@@ -1331,7 +1353,60 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     diff_materialized_views(a, b, &mut changes);
     diff_routines(a, b, &mut changes);
     diff_constraints(a, b, &mut changes);
+    continue_sequences(a, b, &mut changes);
     changes
+}
+
+/// Sets which sequence each added identity goes on from, and which new sequence goes on from each
+/// dropped identity (see the module doc).
+fn continue_sequences(a: &Model, b: &Model, changes: &mut [Change]) {
+    fn column<'m>(m: &'m Model, table: &QualName, name: &str) -> Option<&'m Column> {
+        m.tables.get(table).and_then(|t| t.column(name))
+    }
+    let same_direction = |x: &SequenceOptions, y: &SequenceOptions| (x.increment > 0) == (y.increment > 0);
+    let mut replaced: BTreeMap<QualName, usize> = BTreeMap::new();
+    for change in changes.iter_mut() {
+        match change {
+            Change::AddIdentity { table, column: c, identity, continues, .. } => {
+                *continues = column(a, table, c)
+                    .and_then(|old| a.sequences.get(plain_nextval(old)?))
+                    .filter(|seq| same_direction(&seq.options, &identity.options))
+                    .map(|seq| ContinuedSequence {
+                        name: seq.name.clone(),
+                        owned: seq.owned_by.as_ref().is_some_and(|o| o.table == *table && o.column == *c),
+                    });
+            }
+            Change::DropIdentity { table, column: c, continued_by, .. } => {
+                let old = column(a, table, c).and_then(|old| old.identity.as_ref());
+                *continued_by = column(b, table, c)
+                    .and_then(|new| b.sequences.get(plain_nextval(new)?))
+                    .filter(|seq| !a.sequences.contains_key(&seq.name))
+                    .filter(|seq| old.is_some_and(|old| same_direction(&old.options, &seq.options)))
+                    .map(|seq| seq.name.clone());
+                if let Some(name) = continued_by {
+                    *replaced.entry(name.clone()).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for change in changes {
+        if let Change::DropIdentity { continued_by, .. } = change
+            && continued_by.as_ref().is_some_and(|name| replaced[name] > 1)
+        {
+            *continued_by = None;
+        }
+    }
+}
+
+/// The sequence of a column whose default is one `nextval` call and nothing else, as `serial` makes.
+fn plain_nextval(column: &Column) -> Option<&QualName> {
+    let default = column.default.as_deref()?;
+    let plain = default.starts_with("nextval(") && default.ends_with("::regclass)") && default.matches("::regclass)").count() == 1;
+    match column.default_sequences.as_slice() {
+        [seq] if plain => Some(seq),
+        _ => None,
+    }
 }
 
 /// View changes: create and drop; a body change uses `CREATE OR REPLACE VIEW` when the existing
@@ -2253,11 +2328,13 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 column: column(),
                 type_name: col.type_name.clone(),
                 identity: new.clone(),
+                continues: None,
             }),
             (Some(from), None) => changes.push(Change::DropIdentity {
                 table: table.clone(),
                 column: column(),
                 sequence: from.sequence_name(table, &col.name),
+                continued_by: None,
             }),
             (Some(from), Some(to)) if from != to || old.type_name != col.type_name => changes.push(Change::AlterIdentity {
                 table: table.clone(),
@@ -3193,11 +3270,13 @@ mod tests {
             column: "add".into(),
             type_name: "integer".into(),
             identity: identity(ByDefault, 1).expect("identity"),
+            continues: None,
         }));
         assert!(changes.contains(&Change::DropIdentity {
             table: t.clone(),
             column: "drop".into(),
-            sequence: QualName::new("public", "t_drop_seq")
+            sequence: QualName::new("public", "t_drop_seq"),
+            continued_by: None,
         }));
         assert!(changes.contains(&Change::AlterIdentity {
             table: t.clone(),
@@ -3647,7 +3726,13 @@ mod tests {
                 functions: Vec::new(),
             },
             Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], ancestors: vec![] },
-            Change::AddIdentity { table: t.clone(), column: id(), type_name: "integer".into(), identity: identity.clone() },
+            Change::AddIdentity {
+                table: t.clone(),
+                column: id(),
+                type_name: "integer".into(),
+                identity: identity.clone(),
+                continues: None,
+            },
             Change::AlterIdentity {
                 table: t.clone(),
                 column: id(),
@@ -3656,7 +3741,7 @@ mod tests {
                 to: Identity { generated: Generated::ByDefault, ..identity },
                 type_changed: true,
             },
-            Change::DropIdentity { table: t.clone(), column: id(), sequence: s.clone() },
+            Change::DropIdentity { table: t.clone(), column: id(), sequence: s.clone(), continued_by: None },
             Change::CreateSequence(sequence.clone()),
             Change::DropSequence(sequence.clone()),
             Change::AlterSequence { from: sequence.clone(), to: Sequence { data_type: "integer".into(), ..sequence } },

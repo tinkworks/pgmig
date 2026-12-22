@@ -71,6 +71,14 @@ impl Drop for TestDb {
     }
 }
 
+/// Whether the test backend prints a view's definition as pgmem does: Postgres 15 qualifies the columns
+/// of a view over one table, 16 and later do not.
+#[cfg(feature = "shadow")]
+pub fn prints_views_like_pgmem() -> bool {
+    let rows = TestDb::new().connect().query("SELECT current_setting('server_version_num')").expect("server version");
+    rows[0][0].as_deref().and_then(|v| v.parse::<u32>().ok()).expect("a version number") >= 160_000
+}
+
 /// A shadow database on the test backend. Keep the `TestDb` alive as long as the shadow.
 pub fn shadow() -> (Shadow, Option<TestDb>) {
     if postgres_dsn().is_none() {
