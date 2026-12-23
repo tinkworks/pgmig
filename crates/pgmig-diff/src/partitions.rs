@@ -71,7 +71,7 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
     }
     for old in sa.tables.values().filter(|t| !sb.tables.contains_key(&t.name)) {
         if let Some(o) = &old.partition_of {
-            detach_before_drop(a, old, o, &mut out);
+            detach_before_drop(a, b, old, o, &mut out);
         }
     }
     own.sort_by_key(|(depth, _)| *depth);
@@ -168,15 +168,14 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     }
 }
 
-/// A dropped partition of a table a foreign key references: Postgres keeps a copy of the foreign key
-/// for every partition of the referenced table, and refuses to drop a partition they depend on, so
-/// it is detached first (which checks no referencing row needs it). The same when the whole table
-/// goes: the self-referencing key's copies depend on each partition.
-fn detach_before_drop(a: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
-    let ancestors: BTreeSet<QualName> = a.partition_ancestors(&old.name).into_iter().map(|t| t.name.clone()).collect();
-    let referenced =
-        a.tables.values().flat_map(|t| &t.constraints).filter_map(|c| c.references.as_ref()).any(|r| ancestors.contains(&r.table));
-    if referenced {
+/// A dropped partition of a table that a foreign key of `b` references: Postgres keeps a copy of the
+/// key for every partition of the referenced table and refuses to drop a partition a copy depends
+/// on, so the partition is detached first. The detach fails when a referencing row needs the
+/// partition, so none is planned when every such key goes: those are dropped before the partition,
+/// also with their tables ([`crate::foreign_keys_dropped_before_their_tables`]).
+fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
+    let ancestors = ancestor_names(a, &old.name);
+    if b.tables.values().any(|t| references_any(t, &ancestors)) {
         out.changes.push(Change::DetachPartition {
             table: old.name.clone(),
             parent: o.parent.clone(),
@@ -185,6 +184,16 @@ fn detach_before_drop(a: &Model, old: &Table, o: &PartitionOf, out: &mut Prepare
             inherited_constraints: Vec::new(),
         });
     }
+}
+
+/// The names of the partitioned tables `table` is a partition of, directly or through others.
+pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> {
+    m.partition_ancestors(table).into_iter().map(|t| t.name.clone()).collect()
+}
+
+/// Whether a foreign key of `table` references one of `tables`.
+fn references_any(table: &Table, tables: &BTreeSet<QualName>) -> bool {
+    table.constraints.iter().filter_map(|c| c.references.as_ref()).any(|r| tables.contains(&r.table))
 }
 
 /// A partition of `a` that is a standalone table in `b`: `DETACH PARTITION`, then the table as it
