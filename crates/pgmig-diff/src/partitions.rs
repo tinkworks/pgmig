@@ -69,6 +69,11 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
             (None, Some(n)) => attach(b, old, new, n, &mut out),
         }
     }
+    for old in sa.tables.values().filter(|t| !sb.tables.contains_key(&t.name)) {
+        if let Some(o) = &old.partition_of {
+            detach_before_drop(a, old, o, &mut out);
+        }
+    }
     own.sort_by_key(|(depth, _)| *depth);
     out.changes.extend(own.into_iter().map(|(_, c)| c));
     out
@@ -160,6 +165,25 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
     if let Some(t) = out.a.tables.get_mut(name) {
         t.partition_of = Some(n.clone());
+    }
+}
+
+/// A dropped partition of a table a foreign key references: Postgres keeps a copy of the foreign key
+/// for every partition of the referenced table, and refuses to drop a partition they depend on, so
+/// it is detached first (which checks no referencing row needs it). The same when the whole table
+/// goes: the self-referencing key's copies depend on each partition.
+fn detach_before_drop(a: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
+    let ancestors: BTreeSet<QualName> = a.partition_ancestors(&old.name).into_iter().map(|t| t.name.clone()).collect();
+    let referenced =
+        a.tables.values().flat_map(|t| &t.constraints).filter_map(|c| c.references.as_ref()).any(|r| ancestors.contains(&r.table));
+    if referenced {
+        out.changes.push(Change::DetachPartition {
+            table: old.name.clone(),
+            parent: o.parent.clone(),
+            columns: column_names(a, &old.name),
+            inherited_indexes: Vec::new(),
+            inherited_constraints: Vec::new(),
+        });
     }
 }
 

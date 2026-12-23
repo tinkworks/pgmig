@@ -116,7 +116,7 @@
 //! one it lacks is dropped. The detach names what the table has from its parent
 //! ([`Change::DetachPartition`]), so those changes follow it. A standalone table that becomes a partition is first given its
 //! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
-//! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`]. A comment on a
+//! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`], after a [`Change::DetachPartition`] when a foreign key references its parent (Postgres keeps a copy of the key for each partition and refuses to drop one they depend on). A comment on a
 //! partition's column is the partition's own: it is set with [`Change::SetComment`].
 //!
 //! A partition's own default and `NOT NULL` (those that differ from its parent's) are

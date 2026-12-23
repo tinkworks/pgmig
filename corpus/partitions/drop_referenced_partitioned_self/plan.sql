@@ -1,0 +1,3 @@
+ALTER TABLE public.t26 DETACH PARTITION public.p25;
+DROP TABLE public.p25;
+DROP TABLE public.t26;

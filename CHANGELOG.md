@@ -57,6 +57,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Dropping a partition of a table a foreign key references (or of a self-referencing partitioned table) detaches it first, which Postgres requires (#254).
 - With the default pgmem shadow and a Postgres target, every `schema apply` dropped and created every
   view over a table again, and with it the view's grants (#241): pgmem gives such a view's columns the
   type `text` during inspection. pgmig now reads their types itself. A view that the two servers print
