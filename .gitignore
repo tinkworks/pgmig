@@ -1,6 +1,6 @@
 /target
-.claude/*
-!.claude/briefs/
+**/.claude/*
+!/.claude/briefs/
 .idea/
 .vscode/
 *report.xml
