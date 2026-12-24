@@ -63,7 +63,8 @@ Databases are inspected with `search_path` set to `pg_catalog` alone, so a role'
 skip = ["drop_table", ...]`, used when no flag is given) never plans that kind of change. Kinds are
 the `kind` names of the JSON changes (`drop_table`, `drop_column`, `drop_schema`, `drop_sequence`,
 `drop_constraint`, `alter_column_type`, `add_enum_value`, ...). A change that cannot run without a
-skipped one is skipped too: a schema whose table is kept, a column or identity whose sequence is
+skipped one, or only clears the way for it, is skipped too: a schema whose table is kept, the
+foreign keys of a kept table and its place as a partition, a column or identity whose sequence is
 kept (`drop_sequence`), a foreign key over a column keeping its type, a default naming an enum
 value not added. Skipped changes are printed on stderr (`skipped drop_schema app (because
 drop_table app.t is skipped)`), and since the difference stays, every later diff finds them again.

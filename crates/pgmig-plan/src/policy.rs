@@ -20,6 +20,9 @@
 //!
 //! and, for what the graph does not record:
 //!
+//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition` and the
+//!   `drop_constraint` of its foreign keys that only cleared the way for the drop are skipped, so
+//!   a partition stays attached and the table keeps its foreign keys;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
 //!   drop a sequence implicitly (one the column or table owns, an identity's) is skipped, reported
 //!   with that sequence's `drop_sequence` as the cause;
@@ -183,6 +186,11 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         return true;
     }
     match s {
+        // A table not dropped: what only cleared the way for its drop waits with it.
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } if *table == kept.name) =>
+        {
+            return true;
+        }
         // A column keeping its old type: what is defined for the new one waits with the change.
         Change::AlterColumnType { table, column, .. } => {
             let column_type = Object::ColumnType(table.clone(), column.clone());

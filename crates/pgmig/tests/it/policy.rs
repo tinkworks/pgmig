@@ -134,6 +134,39 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             &["drop_schema app (because drop_table app.t is skipped)", "drop_table app.t (policy)", "drop_table public.gone (policy)"],
         ),
         (
+            "kept partition stays attached",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE o (c_id int CONSTRAINT o_fk REFERENCES c (id)); INSERT INTO c VALUES (1);",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE o (c_id int CONSTRAINT o_fk REFERENCES c (id));",
+            &[ChangeKind::DropTable],
+            &["detach_partition public.c1 (because drop_table public.c1 is skipped)", "drop_table public.c1 (policy)"],
+        ),
+        (
+            "kept tables keep the foreign key between them",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE o (c_id int CONSTRAINT o_fk REFERENCES c (id));",
+            "SELECT 1;",
+            &[ChangeKind::DropTable],
+            &[
+                "drop_table public.c (policy)",
+                "drop_table public.c1 (policy)",
+                "drop_constraint public.o.o_fk (because drop_table public.o is skipped)",
+                "drop_table public.o (policy)",
+            ],
+        ),
+        (
+            "kept table keeps its foreign key to itself",
+            "CREATE TABLE t (id int PRIMARY KEY, up int CONSTRAINT t_fk REFERENCES t (id)) PARTITION BY RANGE (id); \
+             CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10);",
+            "SELECT 1;",
+            &[ChangeKind::DropTable],
+            &[
+                "drop_constraint public.t.t_fk (because drop_table public.t is skipped)",
+                "drop_table public.t (policy)",
+                "drop_table public.t1 (policy)",
+            ],
+        ),
+        (
             "kept column with constraints",
             "CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE t (id int, gone int REFERENCES p CHECK (gone > 0));",
             "CREATE TABLE t (id int);",
