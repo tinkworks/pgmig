@@ -1,0 +1,2 @@
+ALTER TABLE public.o DROP CONSTRAINT o_fk;
+DROP TABLE public.c1;

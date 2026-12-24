@@ -1,0 +1,6 @@
+ALTER TABLE public.c DETACH PARTITION public.c1;
+ALTER TABLE public.c1 DETACH PARTITION public.c1a;
+DROP TABLE public.c1a;
+ALTER TABLE public.c1 DETACH PARTITION public.c1b;
+DROP TABLE public.c1b;
+DROP TABLE public.c1;

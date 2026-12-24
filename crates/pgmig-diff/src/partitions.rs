@@ -69,6 +69,11 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
             (None, Some(n)) => attach(b, old, new, n, &mut out),
         }
     }
+    for old in sa.tables.values().filter(|t| !sb.tables.contains_key(&t.name)) {
+        if let Some(o) = &old.partition_of {
+            detach_before_drop(a, b, old, o, &mut out);
+        }
+    }
     own.sort_by_key(|(depth, _)| *depth);
     out.changes.extend(own.into_iter().map(|(_, c)| c));
     out
@@ -161,6 +166,34 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     if let Some(t) = out.a.tables.get_mut(name) {
         t.partition_of = Some(n.clone());
     }
+}
+
+/// A dropped partition of a table that a foreign key of `b` references: Postgres keeps a copy of the
+/// key for every partition of the referenced table and refuses to drop a partition a copy depends
+/// on, so the partition is detached first. The detach fails when a referencing row needs the
+/// partition, so none is planned when every such key goes: those are dropped before the partition,
+/// also with their tables ([`crate::foreign_keys_dropped_before_their_tables`]).
+fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
+    let ancestors = ancestor_names(a, &old.name);
+    if b.tables.values().any(|t| references_any(t, &ancestors)) {
+        out.changes.push(Change::DetachPartition {
+            table: old.name.clone(),
+            parent: o.parent.clone(),
+            columns: column_names(a, &old.name),
+            inherited_indexes: Vec::new(),
+            inherited_constraints: Vec::new(),
+        });
+    }
+}
+
+/// The names of the partitioned tables `table` is a partition of, directly or through others.
+pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> {
+    m.partition_ancestors(table).into_iter().map(|t| t.name.clone()).collect()
+}
+
+/// Whether a foreign key of `table` references one of `tables`.
+fn references_any(table: &Table, tables: &BTreeSet<QualName>) -> bool {
+    table.constraints.iter().filter_map(|c| c.references.as_ref()).any(|r| tables.contains(&r.table))
 }
 
 /// A partition of `a` that is a standalone table in `b`: `DETACH PARTITION`, then the table as it

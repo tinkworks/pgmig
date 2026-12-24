@@ -86,7 +86,8 @@
 //! [`Change::AddConstraint`]. A dropped table's constraints go with it: [`Change::DropTable`]
 //! lists them, except foreign keys to other dropped tables that reference it back (directly or
 //! through others), which are dropped first ([`Change::DropConstraint`]) so the drops don't
-//! depend on each other in a cycle.
+//! depend on each other in a cycle, and foreign keys to a table that loses a partition, itself
+//! included, which must be gone before the partition is dropped.
 //!
 //! # Indexes
 //!
@@ -116,8 +117,12 @@
 //! one it lacks is dropped. The detach names what the table has from its parent
 //! ([`Change::DetachPartition`]), so those changes follow it. A standalone table that becomes a partition is first given its
 //! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
-//! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`]. A comment on a
-//! partition's column is the partition's own: it is set with [`Change::SetComment`].
+//! Postgres adopts), then attached. A dropped partition is [`Change::DropTable`]. Postgres refuses
+//! that while a foreign key references a table it is a partition of (it keeps a copy of the key for
+//! each partition), so when such a key stays or is added, a [`Change::DetachPartition`] goes first,
+//! which fails while a referencing row needs the partition. A key that goes is dropped before the
+//! partition, whatever its rows hold. A comment on a partition's column is the partition's own: it
+//! is set with [`Change::SetComment`].
 //!
 //! A partition's own default and `NOT NULL` (those that differ from its parent's) are
 //! [`Change::SetDefault`], [`Change::DropDefault`], [`Change::SetNotNull`] and
@@ -347,10 +352,15 @@ pub enum Change {
     /// `table` is the table as it was, so the planner sees what its columns referenced, with the
     /// constraints dropped with it (not those dropped first by a [`Change::DropConstraint`]).
     /// `owned_sequences` are the sequences Postgres drops with it: those `OWNED BY` its columns
-    /// that are not kept, and its identity columns' sequences.
+    /// that are not kept, and its identity columns' sequences. `ancestors` are the partitioned
+    /// tables it is a partition of, directly or through others: a foreign key that references one
+    /// must go, or the partition be detached, before the drop. Absent from older JSON, and left out
+    /// of it when empty.
     DropTable {
         table: Table,
         owned_sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `CREATE VIEW ... AS <definition>` with the view's options. The view's comment follows as a
     /// [`Change::SetComment`].
@@ -1352,7 +1362,8 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         }
         let mut dropped = table.clone();
         dropped.constraints.retain(|c| !dropped_first.contains(&(table.name.clone(), c.name.clone())));
-        changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None) });
+        let ancestors = partitions::ancestor_names(a, &table.name).into_iter().collect();
+        changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
     diff_views(a, b, &mut changes);
@@ -1608,7 +1619,9 @@ fn created_with_table(c: &Constraint) -> bool {
 }
 
 /// The foreign keys `(table, name)` of tables `b` drops that reference another dropped table
-/// which references the first one back, directly or through other dropped tables.
+/// which references the first one back, directly or through other dropped tables; and those that
+/// reference a table a dropped partition is a partition of (itself, for a self-reference): Postgres
+/// refuses to drop the partition while they are there.
 fn foreign_keys_dropped_before_their_tables(a: &Model, b: &Model) -> BTreeSet<(QualName, String)> {
     let dropped: Vec<&Table> = a.tables.values().filter(|t| !b.tables.contains_key(&t.name)).collect();
     let is_dropped = |n: &QualName| dropped.iter().any(|t| &t.name == n);
@@ -1630,13 +1643,12 @@ fn foreign_keys_dropped_before_their_tables(a: &Model, b: &Model) -> BTreeSet<(Q
         }
         false
     };
+    let loses_partition: BTreeSet<QualName> = dropped.iter().flat_map(|t| partitions::ancestor_names(a, &t.name)).collect();
     let mut out = BTreeSet::new();
     for t in &dropped {
         for c in &t.constraints {
             if let Some(r) = &c.references
-                && r.table != t.name
-                && is_dropped(&r.table)
-                && reaches(&r.table, &t.name)
+                && (loses_partition.contains(&r.table) || r.table != t.name && is_dropped(&r.table) && reaches(&r.table, &t.name))
             {
                 out.insert((t.name.clone(), c.name.clone()));
             }
@@ -3707,7 +3719,7 @@ mod tests {
             Change::CreateSchema("app".into()),
             Change::DropSchema("old".into()),
             Change::CreateTable(table.clone()),
-            Change::DropTable { table, owned_sequences: vec![s.clone()] },
+            Change::DropTable { table, owned_sequences: vec![s.clone()], ancestors: vec![] },
             Change::AddColumn { table: t.clone(), column: col("n", "text") },
             Change::DropColumn {
                 table: t.clone(),

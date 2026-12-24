@@ -1,0 +1,2 @@
+ALTER TABLE public.c DETACH PARTITION public.c1;
+DROP TABLE public.c1 CASCADE;

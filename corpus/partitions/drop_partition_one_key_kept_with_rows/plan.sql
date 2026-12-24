@@ -1,0 +1,3 @@
+ALTER TABLE public.o DROP CONSTRAINT o_c_fk;
+ALTER TABLE public.c DETACH PARTITION public.c1;
+DROP TABLE public.c1;

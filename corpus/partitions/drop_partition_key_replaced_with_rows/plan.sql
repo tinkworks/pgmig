@@ -1,0 +1,4 @@
+ALTER TABLE public.o DROP CONSTRAINT o_fk;
+ALTER TABLE public.o ADD CONSTRAINT o_fk FOREIGN KEY (b) REFERENCES public.c(id);
+ALTER TABLE public.c DETACH PARTITION public.c1;
+DROP TABLE public.c1;

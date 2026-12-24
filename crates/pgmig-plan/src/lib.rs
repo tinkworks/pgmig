@@ -177,7 +177,9 @@
 //! parent exist, the parent's changes are made, and the table's columns and checks are those of
 //! its parent. A re-bound partition (detached and attached again with a new bound) is detached
 //! after its parent's changes, which reach it while it is attached, and attached right after
-//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). An index on a partitioned table,
+//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). One detached to be dropped goes
+//! after them too, and after the foreign keys the plan drops: the detach fails while a row needs
+//! the partition through a key that is still there. An index on a partitioned table,
 //! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
 //! `NOT NULL` (a column change with `ancestors`) are set after its ancestors' changes to the
 //! column, which Postgres applies to it too. A detached partition's drops, renames and alterations
@@ -671,6 +673,8 @@ pub(crate) struct Partitions<'a> {
     attached_or_dropped: BTreeSet<&'a QualName>,
     /// Partitions detached and attached again with a new bound.
     rebound: BTreeSet<&'a QualName>,
+    /// Partitions detached only to be dropped.
+    detached_to_drop: BTreeSet<&'a QualName>,
     /// The detached partitions' indexes and constraints from their parents, by table (see
     /// [`Change::DetachPartition`]).
     copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
@@ -679,7 +683,7 @@ pub(crate) struct Partitions<'a> {
 impl<'a> Partitions<'a> {
     pub(crate) fn of(changes: &'a [Change]) -> Partitions<'a> {
         let (mut detached, mut attached, mut parents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let mut attached_or_dropped = BTreeSet::new();
+        let (mut attached_or_dropped, mut dropped) = (BTreeSet::new(), BTreeSet::new());
         let mut copies = BTreeMap::new();
         for c in changes {
             match c {
@@ -694,6 +698,7 @@ impl<'a> Partitions<'a> {
                     attached_or_dropped.insert(&partition_of.parent);
                 }
                 Change::DropTable { table, .. } => {
+                    dropped.insert(&table.name);
                     if let Some(p) = &table.partition_of {
                         parents.insert(&p.parent);
                         attached_or_dropped.insert(&p.parent);
@@ -704,7 +709,14 @@ impl<'a> Partitions<'a> {
         }
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
-        Partitions { parents, attached_or_dropped, rebound, copies }
+        let detached_to_drop = detached.intersection(&dropped).copied().collect();
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies }
+    }
+
+    /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
+    /// standing alone that they must not reach.
+    fn detached_late(&self, table: &QualName) -> bool {
+        self.rebound.contains(table) || self.detached_to_drop.contains(table)
     }
 
     /// The detached partition whose index or constraint from its parent `change` drops, renames
@@ -1050,8 +1062,9 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         // A detached partition's rename of its copy of a parent's index: with the other renames
         // of what the table has from its parent, after the drops that may free the name.
         Change::RenameIndex { .. } if partitions.copy_change(change) => 10,
-        // After the changes to its parent, which reach it while it is attached.
-        Change::DetachPartition { table, .. } if partitions.rebound.contains(table) => 12,
+        // After the changes to its parent, which reach it while it is attached, and after the
+        // foreign keys that go: the detach checks the rows of those still there.
+        Change::DetachPartition { table, .. } if partitions.detached_late(table) => 12,
         // A partition's own default and NOT NULL: after its ancestors' changes to the column, which
         // reach it (see `of_ancestors`), and before its constraints are added.
         Change::SetDefault { ancestors, .. }
@@ -1192,18 +1205,20 @@ fn inherited_by_partitions(change: &Change) -> Option<&QualName> {
 }
 
 /// A partition's detach or attach. A detach that leaves the table standing alone runs before the
-/// changes to its parent (which would otherwise reach it); a re-bound partition's detach after
-/// them (they reach it while it is attached), with its attach after the detach; an attach after
+/// changes to its parent (which would otherwise reach it); the detach of a re-bound partition, or
+/// of one the plan drops, after them (they reach it while it is attached), with its attach or its
+/// drop after the detach; an attach after
 /// the changes to the parent and to the table that make its columns and checks the parent's.
 fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
     let column = |t: &QualName, c: &str| Object::Column(t.clone(), c.to_owned());
     let of = |t: &QualName, columns: &[String]| columns.iter().map(|c| column(t, c)).collect::<Vec<_>>();
     match change {
-        Change::DetachPartition { table, parent, .. } if partitions.rebound.contains(table) => Some(Deps {
+        Change::DetachPartition { table, parent, .. } if partitions.detached_late(table) => Some(Deps {
             drops: vec![Object::Partition(table.clone())],
             alters: vec![Object::Inherited(parent.clone())],
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
-            releases: vec![Object::Table(parent.clone())],
+            // Before the table is dropped, when it is.
+            releases: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             ..Deps::default()
         }),
         Change::DetachPartition { table, parent, columns, .. } => Some(Deps {
@@ -1285,7 +1300,7 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { creates, requires, ..Deps::default() }
         }
-        Change::DropTable { table: t, owned_sequences } => {
+        Change::DropTable { table: t, owned_sequences, .. } => {
             let mut releases = vec![Object::Schema(t.name.schema.clone())];
             releases.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             releases.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
@@ -2957,7 +2972,7 @@ mod tests {
     }
 
     fn drop_table(table: Table) -> Change {
-        Change::DropTable { table, owned_sequences: vec![] }
+        Change::DropTable { table, owned_sequences: vec![], ancestors: vec![] }
     }
 
     fn sql(changes: &[Change]) -> Vec<String> {
@@ -3660,7 +3675,11 @@ mod tests {
         assert_eq!(sql(&[drop_id, drop_table(z.clone())]), ["DROP TABLE public.z", "ALTER TABLE public.t DROP COLUMN id"]);
 
         // Both tables dropped, the owner first in diff order.
-        let owner = Change::DropTable { table: table("public", "t", vec![serial_column("t_id_seq")]), owned_sequences: vec![seq] };
+        let owner = Change::DropTable {
+            table: table("public", "t", vec![serial_column("t_id_seq")]),
+            owned_sequences: vec![seq],
+            ancestors: vec![],
+        };
         assert_eq!(sql(&[owner, drop_table(z)]), ["DROP TABLE public.z", "DROP TABLE public.t"]);
     }
 
@@ -4552,7 +4571,7 @@ mod tests {
         assert!(attached.non_transactional.is_empty());
         let dropped = plan_with(
             &[
-                Change::DropTable { table: partition("p_1", "p", "FOR VALUES IN (1)"), owned_sequences: vec![] },
+                Change::DropTable { table: partition("p_1", "p", "FOR VALUES IN (1)"), owned_sequences: vec![], ancestors: vec![] },
                 partitioned_index("p_x_idx", partitions()),
             ],
             &concurrent(),
@@ -5193,7 +5212,8 @@ mod tests {
             inherited_indexes: vec![],
             inherited_constraints: vec![],
         };
-        let attach = Change::AttachPartition { table: c.clone(), partition_of: of, columns: [columns.clone(), vec!["w".into()]].concat() };
+        let attach =
+            Change::AttachPartition { table: c.clone(), partition_of: of.clone(), columns: [columns.clone(), vec!["w".into()]].concat() };
         // The parent's changes, which reach the partition while it is attached.
         let parent = [
             Change::AddColumn { table: p.clone(), column: col("w", None) },
@@ -5213,9 +5233,18 @@ mod tests {
             ]
         );
         // Detached to stand alone, the partition leaves before the parent changes.
-        let detached = sql(&[parent.to_vec(), vec![detach]].concat());
+        let detached = sql(&[parent.to_vec(), vec![detach.clone()]].concat());
         assert_eq!(detached[0], "ALTER TABLE public.p DETACH PARTITION public.c");
         assert_eq!(detached[1..], parent_sql[..]);
+        // Detached to be dropped, it leaves after them, and after the foreign keys that go.
+        let mut gone = table("public", "c", vec![]);
+        gone.partition_of = Some(of.clone());
+        let mut fk = constraint("o_fk", ConstraintKind::ForeignKey, "FOREIGN KEY (p_id) REFERENCES p(id)", &["p_id"]);
+        fk.references = Some(pgmig_model::References { table: p.clone(), columns: vec!["id".into()], constraint: None });
+        let key = Change::DropConstraint { table: QualName::new("public", "a"), constraint: fk };
+        let drop = Change::DropTable { table: gone, owned_sequences: vec![], ancestors: vec![] };
+        let dropped = sql(&[vec![drop, detach.clone()], parent.to_vec(), vec![key]].concat());
+        assert_eq!(dropped[dropped.len() - 2..], ["ALTER TABLE public.p DETACH PARTITION public.c", "DROP TABLE public.c"], "{dropped:?}");
         // Attached, it joins once the parent has changed and it has its parent's checks.
         let check =
             Change::AddConstraint { table: c.clone(), constraint: constraint("p_v", ConstraintKind::Check, "CHECK ((v > 0))", &["v"]) };
@@ -5638,7 +5667,7 @@ mod tests {
             ]
         );
         // Drops run in reverse: the dependent view before what it uses, then the table.
-        let drop_t = Change::DropTable { table: t, owned_sequences: vec![] };
+        let drop_t = Change::DropTable { table: t, owned_sequences: vec![], ancestors: vec![] };
         assert_eq!(
             sql(&[
                 drop_t,

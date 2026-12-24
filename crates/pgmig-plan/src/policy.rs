@@ -20,6 +20,11 @@
 //!
 //! and, for what the graph does not record:
 //!
+//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition` and the
+//!   `drop_constraint` of its foreign keys that only cleared the way for the drop are skipped, so
+//!   a partition stays attached and the table keeps its foreign keys;
+//! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
+//!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
 //!   drop a sequence implicitly (one the column or table owns, an identity's) is skipped, reported
 //!   with that sequence's `drop_sequence` as the cause;
@@ -183,6 +188,18 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         return true;
     }
     match s {
+        // A table not dropped: what only cleared the way for its drop waits with it.
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } if *table == kept.name) =>
+        {
+            return true;
+        }
+        // A foreign key not dropped: Postgres refuses to drop a partition of the table it references.
+        Change::DropConstraint { constraint, .. }
+            if matches!(c, Change::DropTable { ancestors, .. }
+                if constraint.references.as_ref().is_some_and(|r| ancestors.contains(&r.table))) =>
+        {
+            return true;
+        }
         // A column keeping its old type: what is defined for the new one waits with the change.
         Change::AlterColumnType { table, column, .. } => {
             let column_type = Object::ColumnType(table.clone(), column.clone());
@@ -602,8 +619,8 @@ mod tests {
     fn a_skipped_table_keeps_its_schema() {
         let changes = vec![
             Change::DropSchema("app".into()),
-            Change::DropTable { table: table("app", "t"), owned_sequences: vec![] },
-            Change::DropTable { table: table("public", "u"), owned_sequences: vec![] },
+            Change::DropTable { table: table("app", "t"), owned_sequences: vec![], ancestors: vec![] },
+            Change::DropTable { table: table("public", "u"), owned_sequences: vec![], ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropTable]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");
@@ -932,7 +949,7 @@ mod tests {
     fn a_skipped_view_drop_keeps_the_table_it_needs_and_skipped_creates_cascade() {
         let changes = vec![
             Change::DropView(test_view("v", &[("t", &["id"])])),
-            Change::DropTable { table: table("public", "t"), owned_sequences: vec![] },
+            Change::DropTable { table: table("public", "t"), owned_sequences: vec![], ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropView]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");
