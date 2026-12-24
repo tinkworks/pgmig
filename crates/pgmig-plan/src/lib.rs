@@ -1300,7 +1300,7 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { creates, requires, ..Deps::default() }
         }
-        Change::DropTable { table: t, owned_sequences } => {
+        Change::DropTable { table: t, owned_sequences, .. } => {
             let mut releases = vec![Object::Schema(t.name.schema.clone())];
             releases.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             releases.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
@@ -2972,7 +2972,7 @@ mod tests {
     }
 
     fn drop_table(table: Table) -> Change {
-        Change::DropTable { table, owned_sequences: vec![] }
+        Change::DropTable { table, owned_sequences: vec![], ancestors: vec![] }
     }
 
     fn sql(changes: &[Change]) -> Vec<String> {
@@ -3675,7 +3675,11 @@ mod tests {
         assert_eq!(sql(&[drop_id, drop_table(z.clone())]), ["DROP TABLE public.z", "ALTER TABLE public.t DROP COLUMN id"]);
 
         // Both tables dropped, the owner first in diff order.
-        let owner = Change::DropTable { table: table("public", "t", vec![serial_column("t_id_seq")]), owned_sequences: vec![seq] };
+        let owner = Change::DropTable {
+            table: table("public", "t", vec![serial_column("t_id_seq")]),
+            owned_sequences: vec![seq],
+            ancestors: vec![],
+        };
         assert_eq!(sql(&[owner, drop_table(z)]), ["DROP TABLE public.z", "DROP TABLE public.t"]);
     }
 
@@ -4567,7 +4571,7 @@ mod tests {
         assert!(attached.non_transactional.is_empty());
         let dropped = plan_with(
             &[
-                Change::DropTable { table: partition("p_1", "p", "FOR VALUES IN (1)"), owned_sequences: vec![] },
+                Change::DropTable { table: partition("p_1", "p", "FOR VALUES IN (1)"), owned_sequences: vec![], ancestors: vec![] },
                 partitioned_index("p_x_idx", partitions()),
             ],
             &concurrent(),
@@ -5238,7 +5242,7 @@ mod tests {
         let mut fk = constraint("o_fk", ConstraintKind::ForeignKey, "FOREIGN KEY (p_id) REFERENCES p(id)", &["p_id"]);
         fk.references = Some(pgmig_model::References { table: p.clone(), columns: vec!["id".into()], constraint: None });
         let key = Change::DropConstraint { table: QualName::new("public", "a"), constraint: fk };
-        let drop = Change::DropTable { table: gone, owned_sequences: vec![] };
+        let drop = Change::DropTable { table: gone, owned_sequences: vec![], ancestors: vec![] };
         let dropped = sql(&[vec![drop, detach.clone()], parent.to_vec(), vec![key]].concat());
         assert_eq!(dropped[dropped.len() - 2..], ["ALTER TABLE public.p DETACH PARTITION public.c", "DROP TABLE public.c"], "{dropped:?}");
         // Attached, it joins once the parent has changed and it has its parent's checks.
@@ -5663,7 +5667,7 @@ mod tests {
             ]
         );
         // Drops run in reverse: the dependent view before what it uses, then the table.
-        let drop_t = Change::DropTable { table: t, owned_sequences: vec![] };
+        let drop_t = Change::DropTable { table: t, owned_sequences: vec![], ancestors: vec![] };
         assert_eq!(
             sql(&[
                 drop_t,

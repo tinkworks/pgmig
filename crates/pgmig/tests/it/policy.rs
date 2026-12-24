@@ -167,6 +167,58 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "kept foreign key keeps its table and the partition",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10); CREATE TABLE a (c_id int CONSTRAINT a_fk REFERENCES c (id));",
+            "SELECT 1;",
+            &[ChangeKind::DropConstraint],
+            &[
+                "drop_constraint public.a.a_fk (policy)",
+                "drop_table public.a (because drop_constraint public.a.a_fk is skipped)",
+                "drop_table public.c (because drop_constraint public.a.a_fk is skipped)",
+                "drop_table public.c1 (because drop_constraint public.a.a_fk is skipped)",
+            ],
+        ),
+        (
+            "kept foreign key to itself keeps the partition",
+            "CREATE TABLE t (id int PRIMARY KEY, up int CONSTRAINT t_fk REFERENCES t (id)) PARTITION BY RANGE (id); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10);",
+            "SELECT 1;",
+            &[ChangeKind::DropConstraint],
+            &[
+                "drop_constraint public.t.t_fk (policy)",
+                "drop_table public.t (because drop_constraint public.t.t_fk is skipped)",
+                "drop_table public.t1 (because drop_constraint public.t.t_fk is skipped)",
+            ],
+        ),
+        (
+            "kept foreign key of a kept table keeps the partition",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10); CREATE TABLE o (c_id int CONSTRAINT o_fk REFERENCES c (id));",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE o (c_id int);",
+            &[ChangeKind::DropConstraint],
+            &["drop_constraint public.o.o_fk (policy)", "drop_table public.c1 (because drop_constraint public.o.o_fk is skipped)"],
+        ),
+        (
+            "kept foreign key keeps a sub-partition of a kept partition",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE c1a PARTITION OF c1 FOR VALUES FROM (0) TO (5); CREATE TABLE a (c_id int CONSTRAINT a_fk REFERENCES c (id));",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id);",
+            &[ChangeKind::DropConstraint],
+            &[
+                "drop_constraint public.a.a_fk (policy)",
+                "drop_table public.a (because drop_constraint public.a.a_fk is skipped)",
+                "drop_table public.c1a (because drop_constraint public.a.a_fk is skipped)",
+            ],
+        ),
+        (
+            "foreign key of a table kept for its sequence keeps the partition",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10); CREATE TABLE o (n serial, c_id int CONSTRAINT o_fk REFERENCES c (id));",
+            "CREATE TABLE c (id int PRIMARY KEY) PARTITION BY RANGE (id);",
+            &[ChangeKind::DropSequence],
+            &[
+                "drop_table public.o (because drop_sequence public.o_n_seq is skipped)",
+                "drop_constraint public.o.o_fk (because drop_table public.o is skipped)",
+                "drop_table public.c1 (because drop_constraint public.o.o_fk is skipped)",
+            ],
+        ),
+        (
             "kept column with constraints",
             "CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE t (id int, gone int REFERENCES p CHECK (gone > 0));",
             "CREATE TABLE t (id int);",

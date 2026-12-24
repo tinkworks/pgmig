@@ -352,10 +352,15 @@ pub enum Change {
     /// `table` is the table as it was, so the planner sees what its columns referenced, with the
     /// constraints dropped with it (not those dropped first by a [`Change::DropConstraint`]).
     /// `owned_sequences` are the sequences Postgres drops with it: those `OWNED BY` its columns
-    /// that are not kept, and its identity columns' sequences.
+    /// that are not kept, and its identity columns' sequences. `ancestors` are the partitioned
+    /// tables it is a partition of, directly or through others: a foreign key that references one
+    /// must go, or the partition be detached, before the drop. Absent from older JSON, and left out
+    /// of it when empty.
     DropTable {
         table: Table,
         owned_sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `CREATE VIEW ... AS <definition>` with the view's options. The view's comment follows as a
     /// [`Change::SetComment`].
@@ -1357,7 +1362,8 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         }
         let mut dropped = table.clone();
         dropped.constraints.retain(|c| !dropped_first.contains(&(table.name.clone(), c.name.clone())));
-        changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None) });
+        let ancestors = partitions::ancestor_names(a, &table.name).into_iter().collect();
+        changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
     diff_views(a, b, &mut changes);
@@ -3713,7 +3719,7 @@ mod tests {
             Change::CreateSchema("app".into()),
             Change::DropSchema("old".into()),
             Change::CreateTable(table.clone()),
-            Change::DropTable { table, owned_sequences: vec![s.clone()] },
+            Change::DropTable { table, owned_sequences: vec![s.clone()], ancestors: vec![] },
             Change::AddColumn { table: t.clone(), column: col("n", "text") },
             Change::DropColumn {
                 table: t.clone(),
