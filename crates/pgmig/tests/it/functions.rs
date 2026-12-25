@@ -492,6 +492,83 @@ fn a_table_is_dropped_with_the_function_its_default_calls_which_reads_the_table(
     }
 }
 
+/// As above, where what the function reads is tied to the table by another table's sequence, by a
+/// column of a table that stays, or by the partitioned table the table is detached from. Real Postgres only (tinkworks/pgmem#387).
+#[test]
+fn a_default_is_dropped_first_when_its_function_reaches_the_table_through_a_sequence_or_a_column() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let pos = "CREATE TABLE public.pos (id integer, n integer); ";
+    let reads_c = "CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(c) FROM public.t; END; \
+                   ALTER TABLE public.pos ALTER n SET DEFAULT public.f();";
+    let cases = [
+        (
+            "a dropped table's default reads a sequence the table owns",
+            "CREATE TABLE public.pos (id serial, n integer); \
+             CREATE TABLE public.a (id integer DEFAULT nextval('public.pos_id_seq')); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.a; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+            "",
+        ),
+        (
+            "a dropped column has the table's row type",
+            format!("{pos}CREATE TABLE public.t (id integer, c public.pos); {reads_c}"),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a dropped column's default reads a sequence the table owns",
+            format!(
+                "{pos}CREATE SEQUENCE public.s OWNED BY public.pos.id; \
+                 CREATE TABLE public.t (id integer, c bigint DEFAULT nextval('public.s')); {reads_c}"
+            ),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a dropped column owns a sequence the function reads",
+            format!(
+                "{pos}CREATE TABLE public.t (id integer, c public.pos); \
+                 CREATE SEQUENCE public.s OWNED BY public.t.c; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.s'); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a column changes from the table's row type",
+            format!("{pos}CREATE TABLE public.t (id integer, c public.pos); {reads_c}"),
+            "CREATE TABLE public.t (id integer, c text);",
+        ),
+        (
+            "a dropped column of the parent a dropped partition is detached from",
+            "CREATE TABLE public.t (id integer PRIMARY KEY, c integer, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.pos PARTITION OF public.t FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE public.r (id integer REFERENCES public.t (id)); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(c) FROM public.t; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+            "CREATE TABLE public.t (id integer PRIMARY KEY, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.r (id integer REFERENCES public.t (id));",
+        ),
+    ];
+    for (name, from, to) in &cases {
+        let desired = SqlFile::new(to);
+        for all in [false, true] {
+            let db = target(from);
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            assert!(plan.to_sql().contains("ALTER COLUMN n DROP DEFAULT"), "{name}: {}", plan.to_sql());
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+        }
+    }
+}
+
 /// A generated column's expression cannot be dropped as a default, so only `CASCADE` can drop such a
 /// table and function. Real Postgres only (tinkworks/pgmem#387).
 #[test]

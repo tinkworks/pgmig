@@ -194,8 +194,9 @@
 //! column default keeps calling.
 //!
 //! A dropped table's defaults go with it, except one that calls a dropped function which uses the
-//! table (in a SQL-standard body, or as an argument's type; directly or through others). It is
-//! dropped first ([`Change::DropDefault`]) so the two drops don't depend on each other in a cycle.
+//! table (in a SQL-standard body, or as an argument's type; directly, or through other drops,
+//! detaches and column type changes). It is dropped first ([`Change::DropDefault`]) so the two drops
+//! don't depend on each other in a cycle.
 //!
 //! # Extensions
 //!
@@ -1190,6 +1191,7 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
         }
     }
     changes.extend(prepared.changes);
+    dropped_defaults::drop_defaults_first(&mut changes);
     changes
 }
 
@@ -1408,7 +1410,6 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     diff_materialized_views(a, b, &recreated.views, &mut changes);
     diff_routines(a, b, &recreated.routines, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
-    dropped_defaults::drop_defaults_first(&mut changes);
     diff_constraints(a, b, &mut changes);
     continue_sequences(a, b, &mut changes);
     changes
