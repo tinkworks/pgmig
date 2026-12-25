@@ -29,7 +29,7 @@ use crate::{
 pub(crate) const EXEC_PREFIX: &str = "exec:";
 
 /// Undoes what a part of a merged source set for its session (`SET search_path`, `SET ROLE`).
-const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL";
+pub(crate) const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL";
 
 /// A source read from disk (or a command's output), not yet executed.
 pub(crate) enum Prepared {

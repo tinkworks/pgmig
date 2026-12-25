@@ -662,6 +662,7 @@ dependencies = [
  "pgmig-plan",
  "pgmig-shadow",
  "pgmig-sql",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",

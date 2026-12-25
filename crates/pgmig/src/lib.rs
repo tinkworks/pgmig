@@ -28,6 +28,8 @@ pub mod same_views;
 pub mod saved_plan;
 mod schema_migrations;
 mod source;
+pub mod sql_test;
+mod test_file;
 pub mod verify;
 
 pub use clean::{Kept, SchemaClean, clean_confirmed, clean_desired, schema_plan_clean};
@@ -75,6 +77,7 @@ pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
 use source::Prepared;
+pub use sql_test::{SqlTestFailure, SqlTestOptions, SqlTestReport, SqlTestResult, migrate_test, schema_test};
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
 #[derive(Debug, thiserror::Error)]
@@ -456,7 +459,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(tag = "kind", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
     /// A `.sql` file, or a directory of them loaded in lexical order, after the files they
-    /// `-- pgmig:import`.
+    /// `-- pgmig:import`. The `.test.sql` files of a directory are left out: they are tests
+    /// ([`sql_test`]).
     Sql(PathBuf),
     /// A migration directory: checked against its sum file, then every migration replayed in
     /// version order. A directory with no migrations and no sum file is an empty state.

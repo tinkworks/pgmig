@@ -1,0 +1,4 @@
+to = "schema/"
+
+[migrations]
+dir = "migrations"

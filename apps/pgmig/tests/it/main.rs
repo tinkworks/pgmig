@@ -20,4 +20,5 @@ mod rename_hints;
 mod saved_plan;
 #[cfg(unix)]
 mod sources;
+mod sql_test;
 mod support;
