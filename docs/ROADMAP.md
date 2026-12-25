@@ -88,12 +88,31 @@ plans are verified against real Postgres with the lock table test.
 
 ## pgmem dependencies
 
-Gaps in pgmem found while surveying it for pgmig. pgmig features that need them either wait for the
-fix or document using a real Postgres shadow in the meantime.
+Open pgmem issues that a pgmig issue, test or known failure cites. pgmig features that need them either
+wait for the fix or document using a real Postgres shadow in the meantime.
 
 | pgmem issue | Needed by |
 |---|---|
-| [tinkworks/pgmem#160](https://github.com/tinkworks/pgmem/issues/160) Full-text search types and functions | M1 (common in app schemas) |
-| [tinkworks/pgmem#151](https://github.com/tinkworks/pgmem/issues/151) Row-level security and policies | M4 |
-| [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6, M8 |
-| [tinkworks/pgmem#141](https://github.com/tinkworks/pgmem/issues/141) Table inheritance, [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) range types | M8 |
+| [tinkworks/pgmem#341](https://github.com/tinkworks/pgmem/issues/341) `CREATE EXTENSION ... WITH SCHEMA` leaves the members where they were | M1: extensions (known failure `extensions/into_new_schema`) |
+| [tinkworks/pgmem#344](https://github.com/tinkworks/pgmem/issues/344) Names of extension members print without their schema | M1: extensions (known failure `extensions/create_and_use`) |
+| [tinkworks/pgmem#387](https://github.com/tinkworks/pgmem/issues/387) SQL-standard function bodies (`BEGIN ATOMIC`) | M3: functions (tests in `functions.rs` skip pgmem) |
+| [tinkworks/pgmem#393](https://github.com/tinkworks/pgmem/issues/393) Transition tables of triggers | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
+| [tinkworks/pgmem#394](https://github.com/tinkworks/pgmem/issues/394) Constraint triggers | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
+| [tinkworks/pgmem#395](https://github.com/tinkworks/pgmem/issues/395) Dependencies of a trigger's `WHEN` | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
+| [tinkworks/pgmem#413](https://github.com/tinkworks/pgmem/issues/413) Printed definitions that differ from Postgres | M3: views (known failure `views/view_with_join`) |
+| [tinkworks/pgmem#464](https://github.com/tinkworks/pgmem/issues/464) Views lose the `numeric(p,s)` and `varchar(n)` of what they read | M3: views (test in `same_views.rs`) |
+| [tinkworks/pgmem#477](https://github.com/tinkworks/pgmem/issues/477) A sequence owned by an identity column is recorded as the identity's own | M3: generated pairs, [#226](https://github.com/tinkworks/pgmig/issues/226) (known failure `sequences/identity_to_serial_used_by_view`) |
+| [tinkworks/pgmem#482](https://github.com/tinkworks/pgmem/issues/482) View definitions lose clauses | M3: views (known failure `enums/remove_value_used_by_view_as_array`) |
+| [tinkworks/pgmem#503](https://github.com/tinkworks/pgmem/issues/503) No table statistics, and a rewrite keeps `relfilenode` | M3: the lock table test (`locks.rs` needs real Postgres) |
+| [tinkworks/pgmem#502](https://github.com/tinkworks/pgmem/issues/502) A view's dependency on an enum used through an uncast literal | M5: checkpoints (test in `checkpoint.rs`) |
+| [tinkworks/pgmem#505](https://github.com/tinkworks/pgmem/issues/505) `CREATE SCHEMA` in a `DO` block | M5: checkpoints (test in `checkpoint.rs`) |
+| [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6: event triggers, [#80](https://github.com/tinkworks/pgmig/issues/80); M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) |
+| [tinkworks/pgmem#117](https://github.com/tinkworks/pgmem/issues/117) `CREATE AGGREGATE` | M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) (test in `functions.rs`) |
+| [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |
+
+Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
+[#204](https://github.com/tinkworks/pgmig/issues/204)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and
+`views/replaced_away_from_recreated`) and [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) (M8: range types, [#91](https://github.com/tinkworks/pgmig/issues/91)).
+
+`scripts/check-pgmem-issues.sh` (CI job `policy`) fails when an issue cited here or in `corpus/` was closed
+before the pgmem release in `Cargo.lock`.
