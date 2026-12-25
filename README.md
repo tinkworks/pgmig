@@ -312,11 +312,58 @@ A failure prints the usual error object (`code` `migration`, `message`, `sqlstat
 | `dry_run` | Nothing was run. |
 | `pending` | File names pending when the run started (to run, or beyond `n`), in run order. |
 | `files[]` | Every file of the directory, in version order: `file`, `version`, `status`, `tx_mode` (`file`, `all` or `none`: how the file is to run or ran, set for every file this run was to run, i.e. the pending files up to the limit `n`, in a dry run and after a failure too; null for files beyond `n` and for `already_applied`, `skipped` and `baselined` files), `statements` (to run), `resumed_after`, `execution_ms`, `statement_timings[]`. |
-| `files[].status` | `already_applied`, `applied` (by this run), `pending`, `skipped`, `baselined`; after a failure also `failed` (a statement of this file, or its own bookkeeping, failed), `rolled_back` (ran in `--tx-mode all`, undone because a later file, `after_sql` or `COMMIT` failed) and `unknown` (ran in `--tx-mode all` and `COMMIT`'s outcome is not known: it may be applied). Files not reached stay `pending`. |
+| `files[].status` | `already_applied`, `applied` (by this run), `pending`, `skipped`, `baselined`, `checkpointed` (its changes came with `checkpoint`); after a failure also `failed` (a statement of this file, or its own bookkeeping, failed), `rolled_back` (ran in `--tx-mode all`, undone because a later file, `after_sql` or `COMMIT` failed) and `unknown` (ran in `--tx-mode all` and `COMMIT`'s outcome is not known: it may be applied). Files not reached stay `pending`. |
 | `files[].statement_timings[]` | The statements this run ran, in order: `index` (0-based), `line` (1-based), `hash` (as in the revisions table), `execution_ms`. After a failure: those before the failing statement. The SQL text is left out, as statements may hold secrets; `migration.statement` has the failing one. |
 | `applied`, `statements` | Files applied and statements run by this run. |
 | `execution_ms` | The run, hooks and bookkeeping included. Times are whole milliseconds. |
 | `baseline_skipped` | `--baseline` was ignored because the database is empty. |
+| `checkpoint` | The checkpoint this new database started from, with the fields of `files[]`; else null. It is not in `files[]` or `applied`; its statements are in `statements`. |
+| `checkpoint_skipped` | Why the newest checkpoint was not used on this new database; else null. |
+
+### `migrate checkpoint`
+
+`pgmig migrate checkpoint [VERSION] --dir migrations/` writes the full schema the migrations make up
+to `VERSION` (default: the newest) as `<version>_<description>.checkpoint.sql`, and adds it to
+`pgmig.sum`. `migrate apply` starts a new database from the newest checkpoint and runs only the files
+after it. The result is the one a replay gives, history included: every covered migration is recorded
+as applied, kind `checkpoint`, in the checkpoint's transaction. Keep the migrations: databases with
+history, `migrate diff`, `migrate down`, `drift check` and `migrate lint` use them as before.
+
+A checkpoint is only written when it equals the migrations. It is run in a fresh shadow database and
+compared with a replay, and refused (`checkpoint_mismatch`, with the reasons) when the migrations
+leave rows in a table (an extension's tables included), move a sequence, use what pgmig does not
+model (a trigger, a policy, a grant, inheritance, ...), or leave a session setting such as
+`search_path` changed for the files after them (use `SET LOCAL`, or `RESET` it). Data and those objects
+are not written to a checkpoint. If a later migration is the first
+to do that, a checkpoint at the version before it still works.
+
+- **Used** only on a database without history that is like a new one: no objects, and no schema or
+  extension of its own; the session's current schema must be `public`, and stay so (no covered migration
+  makes a schema named like the role, which the default `search_path` puts first). Otherwise every file runs and
+  `checkpoint_skipped` says why. `migrate apply N` uses a checkpoint only if it covers at most N files.
+  `--no-checkpoint` never uses one.
+- **Assertions** (`-- pgmig:assert`) of the covered migrations are not evaluated, as with `--baseline`.
+  If `--before-sql` changes the `search_path` that unqualified names in your migrations rely on, pass
+  `--no-checkpoint`: a checkpoint's names are schema-qualified, as the shadow database made them.
+- **Roles and database settings** are not part of a schema, so a migration that changes them cannot be
+  covered. Statements say so themselves; in a `DO` block, or a function when a migration runs code, pgmig looks for the words
+  (`CREATE ROLE`, `ALTER DATABASE`, `GRANT a TO b`, ...). It cannot see a role made by SQL that is put
+  together from smaller pieces.
+- **`NOT NULL` constraints** have names on Postgres 18, which a checkpoint keeps. Postgres 17 and older
+  don't, so if your databases are on 18, use pgmem or Postgres 18 as the shadow; an older one refuses a
+  migration that writes such a name, and can't see one that a rename left behind.
+- **Sensitive statements** (`-- pgmig:sensitive`) in a covered migration: every statement of the checkpoint
+  is marked too, and a refusal leaves out their text and the values that differ.
+- **Shadow**: a Postgres shadow keeps what is in no schema (a publication, an event trigger, ...) after a
+  refused run. The next run refuses the database until you drop it.
+- **Stale**: its first line has the hash of the migrations it covers. `migrate edit`, `rm` and `rebase`
+  refuse a covered migration (`checkpoint_covers`): remove the checkpoint first with `migrate rm
+  <file name>`. When one was changed some other way, `migrate validate` fails (`checkpoint_stale`) and
+  `migrate apply` warns and does not use the checkpoint. `migrate validate --shadow` compares every
+  checkpoint with a replay again.
+
+Library: `pgmig::migrate_checkpoint`, `ApplyOptions::checkpoints`, `api::migrate_checkpoint`; embedded
+migrations include a checkpoint like any other file.
 
 ### Migration directory layouts and `migrate import`
 

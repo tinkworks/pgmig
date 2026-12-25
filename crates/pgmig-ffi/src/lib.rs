@@ -99,6 +99,7 @@ fn dispatch(method: &str, params: Value) -> Result<Value, ApiError> {
         "migrate_rm" => call(params, api::migrate_rm),
         "migrate_rebase" => call(params, api::migrate_rebase),
         "migrate_baseline" => call(params, api::migrate_baseline),
+        "migrate_checkpoint" => call(params, api::migrate_checkpoint),
         "migrate_status" => call(params, api::migrate_status),
         "migrate_set" => call(params, api::migrate_set),
         "migrate_down" => call(params, api::migrate_down),
@@ -335,6 +336,7 @@ mod tests {
             "migrate_rm",
             "migrate_rebase",
             "migrate_baseline",
+            "migrate_checkpoint",
             "migrate_status",
             "migrate_set",
             "migrate_down",
@@ -344,6 +346,8 @@ mod tests {
             let out = envelope(&handle_request(&format!(r#"{{"method":"{method}","params":{{}}}}"#)));
             let message = out["error"]["message"].as_str().unwrap_or_default().to_owned();
             assert!(!message.contains("unknown method"), "{method} is not dispatched: {out}");
+            let listed = include_str!("../pgmig.h").split_whitespace().any(|w| w == method);
+            assert!(listed, "pgmig.h does not list {method}");
         }
     }
 

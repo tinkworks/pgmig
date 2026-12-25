@@ -16,6 +16,13 @@
 //! and ignored (pgmig does not run or hash down migrations). Plain and up files can be mixed as
 //! long as no two migrations share a version, and any other `.sql` file is still a name error.
 //!
+//! A checkpoint, `<version>_<description>.checkpoint.sql`, is not a migration: it holds the full
+//! schema the migrations up to and including its version make, so a new database can start from it
+//! ([`Dir::checkpoints`]). Its first line, `-- pgmig:checkpoint h1:<hash>`, names the migrations it was
+//! made from: the hash chains them as the sum file does, checkpoints left out. When one of them is
+//! edited, removed or inserted since, the checkpoint is stale and must not be used
+//! ([`Dir::checkpoint_covers`]).
+//!
 //! A new migration's version is the UTC time as `YYYYMMDDHHMMSS`, or one more than the newest
 //! file's when the clock does not give a greater one ([`next_version`]), so it always sorts last;
 //! its description is the name it was given made of `[a-z0-9_]` ([`sanitize_description`]).
@@ -35,7 +42,7 @@
 //!
 //! Hashes are SHA-256, printed in standard base64 with padding. A file's hash covers the previous
 //! file's hash (its 32 raw bytes; nothing for the first file), the file name, a zero byte and the
-//! file's bytes, so editing, renaming, inserting or deleting a file changes the hash of every file
+//! file's bytes (a checkpoint comes right after the migration of its version), so editing, renaming, inserting or deleting a file changes the hash of every file
 //! after it, and two branches that each add a file both rewrite the last line: merging them is a
 //! version-control conflict, never a silent union. The directory hash covers the file lines exactly
 //! as rendered (`<file> h1:<hash>\n` each), so a hand-edited line is caught even when the files it
@@ -68,6 +75,12 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
+
+/// The end of a checkpoint's file name.
+pub const CHECKPOINT_SUFFIX: &str = ".checkpoint.sql";
+
+/// What a checkpoint's first line starts with, before the hash of the migrations it covers.
+const CHECKPOINT_HEADER: &str = "-- pgmig:checkpoint h1:";
 
 /// The sum file's name in a migration directory.
 pub const SUM_FILE: &str = "pgmig.sum";
@@ -146,8 +159,13 @@ pub fn is_down_file(name: &str) -> bool {
     name.ends_with(".down.sql")
 }
 
-/// Split `<version>_<description>.sql` (or `<version>_<description>.up.sql`) into its version and
-/// description.
+/// Whether `name` is a checkpoint: `<...>.checkpoint.sql`.
+pub fn is_checkpoint_file(name: &str) -> bool {
+    name.ends_with(CHECKPOINT_SUFFIX)
+}
+
+/// Split `<version>_<description>.sql` (or `<version>_<description>.up.sql`, or a checkpoint's
+/// `<version>_<description>.checkpoint.sql`) into its version and description.
 pub fn parse_name(name: &str) -> std::result::Result<(&str, &str), NameError> {
     // A control character (a newline, say) would make the sum file unreadable.
     if name.chars().any(char::is_control) {
@@ -156,7 +174,7 @@ pub fn parse_name(name: &str) -> std::result::Result<(&str, &str), NameError> {
     if is_down_file(name) {
         return Err(NameError::DownFile);
     }
-    let stem = match name.strip_suffix(".up.sql") {
+    let stem = match name.strip_suffix(".up.sql").or_else(|| name.strip_suffix(CHECKPOINT_SUFFIX)) {
         Some(stem) => stem,
         None => name.strip_suffix(".sql").unwrap_or(name),
     };
@@ -188,16 +206,28 @@ enum SumSource {
     Memory(Option<SumFile>),
 }
 
+/// Why a checkpoint cannot stand for the migrations up to its version ([`Dir::checkpoint_covers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StaleCheckpoint {
+    #[error("no migration has its version")]
+    NoMigration,
+    #[error("its first line is not `-- pgmig:checkpoint h1:<hash>`")]
+    NoHeader,
+    #[error("a migration it covers was edited, added or removed since it was written")]
+    Changed,
+}
+
 /// A migration directory: its files in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dir {
     pub path: PathBuf,
     files: Vec<File>,
+    checkpoints: Vec<File>,
     sum_source: SumSource,
 }
 
 impl Dir {
-    /// Read the migrations directly in `path`, in version order.
+    /// Read the migrations and checkpoints directly in `path`, in version order.
     pub fn open(path: &Path) -> Result<Dir> {
         let io = |source| Error::Io { path: path.to_owned(), source };
         let mut files = Vec::new();
@@ -216,13 +246,17 @@ impl Dir {
         Dir::from_files(path, files)
     }
 
-    /// A directory at `path` holding `files` (in any order), without touching the file system.
-    pub fn from_files(path: &Path, mut files: Vec<File>) -> Result<Dir> {
-        files.sort_by(|a, b| compare_versions(&a.version, &b.version).then_with(|| a.name.cmp(&b.name)));
-        if let Some(w) = files.windows(2).find(|w| compare_versions(&w[0].version, &w[1].version).is_eq()) {
-            return Err(Error::DuplicateVersion { first: path.join(&w[0].name), second: path.join(&w[1].name) });
+    /// A directory at `path` holding `files` (migrations and checkpoints, in any order), without
+    /// touching the file system.
+    pub fn from_files(path: &Path, files: Vec<File>) -> Result<Dir> {
+        let (mut checkpoints, mut files): (Vec<File>, Vec<File>) = files.into_iter().partition(|f| is_checkpoint_file(&f.name));
+        for list in [&mut files, &mut checkpoints] {
+            list.sort_by(|a, b| compare_versions(&a.version, &b.version).then_with(|| a.name.cmp(&b.name)));
+            if let Some(w) = list.windows(2).find(|w| compare_versions(&w[0].version, &w[1].version).is_eq()) {
+                return Err(Error::DuplicateVersion { first: path.join(&w[0].name), second: path.join(&w[1].name) });
+            }
         }
-        Ok(Dir { path: path.to_owned(), files, sum_source: SumSource::Disk })
+        Ok(Dir { path: path.to_owned(), files, checkpoints, sum_source: SumSource::Disk })
     }
 
     /// Migrations held in memory, with no directory on disk: `files` in any order, checked and
@@ -238,15 +272,51 @@ impl Dir {
         Ok(dir)
     }
 
+    /// The migrations, in version order. Checkpoints are not among them ([`Dir::checkpoints`]).
     pub fn files(&self) -> &[File] {
         &self.files
     }
 
-    /// The file `key` names: its file name (a path is reduced to its last component), its version
-    /// (as a number: `007` is `7`), or failing both the start of exactly one file's version.
+    /// The checkpoints, in version order, stale ones included ([`Dir::checkpoint_covers`]).
+    pub fn checkpoints(&self) -> &[File] {
+        &self.checkpoints
+    }
+
+    /// Every file the sum file lists, in its order: the migrations by version, each checkpoint right
+    /// after the migration of its version.
+    pub fn all_files(&self) -> Vec<&File> {
+        let mut all: Vec<&File> = self.files.iter().chain(&self.checkpoints).collect();
+        // Stable: a migration stays before the checkpoint of the same version.
+        all.sort_by(|a, b| compare_versions(&a.version, &b.version));
+        all
+    }
+
+    /// The migrations `checkpoint` stands for: every one up to and including its version. An error
+    /// when they are not the ones it was made from.
+    pub fn checkpoint_covers(&self, checkpoint: &File) -> std::result::Result<&[File], StaleCheckpoint> {
+        let last = self
+            .files
+            .iter()
+            .position(|f| compare_versions(&f.version, &checkpoint.version).is_eq())
+            .ok_or(StaleCheckpoint::NoMigration)?;
+        let covered = &self.files[..=last];
+        let first = checkpoint.bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+        let hash =
+            std::str::from_utf8(first).ok().and_then(|l| l.trim_end().strip_prefix(CHECKPOINT_HEADER)).ok_or(StaleCheckpoint::NoHeader)?;
+        if hash == covered_hash(covered) { Ok(covered) } else { Err(StaleCheckpoint::Changed) }
+    }
+
+    /// The newest checkpoint that covers `file` and would be stale without it as it is.
+    pub fn covering_checkpoint(&self, file: &File) -> Option<&File> {
+        self.checkpoints.iter().rev().find(|c| self.checkpoint_covers(c).is_ok_and(|covered| covered.contains(file)))
+    }
+
+    /// The file `key` names: its file name (a path is reduced to its last component; the only way to
+    /// name a checkpoint), its version (as a number: `007` is `7`), or failing both the start of
+    /// exactly one migration's version.
     pub fn find(&self, key: &str) -> Result<&File> {
         let name = Path::new(key).file_name().and_then(|n| n.to_str()).unwrap_or(key);
-        if let Some(f) = self.files.iter().find(|f| f.name == name) {
+        if let Some(f) = self.files.iter().chain(&self.checkpoints).find(|f| f.name == name) {
             return Ok(f);
         }
         let digits = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
@@ -272,11 +342,8 @@ impl Dir {
 
     /// This directory without the files named `names`, without touching the file system.
     pub fn without(&self, names: &[&str]) -> Dir {
-        Dir {
-            path: self.path.clone(),
-            files: self.files.iter().filter(|f| !names.contains(&f.name.as_str())).cloned().collect(),
-            sum_source: self.sum_source.clone(),
-        }
+        let rest = |files: &[File]| files.iter().filter(|f| !names.contains(&f.name.as_str())).cloned().collect();
+        Dir { path: self.path.clone(), files: rest(&self.files), checkpoints: rest(&self.checkpoints), sum_source: self.sum_source.clone() }
     }
 
     /// Where this directory's sum file is.
@@ -288,8 +355,8 @@ impl Dir {
     pub fn sum(&self) -> SumFile {
         let mut prev: Option<[u8; 32]> = None;
         let lines = self
-            .files
-            .iter()
+            .all_files()
+            .into_iter()
             .map(|f| {
                 let h = chain(prev.as_ref(), &f.name, &f.bytes);
                 prev = Some(h);
@@ -460,6 +527,26 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res.and_then(|()| sync_parent(path)).map_err(|source| Error::Io { path: path.to_owned(), source })
+}
+
+/// The hash (base64) of the migrations a checkpoint covers: the last of their chain, without the
+/// checkpoints that come between them in the sum file.
+fn covered_hash(files: &[File]) -> String {
+    let mut prev: Option<[u8; 32]> = None;
+    for f in files {
+        prev = Some(chain(prev.as_ref(), &f.name, &f.bytes));
+    }
+    BASE64.encode(prev.unwrap_or_default())
+}
+
+/// The first line of a checkpoint made from the migrations `covered`, with its newline.
+pub fn checkpoint_header(covered: &[File]) -> String {
+    format!("{CHECKPOINT_HEADER}{}\n", covered_hash(covered))
+}
+
+/// The file name of a checkpoint at the migration `last`.
+pub fn checkpoint_name(last: &File) -> String {
+    format!("{}_{}{CHECKPOINT_SUFFIX}", last.version, last.description)
 }
 
 /// The hash of a file following the file whose hash is `prev`.
@@ -781,6 +868,44 @@ mod tests {
         assert_eq!(parse_name("20261126_.sql"), Err(NameError::NoDescription));
         assert_eq!(parse_name("000001_users.down.sql"), Err(NameError::DownFile));
         assert!(File::new("000001_users.down.sql", "").is_err());
+    }
+
+    #[test]
+    fn checkpoints_are_kept_apart_and_hashed_after_their_migration() {
+        let a = File::new("1_a.sql", "A").expect("a");
+        let b = File::new("2_b.up.sql", "B").expect("b");
+        let c = File::new("10_c.sql", "C").expect("c");
+        assert_eq!(checkpoint_name(&b), "2_b.checkpoint.sql");
+        let text = format!("{}CREATE TABLE t ();\n", checkpoint_header(&[a.clone(), b.clone()]));
+        let cp = File::new("2_b.checkpoint.sql", text.clone()).expect("checkpoint");
+        assert_eq!((cp.version.as_str(), cp.description.as_str()), ("2", "b"));
+        let open = |files: &[&File]| Dir::from_files(Path::new("m"), files.iter().map(|f| (*f).clone()).collect()).expect("dir");
+        let d = open(&[&cp, &c, &b, &a]);
+        assert_eq!(names(&d), ["1_a.sql", "2_b.up.sql", "10_c.sql"]);
+        let summed: Vec<_> = d.sum().lines.into_iter().map(|l| l.file).collect();
+        assert_eq!(summed, ["1_a.sql", "2_b.up.sql", "2_b.checkpoint.sql", "10_c.sql"]);
+        assert_eq!(d.checkpoint_covers(&cp).expect("fresh"), [a.clone(), b.clone()]);
+        assert_eq!(d.covering_checkpoint(&a), Some(&cp));
+        assert_eq!(d.covering_checkpoint(&c), None);
+        // By file name only: a version is the migration.
+        assert_eq!(d.find("2_b.checkpoint.sql").expect("find").name, cp.name);
+        assert_eq!(d.find("2").expect("find").name, b.name);
+        assert!(d.without(&[&cp.name]).checkpoints().is_empty());
+
+        // CRLF is not a change to the migrations; anything about them is.
+        let crlf = File::new(&cp.name, text.replace('\n', "\r\n")).expect("crlf");
+        assert!(d.checkpoint_covers(&crlf).is_ok());
+        let edited = File::new("1_a.sql", "A!").expect("edited");
+        let added = File::new("0_z.sql", "Z").expect("added");
+        for changed in [open(&[&edited, &b, &cp]), open(&[&b, &cp]), open(&[&added, &a, &b, &cp])] {
+            assert_eq!(changed.checkpoint_covers(&cp), Err(StaleCheckpoint::Changed));
+            assert_eq!(changed.covering_checkpoint(&changed.files()[0]), None);
+        }
+        assert_eq!(open(&[&a, &cp]).checkpoint_covers(&cp), Err(StaleCheckpoint::NoMigration));
+        let bare = File::new(&cp.name, "CREATE TABLE t ();").expect("bare");
+        assert_eq!(d.checkpoint_covers(&bare), Err(StaleCheckpoint::NoHeader));
+        let twice = File::new("02_x.checkpoint.sql", "").expect("twice");
+        assert!(matches!(Dir::from_files(Path::new("m"), vec![cp, twice]), Err(Error::DuplicateVersion { .. })));
     }
 
     #[test]

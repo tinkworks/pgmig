@@ -443,6 +443,11 @@ pub struct PlanOptions {
     /// it when wanted. Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub matview_no_data: bool,
+    /// Names of `NOT NULL` constraints, by table and column, that `CREATE TABLE` writes out
+    /// (`CONSTRAINT x NOT NULL`); any other column gets the server's own name. The model does not hold
+    /// these names (Postgres 18 has them, an older one ignores a written one). Never in the JSON.
+    #[serde(skip)]
+    pub not_null_names: BTreeMap<(QualName, String), String>,
 }
 
 impl PlanOptions {
@@ -2669,7 +2674,11 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         Change::CreateSchema(name) => format!("CREATE SCHEMA{ine} {}", quote_ident(name)),
         Change::DropSchema(name) => drop("SCHEMA", quote_ident(name)),
         Change::CreateTable(t) => {
-            let mut cols: Vec<String> = t.columns.iter().map(|c| format!("    {}", column_def(c))).collect();
+            let mut cols: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| format!("    {}", column_def(c, opts.not_null_names.get(&(t.name.clone(), c.name.clone())))))
+                .collect();
             cols.extend(t.constraints.iter().map(|c| format!("    {}", constraint_def(c))));
             let body = if cols.is_empty() { String::new() } else { format!("(\n{}\n)", cols.join(",\n")) };
             let unlogged = if t.unlogged { "UNLOGGED " } else { "" };
@@ -2839,7 +2848,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let collate = collation.as_ref().map(|c| format!(" COLLATE {c}")).unwrap_or_default();
             format!("ALTER TYPE {} ALTER ATTRIBUTE {} TYPE {type_name}{collate}", n(composite), quote_ident(attribute))
         }
-        Change::AddColumn { table, column } => format!("ALTER TABLE {} ADD COLUMN{ine} {}", n(table), column_def(column)),
+        Change::AddColumn { table, column } => format!("ALTER TABLE {} ADD COLUMN{ine} {}", n(table), column_def(column, None)),
         Change::DropColumn { table, column, .. } => format!("ALTER TABLE {} DROP COLUMN{ie} {}{cascade}", n(table), quote_ident(column)),
         Change::AlterColumnType { table, column, type_name, using, collation, .. } => {
             let collate = collation.as_ref().map(|c| format!(" COLLATE {c}")).unwrap_or_default();
@@ -2914,7 +2923,8 @@ fn constraint_def(c: &Constraint) -> String {
     format!("CONSTRAINT {} {}", quote_ident(&c.name), c.definition)
 }
 
-fn column_def(c: &Column) -> String {
+/// A column as `CREATE TABLE` and `ADD COLUMN` write it, its `NOT NULL` constraint named `not_null` if given.
+fn column_def(c: &Column, not_null: Option<&String>) -> String {
     let mut s = format!("{} {}", quote_ident(&c.name), c.type_name);
     if let Some(collation) = &c.collation {
         s.push_str(&format!(" COLLATE {collation}"));
@@ -2935,6 +2945,9 @@ fn column_def(c: &Column) -> String {
         s.push_str(d);
     }
     if c.not_null {
+        if let Some(name) = not_null {
+            s.push_str(&format!(" CONSTRAINT {}", quote_ident(name)));
+        }
         s.push_str(" NOT NULL");
     }
     s

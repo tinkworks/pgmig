@@ -62,7 +62,9 @@
       "applied": 1,
       "statements": 3,
       "execution_ms": 0,
-      "baseline_skipped": false
+      "baseline_skipped": false,
+      "checkpoint": null,
+      "checkpoint_skipped": null
     }
   }
 }

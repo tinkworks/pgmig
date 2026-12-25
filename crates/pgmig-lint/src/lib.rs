@@ -31,6 +31,7 @@ mod history;
 mod pattern;
 pub mod report;
 pub mod rules;
+mod statement;
 
 pub use config::{Level, LintConfig, RuleConfig};
 /// The migration-directory error an [`Error::Migrate`] wraps, re-exported so callers can
@@ -38,6 +39,7 @@ pub use config::{Level, LintConfig, RuleConfig};
 pub use pgmig_migrate::Error as MigrateDirError;
 pub use report::{Finding, Report};
 pub use rules::default_rules;
+pub use statement::StatementRule;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -62,6 +64,8 @@ pub enum Error {
     UnknownRule { name: String, known: String },
     #[error("duplicate lint rule {name:?}")]
     DuplicateRule { name: String },
+    #[error("lint rule {name:?}: {message}")]
+    StatementRule { name: String, message: &'static str },
     /// `--git-base` could not be resolved: not a git repository, an unknown ref, or git failed.
     #[error("{dir}: {message}")]
     Git { dir: PathBuf, message: String },
@@ -90,6 +94,8 @@ pub struct StatementContext<'a> {
     pub statement: &'a pgmig_sql::Statement,
     /// 0-based index of the statement in its file.
     pub index: usize,
+    /// All statements of the file, in order: `statement` is the one at `index`.
+    pub statements: &'a [pgmig_sql::Statement],
     /// The schema before the statement ran.
     pub before: &'a pgmig_model::Model,
     /// The schema after the statement ran.
@@ -153,13 +159,17 @@ pub struct Options {
 
 /// Lint the migration directory at `dir`: replay in the shadow database named by
 /// `shadow` (`pgmem` or the URL of an empty Postgres) and run `rules` over each
-/// statement of the linted files (see [`Options`]).
+/// statement of the linted files (see [`Options`]), together with the `statement/*` rules `config`
+/// defines.
 ///
 /// The directory's sum file is not checked: lint reads the files as they are on disk,
 /// so an unhashed new migration can be linted before `migrate hash`; `migrate validate`
 /// owns the checksum. A statement that fails in the shadow database aborts the run with
 /// [`Error::Load`], whether it was being linted or only replayed.
 pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow: &str, options: &Options) -> Result<Report> {
+    let defined = config.statement_rules();
+    let rules: Vec<&dyn Rule> = rules.iter().map(AsRef::as_ref).chain(defined.iter().map(|r| r as &dyn Rule)).collect();
+    let rules = rules.as_slice();
     config.validate(rules)?;
     let dir = pgmig_migrate::Dir::open(dir)?;
     let start = match options.last {
@@ -207,6 +217,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
                     file: &path,
                     statement,
                     index,
+                    statements: &split.statements,
                     before: &before.model,
                     after: &after.model,
                     before_ids: &before.ids,
@@ -246,7 +257,7 @@ fn file_findings(
     git: Option<&history::GitBase>,
     statuses: Option<&[history::FileStatus]>,
     config: &LintConfig,
-    rules: &[Box<dyn Rule>],
+    rules: &[&dyn Rule],
 ) -> Result<Vec<Finding>> {
     let Some(git) = git else { return Ok(Vec::new()) };
     let statuses = statuses.unwrap_or(&[]);

@@ -7,6 +7,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::statement::{self, NamedStatementRule, StatementRule};
+
 /// How badly a rule's finding counts. `Off` produces no findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +81,9 @@ impl RuleConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LintConfig {
     pub rules: BTreeMap<String, RuleConfig>,
+    /// The `statement/<name>` rules the configuration defines, by name. Their level and force are in
+    /// `rules`, like any rule's.
+    pub statements: BTreeMap<String, StatementRule>,
 }
 
 impl LintConfig {
@@ -86,16 +91,36 @@ impl LintConfig {
         self.rules.insert(rule.into(), config);
     }
 
+    /// Define the rule `name` (`statement/<name>`).
+    pub fn define(&mut self, name: impl Into<String>, rule: StatementRule) {
+        self.statements.insert(name.into(), rule);
+    }
+
+    pub(crate) fn statement_rules(&self) -> Vec<NamedStatementRule> {
+        self.statements.iter().map(|(name, rule)| NamedStatementRule::new(name, rule)).collect()
+    }
+
     /// Refuse a registry with a rule twice, and a configured name or pattern that
-    /// matches no rule (a typo must not silence a rule unnoticed).
-    pub(crate) fn validate(&self, rules: &[Box<dyn crate::Rule>]) -> crate::Result<()> {
+    /// matches no rule (a typo must not silence a rule unnoticed), and a `statement/*` rule that
+    /// is not one.
+    pub(crate) fn validate(&self, rules: &[&dyn crate::Rule]) -> crate::Result<()> {
+        for (name, rule) in &self.statements {
+            statement::validate(name, rule)?;
+        }
         if let Some(name) = crate::duplicate(rules.iter().map(|r| r.name())) {
             return Err(crate::Error::DuplicateRule { name });
         }
         let known: Vec<&str> = rules.iter().map(|r| r.name()).collect();
-        for name in self.rules.keys() {
-            if !known.iter().any(|r| rule_matches(name, r)) {
+        for (name, config) in &self.rules {
+            if known.iter().any(|r| rule_matches(name, r)) {
+                continue;
+            }
+            if !statement::is_rule_name(name) {
                 return Err(crate::Error::UnknownRule { name: name.clone(), known: known.join(", ") });
+            }
+            // An environment turns a rule off without repeating what it is.
+            if config.level != Some(Level::Off) {
+                return Err(crate::Error::StatementRule { name: name.clone(), message: statement::UNDEFINED });
             }
         }
         Ok(())
@@ -104,12 +129,14 @@ impl LintConfig {
     /// The level and force in effect for `rule`: the exact key wins, then `category/*`,
     /// the bare category (its shorthand, so it ranks just below it), `*/name`, `*/*` and
     /// `*`; absent that, the rule's default level and no force. A configured entry with no
-    /// level keeps the default level.
+    /// level keeps the default level; but one that only defines a `statement/*` rule says nothing
+    /// of its level, so a broader one decides.
     pub(crate) fn effective(&self, rule: &str, default: Level) -> Effective<'_> {
         let (category, name) = rule.split_once('/').unwrap_or((rule, ""));
         let candidates =
             [rule.to_owned(), format!("{category}/*"), category.to_owned(), format!("*/{name}"), "*/*".to_owned(), "*".to_owned()];
-        let config = candidates.iter().find_map(|key| self.rules.get(key));
+        let only_defines = |key: &str, c: &RuleConfig| self.statements.contains_key(key) && c.level.is_none() && !c.force;
+        let config = candidates.iter().find_map(|key| self.rules.get(key).filter(|c| !only_defines(key, c)));
         Effective {
             level: config.and_then(|c| c.level).unwrap_or(default),
             force: config.is_some_and(|c| c.force),

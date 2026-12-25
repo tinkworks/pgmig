@@ -324,3 +324,27 @@ fn git_base_errors_clearly_outside_a_repository_or_with_a_bad_ref() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("cannot be used with"), "{}", stderr(&out));
 }
+
+#[test]
+fn the_config_file_defines_statement_rules() {
+    let (shadow, _keep) = shadow_arg();
+    let d = Dir::new(&[("1_users.sql", "CREATE TABLE users (id bigint);\nALTER TABLE users ADD note text;\n")]);
+    let rule = "\"statement/lock-timeout\" = { level = \"error\", deny = [\"ALTER *\", \"DROP *\"], \
+                unless_before = \"SET lock_timeout*\", message = \"set lock_timeout first\" }\n";
+    let config = d.config(&format!("[lint.rules]\n{rule}[env.dev.lint.rules]\n\"statement/lock-timeout\" = \"off\"\n"));
+    let lint =
+        |args: &[&str]| pgmig(&[&["--config", &config], args, &["migrate", "lint", "--dir", &d.arg(), "--shadow", &shadow]].concat());
+    let out = lint(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).lines().next(),
+        Some(format!("{}:2:1: error [statement/lock-timeout]: set lock_timeout first", d.file("1_users.sql")).as_str())
+    );
+    let out = lint(&["--env", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+
+    d.config("[lint.rules]\n\"statement/empty\" = { level = \"error\" }\n");
+    let out = lint(&[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("needs `deny` or `allow`"), "{}", stderr(&out));
+}

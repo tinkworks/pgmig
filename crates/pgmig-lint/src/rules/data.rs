@@ -3,7 +3,7 @@
 //! Only tables from before the migration file count as existing: one the file made holds the rows
 //! the file put there.
 
-use pgmig_model::{ConstraintKind, Index, Model, QualName, Table};
+use pgmig_model::{Column, ConstraintKind, Index, Model, QualName, Table};
 
 use crate::{Rule, StatementContext, fits};
 use pgmig_inspect::{Identities, Oid};
@@ -108,20 +108,26 @@ impl Rule for NotNullNoDefault {
             let Some(oid) = ctx.after_ids.relation(name).filter(|oid| ctx.start_ids.relation_name(oid).is_some()) else { continue };
             for column in &table.columns {
                 let added = ctx.after_ids.column(oid, &column.name).is_some_and(|id| ctx.before_ids.column_name(oid, &id.number).is_none());
-                // A domain can bring either.
-                let domains = fits::column_domains(ctx.after, column);
-                let not_null = column.not_null || domains.iter().any(|d| d.not_null);
-                let filled = column.default.is_some()
-                    || column.identity.is_some()
-                    || column.generated.is_some()
-                    || domains.iter().any(|d| d.default.is_some());
-                if added && not_null && !filled {
+                if added && refuses_nulls(ctx.after, column) && !is_filled(ctx.after, column) {
                     out.push(format!("column {name}.{} is added NOT NULL without a default; it fails if the table has rows", column.name));
                 }
             }
         }
         out
     }
+}
+
+/// Whether `column` is `NOT NULL`, itself or through its domain.
+pub(super) fn refuses_nulls(model: &Model, column: &Column) -> bool {
+    column.not_null || fits::column_domains(model, column).iter().any(|d| d.not_null)
+}
+
+/// Whether a row that leaves `column` out gets a value for it: its default, or its domain's.
+pub(super) fn is_filled(model: &Model, column: &Column) -> bool {
+    column.default.is_some()
+        || column.identity.is_some()
+        || column.generated.is_some()
+        || fits::column_domains(model, column).iter().any(|d| d.default.is_some())
 }
 
 /// `data/set-not-null`: a nullable column of an existing table becomes `NOT NULL`, also through a
