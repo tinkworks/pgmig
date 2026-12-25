@@ -1,11 +1,9 @@
 //! `schema fmt`: the files are rewritten in one format and describe the same schema.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pgmig::{Error, SUM_FILE, Source, inspect, schema_fmt};
-
-use crate::support::shadow;
+use pgmig::{Error, SUM_FILE, Source, schema_fmt};
 
 /// A temporary directory of files, removed on drop.
 struct Dir(PathBuf);
@@ -102,73 +100,10 @@ fn keeps_links_and_permissions() {
     assert_eq!(d.read("real/a.sql"), "CREATE TABLE a (\n    id int\n);\n");
 }
 
-const SHARDS: usize = 8;
-
-/// Each desired state of the corpus describes the same schema once formatted.
-fn corpus(shard: usize) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
-    let list = |dir: &Path| {
-        let mut v: Vec<PathBuf> =
-            std::fs::read_dir(dir).expect("read dir").map(|e| e.expect("entry").path()).filter(|p| p.is_dir()).collect();
-        v.sort();
-        v
-    };
-    let cases: Vec<PathBuf> = list(&root).iter().flat_map(|area| list(area)).collect();
-    let mut compared = 0;
-    for case in cases.iter().skip(shard).step_by(SHARDS) {
-        let text = std::fs::read_to_string(case.join("to.sql")).unwrap_or_default();
-        let d = Dir::new(&[("to.sql", &text)]);
-        changed(&d.source(), false);
-        let load = |sql: &str| {
-            let (mut sh, _db) = shadow();
-            sh.load(sql).map_err(|e| e.to_string())?;
-            Ok::<_, String>(inspect(sh.conn()).expect("inspect"))
-        };
-        // What pgmem cannot load (corpus/pgmem_known_failures.txt) cannot be compared on it.
-        let Ok(before) = load(&text) else { continue };
-        let after = load(&d.read("to.sql")).unwrap_or_else(|e| panic!("{}: {e}\n{}", case.display(), d.read("to.sql")));
-        assert_eq!(after, before, "{}", case.display());
-        compared += 1;
-    }
-    assert!(compared > 15, "{compared} cases compared");
-}
-
-#[test]
-fn corpus_keeps_its_model_0() {
-    corpus(0);
-}
-
-#[test]
-fn corpus_keeps_its_model_1() {
-    corpus(1);
-}
-
-#[test]
-fn corpus_keeps_its_model_2() {
-    corpus(2);
-}
-
-#[test]
-fn corpus_keeps_its_model_3() {
-    corpus(3);
-}
-
-#[test]
-fn corpus_keeps_its_model_4() {
-    corpus(4);
-}
-
-#[test]
-fn corpus_keeps_its_model_5() {
-    corpus(5);
-}
-
-#[test]
-fn corpus_keeps_its_model_6() {
-    corpus(6);
-}
-
-#[test]
-fn corpus_keeps_its_model_7() {
-    corpus(7);
+/// `sql` as `schema fmt` rewrites it. The corpus runner (`corpus::run_case`) checks with it that each desired
+/// state of the corpus describes the same schema once formatted.
+pub fn formatted(sql: &str) -> String {
+    let d = Dir::new(&[("to.sql", sql)]);
+    changed(&d.source(), false);
+    d.read("to.sql")
 }

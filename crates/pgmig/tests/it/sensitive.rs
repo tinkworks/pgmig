@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once};
+use std::thread::{self, ThreadId};
 
 use pgmig::revisions::{DEFAULT_SCHEMA, Table};
 use pgmig::{ApplyOptions, Current, Error, Model, Options, ShadowSpec, Source, TxMode, migrate_apply, migrate_show, schema_validate};
@@ -199,7 +200,7 @@ fn a_misplaced_mark_stops_the_run_before_anything_runs() {
 
 /// What the client side logs, at the most verbose level. The embedded pgmem server runs in this
 /// process too, and its parser logs what it parses: that is the server's log, not pgmig's.
-struct Capture(Mutex<String>);
+struct Capture(Mutex<Vec<(ThreadId, String)>>);
 
 impl log::Log for Capture {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
@@ -209,14 +210,12 @@ impl log::Log for Capture {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let mut out = self.0.lock().expect("log");
-        out.push_str(&r.args().to_string());
-        out.push('\n');
+        self.0.lock().expect("log").push((thread::current().id(), r.args().to_string()));
     }
     fn flush(&self) {}
 }
 
-static LOG: Capture = Capture(Mutex::new(String::new()));
+static LOG: Capture = Capture(Mutex::new(Vec::new()));
 
 /// Capture what the driver logs from here on, other tests' statements too.
 fn start_log() {
@@ -227,12 +226,15 @@ fn start_log() {
     });
 }
 
-/// What the driver logged while `f` ran, and `f`'s result.
+/// What the driver logged on this thread while `f` ran, and `f`'s result. The driver logs a statement on the
+/// thread that runs it, so other tests of the process are left out.
 pub fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     start_log();
     let before = LOG.0.lock().expect("log").len();
     let out = f();
-    let log = LOG.0.lock().expect("log")[before..].to_owned();
+    let here = thread::current().id();
+    let entries = LOG.0.lock().expect("log");
+    let log = entries[before..].iter().filter(|(thread, _)| *thread == here).map(|(_, text)| format!("{text}\n")).collect();
     (out, log)
 }
 
@@ -246,7 +248,7 @@ fn the_driver_does_not_log_the_statement() {
          -- pgmig:sensitive\nDROP TABLE IF EXISTS logged_secret;\n",
     );
     migrate_apply(&db.conninfo, &d.0, &ApplyOptions::default()).expect("apply");
-    let log = LOG.0.lock().expect("log").clone();
+    let log: String = LOG.0.lock().expect("log").iter().map(|(_, text)| format!("{text}\n")).collect();
     assert!(log.contains("logged_plain"), "the capture works: the driver logs other statements");
     assert!(!log.contains("logged_secret"), "{log}");
 }

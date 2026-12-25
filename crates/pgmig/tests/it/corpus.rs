@@ -7,6 +7,11 @@
 //! target: it uses the migrated data, and an error in it fails the case. On Postgres the plan is also applied
 //! to a second copy of `from`, statement by statement, to compare its locks with the lock table.
 //!
+//! What `to.sql` leaves in the shadow is also compared with what `to.sql` leaves once `schema fmt` rewrote it
+//! (they must be the same) and, on Postgres, with what `to.sql` leaves in pgmem. That is the default setup, a
+//! pgmem shadow and a Postgres target: a difference is a change each apply makes again. The cases that differ
+//! must be exactly those in `corpus/pgmem_shadow_drift.txt`.
+//!
 //! A `-- pgmig:rename` hint in `to.sql` is applied as `schema diff` applies it: the plan starts with
 //! the renames, and the rest is diffed against `from` as it is once they ran (see
 //! [`pgmig_diff::rename`]). A hint that does not apply changes nothing.
@@ -20,7 +25,7 @@
 //! and `matview_no_data` (booleans, default false). On pgmem, the failing cases must be exactly those in
 //! `corpus/pgmem_known_failures.txt`; on Postgres, every case must pass.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +34,7 @@ use pgmig::{
     rename_hints, renamed_copy, resolve,
 };
 
+use crate::fmt::formatted;
 use crate::locks::check_corpus_plan;
 use crate::support::{TestDb, backend_name, postgres_dsn, shadow};
 
@@ -92,7 +98,8 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
     Ok(opts)
 }
 
-fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), String> {
+/// Runs one case. A desired state that pgmem sees differently does not fail it: it is added to `drifting`.
+fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<(), String> {
     let target = TestDb::new();
     let mut conn = target.connect();
     let from = read_opt(&dir.join("from.sql"));
@@ -101,11 +108,16 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     }
     let a = inspect(&mut conn).map_err(|e| format!("inspecting the target: {e}"))?;
 
+    let to_sql = read_opt(&dir.join("to.sql"));
     let (mut sh, _shadow_db) = shadow();
-    sh.load(&read_opt(&dir.join("to.sql"))).map_err(|e| format!("loading to.sql into the shadow: {e}"))?;
+    sh.load(&to_sql).map_err(|e| format!("loading to.sql into the shadow: {e}"))?;
     let b = inspect(sh.conn()).map_err(|e| format!("inspecting the shadow: {e}"))?;
 
-    let to_sql = read_opt(&dir.join("to.sql"));
+    if let Some(difference) = pgmem_drift(&to_sql, &b, &mut sh) {
+        drifting.insert(name.to_owned(), difference);
+    }
+    check_formatted(&to_sql, &b)?;
+
     let same = same_as(&a, &b)?;
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
@@ -148,6 +160,43 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         return Err("diff of the desired state with itself is not empty".into());
     }
     conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+}
+
+/// `to_sql` rewritten by `schema fmt` still describes `b`, the schema it described before.
+fn check_formatted(to_sql: &str, b: &Model) -> Result<(), String> {
+    let sql = formatted(to_sql);
+    let (mut sh, _db) = shadow();
+    sh.load(&sql).map_err(|e| format!("loading the formatted to.sql: {e}\n{sql}"))?;
+    let after = inspect(sh.conn()).map_err(|e| format!("inspecting the formatted to.sql: {e}"))?;
+    if after != *b {
+        return Err(format!("the formatted to.sql describes another schema: {:?}\n{sql}", diff(b, &after)));
+    }
+    Ok(())
+}
+
+/// How `to_sql` loaded into pgmem differs from `on_postgres`, which it left in the Postgres shadow `sh`,
+/// declared rows included. Nothing when the shadow is pgmem itself.
+#[cfg(feature = "shadow")]
+fn pgmem_drift(to_sql: &str, on_postgres: &Model, sh: &mut pgmig::Shadow) -> Option<String> {
+    postgres_dsn()?;
+    let mut pgmem = pgmig::Shadow::pgmem().expect("pgmem shadow");
+    if let Err(e) = pgmem.load(to_sql) {
+        return Some(format!("pgmem cannot load to.sql: {e}"));
+    }
+    let on_pgmem = inspect(pgmem.conn()).expect("inspect pgmem");
+    let same = pgmig::same_views(on_postgres, &on_pgmem, &on_pgmem, &ShadowSpec::Pgmem).expect("compare views");
+    let changes = diff(on_postgres, &same.to);
+    if !changes.is_empty() {
+        return Some(format!("{changes:?}"));
+    }
+    let declared = declared_data(Path::new("to.sql"), to_sql).expect("directives");
+    let rows = reference_data_changes(&declared, sh.conn(), pgmem.conn(), &[]).expect("compare rows");
+    (!rows.is_empty()).then(|| "declared rows are printed differently".to_owned())
+}
+
+#[cfg(not(feature = "shadow"))]
+fn pgmem_drift(_: &str, _: &Model, _: &mut pgmig::Shadow) -> Option<String> {
+    None
 }
 
 /// `b` with the views `a` already has, as `schema diff` compares them on this backend.
@@ -209,8 +258,9 @@ fn listed(file: &str) -> BTreeSet<String> {
 /// and a run that hit its time limit started over from the first case.
 const SHARDS: usize = 16;
 
-/// Every case of shard `shard` against the backend. On Postgres each must pass. On pgmem the failing
-/// cases of the shard must be exactly its entries of `pgmem_known_failures.txt`.
+/// Every case of shard `shard` against the backend. On Postgres each must pass, and those that drift must be
+/// exactly the shard's entries of `pgmem_shadow_drift.txt`. On pgmem the failing cases of the shard must be
+/// exactly its entries of `pgmem_known_failures.txt`.
 fn run_shard(shard: usize) {
     let cases = cases();
     assert!(!cases.is_empty(), "no corpus cases under {}", root().display());
@@ -219,25 +269,41 @@ fn run_shard(shard: usize) {
 
     let known = known_failures();
     let mut failed = BTreeSet::new();
+    let mut drifting = BTreeMap::new();
     let mut report = String::new();
     for (name, dir) in &mine {
         println!("corpus case: {name}");
-        if let Err(e) = run_case(name, dir, &known) {
+        if let Err(e) = run_case(name, dir, &known, &mut drifting) {
             report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
             failed.insert(name.clone());
         }
     }
 
+    let mine_names: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     if postgres_dsn().is_some() {
         assert!(failed.is_empty(), "corpus cases fail on Postgres:{report}");
+        if cfg!(feature = "shadow") {
+            check_drift_list(&mine_names, &drifting);
+        }
         return;
     }
-    let mine_names: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     let new: Vec<_> = failed.difference(&known).collect();
     let fixed: Vec<_> = known.iter().filter(|k| mine_names.contains(k) && !failed.contains(*k)).collect();
     assert!(
         new.is_empty() && fixed.is_empty(),
         "corpus/pgmem_known_failures.txt is out of date.\nnewly failing: {new:?}\nnow passing (remove them): {fixed:?}{report}"
+    );
+}
+
+/// The cases of a shard (`mine`) whose desired state pgmem sees differently are its entries of
+/// `pgmem_shadow_drift.txt`.
+fn check_drift_list(mine: &BTreeSet<&String>, drifting: &BTreeMap<String, String>) {
+    let known = listed("pgmem_shadow_drift.txt");
+    let new: Vec<_> = drifting.iter().filter(|(name, _)| !known.contains(*name)).collect();
+    let fixed: Vec<_> = known.iter().filter(|k| mine.contains(k) && !drifting.contains_key(*k)).collect();
+    assert!(
+        new.is_empty() && fixed.is_empty(),
+        "corpus/pgmem_shadow_drift.txt is out of date.\nnewly drifting: {new:#?}\nno longer drifting (remove them): {fixed:?}"
     );
 }
 
@@ -251,80 +317,6 @@ fn known_failures_name_existing_cases() {
         assert!(missing.is_empty(), "corpus/{file} names cases that do not exist: {missing:?}");
     }
 }
-
-/// The default setup is a pgmem shadow and a Postgres target, which the shards never combine: every
-/// case's `to.sql`, loaded into both, must diff as empty, declared rows included, or each apply changes it
-/// again. The cases that differ must be exactly the shard's entries of `corpus/pgmem_shadow_drift.txt`.
-/// Needs a real Postgres.
-#[cfg(feature = "shadow")]
-fn run_drift_shard(shard: usize) {
-    if postgres_dsn().is_none() {
-        return;
-    }
-    let drift = |on_postgres: &Model, on_pgmem: &Model| {
-        let same = pgmig::same_views(on_postgres, on_pgmem, on_pgmem, &ShadowSpec::Pgmem).expect("compare views");
-        diff(on_postgres, &same.to)
-    };
-    let mine: Vec<_> = cases().into_iter().enumerate().filter(|(i, _)| i % DRIFT_SHARDS == shard).map(|(_, case)| case).collect();
-    let mut known = listed("pgmem_shadow_drift.txt");
-    known.retain(|k| mine.iter().any(|(name, _)| name == k));
-    let mut report = String::new();
-    let mut drifting = BTreeSet::new();
-    for (name, dir) in mine {
-        let sql = read_opt(&dir.join("to.sql"));
-        let target = TestDb::new();
-        let mut conn = target.connect();
-        conn.batch(&sql).unwrap_or_else(|e| panic!("{name}: loading to.sql into Postgres: {e}"));
-        let on_postgres = inspect(&mut conn).expect("inspect Postgres");
-        let mut shadow = pgmig::Shadow::pgmem().expect("pgmem shadow");
-        let outcome = match shadow.load(&sql) {
-            Err(e) => format!("pgmem cannot load to.sql: {e}"),
-            Ok(()) => match drift(&on_postgres, &inspect(shadow.conn()).expect("inspect pgmem")) {
-                changes if changes.is_empty() && !rows_differ(&sql, &mut conn, shadow.conn()) => continue,
-                changes if changes.is_empty() => "declared rows are printed differently".to_owned(),
-                changes => format!("{changes:?}"),
-            },
-        };
-        report.push_str(&format!("\n== {name}\n{outcome}\n"));
-        drifting.insert(name);
-    }
-    let new: Vec<_> = drifting.difference(&known).collect();
-    let fixed: Vec<_> = known.difference(&drifting).collect();
-    assert!(
-        new.is_empty() && fixed.is_empty(),
-        "corpus/pgmem_shadow_drift.txt is out of date.\nnewly drifting: {new:?}\nno longer drifting (remove them): {fixed:?}{report}"
-    );
-}
-
-/// Whether a declared table's rows, as `sql` leaves them in both databases, are printed differently.
-#[cfg(feature = "shadow")]
-fn rows_differ(sql: &str, a: &mut Conn, b: &mut Conn) -> bool {
-    let declared = declared_data(Path::new("to.sql"), sql).expect("directives");
-    !reference_data_changes(&declared, a, b, &[]).expect("compare rows").is_empty()
-}
-
-#[cfg(feature = "shadow")]
-const DRIFT_SHARDS: usize = 4;
-
-#[cfg(feature = "shadow")]
-macro_rules! drift_shards {
-    ($($name:ident = $n:expr),* $(,)?) => {
-        $(#[test] fn $name() { run_drift_shard($n); })*
-        /// Fails if `DRIFT_SHARDS` and the tests above disagree: a shard without a test would skip its cases.
-        #[test]
-        fn every_drift_shard_has_a_test() {
-            assert_eq!([$($n),*], std::array::from_fn::<usize, DRIFT_SHARDS, _>(|i| i));
-        }
-    };
-}
-
-#[cfg(feature = "shadow")]
-drift_shards!(
-    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_0 = 0,
-    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_1 = 1,
-    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_2 = 2,
-    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_3 = 3,
-);
 
 macro_rules! shards {
     ($($name:ident = $n:expr),* $(,)?) => {

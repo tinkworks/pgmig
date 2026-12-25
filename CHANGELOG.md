@@ -155,6 +155,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   read with one query, not one each, and `schema diff` loads two sources that are not databases at the same
   time in embedded shadows, which takes more memory. 1,000 tables diff in 8.1 s, before 126 s
   ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+- Inspecting a database runs up to 13 fewer catalog queries: the details of views, routines, domains, composite types
+  and expression indexes are read only where there are any (#220).
 - A directory of SQL files used as a desired state leaves out files named `*.test.sql`: they are tests.
 - Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and

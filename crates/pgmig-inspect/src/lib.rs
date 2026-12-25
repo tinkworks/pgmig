@@ -227,6 +227,10 @@ fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
 }
 
 /// `session_path` is the session's own `search_path`, not the one set for inspection.
+///
+/// A query that only adds to objects already read is not run when there are none: most databases have no
+/// domains, composite types, views or routines, and planning a catalog join that finds nothing costs as much as
+/// one that finds something.
 fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     let mut model = Model::default();
 
@@ -254,7 +258,6 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         let name = text(&row, 0, "schemas")?;
         model.schemas.insert(name.clone(), Schema { name, comment: row.get(1).cloned().flatten() });
     }
-    let schema_migrations = schema_migrations_schemas(conn)?.into_iter().collect::<BTreeSet<_>>();
 
     // A partition's parent is its one `pg_inherits` row; `pg_get_partkeydef` is NULL for a table
     // that is not partitioned.
@@ -517,8 +520,10 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
-    for schema in &schema_migrations {
-        if schema != "public" && !has_objects_in_schema(&model, schema) {
+    let bare: Vec<String> = model.schemas.keys().filter(|s| *s != "public" && !has_objects_in_schema(&model, s)).cloned().collect();
+    if !bare.is_empty() {
+        let schema_migrations = schema_migrations_schemas(conn)?;
+        for schema in bare.iter().filter(|s| schema_migrations.contains(s)) {
             model.schemas.remove(schema);
         }
     }
@@ -602,6 +607,10 @@ fn inspect_views(
             routine_dependencies: Vec::new(),
         };
         model.materialized_views.insert(name, mv);
+    }
+
+    if model.views.is_empty() && model.materialized_views.is_empty() {
+        return Ok(());
     }
 
     let attributes = view_attributes(conn, model, session_path)?;
@@ -767,6 +776,9 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
             routine_dependencies: Vec::new(),
         };
         by_oid.insert(oid, (procedure, routine));
+    }
+    if by_oid.is_empty() {
+        return Ok(());
     }
 
     let what = "routine arguments";
@@ -1090,6 +1102,9 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             mv.indexes.push(index);
         }
     }
+    if by_oid.is_empty() {
+        return Ok(());
+    }
     // The columns expressions and predicates use, which `indkey` records as 0.
     let used = "SELECT d.objid, d.refobjsubid FROM pg_depend d JOIN pg_index x ON x.indexrelid = d.objid \
                 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = x.indrelid \
@@ -1159,6 +1174,9 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
         };
         model.domains.insert(name, domain);
     }
+    if model.domains.is_empty() {
+        return Ok(());
+    }
     // Check constraints only: a domain's `NOT NULL` (a constraint of its own since Postgres 17) is
     // `typnotnull`.
     let constraints = format!(
@@ -1204,6 +1222,9 @@ fn inspect_composites(conn: &mut Conn, model: &mut Model) -> Result<()> {
     for row in run(conn, what, &composites)? {
         let name = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
         model.composites.insert(name.clone(), Composite { name, attributes: Vec::new(), comment: row.get(2).cloned().flatten() });
+    }
+    if model.composites.is_empty() {
+        return Ok(());
     }
     let what = "composite type attributes";
     let attributes = format!(
