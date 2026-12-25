@@ -50,7 +50,7 @@ impl InTheWay {
         let mut altered: BTreeSet<&QualName> = BTreeSet::new();
         let renamed = renamed_sequences(changes);
         for change in changes {
-            let gone = dropped_sequences(change).iter().filter(|s| !renamed.contains(s) && relation_exists(b, s));
+            let gone = dropped_sequences(change).iter().filter(|s| !renamed.contains_key(s) && relation_exists(b, s));
             out.names.extend(gone.cloned());
             match change {
                 Change::RecreateEnum { name, columns, .. } => {
@@ -99,27 +99,280 @@ impl InTheWay {
             || uses.routines.iter().any(|r| self.routines.contains(r))
             || uses.definition.is_some_and(|text| self.names.iter().any(|name| casts_to(text, name)))
     }
+
+    fn len(&self) -> usize {
+        self.names.len() + self.columns.len() + self.routines.len()
+    }
+
+    /// Whether a value of `ty` holds, in `m`, a type of these or an attribute of these.
+    fn holds(&self, m: &Model, ty: Option<&QualName>) -> bool {
+        ty.is_some_and(|ty| reach(m, ty).iter().any(|held| self.names.contains(held) || self.columns.iter().any(|(of, _)| of == held)))
+    }
+}
+
+/// Which views and routines can be replaced before what they used and is in the way goes: those whose
+/// new version uses nothing that is there only after that ([`Later`]).
+struct Replacements<'a> {
+    a: &'a Model,
+    b: &'a Model,
+    /// The views and materialized views of each state.
+    old_views: BTreeMap<&'a QualName, Uses<'a>>,
+    new_views: BTreeMap<&'a QualName, Uses<'a>>,
+    old_routines: BTreeMap<RoutineId, Uses<'a>>,
+    new_routines: BTreeMap<RoutineId, Uses<'a>>,
+    /// The sequences renamed out of the way ([`renamed_sequences`]), with the new one of each.
+    renamed: &'a BTreeMap<&'a QualName, QualName>,
+    /// The sequences dropped with an identity before the type of its column changes.
+    before_type: &'a BTreeMap<&'a QualName, (QualName, String)>,
+}
+
+/// What a plan can only do after a given view or routine stopped using what it uses.
+#[derive(Default)]
+struct Later {
+    /// What goes, or changes, after that.
+    gone: InTheWay,
+    /// What is there only after that: the new versions of what is gone, and what is made from them.
+    made: InTheWay,
+}
+
+impl Later {
+    fn len(&self) -> usize {
+        self.gone.len() + self.made.len()
+    }
+
+    /// Takes in what of `way` something with these `uses` keeps from going.
+    fn hold(&mut self, way: &InTheWay, uses: &Uses) {
+        for d in &uses.dependencies {
+            self.gone.names.extend(way.names.get(&d.name).cloned());
+            let columns = d.columns.iter().map(|c| (d.name.clone(), c.clone())).filter(|c| way.columns.contains(c));
+            self.gone.columns.extend(columns);
+        }
+        self.gone.routines.extend(uses.routines.iter().filter(|r| way.routines.contains(r)).cloned());
+        if let Some(text) = uses.definition {
+            self.gone.names.extend(way.names.iter().filter(|name| casts_to(text, name)).cloned());
+        }
+    }
+}
+
+impl Replacements<'_> {
+    /// Whether the view `name` changes to one that can replace it before what is in its way goes. A
+    /// materialized view cannot be replaced.
+    fn view(&self, way: &InTheWay, name: &QualName) -> bool {
+        let (Some(old), Some(new)) = (self.a.views.get(name), self.b.views.get(name)) else { return false };
+        view_changed(old, new) && !view_recreated(old, new) && self.fits(way, self.old_views.get(name), self.new_views.get(name))
+    }
+
+    /// Whether the routine `id` changes to one that can.
+    fn routine(&self, way: &InTheWay, id: &RoutineId) -> bool {
+        let of = |m: &Model| m.functions.get(id).or_else(|| m.procedures.get(id)).cloned();
+        let (Some(old), Some(new)) = (of(self.a), of(self.b)) else { return false };
+        routine_changed(&old, &new)
+            && !routine_recreated(&old, &new)
+            && self.fits(way, self.old_routines.get(id), self.new_routines.get(id))
+    }
+
+    fn fits(&self, way: &InTheWay, old: Option<&Uses>, new: Option<&Uses>) -> bool {
+        old.zip(new).is_some_and(|(old, new)| !self.later(way, old).made.blocks(new))
+    }
+
+    /// What can only come after something with these `uses` is replaced or dropped.
+    fn later(&self, way: &InTheWay, uses: &Uses) -> Later {
+        let mut later = Later::default();
+        later.hold(way, uses);
+        loop {
+            let before = later.len();
+            self.add_drops(way, &mut later);
+            later.made.names.extend(later.gone.names.iter().cloned());
+            later.made.columns.extend(later.gone.columns.iter().cloned());
+            later.made.routines.extend(later.gone.routines.iter().cloned());
+            self.add_types(&mut later.made);
+            self.add_tables(way, &mut later);
+            self.add_views_and_routines(way, &mut later);
+            if later.len() == before {
+                return later;
+            }
+        }
+    }
+
+    /// What a view, routine or table that goes later used goes later still.
+    fn add_drops(&self, way: &InTheWay, later: &mut Later) {
+        let views: Vec<&Uses> = later.gone.names.iter().filter_map(|n| self.old_views.get(n)).collect();
+        let routines: Vec<&Uses> = later.gone.routines.iter().filter_map(|id| self.old_routines.get(id)).collect();
+        for uses in views.into_iter().chain(routines) {
+            later.hold(way, uses);
+            // A sequence is renamed, and the new one created, after what used it is dropped.
+            let new = uses.dependencies.iter().filter_map(|d| self.renamed.get(&d.name));
+            later.made.names.extend(new.cloned());
+        }
+        for (sequence, column) in self.before_type {
+            if later.gone.names.contains(sequence) {
+                later.gone.columns.insert(column.clone());
+            }
+        }
+        for t in self.a.tables.values() {
+            for c in &t.columns {
+                let key = (t.name.clone(), c.name.clone());
+                if later.gone.names.contains(&t.name) {
+                    later.gone.routines.extend(c.default_functions.iter().filter(|f| way.routines.contains(f)).cloned());
+                }
+                // A type goes with the change of the columns that hold it.
+                let Some(ty) = &c.type_ref else { continue };
+                let goes = later.gone.columns.contains(&key) || later.gone.names.contains(&t.name);
+                if goes {
+                    later.gone.names.extend(reach(self.a, ty).into_iter().filter(|held| way.names.contains(held)));
+                } else if way.columns.contains(&key) && later.gone.holds(self.a, Some(ty)) {
+                    later.gone.columns.insert(key);
+                }
+            }
+        }
+    }
+
+    /// New domains and composite types, and new attributes, of a type made later.
+    fn add_types(&self, made: &mut InTheWay) {
+        for d in self.b.domains.values().filter(|d| !self.a.domains.contains_key(&d.name)) {
+            if made.holds(self.b, d.base_ref.as_ref()) {
+                made.names.insert(d.name.clone());
+            }
+        }
+        for c in self.b.composites.values() {
+            let old = self.a.composites.get(&c.name);
+            for at in c.attributes.iter().filter(|at| old.is_none_or(|old| old.attributes.iter().all(|o| o.name != at.name))) {
+                if made.holds(self.b, at.type_ref.as_ref()) {
+                    made.columns.insert((c.name.clone(), at.name.clone()));
+                    if old.is_none() {
+                        made.names.insert(c.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// New tables and columns of a type, or with a default, made later, the partitions of such a table,
+    /// columns that change to such a type or default, and the sequence of an identity added to a column
+    /// that is there, or has its type, only later.
+    fn add_tables(&self, way: &InTheWay, later: &mut Later) {
+        for t in self.b.tables.values() {
+            let old = self.a.tables.get(&t.name);
+            if old.is_none() && t.partition_of.as_ref().is_some_and(|p| later.made.names.contains(&p.parent)) {
+                later.made.names.insert(t.name.clone());
+            }
+            for c in &t.columns {
+                let was = old.and_then(|old| old.column(&c.name));
+                let key = (t.name.clone(), c.name.clone());
+                let typed = later.made.holds(self.b, c.type_ref.as_ref());
+                let default = c.default_functions.iter().any(|f| later.made.routines.contains(f))
+                    || c.default_sequences.iter().any(|s| later.made.names.contains(s));
+                match was {
+                    None if typed || default => {
+                        later.made.columns.insert(key.clone());
+                        if old.is_none() {
+                            later.made.names.insert(t.name.clone());
+                        }
+                    }
+                    Some(was) => {
+                        if typed && way.columns.contains(&key) {
+                            later.gone.columns.insert(key.clone());
+                        }
+                        if default {
+                            later.gone.routines.extend(was.default_functions.iter().filter(|f| way.routines.contains(f)).cloned());
+                        }
+                    }
+                    None => {}
+                }
+                let Some(identity) = c.identity.as_ref().filter(|_| was.is_none_or(|was| was.identity.is_none())) else { continue };
+                if later.made.names.contains(&t.name) || later.made.columns.contains(&key) {
+                    later.made.names.insert(identity.sequence_name(&t.name, &c.name));
+                }
+            }
+        }
+    }
+
+    /// New and replaced views and routines that use what is made later. One that is replaced keeps what
+    /// it used until then; the planner has a replaced view make its columns.
+    fn add_views_and_routines(&self, way: &InTheWay, later: &mut Later) {
+        for (name, uses) in &self.new_views {
+            if !later.made.blocks(uses) {
+                continue;
+            }
+            let replaced = self.a.views.get(name).zip(self.b.views.get(name)).filter(|_| !way.names.contains(name));
+            match replaced {
+                Some((old, new)) => {
+                    let Some(used) = self.old_views.get(name) else { continue };
+                    if view_changed(old, new) || used.dependencies.iter().any(|d| self.renamed.contains_key(&d.name)) {
+                        later.made.names.insert((*name).clone());
+                        later.hold(way, used);
+                    }
+                }
+                None if way.names.contains(name) || !self.a.materialized_views.contains_key(name) => {
+                    later.made.names.insert((*name).clone());
+                }
+                None => {}
+            }
+        }
+        for (id, uses) in &self.new_routines {
+            if !later.made.blocks(uses) {
+                continue;
+            }
+            match self.old_routines.get(id).filter(|_| !way.routines.contains(id)) {
+                Some(used) => later.hold(way, used),
+                None => {
+                    later.made.routines.insert(id.clone());
+                }
+            }
+        }
+    }
+}
+
+/// What the views and materialized views of `m` use, as `complete` lists their dependencies.
+fn view_uses<'a>(
+    m: &'a Model,
+    complete: impl Fn(&[Dependency], Option<&[ViewColumn]>) -> Vec<Dependency>,
+) -> BTreeMap<&'a QualName, Uses<'a>> {
+    let views = m.views.values().map(|v| (&v.name, &v.dependencies, &v.routine_dependencies, &v.definition, None));
+    let matviews = m.materialized_views.values();
+    views
+        .chain(matviews.map(|m| (&m.name, &m.dependencies, &m.routine_dependencies, &m.definition, Some(&m.columns[..]))))
+        .map(|(name, dependencies, routines, definition, stored)| {
+            (name, Uses { dependencies: complete(dependencies, stored), routines, definition: Some(definition) })
+        })
+        .collect()
+}
+
+/// What the functions and procedures of `m` use.
+fn routine_uses(m: &Model, complete: impl Fn(&[Dependency], Option<&[ViewColumn]>) -> Vec<Dependency>) -> BTreeMap<RoutineId, Uses<'_>> {
+    m.functions
+        .values()
+        .chain(m.procedures.values())
+        .map(|r| (r.id(), Uses { dependencies: complete(&r.dependencies, None), routines: &r.routine_dependencies, definition: None }))
+        .collect()
 }
 
 /// The views and routines of `a` that `changes`, or the drop of one another, cannot be made
-/// around. Those `b` has too are dropped and created again, whether or not they change themselves.
+/// around. Those `b` has too are dropped and created again, whether or not they change themselves,
+/// except one whose new version can replace it before what it used goes ([`Replacements`]): the
+/// replacement keeps its grants, and works while a default, a check or a column uses it.
 pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
     let mut way = InTheWay::of(a, b, changes);
     let mut out = Recreated::default();
     let renamed = renamed_sequences(changes);
-    let uses_renamed = |dependencies: &[Dependency]| dependencies.iter().any(|d| renamed.contains(&d.name));
+    let before_type = dropped_before_type(changes);
+    // Only what goes itself, or is in the way of a changed one, uses these.
+    way.names.extend(before_type.keys().map(|sequence| (*sequence).clone()));
+    let uses_renamed = |dependencies: &[Dependency]| dependencies.iter().any(|d| renamed.contains_key(&d.name));
     // Those dropped and created again for what they are themselves. A materialized view cannot be
-    // replaced, so one that uses a renamed sequence is too.
-    let taken = |n: &QualName| exists(b, n) || relation_exists(b, n);
+    // replaced, so one that uses a renamed sequence is too. One that goes for good and uses a renamed
+    // sequence is in the way of what starts using the new one.
+    let gone = |n: &QualName, dependencies: &[Dependency]| exists(b, n) || relation_exists(b, n) || uses_renamed(dependencies);
     let rebuilt = |m: &MaterializedView| uses_renamed(&m.dependencies);
-    let views = a.views.iter().filter(|(n, v)| b.views.get(*n).map_or_else(|| taken(n), |new| view_recreated(v, new)));
-    let matviews = a
-        .materialized_views
-        .iter()
-        .filter(|(n, m)| b.materialized_views.get(*n).map_or_else(|| taken(n), |new| rebuilt(m) || matview_recreated(m, new)));
+    let views = a.views.iter().filter(|(n, v)| b.views.get(*n).map_or_else(|| gone(n, &v.dependencies), |new| view_recreated(v, new)));
+    let matviews = a.materialized_views.iter().filter(|(n, m)| {
+        b.materialized_views.get(*n).map_or_else(|| gone(n, &m.dependencies), |new| rebuilt(m) || matview_recreated(m, new))
+    });
     out.views.extend(views.map(|(n, _)| n.clone()).chain(matviews.map(|(n, _)| n.clone())));
     for (old, new, other) in [(&a.functions, &b.functions, &b.procedures), (&a.procedures, &b.procedures, &b.functions)] {
-        let own = old.iter().filter(|(id, r)| new.get(*id).map_or_else(|| other.contains_key(*id), |n| routine_recreated(r, n)));
+        let own = old.iter().filter(|(id, r)| {
+            new.get(*id).map_or_else(|| other.contains_key(*id) || uses_renamed(&r.dependencies), |n| routine_recreated(r, n))
+        });
         out.routines.extend(own.map(|(id, _)| id.clone()));
     }
     way.names.extend(out.views.iter().cloned());
@@ -133,35 +386,31 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
     }
 
     // Then those that use what goes, until nothing more does.
-    let views: Vec<(&QualName, Uses)> = a
-        .views
-        .values()
-        .map(|v| (&v.name, &v.dependencies, &v.routine_dependencies, &v.definition, None))
-        .chain(
-            a.materialized_views.values().map(|m| (&m.name, &m.dependencies, &m.routine_dependencies, &m.definition, Some(&m.columns[..]))),
-        )
-        .map(|(name, dependencies, routines, definition, stored)| {
-            (name, Uses { dependencies: all_dependencies(a, dependencies, stored), routines, definition: Some(definition) })
-        })
-        .collect();
-    let routines: Vec<(RoutineId, Uses)> = a
-        .functions
-        .values()
-        .chain(a.procedures.values())
-        .map(|r| {
-            (r.id(), Uses { dependencies: all_dependencies(a, &r.dependencies, None), routines: &r.routine_dependencies, definition: None })
-        })
-        .collect();
+    let before = |dependencies: &[Dependency], stored: Option<&[ViewColumn]>| all_dependencies(a, dependencies, stored);
+    // A partition attached to another table is still its old parent's while that one changes.
+    let after =
+        |dependencies: &[Dependency], stored: Option<&[ViewColumn]>| all_dependencies(a, &all_dependencies(b, dependencies, stored), None);
+    let replacements = Replacements {
+        a,
+        b,
+        old_views: view_uses(a, before),
+        new_views: view_uses(b, after),
+        old_routines: routine_uses(a, before),
+        new_routines: routine_uses(b, after),
+        renamed: &renamed,
+        before_type: &before_type,
+    };
     loop {
+        // One that can be replaced now may not be once more is in the way: each round asks again.
         let before = out.views.len() + out.routines.len();
-        for (name, uses) in &views {
-            if !out.views.contains(*name) && way.blocks(uses) {
+        for (name, uses) in &replacements.old_views {
+            if !out.views.contains(*name) && way.blocks(uses) && !replacements.view(&way, name) {
                 out.views.insert((*name).clone());
                 way.names.insert((*name).clone());
             }
         }
-        for (id, uses) in &routines {
-            if !out.routines.contains(id) && way.blocks(uses) {
+        for (id, uses) in &replacements.old_routines {
+            if !out.routines.contains(id) && way.blocks(uses) && !replacements.routine(&way, id) {
                 out.routines.insert(id.clone());
                 way.routines.insert(id.clone());
             }
@@ -183,27 +432,49 @@ fn dropped_sequences(change: &Change) -> &[QualName] {
 }
 
 /// The sequences the planner renames before it creates the one that goes on from them, and drops
-/// after (`pgmig_plan`, "Sequences"): what uses one can be replaced in between. A sequence that
+/// after (`pgmig_plan`, "Sequences"), each with the new one: what uses one can be replaced in between. A sequence that
 /// several identities go on from, or that is kept, is not renamed.
-fn renamed_sequences(changes: &[Change]) -> BTreeSet<&QualName> {
+fn renamed_sequences(changes: &[Change]) -> BTreeMap<&QualName, QualName> {
     let mut dropped = BTreeSet::new();
-    let mut continued: BTreeMap<&QualName, usize> = BTreeMap::new();
-    let mut out = BTreeSet::new();
+    let mut continued: BTreeMap<&QualName, Vec<QualName>> = BTreeMap::new();
+    let mut out = BTreeMap::new();
     for change in changes {
         match change {
             Change::DropSequence(s) => {
                 dropped.insert(&s.name);
             }
-            Change::AddIdentity { continues: Some(from), .. } => *continued.entry(&from.name).or_default() += 1,
+            Change::AddIdentity { table, column, identity, continues: Some(from), .. } => {
+                continued.entry(&from.name).or_default().push(identity.sequence_name(table, column));
+            }
             // Its new sequence is always one this diff creates.
-            Change::DropIdentity { sequence, continued_by: Some(_), .. } => {
-                out.insert(sequence);
+            Change::DropIdentity { sequence, continued_by: Some(new), .. } => {
+                out.insert(sequence, new.name.clone());
             }
             _ => {}
         }
     }
-    out.extend(continued.into_iter().filter(|(name, n)| *n == 1 && dropped.contains(name)).map(|(name, _)| name));
+    for (name, mut new) in continued {
+        if new.len() == 1 && dropped.contains(name) {
+            out.extend(new.pop().map(|new| (name, new)));
+        }
+    }
     out
+}
+
+/// The sequences dropped with an identity (and not gone on from) before the type of its column changes,
+/// each with that column.
+fn dropped_before_type(changes: &[Change]) -> BTreeMap<&QualName, (QualName, String)> {
+    let typed: BTreeSet<(&QualName, &String)> = changes
+        .iter()
+        .filter_map(|c| if let Change::AlterColumnType { table, column, .. } = c { Some((table, column)) } else { None })
+        .collect();
+    let dropped = changes.iter().filter_map(|c| match c {
+        Change::DropIdentity { table, column, sequence, continued_by: None } if typed.contains(&(table, column)) => {
+            Some((sequence, (table.clone(), column.clone())))
+        }
+        _ => None,
+    });
+    dropped.collect()
 }
 
 /// Whether `m` has a relation called `name`, sequences and identities' sequences included.
@@ -227,9 +498,14 @@ fn exists(m: &Model, name: &QualName) -> bool {
         || m.composites.contains_key(name)
 }
 
+/// Whether a view's body changes.
+pub(crate) fn view_changed(old: &View, new: &View) -> bool {
+    old.definition != new.definition || old.columns != new.columns
+}
+
 /// Whether a view must be dropped and created again for its own change.
 pub(crate) fn view_recreated(old: &View, new: &View) -> bool {
-    (old.definition != new.definition || old.columns != new.columns) && !ViewColumn::replaceable(&old.columns, &new.columns)
+    view_changed(old, new) && !ViewColumn::replaceable(&old.columns, &new.columns)
 }
 
 /// Whether a routine must be dropped and created again for its own change.
