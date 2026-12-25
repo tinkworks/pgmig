@@ -1,5 +1,6 @@
 DROP VIEW public.v;
 ALTER TABLE public.p ALTER COLUMN v TYPE bigint;
-CREATE VIEW public.v AS SELECT id
-   FROM public.p1
-  WHERE v > 0;
+CREATE VIEW public.v AS SELECT p1.id
+   FROM public.p1,
+    public.one
+  WHERE p1.v > one.k;

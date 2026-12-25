@@ -1,8 +1,9 @@
 DROP VIEW public.caller;
 DROP FUNCTION public.rows_of();
 DROP VIEW public.base;
-CREATE VIEW public.base AS SELECT id
-   FROM public.t;
+CREATE VIEW public.base AS SELECT t.id
+   FROM public.t,
+    public.one;
 CREATE FUNCTION public.rows_of()
  RETURNS SETOF public.base
  LANGUAGE sql

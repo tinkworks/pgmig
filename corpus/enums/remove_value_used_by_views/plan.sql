@@ -9,15 +9,18 @@ ALTER TABLE public.t8 ALTER COLUMN c5 TYPE public.e1_pgmig_new USING c5::text::p
 ALTER TABLE public.t8 ALTER COLUMN c6 TYPE public.e1_pgmig_new USING c6::text::public.e1_pgmig_new;
 DROP TYPE public.e1;
 ALTER TYPE public.e1_pgmig_new RENAME TO e1;
-CREATE VIEW public.changes AS SELECT c6,
-    c5
-   FROM public.t8
-  WHERE c6 IS NOT NULL;
-CREATE MATERIALIZED VIEW public.stored AS SELECT c5
-   FROM public.t8 WITH DATA;
+CREATE VIEW public.changes AS SELECT t8.c6,
+    t8.c5
+   FROM public.t8,
+    public.one
+  WHERE t8.c6 IS NOT NULL;
+CREATE MATERIALIZED VIEW public.stored AS SELECT t8.c5
+   FROM public.t8,
+    public.one WITH DATA;
 CREATE FUNCTION public.first_of(a public.e1, b public.e1)
  RETURNS public.e1
  LANGUAGE sql
 AS $function$SELECT COALESCE(a, b)$function$;
-CREATE VIEW public.calls AS SELECT public.first_of(c5, c6) IS NULL AS empty
-   FROM public.t8;
+CREATE VIEW public.calls AS SELECT public.first_of(t8.c5, t8.c6) IS NULL AS empty
+   FROM public.t8,
+    public.one;
