@@ -594,7 +594,8 @@ impl<'a> Continued<'a> {
     }
 
     /// Orders the statements of [`Continued::steps`]: the step that renames the old sequence frees
-    /// its name, and the drop of the old sequence comes after it.
+    /// its name, and the drop of the old sequence comes after it. A replaced view or routine can stop
+    /// using the old sequence under either name, so it only goes before that drop.
     fn deps(&self, change: &Change, d: &mut Deps) {
         let sequence = |name: &QualName| Object::Sequence(name.clone());
         match change {
@@ -618,6 +619,15 @@ impl<'a> Continued<'a> {
             Change::DropSequence(Sequence { name, .. }) | Change::DropIdentity { sequence: name, .. } => {
                 if let Some(old) = self.renamed.get(name) {
                     d.drops = vec![sequence(old)];
+                }
+            }
+            Change::ReplaceView { .. } | Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => {
+                for o in &mut d.releases {
+                    if let Object::Sequence(name) = o
+                        && let Some(old) = self.renamed.get(name)
+                    {
+                        *o = sequence(old);
+                    }
                 }
             }
             _ => {}

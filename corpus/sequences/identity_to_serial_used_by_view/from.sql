@@ -1,0 +1,2 @@
+CREATE TABLE u (id int GENERATED ALWAYS AS IDENTITY);
+CREATE VIEW kept AS SELECT last_value FROM u_id_seq;

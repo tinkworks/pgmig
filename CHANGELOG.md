@@ -81,6 +81,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
   dropped before the change and created again after it, in order, with its comment, options and indexes (#45).
+  The same holds for a sequence that a table, view or other sequence replaces under its name. What uses a `serial`
+  column's sequence when the column becomes an identity, or back, is replaced in place (a materialized view is
+  created again).
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
   policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).

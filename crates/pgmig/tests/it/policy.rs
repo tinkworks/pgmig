@@ -319,6 +319,15 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "a dropped table's default goes with it",
+            "CREATE TYPE e AS ENUM ('a'); CREATE TABLE t (id int, n int); \
+             CREATE FUNCTION f(x e) RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER TABLE t ALTER n SET DEFAULT f('a'); \
+             CREATE TABLE u (id int DEFAULT 1);",
+            "CREATE TABLE u (id int);",
+            &[ChangeKind::DropDefault],
+            &["drop_default public.u.id (policy)"],
+        ),
+        (
             "replaced index under a kept foreign key",
             "CREATE TABLE p (id int); CREATE UNIQUE INDEX p_id_idx ON p (id); CREATE TABLE c (pid int REFERENCES p (id));",
             "CREATE TABLE p (id int); CREATE UNIQUE INDEX p_id_idx ON p (id) NULLS NOT DISTINCT; CREATE TABLE c (pid int REFERENCES p (id));",

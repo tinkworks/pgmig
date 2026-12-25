@@ -22,7 +22,9 @@
 //!
 //! - a table whose `drop_table` is skipped stays as it is: the `detach_partition`, the
 //!   `drop_constraint` of its foreign keys and the `drop_default` that only cleared the way for the
-//!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults;
+//!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults.
+//!   Such a `drop_default` is skipped only with the table, not by its own kind: the default goes with
+//!   the table either way;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -135,7 +137,8 @@ pub fn skip(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c)).then(|| statement(c, opts))).collect();
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
-    let mut skipped: Vec<Option<Option<Cause>>> = changes.iter().map(|c| kinds.contains(&c.kind()).then_some(None)).collect();
+    let mut skipped: Vec<Option<Option<Cause>>> =
+        changes.iter().map(|c| (kinds.contains(&c.kind()) && !clears_way(c, changes)).then_some(None)).collect();
     // A sequence Postgres drops with a column, a table or an identity is dropped all the same.
     if kinds.contains(&ChangeKind::DropSequence) {
         for (i, change) in changes.iter().enumerate() {
@@ -164,6 +167,13 @@ pub fn skip(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         }
     }
     (kept, out)
+}
+
+/// Whether `c` drops a default of a table that `changes` drop: the default goes with the table
+/// whether or not `drop_default` is skipped, so it is not skipped by its kind, only with the table.
+fn clears_way(c: &Change, changes: &[Change]) -> bool {
+    matches!(c, Change::DropDefault { table, .. }
+        if changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *table)))
 }
 
 /// The sequences Postgres drops with `c` without a `DROP SEQUENCE`: those a dropped column or

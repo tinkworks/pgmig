@@ -187,6 +187,12 @@
 //! view's printed definition casts to. A view of a partition uses the columns of the tables it is a
 //! partition of, whose changes reach it.
 //!
+//! A sequence that goes while another relation takes its name is in the way like a dropped table. A
+//! `serial` column that becomes an identity, or back, is not: the planner renames the old sequence
+//! first and drops it last, and a view or routine that uses it is replaced in between, also when it
+//! does not change itself, so that it uses the new one. A materialized view, which cannot be
+//! replaced, is dropped and created again.
+//!
 //! Its comment, options and indexes are made again; a materialized view is filled again (see
 //! `PlanOptions::matview_no_data`). Grants and what else is not in the model are lost with the
 //! dropped object. Triggers and policies are not in the model yet; nor are the functions that
@@ -1404,14 +1410,14 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
+    continue_sequences(a, b, &mut changes);
     // The changes so far are those a view or routine can be in the way of.
     let recreated = recreate::recreated(a, b, &changes);
-    diff_views(a, b, &recreated.views, &mut changes);
+    diff_views(a, b, &recreated, &mut changes);
     diff_materialized_views(a, b, &recreated.views, &mut changes);
-    diff_routines(a, b, &recreated.routines, &mut changes);
+    diff_routines(a, b, &recreated, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
     diff_constraints(a, b, &mut changes);
-    continue_sequences(a, b, &mut changes);
     changes
 }
 
@@ -1476,8 +1482,8 @@ fn plain_nextval(column: &Column) -> Option<&QualName> {
 /// View changes: create and drop; a body change uses `CREATE OR REPLACE VIEW` when the existing
 /// columns keep their names and types and new columns only appear at the end, and drops and
 /// creates the view otherwise; an option change on an unchanged body is `ALTER VIEW ... SET/RESET`.
-/// A view in `recreated` is dropped and created again whatever it changes ([`recreate`]).
-fn diff_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>, changes: &mut Vec<Change>) {
+/// A view in `recreated` is dropped and created again, or replaced, whatever it changes ([`recreate`]).
+fn diff_views(a: &Model, b: &Model, recreated: &recreate::Recreated, changes: &mut Vec<Change>) {
     for (name, view) in &b.views {
         let target = CommentTarget::View(name.clone());
         match a.views.get(name) {
@@ -1487,11 +1493,11 @@ fn diff_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>, changes: &mu
             }
             Some(old) => {
                 let body_changed = old.definition != view.definition || old.columns != view.columns;
-                if recreated.contains(name) {
+                if recreated.views.contains(name) {
                     changes.push(Change::DropView(old.clone()));
                     changes.push(Change::CreateView(view.clone()));
                     set_comment(target, None, view.comment.as_ref(), changes);
-                } else if body_changed {
+                } else if body_changed || recreated.replaced_views.contains(name) {
                     changes.push(Change::ReplaceView { from: old.clone(), to: view.clone() });
                     set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
                 } else {
@@ -1599,7 +1605,7 @@ fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>,
 /// `CREATE OR REPLACE` when the return type and arguments are unchanged ([`Routine::replaceable`])
 /// and a drop and create otherwise. Overloads are distinct signatures in the maps.
 /// A routine in `recreated` is dropped and created again whatever it changes ([`recreate`]).
-fn diff_routines(a: &Model, b: &Model, recreated: &BTreeSet<RoutineId>, changes: &mut Vec<Change>) {
+fn diff_routines(a: &Model, b: &Model, recreated: &recreate::Recreated, changes: &mut Vec<Change>) {
     diff_routine_map(&a.functions, &b.functions, true, recreated, changes);
     diff_routine_map(&a.procedures, &b.procedures, false, recreated, changes);
 }
@@ -1608,7 +1614,7 @@ fn diff_routine_map(
     a: &std::collections::BTreeMap<RoutineId, Routine>,
     b: &std::collections::BTreeMap<RoutineId, Routine>,
     function: bool,
-    recreated: &BTreeSet<RoutineId>,
+    recreated: &recreate::Recreated,
     changes: &mut Vec<Change>,
 ) {
     let target = |id: &RoutineId| {
@@ -1626,8 +1632,9 @@ fn diff_routine_map(
                 set_comment(target(id), None, routine.comment.as_ref(), changes);
             }
             Some(old) => {
-                let changed = old.result_ref != routine.result_ref || routine_changed(old, routine);
-                if recreated.contains(id) {
+                let changed =
+                    old.result_ref != routine.result_ref || routine_changed(old, routine) || recreated.replaced_routines.contains(id);
+                if recreated.routines.contains(id) {
                     changes.push(drop(old.clone()));
                     changes.push(create(routine.clone()));
                     set_comment(target(id), None, routine.comment.as_ref(), changes);

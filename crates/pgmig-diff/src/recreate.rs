@@ -1,9 +1,9 @@
 //! Which views, materialized views, functions and procedures must be dropped before other changes
 //! and created again after them (see the crate doc, "Dependent objects").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_model::{Dependency, Model, QualName, Routine, RoutineId, View};
+use pgmig_model::{Dependency, MaterializedView, Model, QualName, Routine, RoutineId, View};
 
 use crate::{Change, ViewColumn, casts_to, matview_recreated, reach, routine_changed};
 
@@ -14,6 +14,11 @@ pub(crate) struct Recreated {
     pub(crate) views: BTreeSet<QualName>,
     /// Functions and procedures.
     pub(crate) routines: BTreeSet<RoutineId>,
+    /// Views that stay, but use a sequence that is renamed out of the way of a new one of its name:
+    /// `CREATE OR REPLACE` makes them use the new one before the old one is dropped.
+    pub(crate) replaced_views: BTreeSet<QualName>,
+    /// Functions and procedures that do.
+    pub(crate) replaced_routines: BTreeSet<RoutineId>,
 }
 
 /// What a plan cannot change, or drop and create again, while a view or routine uses it.
@@ -43,7 +48,10 @@ impl InTheWay {
         // Composite types with an attribute that changes type: Postgres refuses it while a
         // column holds the type.
         let mut altered: BTreeSet<&QualName> = BTreeSet::new();
+        let renamed = renamed_sequences(changes);
         for change in changes {
+            let gone = dropped_sequences(change).iter().filter(|s| !renamed.contains(s) && relation_exists(b, s));
+            out.names.extend(gone.cloned());
             match change {
                 Change::RecreateEnum { name, columns, .. } => {
                     out.names.insert(name.clone());
@@ -56,7 +64,7 @@ impl InTheWay {
                     out.columns.insert((composite.clone(), attribute.clone()));
                     altered.insert(composite);
                 }
-                Change::DropTable { table, .. } if exists(b, &table.name) => {
+                Change::DropTable { table, .. } if exists(b, &table.name) || relation_exists(b, &table.name) => {
                     out.names.insert(table.name.clone());
                 }
                 Change::DropEnum(e) if exists(b, &e.name) => {
@@ -98,12 +106,17 @@ impl InTheWay {
 pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
     let mut way = InTheWay::of(a, b, changes);
     let mut out = Recreated::default();
-    // Those dropped and created again for what they are themselves.
-    let views = a.views.iter().filter(|(n, v)| b.views.get(*n).map_or_else(|| exists(b, n), |new| view_recreated(v, new)));
+    let renamed = renamed_sequences(changes);
+    let uses_renamed = |dependencies: &[Dependency]| dependencies.iter().any(|d| renamed.contains(&d.name));
+    // Those dropped and created again for what they are themselves. A materialized view cannot be
+    // replaced, so one that uses a renamed sequence is too.
+    let taken = |n: &QualName| exists(b, n) || relation_exists(b, n);
+    let rebuilt = |m: &MaterializedView| uses_renamed(&m.dependencies);
+    let views = a.views.iter().filter(|(n, v)| b.views.get(*n).map_or_else(|| taken(n), |new| view_recreated(v, new)));
     let matviews = a
         .materialized_views
         .iter()
-        .filter(|(n, m)| b.materialized_views.get(*n).map_or_else(|| exists(b, n), |new| matview_recreated(m, new)));
+        .filter(|(n, m)| b.materialized_views.get(*n).map_or_else(|| taken(n), |new| rebuilt(m) || matview_recreated(m, new)));
     out.views.extend(views.map(|(n, _)| n.clone()).chain(matviews.map(|(n, _)| n.clone())));
     for (old, new, other) in [(&a.functions, &b.functions, &b.procedures), (&a.procedures, &b.procedures, &b.functions)] {
         let own = old.iter().filter(|(id, r)| new.get(*id).map_or_else(|| other.contains_key(*id), |n| routine_recreated(r, n)));
@@ -111,6 +124,10 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
     }
     way.names.extend(out.views.iter().cloned());
     way.routines.extend(out.routines.iter().cloned());
+    let replaced_views = a.views.values().filter(|v| uses_renamed(&v.dependencies));
+    out.replaced_views.extend(replaced_views.map(|v| v.name.clone()));
+    let replaced_routines = a.functions.values().chain(a.procedures.values()).filter(|r| uses_renamed(&r.dependencies));
+    out.replaced_routines.extend(replaced_routines.map(Routine::id));
     if way.names.is_empty() && way.columns.is_empty() && way.routines.is_empty() {
         return out;
     }
@@ -153,6 +170,51 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
             return out;
         }
     }
+}
+
+/// The sequences `change` drops, an identity's and those a dropped table or column owns included.
+fn dropped_sequences(change: &Change) -> &[QualName] {
+    match change {
+        Change::DropSequence(s) => std::slice::from_ref(&s.name),
+        Change::DropIdentity { sequence, .. } => std::slice::from_ref(sequence),
+        Change::DropTable { owned_sequences, .. } | Change::DropColumn { owned_sequences, .. } => owned_sequences,
+        _ => &[],
+    }
+}
+
+/// The sequences the planner renames before it creates the one that goes on from them, and drops
+/// after (`pgmig_plan`, "Sequences"): what uses one can be replaced in between. A sequence that
+/// several identities go on from, or that is kept, is not renamed.
+fn renamed_sequences(changes: &[Change]) -> BTreeSet<&QualName> {
+    let mut dropped = BTreeSet::new();
+    let mut continued: BTreeMap<&QualName, usize> = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for change in changes {
+        match change {
+            Change::DropSequence(s) => {
+                dropped.insert(&s.name);
+            }
+            Change::AddIdentity { continues: Some(from), .. } => *continued.entry(&from.name).or_default() += 1,
+            // Its new sequence is always one this diff creates.
+            Change::DropIdentity { sequence, continued_by: Some(_), .. } => {
+                out.insert(sequence);
+            }
+            _ => {}
+        }
+    }
+    out.extend(continued.into_iter().filter(|(name, n)| *n == 1 && dropped.contains(name)).map(|(name, _)| name));
+    out
+}
+
+/// Whether `m` has a relation called `name`, sequences and identities' sequences included.
+fn relation_exists(m: &Model, name: &QualName) -> bool {
+    m.tables.contains_key(name)
+        || m.views.contains_key(name)
+        || m.materialized_views.contains_key(name)
+        || m.sequences.contains_key(name)
+        || m.tables.values().any(|t| {
+            t.columns.iter().any(|c| c.identity.as_ref().is_some_and(|identity| identity.sequence_name(&t.name, &c.name) == *name))
+        })
 }
 
 /// Whether `m` has a relation (other than a sequence) or type called `name`.
