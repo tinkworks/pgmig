@@ -9,10 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use pgmig::locks::{Effects, StepKind, TableLock, keeps_values};
-use pgmig::{Conn, inspect, plan_with_kinds};
+use pgmig::{Change, Conn, PlanOptions, plan_with_kinds};
 
-use crate::corpus::{case_options, cases, changes_with_hints, read_opt, row_changes, same_as};
-use crate::support::{TestDb, postgres_dsn, shadow};
+use crate::support::{TestDb, postgres_dsn};
 
 /// What every case starts from: `t` is the table the steps are on.
 const SETUP: &str = "
@@ -396,59 +395,15 @@ fn every_kind_does_what_the_table_says() {
     assert!(wrong.is_empty(), "the lock table is wrong on Postgres {major}:{wrong}");
 }
 
-/// Every statement the corpus plans takes no stronger lock than its kind says, and rewrites and scans
-/// only if its kind does. Split into tests that run side by side, as the corpus itself is.
-const SHARDS: usize = 8;
-
-fn corpus_shard(shard: usize) {
-    if postgres_dsn().is_none() {
-        return;
-    }
-    let mut wrong = String::new();
-    for (_, (name, dir)) in cases().into_iter().enumerate().filter(|(i, _)| i % SHARDS == shard) {
-        if let Err(e) = check_corpus_case(&dir) {
-            wrong.push_str(&format!("\n== {name}\n{e}\n"));
-        }
-    }
-    assert!(wrong.is_empty(), "corpus plans do more than the lock table says:{wrong}");
-}
-
-macro_rules! corpus_shards {
-    ($($name:ident = $n:expr),* $(,)?) => {
-        $(#[test] fn $name() { corpus_shard($n); })*
-        /// A shard without a test would skip its cases.
-        #[test]
-        fn every_corpus_shard_has_a_test() {
-            assert_eq!([$($n),*], std::array::from_fn::<usize, SHARDS, _>(|i| i));
-        }
-    };
-}
-
-corpus_shards!(
-    corpus_shard_0 = 0,
-    corpus_shard_1 = 1,
-    corpus_shard_2 = 2,
-    corpus_shard_3 = 3,
-    corpus_shard_4 = 4,
-    corpus_shard_5 = 5,
-    corpus_shard_6 = 6,
-    corpus_shard_7 = 7,
-);
-
-fn check_corpus_case(dir: &std::path::Path) -> Result<(), String> {
+/// Every statement of a corpus case's plan takes no stronger lock than its kind says, and rewrites and scans
+/// only if its kind does. The corpus runner (`corpus::run_case`) calls this on Postgres with the changes it
+/// planned, and applies the same plan to its own target.
+pub fn check_corpus_plan(from_sql: &str, changes: &[Change], opts: &PlanOptions) -> Result<(), String> {
     let target = TestDb::new();
     let mut conn = target.connect();
     let major = major(&mut conn);
-    conn.batch(&read_opt(&dir.join("from.sql"))).map_err(|e| e.to_string())?;
-    let to_sql = read_opt(&dir.join("to.sql"));
-    let (mut sh, _shadow_db) = shadow();
-    sh.load(&to_sql).map_err(|e| e.to_string())?;
-    let a = inspect(&mut conn).map_err(|e| e.to_string())?;
-    let b = same_as(&a, &inspect(sh.conn()).map_err(|e| e.to_string())?)?;
-    let mut changes = changes_with_hints(&a, &b, &to_sql, &mut sh)?;
-    let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
-    changes.extend(rows);
-    let (plan, kinds) = plan_with_kinds(&changes, &case_options(dir)?).map_err(|e| e.to_string())?;
+    conn.batch(from_sql).map_err(|e| e.to_string())?;
+    let (plan, kinds) = plan_with_kinds(changes, opts).map_err(|e| e.to_string())?;
     assert_eq!(plan.statements.len(), kinds.len());
     for (i, (sql, kind)) in plan.statements.iter().zip(kinds).enumerate() {
         if plan.non_transactional.contains(&i) {
