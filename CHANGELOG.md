@@ -133,9 +133,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `data/not-null-no-default` and `data/set-not-null`. Objects are followed by their catalog
   identity, so a rename is not a drop; the `compat/*` and `data/*` rules leave alone what the
   migration file made itself.
+- `pgmig schema test` and `pgmig migrate test` (TST-1, TST-2, TST-3, #75) run tests written in SQL,
+  `.test.sql` files: `-- pgmig:test <name>` starts one, `-- pgmig:expect` says that a statement returns
+  true, certain rows or none, or fails with a SQLSTATE, and `-- pgmig:case` lines make a test
+  table-driven. A schema test runs in a fresh copy of the desired state. A migration test starts empty
+  and applies migrations with `-- pgmig:migrate <version>`, with data in between. Tests run in parallel
+  (`--parallel <n>`), each in its own database, and `--run <regex>` selects them. `examples/shop` is an
+  example. Library: `schema_test`, `migrate_test`, `SqlTestOptions`, `SqlTestReport`, also in `api` and
+  the C ABI.
 
 ### Changed
 
+- A directory of SQL files used as a desired state leaves out files named `*.test.sql`: they are tests.
 - Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
   `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.

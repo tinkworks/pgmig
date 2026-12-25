@@ -13,6 +13,7 @@ pub(crate) struct Loaded {
 }
 
 /// The `.sql` files directly in a directory in lexical order, or the path itself when it is a file.
+/// `.test.sql` files in the directory are tests of the state ([`crate::sql_test`]), not part of it.
 pub(crate) fn sql_files(path: &Path) -> Result<Vec<PathBuf>> {
     let io = |source| Error::Io { path: path.to_owned(), source };
     if !path.is_dir() {
@@ -21,7 +22,7 @@ pub(crate) fn sql_files(path: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path).map_err(io)? {
         let p = entry.map_err(io)?.path();
-        if p.extension().is_some_and(|e| e == "sql") {
+        if p.extension().is_some_and(|e| e == "sql") && !crate::test_file::is_test_file(&p) {
             files.push(p);
         }
     }

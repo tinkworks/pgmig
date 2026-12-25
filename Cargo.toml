@@ -47,6 +47,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 tokio = { version = "1", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = { version = "1", default-features = false }
+# `--run` of `schema test` and `migrate test`; pgmem already builds it.
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # `preserve_order`: JSON reports keep the field order of their structs when they pass through a `Value`.
 serde_json = { version = "1", default-features = false, features = ["std", "preserve_order"] }

@@ -49,6 +49,7 @@ pgmig-sql = { workspace = true }
 # Not used by the library (pgmem comes through pgmig-shadow): a direct optional dependency so the
 # integration tests can start a pgmem server as their target database when the feature is on.
 pgmem = { workspace = true, optional = true }
+regex = { workspace = true }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -28,4 +28,5 @@ mod schema_lint;
 mod schema_views;
 #[cfg(unix)]
 mod sources;
+mod sql_test;
 mod support;

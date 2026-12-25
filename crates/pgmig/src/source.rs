@@ -30,7 +30,7 @@ use crate::{
 pub(crate) const EXEC_PREFIX: &str = "exec:";
 
 /// Undoes what a part of a merged source set for its session (`SET search_path`, `SET ROLE`).
-const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL";
+pub(crate) const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL";
 
 /// Called after each statement of a source with its file and its index there.
 pub(crate) type AfterStatement<'a> = dyn FnMut(&mut Conn, &Path, &pgmig_sql::File, usize) -> Result<()> + 'a;

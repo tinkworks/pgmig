@@ -120,4 +120,5 @@ one-unit test pgmig::it corpus::shard_3 --range <last green sha>..<red sha> -- -
 - `crates/pgmig` — library surface (`schema_diff`, `schema_inspect`, `Source`, `ShadowSpec`) and the
   integration tests, including the corpus runner (`tests/it/corpus.rs`).
 - `apps/pgmig` — the `pgmig` CLI (package `pgmig-cli`); `lsp.rs`: the language server.
+- `examples/shop` — schema, migrations and `.test.sql` tests of both; `sql_test::the_example_suite_passes` runs them.
 - `corpus/` — diff corpus and `pgmem_known_failures.txt`.

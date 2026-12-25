@@ -48,6 +48,7 @@ mod search_path;
 mod sensitive;
 #[cfg(unix)]
 mod sources;
+mod sql_test;
 mod support;
 mod types;
 mod validate;

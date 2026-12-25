@@ -317,6 +317,71 @@ pgmig does not model that a copied statement needs (a default calling a function
 extension) fails with error code `rename_hint` and the statement that failed. Remove the hint then,
 or rename the object by hand.
 
+### Tests in SQL: `schema test` and `migrate test`
+
+`.test.sql` files hold tests of the desired state and of migrations. [examples/shop](examples/shop) is a
+complete example.
+
+```bash
+pgmig schema test tests/schema --to schema/            # each test in a fresh copy of the desired state
+pgmig migrate test tests/migrations --dir migrations   # each test in an empty database it migrates
+```
+
+```sql
+-- Statements before the first test run at the start of every test.
+INSERT INTO customers (id, email) VALUES (1, 'ada@example.com');
+
+-- pgmig:test an order is refused
+-- pgmig:case of nothing: customer=1 cents=0 code=23514
+-- pgmig:case of nobody: customer=9 cents=100 code=23503
+-- pgmig:expect error ${code}
+INSERT INTO orders (id, customer_id, cents) VALUES (1, ${customer}, ${cents});
+-- pgmig:expect true
+SELECT count(*) = 0 FROM orders;
+```
+
+A `-- pgmig:test <name>` line starts a test. Its statements run one after another, each committed by
+itself, and must not fail. `-- pgmig:expect` lines directly above a statement ask for more:
+
+| Expectation | The statement must |
+| --- | --- |
+| `true` | return one row with one column that is true (NULL is not). |
+| `error [SQLSTATE] [text]` | fail, with that SQLSTATE and that text in the message when they are given. |
+| `row <value> \| <value> ...` | return exactly the rows of these lines, one line for each, in this order (use `ORDER BY`). A value is the text the server prints; `NULL` is null, and `'NULL'`, `''` and `'a \| b'` are strings. |
+| `no rows` | return none. |
+
+`-- pgmig:case <name>: <key>=<value> ...` lines under the `test` line run the test once for each, with
+`${key}` replaced in its statements and expectations by the value as written. A value with spaces goes
+in single quotes, which stay: `name='Ada Lovelace'` puts a SQL string in. `$${` is left alone, since a
+dollar-quoted string can start there.
+
+In a migration test, `-- pgmig:migrate <version>` (a version, a file name or `latest`) applies the files up to
+and including that one as `migrate apply` does, `-- pgmig:assert` included, so data added before it
+meets the migration:
+
+```sql
+-- pgmig:test names are split
+-- pgmig:migrate 20260101000000
+INSERT INTO customers (id, email, name) VALUES (1, 'ada@example.com', 'Ada Lovelace');
+-- pgmig:migrate 20260201000000
+-- pgmig:expect row Ada | Lovelace
+SELECT first_name, last_name FROM customers;
+```
+
+- Tests run in parallel, one per CPU (`--parallel <n>`), each test and each case in a database of its own.
+  `--run <regex>` selects by name, `<test>` or `<test>/<case>`. A failing test exits `1`. A mistake in a test
+  file, or no test to run, is an error, and then no test runs.
+- With `--shadow <url>` the databases are made on that server with `CREATE DATABASE ... TEMPLATE`, so
+  the role must be allowed to. Roles and other objects of the whole server are shared by the tests, and
+  stay.
+- Test files can lie next to the schema: a directory of SQL files leaves its `.test.sql` files out of the
+  desired state. In a directory of tests, only the files directly in it run.
+- `migrate test` uses `tx_mode`, `before_sql`, `after_sql` and `revisions_schema` of `pgmig.toml`. The test's
+  own `SET` and `SET ROLE` do not reach the migrations. Checkpoints are not used: every migration runs.
+
+Library: `pgmig::schema_test`, `pgmig::migrate_test`, `SqlTestOptions`, `SqlTestReport`;
+`api::schema_test`, `api::migrate_test` and the C ABI methods of those names.
+
 ### Saved plans: `schema plan` and `schema apply --plan`
 
 `pgmig schema plan --url <db> --to <desired> --out plan.json` plans what `schema apply` would do

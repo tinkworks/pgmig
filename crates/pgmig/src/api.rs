@@ -19,8 +19,8 @@ use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DiagramSyntax, DownOptions, DriftCheck, Error, Expected, Guard,
     ImportLayout, ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs,
     MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
-    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint,
-    filter::PatternError,
+    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, SqlTestOptions, SqlTestReport, StatementPolicy, Suggestion, SumFile,
+    UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -161,6 +161,23 @@ impl ValidateResponse {
         self.diagnostics.is_empty()
     }
 }
+
+/// `schema test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaTestRequest {
+    /// The state each test gets a copy of; not a database.
+    pub desired: Source,
+    /// `.test.sql` files, or directories holding them.
+    pub tests: Vec<PathBuf>,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    #[serde(default)]
+    pub options: SqlTestOptions,
+}
+
+/// Failing tests are in the report, not an error.
+pub type SchemaTestResponse = SqlTestReport;
 
 /// `schema fmt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +421,26 @@ impl MigrateValidateResponse {
         self.diagnostics.is_empty()
     }
 }
+
+/// `migrate test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateTestRequest {
+    /// The migration directory.
+    pub dir: PathBuf,
+    /// `.test.sql` files, or directories holding them.
+    pub tests: Vec<PathBuf>,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    /// How migrations are applied: [`crate::migrate_test`] says which of these count.
+    #[serde(default)]
+    pub apply: ApplyOptions,
+    #[serde(default)]
+    pub options: SqlTestOptions,
+}
+
+/// Failing tests are in the report, not an error.
+pub type MigrateTestResponse = SqlTestReport;
 
 /// `migrate diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1478,6 +1515,11 @@ pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiErr
     }
 }
 
+/// [`crate::schema_test`].
+pub fn schema_test(req: &SchemaTestRequest) -> Result<SchemaTestResponse, ApiError> {
+    Ok(crate::schema_test(&req.desired, &req.tests, &req.shadow, &req.options)?)
+}
+
 /// [`crate::schema_fmt`].
 pub fn schema_fmt(req: &FmtRequest) -> Result<FmtResponse, ApiError> {
     Ok(crate::schema_fmt(&req.source, req.check)?)
@@ -1497,6 +1539,11 @@ pub fn migrate_validate(req: &MigrateValidateRequest) -> Result<MigrateValidateR
         Err(e) if is_diagnostic(&e) => Ok(MigrateValidateResponse { diagnostics: vec![ApiError::from(&e)], replayed: false }),
         Err(e) => Err(e.into()),
     }
+}
+
+/// [`crate::migrate_test`].
+pub fn migrate_test(req: &MigrateTestRequest) -> Result<MigrateTestResponse, ApiError> {
+    Ok(crate::migrate_test(&req.dir, &req.tests, &req.shadow, &req.apply, &req.options)?)
 }
 
 /// [`crate::migrate_diff`].
@@ -1758,6 +1805,22 @@ mod tests {
         round_trip(&CleanPlanRequest { target: "host=localhost".into(), options: options() });
         let req: CleanPlanRequest = serde_json::from_str(r#"{"target":"host=localhost"}"#).expect("request");
         assert_eq!(req.options, Options::default());
+        let test_options = SqlTestOptions { run: Some("^users".into()), parallel: Some(2) };
+        round_trip(&SchemaTestRequest {
+            desired: Source::Sql("s.sql".into()),
+            tests: vec!["tests/".into()],
+            shadow: pg_spec(),
+            options: test_options.clone(),
+        });
+        round_trip(&MigrateTestRequest {
+            dir: "migrations".into(),
+            tests: vec!["tests/".into()],
+            shadow: pg_spec(),
+            apply: ApplyOptions::default(),
+            options: test_options,
+        });
+        let req: MigrateTestRequest = serde_json::from_str(r#"{"dir":"m","tests":["t"]}"#).expect("request");
+        assert_eq!((req.shadow, req.apply, req.options), (ShadowSpec::Pgmem, ApplyOptions::default(), SqlTestOptions::default()));
         round_trip(&MigrateHashRequest { dir: "migrations".into() });
         round_trip(&MigrateValidateRequest { dir: "migrations".into(), shadow: None });
         round_trip(&MigrateValidateRequest { dir: "migrations".into(), shadow: Some(pg_spec()) });

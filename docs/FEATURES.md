@@ -198,9 +198,9 @@ Rules (ID = `category/name`):
 
 | ID | Feature | Milestone |
 |---|---|---|
-| TST-1 | Schema tests in `.test.sql` files: run SQL against a fresh copy of the desired state and assert results, expected errors, or boolean conditions; table-driven cases; parallel by default. | M6 |
-| TST-2 | Migration tests: migrate to a version, seed data, migrate further, assert the data survived. | M6 |
-| TST-3 | `--run <regex>` to select tests. | M6 |
+| TST-1 | Schema tests in `.test.sql` files: run SQL against a fresh copy of the desired state and assert results, expected errors, or boolean conditions; table-driven cases; parallel by default. Done: `schema test`. | M6 |
+| TST-2 | Migration tests: migrate to a version, seed data, migrate further, assert the data survived. Done: `migrate test`. | M6 |
+| TST-3 | `--run <regex>` to select tests. Done. | M6 |
 | TST-4 | Plan profiling against real Postgres: locks taken, rewrites, and duration per statement, with bounds in tests. | M8 |
 
 ## 10. Configuration

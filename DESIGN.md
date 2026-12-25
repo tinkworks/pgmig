@@ -583,6 +583,23 @@ that can never work should fail the first run, not the first drift. A failed del
 whoever waits for the post would otherwise not learn that it is missing. The HTTP client is that of
 remote migration directories, in the same crate feature.
 
+## Tests in SQL
+
+`schema test` and `migrate test` run `.test.sql` files (TST-1 to TST-3; the README has the format). They
+are SQL with `-- pgmig:` directives, like every other input. All files are parsed and checked before a
+database is opened, and an unknown or misplaced directive is an error, so that a typo never leaves a
+test that checks nothing.
+
+- **Isolation.** The desired state is loaded once and each test gets a `Shadow::fork` of it, not a
+  transaction to roll back: a test can commit, and can expect an error without a savepoint. Forks are
+  made one at a time (a Postgres template must have no other session) and used in parallel.
+- **Migrations.** `-- pgmig:migrate` goes through the apply engine, not the shadow's replay, so
+  transactions, hooks, assertions and the revisions table behave as in production. The session is reset
+  around it, because a real apply has a connection of its own. Checkpoints are off: one would stand in for
+  the migrations under test.
+- **Cases** are text replacement, which also works where SQL takes no parameter (a type, a column name,
+  an expected SQLSTATE).
+
 ## Configuration
 
 `pgmig.toml`, TOML so it needs no new language:
