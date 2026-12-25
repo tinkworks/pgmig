@@ -19,7 +19,8 @@ use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DiagramSyntax, DownOptions, DriftCheck, Error, Expected, Guard,
     ImportLayout, ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs,
     MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
-    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint,
+    filter::PatternError,
 };
 
 /// `schema diff`.
@@ -276,6 +277,17 @@ pub struct CleanPlanResponse {
 pub struct ApplyRequest {
     pub target: String,
     pub plan: Plan,
+    /// Rules the plan must pass before anything runs; one that denies it is a `policy_denied` error.
+    #[serde(default, skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
+}
+
+/// Check a plan against a policy as [`apply`] would now, and run nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPolicyRequest {
+    pub plan: Plan,
+    pub policy: StatementPolicy,
 }
 
 pub type ApplyResponse = ApplyReport;
@@ -304,6 +316,9 @@ pub struct SchemaPlanRequest {
 pub struct ApplySavedRequest {
     pub target: String,
     pub plan: SavedPlan,
+    /// As [`ApplyRequest::policy`].
+    #[serde(default, skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
 }
 
 pub type ApplySavedResponse = SavedApplied;
@@ -870,6 +885,9 @@ pub enum ErrorCode {
     /// `migrate down` was not run: irreversible steps, data it would destroy, a database that is not
     /// as the history says, or a history it cannot trust. Nothing was changed.
     DownBlocked,
+    /// A policy rule denies the statements about to run (their number, their kinds, the time); nothing
+    /// was run. `migrate down` reports it as a blocker of its `down_blocked`.
+    PolicyDenied,
     /// `verify`: the plan, applied in a shadow database to a copy of the current state, failed or
     /// did not make the desired state; the target was not changed and no migration was written. `verify` says which.
     VerifyFailed,
@@ -943,6 +961,7 @@ impl ErrorCode {
             ErrorCode::SchemaMigrationsVersion => "schema_migrations_version",
             ErrorCode::NeedsForce => "needs_force",
             ErrorCode::DownBlocked => "down_blocked",
+            ErrorCode::PolicyDenied => "policy_denied",
             ErrorCode::VerifyFailed => "verify_failed",
             ErrorCode::SavedPlan => "saved_plan",
             ErrorCode::PlanStale => "plan_stale",
@@ -1131,6 +1150,7 @@ impl From<&Error> for ApiError {
             Error::SchemaMigrationsVersion { path, .. } => err(ErrorCode::SchemaMigrationsVersion).at(path, None),
             Error::NeedsForce { .. } => err(ErrorCode::NeedsForce),
             Error::DownBlocked { .. } => err(ErrorCode::DownBlocked),
+            Error::PolicyDenied { .. } => err(ErrorCode::PolicyDenied),
             Error::VerifyFailed { remaining } => {
                 let mut e = err(ErrorCode::VerifyFailed);
                 e.verify =
@@ -1376,6 +1396,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::SchemaMigrationsVersion { .. }
         | Error::NeedsForce { .. }
         | Error::DownBlocked { .. }
+        | Error::PolicyDenied { .. }
         | Error::VerifyFailed { .. }
         | Error::VerifyStatement { .. }
         | Error::VerifySetup { .. }
@@ -1599,13 +1620,19 @@ pub fn schema_plan(req: &SchemaPlanRequest) -> Result<SavedPlan, ApiError> {
     Ok(crate::schema_plan_saved(&req.target, &req.desired, &req.shadow, &req.options, req.verify)?)
 }
 
+/// [`crate::check_plan_policy`].
+pub fn check_policy(req: &CheckPolicyRequest) -> Result<(), ApiError> {
+    Ok(crate::check_plan_policy(&req.policy, &req.plan)?)
+}
+
 /// [`crate::check_saved`]: refuses a plan that is malformed or stale, and changes nothing.
 pub fn schema_check_saved(req: &ApplySavedRequest) -> Result<(), ApiError> {
     Ok(crate::check_saved(&req.target, &req.plan)?)
 }
 
-/// [`crate::apply_saved`].
+/// [`crate::check_plan_policy`], then [`crate::apply_saved`].
 pub fn apply_saved(req: &ApplySavedRequest) -> Result<ApplySavedResponse, ApiError> {
+    crate::check_plan_policy(&req.policy, &req.plan.plan)?;
     Ok(crate::apply_saved(&req.target, &req.plan)?)
 }
 
@@ -1614,8 +1641,9 @@ pub fn schema_verify(req: &VerifyRequest) -> Result<(), ApiError> {
     Ok(crate::schema_verify(&req.target, &req.desired, &req.plan, &req.shadow, &req.options)?)
 }
 
-/// [`crate::apply`].
+/// [`crate::check_plan_policy`], then [`crate::apply`].
 pub fn apply(req: &ApplyRequest) -> Result<ApplyResponse, ApiError> {
+    crate::check_plan_policy(&req.policy, &req.plan)?;
     Ok(crate::apply(&req.target, &req.plan)?)
 }
 
@@ -1681,7 +1709,12 @@ mod tests {
             shadow: ShadowSpec::Pgmem,
             options: Options::default(),
         });
-        round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan() });
+        let json = round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan(), policy: StatementPolicy::default() });
+        assert!(!json.contains("policy"), "{json}");
+        let policy: StatementPolicy =
+            serde_json::from_str(r#"{"rules":{"cap":{"max_statements":2,"between":"08:00-18:00"}}}"#).expect("policy");
+        round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan(), policy: policy.clone() });
+        round_trip(&CheckPolicyRequest { plan: plan(), policy });
         round_trip(&SchemaPlanRequest {
             target: "t".into(),
             desired: Source::Sql("s.sql".into()),
@@ -1933,6 +1966,7 @@ mod tests {
             SchemaMigrationsVersion,
             NeedsForce,
             DownBlocked,
+            PolicyDenied,
         ] {
             assert_eq!(serde_json::to_string(&code).expect("serialize"), format!("\"{}\"", code.as_str()));
         }

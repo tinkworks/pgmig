@@ -84,7 +84,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | DEC-2 | `--dry-run`: print the plan and run pre-checks without changing anything. | M1 |
 | DEC-3 | `--auto-approve`, and a review policy that auto-approves only when lint finds nothing at or above a chosen severity. In a non-interactive shell, anything not approved by policy fails. | M2 |
 | DEC-4 | Saved plans: `schema plan` writes a plan file containing SQL plus the from- and to-fingerprints. `schema apply --plan` runs it only if the target's fingerprint still matches, so the reviewed SQL is exactly the executed SQL. | M5 |
-| DEC-5 | Pre-apply policy checks: deny or allow rules over the planned statements (for example a cap on statements, or no index builds in a time window). | M6 |
+| DEC-5 | Pre-apply policy checks: deny or allow rules over the planned statements (for example a cap on statements, or no index builds in a time window). Done: `[policy.rules.<name>]` with `deny`, `allow` or `max_statements`, limited by `between` and `days`; checked before `schema apply`, `schema clean`, `migrate apply` and `migrate down` run anything. | M6 |
 | DEC-6 | `schema clean`: drop every object in a database, with confirmation. For local use. | M2 |
 | DEC-7 | Schema lint: rules that judge the desired state itself (naming, missing primary keys, unindexed foreign keys). | M4 |
 

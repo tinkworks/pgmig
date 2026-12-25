@@ -89,6 +89,7 @@ fn dispatch(method: &str, params: Value) -> Result<Value, ApiError> {
         "schema_plan" => call(params, api::schema_plan),
         "schema_check_saved" => call(params, api::schema_check_saved),
         "schema_verify" => call(params, api::schema_verify),
+        "check_policy" => call(params, api::check_policy),
         "apply" => call(params, api::apply),
         "apply_saved" => call(params, api::apply_saved),
         "migrate_hash" => call(params, api::migrate_hash),
@@ -348,6 +349,7 @@ mod tests {
             "migrate_down",
             "drift_check",
             "config_validate",
+            "check_policy",
         ] {
             let out = envelope(&handle_request(&format!(r#"{{"method":"{method}","params":{{}}}}"#)));
             let message = out["error"]["message"].as_str().unwrap_or_default().to_owned();
