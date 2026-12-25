@@ -127,3 +127,7 @@ one-unit test pgmig::it corpus::shard_3 --range <last green sha>..<red sha> -- -
 - `apps/pgmig` — the `pgmig` CLI (package `pgmig-cli`); `lsp.rs`: the language server.
 - `examples/shop` — schema, migrations and `.test.sql` tests of both; `sql_test::the_example_suite_passes` runs them.
 - `corpus/` — diff corpus and `pgmem_known_failures.txt`.
+- `ci-verdict.toml` — which paths need the Rust checks and which need none; the `policy` job checks it, and `ci.yml` runs every
+  job whatever it says.
+- `mek/pull-request.js` — what mek (tinkworks/mek) checks on a pull request beside `ci.yml`: `repoRules`, and `lockRules`,
+  skipped when only paths that need no check changed. Nothing requires mek's checks.
