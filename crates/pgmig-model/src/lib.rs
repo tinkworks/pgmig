@@ -11,7 +11,8 @@
 //! the maps of a [`Model`] are lists of their objects in key order (each object carries its own
 //! name, and a `QualName` cannot be a JSON object key). Text the server printed stays a string.
 //! `views`, `materialized_views`, `functions` and `procedures` are left out when empty, so a model
-//! without them keeps the JSON it had; JSON without them reads as empty maps.
+//! without them keeps the JSON it had; JSON without them reads as empty maps. A table's `triggers`
+//! follow the same rule.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -562,6 +563,10 @@ pub struct Table {
     /// `relreplident`: the table's replica identity. Absent from older JSON: [`ReplicaIdentity::Default`].
     #[serde(default, skip_serializing_if = "ReplicaIdentity::is_default")]
     pub replica_identity: ReplicaIdentity,
+    /// Triggers on the table that the user created (not internal or partition-cloned triggers), by
+    /// name. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
 }
 
 /// A table's replica identity (`pg_class.relreplident` and, for `Index`, the index marked
@@ -712,6 +717,10 @@ impl Table {
     pub fn index(&self, name: &str) -> Option<&Index> {
         self.indexes.iter().find(|i| i.name == name)
     }
+
+    pub fn trigger(&self, name: &str) -> Option<&Trigger> {
+        self.triggers.iter().find(|trigger| trigger.name == name)
+    }
 }
 
 /// An index no constraint owns. Its body is [`Index::definition`], as the server prints it; the
@@ -736,6 +745,80 @@ pub struct Index {
     /// Absent from older JSON, and left out of it when false: not partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+}
+
+/// A trigger on a table or partitioned table (`pg_trigger`), excluding internal triggers and the
+/// copies Postgres clones to partitions (`tgisinternal = false`, `tgparentid = 0`). Its body is
+/// [`Trigger::definition`], as the server prints it; the other fields are read from the catalog
+/// alongside it so the planner can order steps and set the enabled state.
+///
+/// The definition comes from `pg_get_triggerdef(oid, true)`: timing, events, `UPDATE OF` columns,
+/// row or statement, `WHEN`, transition tables and constraint-trigger clauses (`CONSTRAINT`,
+/// `FROM`, `DEFERRABLE`, `INITIALLY`) are all in that text. pgmem 0.2.0 drops transition tables
+/// (tinkworks/pgmem#393) and constraint-trigger metadata (tinkworks/pgmem#394), so those
+/// definitions round-trip on Postgres only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub name: String,
+    /// `pg_get_triggerdef(oid, true)`: the whole `CREATE [CONSTRAINT] TRIGGER ...` statement.
+    pub definition: String,
+    /// `pg_trigger.tgenabled`: enabled in origin/local sessions (the default), disabled, enabled
+    /// only in replica sessions, or always. Absent from older JSON: [`TriggerEnabled::Origin`].
+    #[serde(default)]
+    pub enabled: TriggerEnabled,
+    /// The function the trigger executes (`pg_trigger.tgfoid`), by signature: a trigger function
+    /// takes no arguments. Used to order creating and dropping triggers around their function;
+    /// derived from the definition, so not compared by the diff or the fingerprint.
+    pub function: RoutineId,
+    /// `obj_description` of the trigger.
+    pub comment: Option<String>,
+    /// The modeled objects the trigger's `UPDATE OF` columns, `WHEN` condition and `FROM` relation
+    /// depend on, from `pg_depend` (the trigger's own table and function omitted), by name with the
+    /// referenced columns. Used to order plan steps and `schema clean`; not compared by the diff or
+    /// the fingerprint. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A trigger's enabled state (`pg_trigger.tgenabled`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerEnabled {
+    /// `O`: enabled in origin and local sessions (the default).
+    #[default]
+    Origin,
+    /// `D`: disabled.
+    Disabled,
+    /// `R`: enabled only in replica sessions.
+    Replica,
+    /// `A`: enabled always.
+    Always,
+}
+
+impl TriggerEnabled {
+    pub fn from_catalog(code: &str) -> Option<TriggerEnabled> {
+        match code {
+            "O" => Some(TriggerEnabled::Origin),
+            "D" => Some(TriggerEnabled::Disabled),
+            "R" => Some(TriggerEnabled::Replica),
+            "A" => Some(TriggerEnabled::Always),
+            _ => None,
+        }
+    }
+
+    /// The `ALTER TABLE ...` action that sets this state on a trigger.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            TriggerEnabled::Origin => "ENABLE",
+            TriggerEnabled::Disabled => "DISABLE",
+            TriggerEnabled::Replica => "ENABLE REPLICA",
+            TriggerEnabled::Always => "ENABLE ALWAYS",
+        }
+    }
+
+    pub fn is_origin(&self) -> bool {
+        matches!(self, TriggerEnabled::Origin)
+    }
 }
 
 /// `pg_constraint.contype`.
@@ -1601,6 +1684,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1754,6 +1838,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
         let want = r#"{
@@ -2015,4 +2100,59 @@ mod tests {
             ["security_barrier=true", "check_option=local"]
         );
     }
+    #[test]
+    fn triggers_round_trip_through_json_and_older_json_reads_without_them() {
+        let mut m = Model::empty_database();
+        let t = QualName::new("public", "t");
+        let trigger = Trigger {
+            name: "audit".into(),
+            definition: "CREATE TRIGGER audit AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION app.trg()".into(),
+            enabled: TriggerEnabled::Disabled,
+            function: RoutineId::new(QualName::new("app", "trg"), vec![]),
+            comment: Some("audits".into()),
+            dependencies: vec![Dependency { name: t.clone(), columns: vec!["id".into()] }],
+        };
+        let table = Table {
+            name: t.clone(),
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            indexes: vec![],
+            partition_key: None,
+            partition_of: None,
+            inherited: Default::default(),
+
+            reloptions: Vec::new(),
+            replica_identity: Default::default(),
+            unlogged: false,
+            triggers: vec![trigger.clone()],
+        };
+        m.tables.insert(t.clone(), table);
+        let json = serde_json::to_string(&m).expect("serialize");
+        assert!(json.contains(r#""triggers":[{"name":"audit""#), "{json}");
+        assert!(json.contains(r#""enabled":"disabled""#), "{json}");
+        assert!(json.contains(r#""function":{"name":{"schema":"app","name":"trg"},"args":[]}"#), "{json}");
+        let back: Model = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        // The default enabled state serializes as origin and older JSON reads as origin.
+        let origin = Trigger { enabled: TriggerEnabled::Origin, comment: None, dependencies: Vec::new(), ..trigger };
+        assert_eq!(serde_json::to_value(&origin).expect("json")["enabled"], "origin");
+        // A table without triggers and older JSON without the field leave it out/empty.
+        let plain = Model::empty_database();
+        assert!(!serde_json::to_string(&plain).expect("json").contains("triggers"));
+        let old: Model = serde_json::from_str(r#"{"schemas":[],"tables":[{"name":{"schema":"public","name":"t"},"columns":[],"comment":null,"constraints":[],"indexes":[]}],"enums":[],"sequences":[]}"#).expect("old");
+        assert!(old.tables[&t].triggers.is_empty());
+    }
+
+    #[test]
+    fn trigger_enabled_states_map_from_catalog_codes() {
+        assert_eq!(TriggerEnabled::from_catalog("O"), Some(TriggerEnabled::Origin));
+        assert_eq!(TriggerEnabled::from_catalog("D"), Some(TriggerEnabled::Disabled));
+        assert_eq!(TriggerEnabled::from_catalog("R"), Some(TriggerEnabled::Replica));
+        assert_eq!(TriggerEnabled::from_catalog("A"), Some(TriggerEnabled::Always));
+        assert_eq!(TriggerEnabled::from_catalog("?"), None);
+        assert_eq!(TriggerEnabled::default(), TriggerEnabled::Origin);
+        assert!(TriggerEnabled::Origin.is_origin() && !TriggerEnabled::Disabled.is_origin());
+    }
+
 }

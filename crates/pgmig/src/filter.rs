@@ -8,7 +8,8 @@
 //! Views, materialized views, functions and procedures are objects of their own kind (a pattern
 //! without a kind matches them too, and a schema includes them); a materialized view's indexes are
 //! part of it and follow the materialized view. Only tables have column patterns. A routine's
-//! pattern names its schema and name (all its overloads follow it).
+//! pattern names its schema and name (all its overloads follow it). Triggers belong to their table
+//! and follow it (and a column exclusion drops a trigger that depends on the excluded column).
 //!
 //! An object is managed when it is included and not excluded:
 //!
@@ -358,6 +359,10 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
         t.columns.retain(|c| !gone.contains(&c.name));
         t.constraints.retain(|c| !uses(&c.columns));
         t.indexes.retain(|i| !uses(&i.columns));
+        let table_name = t.name.clone();
+        t.triggers.retain(|trigger| {
+            !trigger.dependencies.iter().any(|dep| dep.name == table_name && uses(&dep.columns))
+        });
         let keep = &inherited_indexes[&t.name];
         t.inherited.indexes = std::mem::take(&mut t.inherited.indexes)
             .into_iter()
@@ -803,6 +808,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -818,6 +824,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });
@@ -982,6 +989,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         m.tables.insert(parent.name.clone(), parent);
         let partition = Table {
@@ -1000,6 +1008,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         m.tables.insert(partition.name.clone(), partition);
 
@@ -1073,6 +1082,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         let mut m = Model::empty_database();
         let root = table(

@@ -14,7 +14,7 @@
 //!   managed table, with what those need. Other unmanaged objects are not copied, so one that uses
 //!   something pgmig does not model cannot break setup; and dropping a managed table an unmanaged
 //!   table references fails verification as it fails for real. Objects pgmig does not model
-//!   (policies, triggers, ...) are not copied; a statement that needs one fails setup
+//!   (policies, ...) are not copied; a statement that needs one fails setup
 //!   ([`Error::VerifySetup`]).
 //!
 //! Then the plan under test runs as it would for real: a [`Plan`] unit by unit, a transactional one

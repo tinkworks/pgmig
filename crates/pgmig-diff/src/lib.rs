@@ -166,6 +166,16 @@
 //! is another signature, so the old one is dropped and the new one created. Comments plan
 //! `COMMENT ON FUNCTION` / `COMMENT ON PROCEDURE`.
 //!
+//! # Triggers
+//!
+//! Triggers are compared by table and name. A changed definition (timing, events, `UPDATE OF`
+//! columns, row/statement, `WHEN`, transition tables, constraint clauses or trigger function) is
+//! planned as `DROP TRIGGER` then `CREATE TRIGGER`; a changed enabled state alone is
+//! [`Change::AlterTriggerEnabled`]. A new trigger is created enabled in origin sessions, so a new
+//! trigger whose desired state is disabled, replica-only or always is created and then altered.
+//! Comments plan `COMMENT ON TRIGGER name ON table`. Triggers are created after their table and
+//! function and dropped before their function; dropping a table drops its triggers with it.
+//!
 //! # Extensions
 //!
 //! Extensions are compared by name and schema only — never by version
@@ -229,7 +239,8 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
-    Sequence, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    Sequence, StorageMode, Table, Trigger, TriggerEnabled, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index,
+    quote_ident,
 };
 
 mod partitions;
@@ -279,6 +290,11 @@ pub enum CommentTarget {
     Function(RoutineId),
     /// A procedure by its signature.
     Procedure(RoutineId),
+    /// A trigger by its table and name.
+    Trigger {
+        table: QualName,
+        name: String,
+    },
 }
 
 /// Where [`Change::AddEnumValue`] puts the new value.
@@ -394,6 +410,22 @@ pub enum Change {
     ReplaceProcedure {
         from: Routine,
         to: Routine,
+    },
+    /// `CREATE TRIGGER` from the server's `pg_get_triggerdef` definition.
+    CreateTrigger {
+        table: QualName,
+        trigger: Trigger,
+    },
+    /// `DROP TRIGGER name ON table`; `trigger` is the trigger as it was.
+    DropTrigger {
+        table: QualName,
+        trigger: Trigger,
+    },
+    /// `ALTER TABLE table ENABLE|DISABLE|ENABLE REPLICA|ENABLE ALWAYS TRIGGER name`.
+    AlterTriggerEnabled {
+        table: QualName,
+        name: String,
+        enabled: TriggerEnabled,
     },
     AddColumn {
         table: QualName,
@@ -843,6 +875,9 @@ change_kinds! {
     CreateProcedure => "create_procedure",
     DropProcedure => "drop_procedure",
     ReplaceProcedure => "replace_procedure",
+    CreateTrigger => "create_trigger",
+    DropTrigger => "drop_trigger",
+    AlterTriggerEnabled => "alter_trigger_enabled",
     AddColumn => "add_column",
     DropColumn => "drop_column",
     AlterColumnType => "alter_column_type",
@@ -951,6 +986,8 @@ impl Change {
                 r.id().to_string()
             }
             Change::ReplaceFunction { to, .. } | Change::ReplaceProcedure { to, .. } => to.id().to_string(),
+            Change::CreateTrigger { table, trigger } | Change::DropTrigger { table, trigger } => col(table, &trigger.name),
+            Change::AlterTriggerEnabled { table, name, .. } => col(table, name),
             Change::SetTablePersistence { table, .. }
             | Change::AlterTableOptions { table, .. }
             | Change::AlterReplicaIdentity { table, .. } => table.to_string(),
@@ -1022,6 +1059,7 @@ impl Change {
                 CommentTarget::MaterializedView(m) => format!("materialized view {m}"),
                 CommentTarget::Function(f) => format!("function {f}"),
                 CommentTarget::Procedure(p) => format!("procedure {p}"),
+                CommentTarget::Trigger { table, name } => format!("trigger {}", col(table, name)),
             },
         }
     }
@@ -1313,6 +1351,15 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                         from: ReplicaIdentity::Default,
                         to: table.replica_identity.clone(),
                     });
+                }
+                for trigger in &table.triggers {
+                    create_trigger(name, trigger, &mut changes);
+                    set_comment(
+                        CommentTarget::Trigger { table: name.clone(), name: trigger.name.clone() },
+                        None,
+                        trigger.comment.as_ref(),
+                        &mut changes,
+                    );
                 }
             }
             Some(old) => diff_table(old, table, &|c| owned(name, Some(c)), &mut changes),
@@ -2302,6 +2349,53 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
     for o in a.indexes.iter().filter(|o| b.index(&o.name).is_none()) {
         changes.push(Change::DropIndex { table: table.clone(), index: o.clone() });
     }
+    diff_triggers(a, b, table, changes);
+}
+
+/// Trigger changes on a kept table: create and drop; a definition change drops and creates the
+/// trigger again, an enabled-state change alone is `ALTER TABLE ... TRIGGER`, and comments follow
+/// the trigger.
+fn diff_triggers(a: &Table, b: &Table, table: &QualName, changes: &mut Vec<Change>) {
+    for trigger in &b.triggers {
+        let target = CommentTarget::Trigger { table: table.clone(), name: trigger.name.clone() };
+        match a.trigger(&trigger.name) {
+            None => {
+                create_trigger(table, trigger, changes);
+                set_comment(target, None, trigger.comment.as_ref(), changes);
+            }
+            Some(old) if old.definition != trigger.definition => {
+                changes.push(Change::DropTrigger { table: table.clone(), trigger: old.clone() });
+                create_trigger(table, trigger, changes);
+                set_comment(target, None, trigger.comment.as_ref(), changes);
+            }
+            Some(old) => {
+                if old.enabled != trigger.enabled {
+                    changes.push(Change::AlterTriggerEnabled {
+                        table: table.clone(),
+                        name: trigger.name.clone(),
+                        enabled: trigger.enabled,
+                    });
+                }
+                set_comment(target, old.comment.as_ref(), trigger.comment.as_ref(), changes);
+            }
+        }
+    }
+    for old in a.triggers.iter().filter(|t| b.trigger(&t.name).is_none()) {
+        changes.push(Change::DropTrigger { table: table.clone(), trigger: old.clone() });
+    }
+}
+
+/// Emit the create for `trigger`, and the enabled-state alter when its desired state is not the
+/// origin default a new trigger starts with.
+fn create_trigger(table: &QualName, trigger: &Trigger, changes: &mut Vec<Change>) {
+    changes.push(Change::CreateTrigger { table: table.clone(), trigger: trigger.clone() });
+    if trigger.enabled != TriggerEnabled::Origin {
+        changes.push(Change::AlterTriggerEnabled {
+            table: table.clone(),
+            name: trigger.name.clone(),
+            enabled: trigger.enabled,
+        });
+    }
 }
 
 /// The storage and compression changes for a new column.
@@ -2416,6 +2510,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
         m
@@ -2553,6 +2648,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
         m
@@ -2737,6 +2833,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         }
     }
 
@@ -3289,6 +3386,7 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    triggers: Vec::new(),
                 },
             );
         }
@@ -3606,6 +3704,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -3700,7 +3799,31 @@ mod tests {
             Change::SetComment { target: CommentTarget::Type(e), comment: None },
             Change::SetComment { target: CommentTarget::Sequence(s), comment: None },
             Change::SetComment { target: CommentTarget::Constraint { table: t.clone(), name: "t_pkey".into() }, comment: None },
-            Change::SetComment { target: CommentTarget::Index { table: t, name: "t_n_idx".into() }, comment: Some("i".into()) },
+            Change::SetComment { target: CommentTarget::Index { table: t.clone(), name: "t_n_idx".into() }, comment: Some("i".into()) },
+            Change::CreateTrigger {
+                table: t.clone(),
+                trigger: Trigger {
+                    name: "audit".into(),
+                    definition: "CREATE TRIGGER audit AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg()".into(),
+                    enabled: TriggerEnabled::Origin,
+                    function: RoutineId::new(QualName::new("public", "trg"), vec![]),
+                    comment: Some("audits".into()),
+                    dependencies: vec![pgmig_model::Dependency { name: t.clone(), columns: vec!["id".into()] }],
+                },
+            },
+            Change::DropTrigger {
+                table: t.clone(),
+                trigger: Trigger {
+                    name: "audit".into(),
+                    definition: "CREATE TRIGGER audit AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg()".into(),
+                    enabled: TriggerEnabled::Disabled,
+                    function: RoutineId::new(QualName::new("public", "trg"), vec![]),
+                    comment: None,
+                    dependencies: vec![],
+                },
+            },
+            Change::AlterTriggerEnabled { table: t.clone(), name: "audit".into(), enabled: TriggerEnabled::Replica },
+            Change::SetComment { target: CommentTarget::Trigger { table: t.clone(), name: "audit".into() }, comment: None },
         ]
         .into_iter()
         .chain(domain_and_composite_changes())
@@ -3984,6 +4107,9 @@ mod tests {
             Change::CreateProcedure(_) => 75,
             Change::DropProcedure(_) => 76,
             Change::ReplaceProcedure { .. } => 77,
+            Change::CreateTrigger { .. } => 78,
+            Change::DropTrigger { .. } => 79,
+            Change::AlterTriggerEnabled { .. } => 80,
         }
     }
 
@@ -3991,7 +4117,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..78).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..81).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4316,6 +4442,7 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    triggers: Vec::new(),
                 }
             },
         );
@@ -4337,6 +4464,7 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    triggers: Vec::new(),
                 },
             );
         }
@@ -4360,6 +4488,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
     }

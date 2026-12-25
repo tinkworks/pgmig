@@ -34,6 +34,7 @@ mod saved_plan;
 mod schema_migrations;
 mod search_path;
 mod support;
+mod triggers;
 mod types;
 mod validate;
 mod verify;

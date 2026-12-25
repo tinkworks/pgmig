@@ -1,0 +1,4 @@
+CREATE TABLE public.t (id integer);
+CREATE TABLE public.ref (id integer PRIMARY KEY);
+CREATE FUNCTION public.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE CONSTRAINT TRIGGER trg_const AFTER INSERT ON public.t FROM public.ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION public.trg();

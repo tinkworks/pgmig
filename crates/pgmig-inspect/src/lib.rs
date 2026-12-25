@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use pgmig_model::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
-    ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
-    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
-    quote_literal,
+    ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, RoutineId, Schema, Sequence, SequenceOptions,
+    StorageMode, Table, Trigger, TriggerEnabled, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index,
+    partition_column_differs, quote_literal,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -202,6 +202,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
                 unlogged,
                 reloptions,
                 replica_identity,
+                triggers: Vec::new(),
             },
         );
     }
@@ -421,6 +422,7 @@ fn inspect_catalog(conn: &mut Conn) -> Result<Model> {
 
     inspect_views(conn, &mut model, &mut attnames)?;
     inspect_routines(conn, &mut model)?;
+    inspect_triggers(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
@@ -446,6 +448,117 @@ fn has_objects_in_schema(model: &Model, schema: &str) -> bool {
         || model.functions.keys().any(|n| n.name.schema == schema)
         || model.procedures.keys().any(|n| n.name.schema == schema)
         || model.extensions.values().any(|e| e.schema == schema)
+}
+
+/// Triggers on user tables and partitioned tables: their definitions, enabled state, trigger
+/// function, comment and catalog dependencies.
+///
+/// Internal triggers (`tgisinternal`, such as foreign-key triggers) and the copies Postgres clones
+/// to partitions (`tgparentid <> 0`) are left out: a trigger on a partitioned table is modeled once
+/// on the parent, and Postgres clones, drops and enables it on its partitions itself.
+///
+/// Constraint-trigger clauses and transition tables are what `pg_get_triggerdef` prints. pgmem
+/// 0.2.0 drops transition tables (tinkworks/pgmem#393) and constraint-trigger metadata
+/// (tinkworks/pgmem#394); there those definitions print without them (see `corpus/triggers/`).
+fn inspect_triggers(conn: &mut Conn, model: &mut Model) -> Result<()> {
+    let what = "triggers";
+    let owned = not_owned_by_extension("pg_trigger", "t.oid");
+    let triggers = format!(
+        "SELECT n.nspname, c.relname, t.tgname, pg_get_triggerdef(t.oid, true), t.tgenabled, pn.nspname, p.proname, \
+                obj_description(t.oid, 'pg_trigger') \
+         FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_proc p ON p.oid = t.tgfoid \
+         JOIN pg_namespace pn ON pn.oid = p.pronamespace \
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND NOT t.tgisinternal AND t.tgparentid = 0 \
+           AND {owned_class} AND NOT {sm} AND {owned} \
+         ORDER BY 1, 2, 3",
+        owned_class = not_owned_by_extension("pg_class", "c.oid"),
+        sm = is_schema_migrations_table("c", "n")
+    );
+    for row in run(conn, what, &triggers)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let function = RoutineId::new(QualName::new(text(&row, 5, what)?, text(&row, 6, what)?), Vec::new());
+        let trigger = Trigger {
+            name: text(&row, 2, what)?,
+            definition: text(&row, 3, what)?,
+            enabled: TriggerEnabled::from_catalog(&text(&row, 4, what)?).unwrap_or_default(),
+            function,
+            comment: row.get(7).cloned().flatten(),
+            dependencies: Vec::new(),
+        };
+        if let Some(t) = model.tables.get_mut(&table) {
+            t.triggers.push(trigger);
+        }
+    }
+
+    let what = "trigger dependencies";
+    let rels = format!(
+        "SELECT n.nspname, c.relname, t.tgname, rn.nspname, rc.relname, d.refobjsubid, a.attname \
+         FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid \
+         JOIN pg_class rc ON d.refclassid = 'pg_class'::regclass AND rc.oid = d.refobjid \
+         JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+         LEFT JOIN pg_attribute a ON a.attrelid = rc.oid AND a.attnum = d.refobjsubid \
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND NOT t.tgisinternal AND t.tgparentid = 0 \
+           AND {owned_class} AND NOT {sm} AND {owned} \
+           AND NOT (rc.oid = c.oid AND d.refobjsubid = 0) \
+           AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(rn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 2, 3, 5, 6",
+        owned_class = not_owned_by_extension("pg_class", "c.oid"),
+        sm = is_schema_migrations_table("c", "n")
+    );
+    for row in run(conn, what, &rels)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let trigger = text(&row, 2, what)?;
+        let dep = QualName::new(text(&row, 3, what)?, text(&row, 4, what)?);
+        let column = row.get(6).cloned().flatten();
+        add_trigger_dependency(model, &table, &trigger, dep, column);
+    }
+    let types = format!(
+        "SELECT n.nspname, c.relname, t.tgname, tn.nspname, ty.typname \
+         FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid \
+         JOIN pg_type ty ON d.refclassid = 'pg_type'::regclass AND ty.oid = d.refobjid \
+         JOIN pg_namespace tn ON tn.oid = ty.typnamespace \
+         WHERE c.relkind IN ('r', 'p') AND {USER_SCHEMA} AND NOT t.tgisinternal AND t.tgparentid = 0 \
+           AND {owned_class} AND NOT {sm} AND {owned} \
+           AND tn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(tn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 2, 3, 5",
+        owned_class = not_owned_by_extension("pg_class", "c.oid"),
+        sm = is_schema_migrations_table("c", "n")
+    );
+    for row in run(conn, what, &types)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let trigger = text(&row, 2, what)?;
+        let dep = QualName::new(text(&row, 3, what)?, text(&row, 4, what)?);
+        add_trigger_dependency(model, &table, &trigger, dep, None);
+    }
+    for t in model.tables.values_mut() {
+        t.triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        for trigger in &mut t.triggers {
+            trigger.dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    }
+    Ok(())
+}
+
+fn add_trigger_dependency(model: &mut Model, table: &QualName, trigger: &str, dep: QualName, column: Option<String>) {
+    let Some(trigger) = model.tables.get_mut(table).and_then(|t| t.triggers.iter_mut().find(|tr| tr.name == trigger)) else { return };
+    if let Some(existing) = trigger.dependencies.iter_mut().find(|d| d.name == dep) {
+        if let Some(column) = column
+            && !existing.columns.contains(&column)
+        {
+            existing.columns.push(column);
+        }
+    } else {
+        trigger.dependencies.push(Dependency { name: dep, columns: column.into_iter().collect() });
+    }
 }
 
 /// Views and materialized views: their definitions, options, columns, comments and dependencies

@@ -47,6 +47,8 @@ pub enum Object {
     /// A table constraint by its table and name. A foreign key requires the constraint whose
     /// index it uses; a table's drop drops its constraints.
     Constraint(QualName, String),
+    /// A trigger by its table and name; a table's drop drops its triggers too.
+    Trigger(QualName, String),
     /// An index by its schema-qualified name: one no constraint owns, or a primary key, unique or
     /// exclusion constraint's (named like the constraint). A foreign key requires the index it
     /// uses; a table's drop drops its indexes.

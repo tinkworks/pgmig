@@ -13,9 +13,10 @@
 //! (with their table, or alone when the table stays).
 //!
 //! The revisions schema is never managed, so it stays with the migration history it records.
-//! Objects pgmig does not model (policies, triggers, rules) are not dropped; one that depends on
-//! a dropped object makes the plan fail, and its transaction is rolled back. A kept view,
-//! materialized view, function or procedure keeps what its definition or signature references.
+//! Objects pgmig does not model (policies, rules) are not dropped; one that depends on a
+//! dropped object makes the plan fail, and its transaction is rolled back. A kept view,
+//! materialized view, function, procedure or trigger keeps what its definition, signature or
+//! function references.
 
 use serde::{Deserialize, Serialize};
 
@@ -220,6 +221,11 @@ fn needs(full: &Model, d: &Model) -> Vec<(Need, String)> {
             for c in &i.columns {
                 out.push((Need::Column(t.name.clone(), c.clone()), format!("{index} uses it")));
             }
+        }
+        for trigger in &t.triggers {
+            let what = format!("trigger {} on {}", pgmig_model::quote_ident(&trigger.name), t.name);
+            out.push((Need::Routine(trigger.function.clone()), format!("{what} executes it")));
+            push_dependency_needs(full, &trigger.dependencies, &what, &mut out);
         }
     }
     for e in d.enums.values() {
@@ -498,6 +504,7 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    triggers: Vec::new(),
                 },
             );
         }

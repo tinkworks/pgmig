@@ -1,0 +1,1 @@
+COMMENT ON TRIGGER trg ON public.t IS NULL;

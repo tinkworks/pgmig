@@ -52,6 +52,9 @@
 //! - a skipped `drop_function` or `drop_procedure` keeps the types its signature releases (they are
 //!   not dropped), and skips creating or replacing the same signature again and its comments; a
 //!   skipped `create_function`/`create_procedure` skips comments waiting for it;
+//! - a skipped `drop_trigger` keeps its function (a kept `drop_function` waits), and skips creating
+//!   the same trigger again, enabling it and its comments; a skipped `create_trigger` skips the
+//!   enabled-state alter and comment waiting for it;
 //!
 //! and on one column:
 //!
@@ -349,12 +352,14 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         CreateMaterializedView(m) | DropMaterializedView(m) => m.dependencies.iter().map(|d| &d.name).collect(),
         CreateFunction(r) | DropFunction(r) | CreateProcedure(r) | DropProcedure(r) => r.dependencies.iter().map(|d| &d.name).collect(),
         ReplaceFunction { to, .. } | ReplaceProcedure { to, .. } => to.dependencies.iter().map(|d| &d.name).collect(),
+        CreateTrigger { table, .. } | DropTrigger { table, .. } | AlterTriggerEnabled { table, .. } => vec![table],
         AlterViewOptions { .. } => vec![],
         SetComment { target, .. } => match target {
             CommentTarget::Table(table)
             | CommentTarget::Column { table, .. }
             | CommentTarget::Constraint { table, .. }
-            | CommentTarget::Index { table, .. } => {
+            | CommentTarget::Index { table, .. }
+            | CommentTarget::Trigger { table, .. } => {
                 vec![table]
             }
             CommentTarget::Schema(_)
@@ -464,6 +469,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         }
     }
 

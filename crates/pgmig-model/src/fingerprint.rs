@@ -26,7 +26,8 @@
 //!   storage and compression; constraints by name, each with its kind, definition and comment;
 //!   indexes by name, each with its definition and comment; a partitioned table's partition key,
 //!   a partition's parent and bound, whether the table is `UNLOGGED`, its storage parameters and
-//!   its replica identity; views: name, definition, options and comment; materialized views:
+//!   its replica identity; triggers by name, each with its definition, enabled state and comment;
+//!   views: name, definition, options and comment; materialized views:
 //!   name, definition, storage options and comment, and their indexes by name with definition
 //!   and comment; functions and procedures: name and input argument types (via the map's key),
 //!   arguments (mode, name and type), result, language, volatility, strictness, security definer,
@@ -44,7 +45,8 @@
 //! catalog dependencies (derived from their definitions), a materialized view's populated
 //! state (data state, read only to choose `WITH [NO] DATA` when created), and routines'
 //! argument and result type references and catalog dependencies (derived from their types), and
-//! views' and materialized views' routine dependencies (derived from their definitions).
+//! views' and materialized views' routine dependencies (derived from their definitions), and
+//! triggers' function and catalog dependencies (derived from their definitions and catalog).
 //!
 //! Indexes, domains, composite types and partitioning entered the fingerprint without a new [`FORMAT`]: a model
 //! without them writes no record of them, so its fingerprint is what it was. A schema with them
@@ -68,7 +70,7 @@ use crate::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
     ParallelSafety, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineArg, RoutineId, Schema, Sequence, SequenceOptions, StorageMode,
-    Table, View, ViewOptions, Volatility,
+    Table, Trigger, TriggerEnabled, View, ViewOptions, Volatility,
 };
 
 /// The first line of the canonical text. Changing what enters the fingerprint, or how it is
@@ -168,6 +170,7 @@ pub fn canonical(model: &Model) -> String {
             unlogged,
             reloptions,
             replica_identity,
+            triggers,
         } = t;
         w.tag("table").name(name).opt(comment).end();
         // Written only for partitioned tables and partitions, so other tables keep their records.
@@ -276,6 +279,24 @@ pub fn canonical(model: &Model) -> String {
                 comment,
             } = i;
             w.tag("index").str(name).str(definition).opt(comment).end();
+        }
+        // Written only when present, so a table without triggers keeps its records.
+        if !triggers.is_empty() {
+            let mut triggers: Vec<_> = triggers.iter().collect();
+            triggers.sort_by(|a, b| a.name.cmp(&b.name));
+            for trigger in triggers {
+                let Trigger {
+                    name,
+                    definition,
+                    enabled,
+                    // Derived from the definition.
+                    function: _,
+                    comment,
+                    // Read from pg_depend; the definition says what it uses.
+                    dependencies: _,
+                } = trigger;
+                w.tag("trigger").str(name).str(definition).raw(trigger_enabled(*enabled)).opt(comment).end();
+            }
         }
     }
     for v in views.values() {
@@ -416,6 +437,15 @@ fn storage_name(mode: StorageMode) -> &'static str {
         StorageMode::External => "external",
         StorageMode::Extended => "extended",
         StorageMode::Main => "main",
+    }
+}
+
+fn trigger_enabled(e: TriggerEnabled) -> &'static str {
+    match e {
+        TriggerEnabled::Origin => "origin",
+        TriggerEnabled::Disabled => "disabled",
+        TriggerEnabled::Replica => "replica",
+        TriggerEnabled::Always => "always",
     }
 }
 
@@ -607,6 +637,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                triggers: Vec::new(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1145,4 +1176,70 @@ sequence "
             assert!(seen.insert(fp), "{what}: same fingerprint as another change");
         }
     }
+    fn trigger(name: &str, definition: &str, enabled: TriggerEnabled, comment: Option<&str>) -> Trigger {
+        Trigger {
+            name: name.into(),
+            definition: definition.into(),
+            enabled,
+            function: RoutineId::new(QualName::new("app", "trg"), vec![]),
+            comment: comment.map(Into::into),
+            dependencies: vec![Dependency { name: t(), columns: vec!["id".into()] }],
+        }
+    }
+
+    #[test]
+    fn triggers_enter_the_fingerprint_only_when_present() {
+        let mut m = sample();
+        assert!(!canonical(&m).contains("trigger"));
+        table(&mut m).triggers.push(trigger(
+            "audit",
+            "CREATE TRIGGER audit AFTER INSERT ON app.users FOR EACH ROW EXECUTE FUNCTION app.trg()",
+            TriggerEnabled::Disabled,
+            Some("audits"),
+        ));
+        let base = fingerprint(&m);
+        let text = canonical(&m);
+        assert!(
+            text.contains(
+                "trigger 5:audit 86:CREATE TRIGGER audit AFTER INSERT ON app.users FOR EACH ROW EXECUTE FUNCTION app.trg() disabled + 6:audits"
+            ),
+            "{text}"
+        );
+        // Ignored: derived function and dependencies, and trigger order is by name.
+        let same: Vec<(&str, Edit)> = vec![
+            ("trigger function", |m| table(m).triggers[0].function = RoutineId::new(QualName::new("app", "other"), vec![])),
+            ("trigger dependencies", |m| table(m).triggers[0].dependencies.clear()),
+        ];
+        for (what, change) in same {
+            let mut m = m.clone();
+            change(&mut m);
+            assert_eq!(fingerprint(&m), base, "{what}");
+        }
+        let mut reordered = m.clone();
+        table(&mut reordered).triggers.push(trigger(
+            "before",
+            "CREATE TRIGGER before BEFORE UPDATE ON app.users FOR EACH ROW EXECUTE FUNCTION app.trg()",
+            TriggerEnabled::Origin,
+            None,
+        ));
+        let expected = fingerprint(&reordered);
+        let mut swapped = reordered.clone();
+        table(&mut swapped).triggers.reverse();
+        assert_eq!(fingerprint(&swapped), expected, "trigger order");
+        let changes: Vec<(&str, Edit)> = vec![
+            ("trigger definition", |m| table(m).triggers[0].definition.push_str(" WHEN (true)")),
+            ("trigger enabled", |m| table(m).triggers[0].enabled = TriggerEnabled::Replica),
+            ("trigger comment", |m| table(m).triggers[0].comment = None),
+            ("trigger dropped", |m| table(m).triggers.clear()),
+        ];
+        let mut seen = std::collections::BTreeSet::from([base.clone()]);
+        for (what, change) in changes {
+            let mut m = m.clone();
+            change(&mut m);
+            let fp = fingerprint(&m);
+            assert_ne!(fp, base, "{what}");
+            assert!(seen.insert(fp), "{what}: same fingerprint as another change");
+        }
+    }
+
 }

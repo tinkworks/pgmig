@@ -833,7 +833,7 @@ struct VerifyArg {
     /// `[diff] verify`). The copy is schema only, with no rows: failures that depend on data (SET NOT
     /// NULL over NULLs, a unique index over duplicates, a USING cast) are not caught. `migrate diff`
     /// replays the directory; `schema apply` rebuilds the copy from what pgmig models (tables, types,
-    /// sequences, constraints, indexes, views, functions, procedures, comments), without objects
+    /// sequences, constraints, indexes, views, functions, procedures, triggers, comments), without objects
     /// pgmig does not model.
     /// Statements outside any schema (CREATE ROLE, ALTER SYSTEM, ...) in an edited plan or a
     /// migration really run, on the shadow's server.

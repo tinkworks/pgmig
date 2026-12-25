@@ -65,7 +65,7 @@
 //! `CREATE VIEW`, `CREATE MATERIALIZED VIEW` and `ADD CONSTRAINT` have no such form and stay as they
 //! are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP ATTRIBUTE` and `DROP
 //! INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the
-//! diff (policies, triggers) without listing them.
+//! diff (policies) without listing them.
 //!
 //! The policy also adds a primary key or unique constraint to a table that exists before the plan
 //! in two steps: `CREATE UNIQUE INDEX CONCURRENTLY` builds its index under the constraint's name,
@@ -200,6 +200,14 @@
 //! signature runs drop first. `CREATE OR REPLACE` replaces a routine in place and changes what its
 //! signature references; `CREATE [OR REPLACE]` carries the routine's language, attributes and
 //! `SET` options. Comments wait for the routine to exist.
+//!
+//! # Triggers
+//!
+//! Triggers are created after their table and trigger function and dropped before their function
+//! (`DROP TRIGGER ... ON table`); a table's drop drops its triggers with it and releases the
+//! functions and objects they used. A new trigger starts enabled in origin sessions, so its
+//! `ALTER TABLE ... DISABLE|ENABLE REPLICA|ENABLE ALWAYS TRIGGER` follows when the desired state
+//! says so. Comments wait for the trigger to exist.
 //!
 //! # Extensions
 //!
@@ -960,6 +968,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::DropDefault { .. }
         | Change::DropConstraint { .. }
         | Change::DropIndex { .. }
+        | Change::DropTrigger { .. }
         | Change::DropDomainDefault { .. }
         | Change::DropDomainConstraint { .. } => 5,
         Change::AlterColumnType { .. } | Change::AlterAttributeType { .. } | Change::RecreateEnum { .. } => 6,
@@ -972,7 +981,8 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::SetColumnStorage { .. }
         | Change::SetColumnCompression { .. }
         | Change::SetTablePersistence { .. }
-        | Change::AlterTableOptions { .. } => 9,
+        | Change::AlterTableOptions { .. }
+        | Change::AlterTriggerEnabled { .. } => 9,
         // Resetting the replica identity releases its old index, so it runs before a new one is
         // set (and before the index is dropped or replaced).
         Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
@@ -983,6 +993,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::RenameConstraint { .. }
         | Change::AlterConstraint { .. }
         | Change::CreateIndex { .. }
+        | Change::CreateTrigger { .. }
         | Change::AddDomainConstraint { .. }
         | Change::ValidateDomainConstraint { .. } => 10,
         Change::DropColumn { .. } | Change::DropAttribute { .. } => 11,
@@ -1127,6 +1138,21 @@ fn object_deps(change: &Change) -> Deps {
         Change::CreateFunction(r) | Change::CreateProcedure(r) => routine_create_deps(r),
         Change::DropFunction(r) | Change::DropProcedure(r) => routine_drop_deps(r),
         Change::ReplaceFunction { from, to } | Change::ReplaceProcedure { from, to } => routine_replace_deps(from, to),
+        Change::CreateTrigger { table, trigger } => {
+            let mut requires = vec![in_table(table), Object::Routine(trigger.function.clone())];
+            requires.extend(dependency_objects(&trigger.dependencies));
+            Deps { creates: vec![trigger_object(table, &trigger.name)], requires, ..Deps::default() }
+        }
+        Change::DropTrigger { table, trigger } => {
+            let mut releases = vec![in_table(table), Object::Routine(trigger.function.clone())];
+            releases.extend(dependency_objects(&trigger.dependencies));
+            Deps { drops: vec![trigger_object(table, &trigger.name)], requires: vec![in_table(table)], releases, ..Deps::default() }
+        }
+        Change::AlterTriggerEnabled { table, name, .. } => Deps {
+            alters: vec![trigger_object(table, name)],
+            requires: vec![in_table(table), trigger_object(table, name)],
+            ..Deps::default()
+        },
         Change::CreateTable(t) => {
             let mut requires = vec![Object::Schema(t.name.schema.clone())];
             requires.extend(types(t.columns.iter().map(|c| &c.type_ref)));
@@ -1152,10 +1178,16 @@ fn object_deps(change: &Change) -> Deps {
             // With the table go the sequences its columns own and its identity sequences.
             let mut drops = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
             drops.extend(sequences(owned_sequences));
-            // With the table go its constraints, and its foreign keys stop using what they reference.
+            // With the table go its constraints and triggers, and its foreign keys stop using what
+            // they reference.
             drops.extend(t.constraints.iter().map(|c| constraint(&t.name, &c.name)));
             drops.extend(table_indexes(t));
+            drops.extend(t.triggers.iter().map(|trigger| trigger_object(&t.name, &trigger.name)));
             releases.extend(t.constraints.iter().flat_map(referenced).filter(|o| !is_of_table(o, &t.name)));
+            for trigger in &t.triggers {
+                releases.push(Object::Routine(trigger.function.clone()));
+                releases.extend(dependency_objects(&trigger.dependencies));
+            }
             // A partition is dropped before its parent.
             if let Some(p) = &t.partition_of {
                 releases.push(in_table(&p.parent));
@@ -1481,6 +1513,7 @@ fn object_deps(change: &Change) -> Deps {
                 CommentTarget::View(v) => vec![Object::View(v.clone())],
                 CommentTarget::MaterializedView(m) => vec![Object::MaterializedView(m.clone())],
                 CommentTarget::Function(f) | CommentTarget::Procedure(f) => vec![Object::Routine(f.clone())],
+                CommentTarget::Trigger { table, name } => vec![in_table(table), trigger_object(table, name)],
             };
             Deps { requires, ..Deps::default() }
         }
@@ -1644,6 +1677,11 @@ fn of_ancestors(ancestors: &[QualName], c: &str) -> Vec<Object> {
 /// has it).
 fn constraint(table: &QualName, name: &str) -> Object {
     Object::Constraint(table.clone(), name.to_owned())
+}
+
+/// A trigger on `table`, by name.
+fn trigger_object(table: &QualName, name: &str) -> Object {
+    Object::Trigger(table.clone(), name.to_owned())
 }
 
 /// An index in `table`'s schema.
@@ -2453,6 +2491,13 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             s
         }
         Change::DropTable { table: t, .. } => drop("TABLE", n(&t.name)),
+        Change::CreateTrigger { trigger, .. } => trigger.definition.clone(),
+        Change::DropTrigger { table, trigger } => {
+            format!("DROP TRIGGER{ie} {} ON {}{cascade}", quote_ident(&trigger.name), n(table))
+        }
+        Change::AlterTriggerEnabled { table, name, enabled } => {
+            format!("ALTER TABLE {} {} TRIGGER {}", n(table), enabled.as_sql(), quote_ident(name))
+        }
         Change::CreateView(_)
         | Change::DropView(_)
         | Change::ReplaceView { .. }
@@ -2657,6 +2702,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
                 CommentTarget::MaterializedView(m) => format!("MATERIALIZED VIEW {}", n(m)),
                 CommentTarget::Function(f) => format!("FUNCTION {}", routine_signature(f, opts)),
                 CommentTarget::Procedure(p) => format!("PROCEDURE {}", routine_signature(p, opts)),
+                CommentTarget::Trigger { table, name } => format!("TRIGGER {} ON {}", quote_ident(name), n(table)),
             };
             format!("COMMENT ON {object} IS {}", comment.as_deref().map_or("NULL".to_owned(), quote_literal))
         }
@@ -2759,6 +2805,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            triggers: Vec::new(),
         }
     }
 

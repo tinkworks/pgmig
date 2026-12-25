@@ -724,6 +724,7 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    triggers: Vec::new(),
                 },
             );
         }
