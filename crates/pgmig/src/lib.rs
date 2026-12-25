@@ -78,7 +78,7 @@ pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verif
 pub enum Error {
     #[error("reading {path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
-    #[error("validate takes SQL files or a directory, not a database")]
+    #[error("this command takes SQL files or a directory, not a database")]
     NotSql,
     #[error("{path}: no .sql files")]
     NoSql { path: PathBuf },
@@ -708,12 +708,23 @@ fn load_sql(path: &Path, shadow: &ShadowSpec) -> Result<(Shadow, Vec<hints::Hint
 
 /// Execute a split file's statements one at a time, so an error points at its statement in `path`.
 fn exec_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> Result<()> {
-    for stmt in &file.statements {
+    exec_file_stepwise(conn, path, file, &mut |_, _| Ok(()))
+}
+
+/// [`exec_file`], calling `after` with the index of each statement that ran.
+fn exec_file_stepwise(
+    conn: &mut Conn,
+    path: &Path,
+    file: &pgmig_sql::File,
+    after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
+) -> Result<()> {
+    for (index, stmt) in file.statements.iter().enumerate() {
         conn.batch(&stmt.sql).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,
         })?;
+        after(conn, index)?;
     }
     Ok(())
 }
@@ -1385,6 +1396,44 @@ pub fn schema_validate(source: &Source, shadow: &ShadowSpec) -> Result<()> {
         Source::Sql(path) => load_sql(path, shadow).map(drop),
         Source::Migrations(path) => replay(&open_checked(path)?, shadow).map(drop),
     }
+}
+
+/// One statement of a source that ran in the shadow database (see [`schema_steps`]).
+pub struct SchemaStep<'a> {
+    /// The SQL or migration file the statement is in.
+    pub path: &'a Path,
+    /// The file, split into statements.
+    pub file: &'a pgmig_sql::File,
+    /// Which of the file's statements ran.
+    pub index: usize,
+    /// The objects there are after it (see `pgmig_inspect::object_names`).
+    pub objects: Vec<pgmig_model::Object>,
+}
+
+/// Load a source into the shadow database, calling `step` after each statement with the objects
+/// there are, and return the model it ends with: what `schema lint` reads to judge a schema and say
+/// which statement created an object. A database source has no statements and is rejected.
+pub fn schema_steps(source: &Source, shadow: &ShadowSpec, step: &mut dyn FnMut(SchemaStep<'_>)) -> Result<Model> {
+    let files: Vec<(PathBuf, pgmig_sql::File)> = match source {
+        Source::Database(_) => return Err(Error::NotSql),
+        Source::Sql(path) => {
+            let files = files::load_files(path)?;
+            hints::collect(&files)?;
+            files.into_iter().map(|f| (f.path, f.file)).collect()
+        }
+        Source::Migrations(path) => {
+            let dir = open_checked(path)?;
+            dir.files().iter().map(|f| Ok((dir.path.join(&f.name), split_migration(&dir, f)?))).collect::<Result<_>>()?
+        }
+    };
+    let mut sh = shadow.open()?;
+    for (path, file) in &files {
+        exec_file_stepwise(sh.conn(), path, file, &mut |conn, index| {
+            step(SchemaStep { path, file, index, objects: pgmig_inspect::object_names(conn)? });
+            Ok(())
+        })?;
+    }
+    Ok(inspect(sh.conn())?)
 }
 
 /// `schema diff`: the plan that turns `from` into `to`, for the objects `opts` manages, without the

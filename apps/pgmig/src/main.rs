@@ -12,7 +12,7 @@ const AFTER_HELP: &str = "\
 Exit codes:
   0  success
   1  error (also: `schema validate` or `migrate validate` found errors; `migrate lint`
-     reported an error-level finding)
+     or `schema lint` reported an error-level finding)
   2  usage error (unknown flag, missing argument)
   3  `--exit-code` was given and the plan is not empty (`migrate status`: the database is not up
      to date: files pending, or problems); `drift check` (always): the database drifted
@@ -29,14 +29,14 @@ argument parser as text on stderr (exit 2).
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
 --baseline, --allow-dirty and --no-lock can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
-(also the SOURCE of `schema inspect`, `schema fingerprint` and `schema validate`, and the desired state of `migrate
+(also the SOURCE of `schema inspect`, `schema fingerprint`, `schema lint` and `schema validate`, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
 `format`, and the `migrate apply` flags under `[migrations]`: `dir`, `tx_mode`, `exec_order`,
 `lock_name`, `lock_mode` (`\"pgmig\"` or `\"golang-migrate\"`), `lock_timeout`, `before_sql`, `after_sql`.
 `[migrations] revisions_schema`
 (default `pgmig`) names the schema of the revisions table; pgmig never manages that schema. `[diff] skip`
 is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true` is --concurrent-indexes, `[diff] if_exists = true` is --if-exists,
-`[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint`: each key is a
+`[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint` and `schema lint`: each key is a
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
 (`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true, pattern = ... }`
 (`force` means `-- pgmig:nolint` cannot suppress the rule; `pattern` is the name glob for a
@@ -699,6 +699,22 @@ enum SchemaCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Lint the desired state itself: load it into the shadow database and run the schema rules
+    /// (`schema/missing-primary-key`, `schema/unindexed-foreign-key` and `naming/*`) over the
+    /// schema it describes. A finding points at the statement that created the object, and prints
+    /// as `migrate lint`'s do. Rule levels and `force` come from `[lint.rules]` in the config file;
+    /// `-- pgmig:nolint [rule...]` on that file or statement suppresses a rule there unless it is
+    /// forced. Exits 1 when an error-level finding is reported.
+    Lint {
+        /// SQL file, directory of SQL files, or migration directory (config: `to`).
+        source: Option<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[command(flatten)]
+        format: LintFormatArg,
+    },
     /// Load SQL files into the shadow database and report errors; prints nothing on success.
     Validate {
         /// SQL file, directory of SQL files, or migration directory (config: `to`).
@@ -723,7 +739,7 @@ struct FormatArg {
     format: Option<Format>,
 }
 
-/// `migrate lint` alone also prints GitHub workflow annotations.
+/// `migrate lint` and `schema lint` also print GitHub workflow annotations.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum LintFormat {
     Text,
@@ -1067,11 +1083,13 @@ impl Cli {
             | Command::Config(ConfigCommand::Validate { format }) => format.format,
             // Only lint's json is the shared json (its errors print as JSON too); github
             // annotations and text both report failures as text.
-            Command::Migrate(MigrateCommand::Lint { format, .. }) => match format.format {
-                Some(LintFormat::Json) => Some(Format::Json),
-                Some(_) => Some(Format::Text),
-                None => None,
-            },
+            Command::Migrate(MigrateCommand::Lint { format, .. }) | Command::Schema(SchemaCommand::Lint { format, .. }) => {
+                match format.format {
+                    Some(LintFormat::Json) => Some(Format::Json),
+                    Some(_) => Some(Format::Text),
+                    None => None,
+                }
+            }
         }
     }
 }
@@ -1373,6 +1391,11 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        SchemaCommand::Lint { source, shadow, scope, format: lf } => {
+            let source = Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?);
+            let report = schema_lint(&source, &shadow.spec(s), &scope.options(s)?, s)?;
+            return print_report(&report, lf, format);
+        }
         SchemaCommand::Inspect { source, shadow, scope, format: _ } => {
             let req = api::InspectRequest {
                 source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?),
@@ -1530,24 +1553,12 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             }
         }
         MigrateCommand::Lint { path, dir: d, shadow, last, git_base, format: lf } => {
-            // The lint flag wins; without it, the shared format (a config `format = "json"`
-            // included) decides between text and json.
-            let lint_format = lf.format.unwrap_or(match format {
-                Format::Json => LintFormat::Json,
-                Format::Text => LintFormat::Text,
-            });
             let dir = need(path.or(d.dir), s.migrations_dir.clone().map(PathBuf::from), "DIR", "migrations.dir")?;
             let shadow = shadow.shadow.or_else(|| s.shadow.clone()).unwrap_or_else(|| "pgmem".to_owned());
             let options = pgmig_lint::Options { last, git_base };
             let report =
                 pgmig_lint::lint_dir(&dir, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options).map_err(lint_error)?;
-            match lint_format {
-                LintFormat::Text => print!("{}", report.to_text()),
-                LintFormat::Github => print!("{}", report.to_github()),
-                LintFormat::Json => print_json(&report)?,
-            }
-            std::io::stdout().flush()?;
-            return Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+            return print_report(&report, lf, format);
         }
         // Handled by `run`, which knows where `url` came from.
         MigrateCommand::Apply { .. } | MigrateCommand::Status { .. } | MigrateCommand::Set { .. } | MigrateCommand::Down { .. } => {
@@ -1603,6 +1614,32 @@ fn migrate_import_command(from: ImportLayoutArg, dir: PathBuf, dry_run: bool, fo
         }
     }
     Ok(())
+}
+
+/// Print a lint report. The lint flag wins; without it, the shared format (a config `format =
+/// "json"` included) decides between text and json. Fails when there is an error-level finding.
+fn print_report(report: &pgmig_lint::Report, flag: LintFormatArg, format: Format) -> anyhow::Result<ExitCode> {
+    let lint_format = flag.format.unwrap_or(match format {
+        Format::Json => LintFormat::Json,
+        Format::Text => LintFormat::Text,
+    });
+    match lint_format {
+        LintFormat::Text => print!("{}", report.to_text()),
+        LintFormat::Github => print!("{}", report.to_github()),
+        LintFormat::Json => print_json(report)?,
+    }
+    std::io::stdout().flush()?;
+    Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// `schema lint`: load the desired state statement by statement and judge the schema it describes.
+fn schema_lint(source: &Source, shadow: &ShadowSpec, options: &Options, s: &Settings) -> anyhow::Result<pgmig_lint::Report> {
+    options.validate().map_err(|e| ApiError::from(&e))?;
+    let (config, rules) = (lint_config(s)?, pgmig_lint::default_schema_rules());
+    let mut lint = pgmig_lint::SchemaLint::new(&config, &rules).map_err(lint_error)?;
+    let model = pgmig::schema_steps(source, shadow, &mut |step| lint.step(step.path, step.file, step.index, step.objects))
+        .map_err(|e| ApiError::from(&e))?;
+    Ok(lint.finish(&model, &options.managed(&model)))
 }
 
 /// `[lint.rules]` as the lint engine reads it: levels were checked when the config file was

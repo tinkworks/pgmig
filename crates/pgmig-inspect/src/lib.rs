@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
-    DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, OwnedBy,
-    ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
+    DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, Object,
+    OwnedBy, ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
     StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
     quote_ident, quote_literal,
 };
@@ -105,6 +105,48 @@ pub fn inspect(conn: &mut Conn) -> Result<Model> {
     let model = model?;
     restored?;
     Ok(model)
+}
+
+/// The names of what [`Model::objects`] lists, without reading the rest of the model: one query,
+/// for asking after every statement of a schema which objects it created. It also names what
+/// inspection leaves out or calls the parent's: an index a constraint owns, an extension's tables,
+/// and everything a partition has from its parent.
+pub fn object_names(conn: &mut Conn) -> Result<Vec<Object>> {
+    let what = "object names";
+    let table = "JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relkind IN ('r', 'p')";
+    let sql = format!(
+        "SELECT 'schema', n.nspname, NULL, NULL FROM pg_catalog.pg_namespace n WHERE {USER_SCHEMA} \
+         UNION ALL SELECT 'table', n.nspname, t.relname, NULL FROM pg_catalog.pg_namespace n {table} WHERE {USER_SCHEMA} \
+         UNION ALL SELECT 'column', n.nspname, t.relname, a.attname FROM pg_catalog.pg_namespace n {table} \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped WHERE {USER_SCHEMA} \
+         UNION ALL SELECT 'index', n.nspname, t.relname, i.relname FROM pg_catalog.pg_namespace n {table} \
+             JOIN pg_catalog.pg_index x ON x.indrelid = t.oid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid WHERE {USER_SCHEMA} \
+         UNION ALL SELECT co.contype::text, n.nspname, t.relname, co.conname FROM pg_catalog.pg_namespace n {table} \
+             JOIN pg_catalog.pg_constraint co ON co.conrelid = t.oid WHERE {USER_SCHEMA} \
+         UNION ALL SELECT co.contype::text, n.nspname, d.typname, co.conname FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_type d ON d.typnamespace = n.oid AND d.typtype = 'd' \
+             JOIN pg_catalog.pg_constraint co ON co.contypid = d.oid WHERE {USER_SCHEMA}"
+    );
+    let mut out = Vec::new();
+    for row in run(conn, what, &sql)? {
+        let (kind, schema) = (text(&row, 0, what)?, text(&row, 1, what)?);
+        if kind == "schema" {
+            out.push(Object::Schema(schema));
+            continue;
+        }
+        let of = QualName { schema, name: text(&row, 2, what)? };
+        out.push(match kind.as_str() {
+            "table" => Object::Table(of),
+            "column" => Object::Column(of, text(&row, 3, what)?),
+            "index" => Object::Index(of, text(&row, 3, what)?),
+            "f" => Object::ForeignKey(of, text(&row, 3, what)?),
+            "c" => Object::Check(of, text(&row, 3, what)?),
+            "p" | "u" | "x" => Object::Key(of, text(&row, 3, what)?),
+            // `NOT NULL` constraints and constraint triggers are not constraints of the model.
+            _ => continue,
+        });
+    }
+    Ok(out)
 }
 
 /// The session's `search_path`, replaced for inspection; dropping it puts the saved value back.

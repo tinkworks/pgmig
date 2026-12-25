@@ -9,8 +9,8 @@
 //! rule is forced, and collects [`Finding`]s into a [`Report`] with text, JSON and
 //! GitHub-annotation reporters.
 //!
-//! Linting is scoped to migration files; there is no statement stream in a
-//! desired-state diff for a rule to see.
+//! A [`SchemaRule`] judges a desired state instead (see [`schema`]): the schema its SQL files
+//! describe, whatever statements describe it.
 //!
 //! Rule configuration comes from `[lint.rules]` in `pgmig.toml` (parsed by
 //! `pgmig-config` into its `Settings`); see `config` for the shape this crate consumes.
@@ -29,13 +29,17 @@ mod history;
 mod pattern;
 pub mod report;
 pub mod rules;
+pub mod schema;
 
 pub use config::{Level, LintConfig, RuleConfig};
 /// The migration-directory error an [`Error::Migrate`] wraps, re-exported so callers can
 /// classify it without depending on `pgmig-migrate` themselves.
 pub use pgmig_migrate::Error as MigrateDirError;
+/// What a [`SchemaRule`] finds fault with.
+pub use pgmig_model::Object;
 pub use report::{Finding, Report};
 pub use rules::default_rules;
+pub use schema::{SchemaContext, SchemaLint, SchemaRule, default_schema_rules};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -135,7 +139,7 @@ pub struct Options {
 /// owns the checksum. A statement that fails in the shadow database aborts the run with
 /// [`Error::Load`], whether it was being linted or only replayed.
 pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow: &str, options: &Options) -> Result<Report> {
-    config.validate(rules)?;
+    config.validate(&rules.iter().map(|r| r.name()).collect::<Vec<_>>())?;
     let dir = pgmig_migrate::Dir::open(dir)?;
     let start = match options.last {
         Some(n) => dir.files().len().saturating_sub(n),

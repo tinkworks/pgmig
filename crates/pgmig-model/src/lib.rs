@@ -19,7 +19,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 mod fingerprint;
+mod object;
 pub use fingerprint::{FORMAT as FINGERPRINT_FORMAT, canonical, fingerprint};
+pub use object::Object;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {

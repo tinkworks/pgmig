@@ -231,6 +231,13 @@ Rules have IDs like `lock/index-not-concurrent`, a default severity, and a confi
 (`error`/`warn`/`off`, `force`). Suppression: `-- pgmig:nolint [rule ...]` on a file or statement.
 Reporters: human text, JSON, GitHub annotations.
 
+`schema lint` judges the desired state itself. Its rules see one model, the one the files end with,
+and return the objects they object to. To say where an object comes from, pgmig asks the shadow
+database for the names of its objects after each statement (one query, not an inspection): an object
+is the statement's after which it first appears, and that statement's or its file's `nolint`
+suppresses the finding. `--include`, `--exclude` and `--schema` choose what is reported; the rules
+still see the rest.
+
 ## Versioned workflow
 
 ### Directory
@@ -507,7 +514,7 @@ schema = "app"
 ```
 
 Keys are named after the flags they stand for: `url`, `shadow`, `from`, `to` (also the source of
-`schema inspect` and `schema validate`), `include`, `exclude`, `schema` (the `--schema` scope),
+`schema inspect`, `schema lint` and `schema validate`), `include`, `exclude`, `schema` (the `--schema` scope),
 `format`, `migrations.dir` (`--dir`), and `migrations.revisions_schema` (the schema of the
 revisions table; no flag). Top-level keys apply to every environment;
 `[env.<name>]`, selected with `--env`, overrides them key by key (arrays replace), and a flag wins

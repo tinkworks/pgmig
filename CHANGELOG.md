@@ -12,6 +12,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig schema lint [SOURCE]` (DEC-7, #61) judges the desired state itself: SQL files or a
+  migration directory are loaded into the shadow database and the rules run over the schema they
+  describe. `schema/missing-primary-key` reports a table without a primary key,
+  `schema/unindexed-foreign-key` a foreign key whose columns no index starts with (both `warn`), and
+  the `naming/*` rules every name that does not match its pattern. A finding points at the statement
+  that created the object. `[lint.rules]`, `-- pgmig:nolint`, the output formats and the exit code are
+  those of `migrate lint`; `--include`, `--exclude` and `--schema` choose what is reported. Library:
+  `schema_steps`, `Model::objects`, `pgmig_inspect::object_names` and `pgmig_lint::SchemaLint`.
 - `pgmig migrate down [N] [--to <version>]` (MIG-15, #70) undoes the newest migrations with SQL
   computed from the database: the directory is replayed in the shadow database to what the history
   says is applied and to the target version, and the plan goes from the live database to the

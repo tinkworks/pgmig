@@ -86,13 +86,20 @@ impl LintConfig {
         self.rules.insert(rule.into(), config);
     }
 
-    /// Refuse a registry with a rule twice, and a configured name or pattern that
-    /// matches no rule (a typo must not silence a rule unnoticed).
-    pub(crate) fn validate(&self, rules: &[Box<dyn crate::Rule>]) -> crate::Result<()> {
-        if let Some(name) = crate::duplicate(rules.iter().map(|r| r.name())) {
+    /// Refuse a registry (`rules`, by name) with a rule twice, and a configured name or pattern
+    /// that matches no rule (a typo must not silence a rule unnoticed). `migrate lint` and `schema
+    /// lint` share one configuration, so the built-in rules of both are known to either.
+    pub(crate) fn validate(&self, rules: &[&str]) -> crate::Result<()> {
+        if let Some(name) = crate::duplicate(rules.iter().copied()) {
             return Err(crate::Error::DuplicateRule { name });
         }
-        let known: Vec<&str> = rules.iter().map(|r| r.name()).collect();
+        let (migrate, schema) = (crate::default_rules(), crate::default_schema_rules());
+        let mut known = rules.to_vec();
+        for name in migrate.iter().map(|r| r.name()).chain(schema.iter().map(|r| r.name())) {
+            if !known.contains(&name) {
+                known.push(name);
+            }
+        }
         for name in self.rules.keys() {
             if !known.iter().any(|r| rule_matches(name, r)) {
                 return Err(crate::Error::UnknownRule { name: name.clone(), known: known.join(", ") });
