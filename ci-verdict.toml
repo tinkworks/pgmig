@@ -1,0 +1,47 @@
+# Which checks a change needs (ci-verdict, https://github.com/tinkworks/ci-verdict). ci.yml runs every job on
+# every pull request whatever this says; its job `policy` only checks this file. The pipeline that mek runs,
+# mek/pull-request.js, has a copy of both lists for its `plan()`: scripts/check-mek-plan.sh compares them.
+#
+# A pattern adds a check and never takes one away. In a glob, `*` stops at `/` and `**` doesn't.
+# Strict: a changed file that no pattern covers fails the plan and is named. Give it a rule here.
+strict = true
+
+# Prose and settings that no test reads. A path both here and in a check's `paths` runs that check.
+nothing = [
+    "*.md",
+    ".claude/**",
+    ".github/dependabot.yml",
+    ".shellcheckrc",
+    "LICENSE*",
+    "_typos.toml",
+    "docs/**",
+]
+
+# The job `policy`: what compiles nothing.
+[check.policy]
+always = true
+
+# What builds or tests the workspace. The tests also read corpus/ and examples/.
+[check.rust]
+paths = [
+    ".cargo/**",
+    ".config/**",
+    ".github/workflows/*.yml",
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "Makefile",
+    "apps/**",
+    "bacon.toml",
+    "ci/**",
+    "clippy.toml",
+    "corpus/**",
+    "crates/**",
+    "deny.toml",
+    "examples/**",
+    "mek/**",
+    "repo-rules.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "scripts/**",
+]

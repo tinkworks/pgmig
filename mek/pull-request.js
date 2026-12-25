@@ -6,8 +6,48 @@
 // Only the functions that need no machine are here. They read the repository through GitHub's API:
 // nothing builds and no script runs.
 
+// `plan`'s lists are `nothing` and the `paths` of `[check.rust]` in ci-verdict.toml, copied by hand:
+// scripts/check-mek-plan.sh (CI job `policy`) fails when they differ. A path that neither covers runs every check.
+const { rust } = await plan({
+  nothing: [
+    "*.md",
+    ".claude/**",
+    ".github/dependabot.yml",
+    ".shellcheckrc",
+    "LICENSE*",
+    "_typos.toml",
+    "docs/**",
+  ],
+  check: {
+    rust: {
+      paths: [
+        ".cargo/**",
+        ".config/**",
+        ".github/workflows/*.yml",
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "Makefile",
+        "apps/**",
+        "bacon.toml",
+        "ci/**",
+        "clippy.toml",
+        "corpus/**",
+        "crates/**",
+        "deny.toml",
+        "examples/**",
+        "mek/**",
+        "repo-rules.toml",
+        "rust-toolchain.toml",
+        "rustfmt.toml",
+        "scripts/**",
+      ],
+    },
+  },
+});
+
 await Promise.all([
   // Compiles nothing.
   repoRules(),
-  lockRules(),
+  lockRules({ when: rust }),
 ]);
