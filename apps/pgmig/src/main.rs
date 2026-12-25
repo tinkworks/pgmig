@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
 use pgmig::{
-    ChangeKind, ColumnOrderWarning, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, ShadowSpec, Skipped, Source, StageStatus,
-    StatementPolicy, Suggestion, UncomparedView, UnusedHint,
+    ChangeKind, ColumnOrderWarning, DriftWebhook, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, ShadowSpec, Skipped,
+    Source, StageStatus, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
 };
 use serde::Serialize;
 
@@ -15,7 +15,7 @@ const AFTER_HELP: &str = "\
 Exit codes:
   0  success
   1  error (also: `schema validate` or `migrate validate` found errors; `migrate lint`
-     reported an error-level finding)
+     or `schema lint` reported an error-level finding)
   2  usage error (unknown flag, missing argument)
   3  `--exit-code` was given and the plan is not empty (`migrate status`: the database is not up
      to date: files pending, or problems); `drift check` (always): the database drifted
@@ -43,7 +43,7 @@ diff`), `include`, `exclude`, `schema`,
 `[migrations] revisions_schema`
 (default `pgmig`) names the schema of the revisions table; pgmig never manages that schema. `[diff] skip`
 is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true` is --concurrent-indexes, `[diff] if_exists = true` is --if-exists,
-`[diff] cascade = true` is --cascade. `[lint.rules]` configures `migrate lint`: each key is a
+`[diff] cascade = true` is --cascade. `[drift] webhook` is --webhook. `[lint.rules]` configures `migrate lint` and `schema lint`: each key is a
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
 (`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true, pattern = ... }`
 (`force` means `-- pgmig:nolint` cannot suppress the rule; `pattern` is the name glob for a
@@ -101,7 +101,8 @@ enum DriftCommand {
     /// neither flag, `[migrations] dir` from the config file, else `to`. Pending files are listed
     /// and are not drift; problems with the history (an applied file edited or missing, a failed or
     /// interrupted file, a row edited by hand, ...) are reported with how to recover and are drift.
-    /// Exits 3 on drift, 0 without. Only reads the database.
+    /// Exits 3 on drift, 0 without. Only reads the database. With --webhook the report of a
+    /// database that drifted is also posted to a URL.
     Check {
         /// The database to check (config: `url`).
         #[arg(long)]
@@ -114,6 +115,11 @@ enum DriftCommand {
         /// `[migrations] dir`). Repeat it to merge several, in order (no database).
         #[arg(long, value_name = "SOURCE")]
         to: Vec<String>,
+        /// On drift, POST the report to this URL as JSON, as --format json prints it (config:
+        /// `[drift] webhook`, where `${KEY}` keeps a secret out of the command line). https, or http to this
+        /// machine. When it cannot be delivered, the report is still printed and the exit status is 1.
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -788,6 +794,23 @@ enum SchemaCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Lint the desired state itself: load it into the shadow database and run the schema rules
+    /// (`schema/missing-primary-key`, `schema/unindexed-foreign-key` and `naming/*`) over the
+    /// schema it describes. A finding points at the statement that created the object, and prints
+    /// as `migrate lint`'s do. Rule levels and `force` come from `[lint.rules]` in the config file;
+    /// `-- pgmig:nolint [rule...]` on that file or statement suppresses a rule there unless it is
+    /// forced. Exits 1 when an error-level finding is reported.
+    Lint {
+        /// SQL file, directory of SQL files, migration directory, or `exec:<command>` whose output
+        /// is SQL (config: `to`). Several are merged, in order.
+        source: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[command(flatten)]
+        format: LintFormatArg,
+    },
     /// Load SQL files into the shadow database and report errors; prints nothing on success.
     Validate {
         /// SQL file, directory of SQL files, migration directory, or `exec:<command>` whose output
@@ -825,7 +848,7 @@ struct FormatArg {
     format: Option<Format>,
 }
 
-/// `migrate lint` alone also prints GitHub workflow annotations.
+/// `migrate lint` and `schema lint` also print GitHub workflow annotations.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum LintFormat {
     Text,
@@ -1196,11 +1219,13 @@ impl Cli {
             | Command::Config(ConfigCommand::Validate { format }) => format.format,
             // Only lint's json is the shared json (its errors print as JSON too); github
             // annotations and text both report failures as text.
-            Command::Migrate(MigrateCommand::Lint { format, .. }) => match format.format {
-                Some(LintFormat::Json) => Some(Format::Json),
-                Some(_) => Some(Format::Text),
-                None => None,
-            },
+            Command::Migrate(MigrateCommand::Lint { format, .. }) | Command::Schema(SchemaCommand::Lint { format, .. }) => {
+                match format.format {
+                    Some(LintFormat::Json) => Some(Format::Json),
+                    Some(_) => Some(Format::Text),
+                    None => None,
+                }
+            }
         }
     }
 }
@@ -1387,8 +1412,11 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             return migrate_down(&req, &shown, format);
         }
         Command::Migrate(command) => return migrate(command, settings, format),
-        Command::Drift(DriftCommand::Check { url, dir, to, shadow, scope, skip, format: _ }) => {
+        Command::Drift(DriftCommand::Check { url, dir, to, webhook, shadow, scope, skip, format: _ }) => {
             let s = settings;
+            let webhook = webhook.or_else(|| s.drift_webhook.clone());
+            // Before the check: a mistake in the URL should not wait for drift to show.
+            let webhook = webhook.map(|url| DriftWebhook::parse(&url)).transpose().map_err(ApiError::from)?;
             let (target, shown) = target(url, loaded)?;
             // A flag wins; then `[migrations] dir`, then `to`.
             let (dir, to) = match (dir, Some(to).filter(|to| !to.is_empty())) {
@@ -1411,7 +1439,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
             };
-            return drift_check(&req, &shown, format);
+            return drift_check(&req, &shown, webhook.as_ref(), format);
         }
         Command::Config(ConfigCommand::Validate { .. }) => {
             let req = api::ConfigValidateRequest {
@@ -1518,6 +1546,11 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             if !res.is_valid() {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        SchemaCommand::Lint { source, shadow, scope, format: lf } => {
+            let source = sources(source, &s.to, "SOURCE", "to")?;
+            let report = schema_lint(&source, &shadow.spec(s), &scope.options(s)?, s)?;
+            return print_report(&report, lf, format);
         }
         SchemaCommand::Fmt { source, check, format: _ } => {
             let res = api::schema_fmt(&api::FmtRequest { source: sources(source, &s.to, "SOURCE", "to")?, check })?;
@@ -1721,12 +1754,6 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             }
         }
         MigrateCommand::Lint { path, dir: d, shadow, last, git_base, format: lf } => {
-            // The lint flag wins; without it, the shared format (a config `format = "json"`
-            // included) decides between text and json.
-            let lint_format = lf.format.unwrap_or(match format {
-                Format::Json => LintFormat::Json,
-                Format::Text => LintFormat::Text,
-            });
             let dir = need(path.or(d.dir), s.migrations_dir.clone().map(PathBuf::from), "DIR", "migrations.dir")?;
             let shadow = shadow.shadow.or_else(|| s.shadow.clone()).unwrap_or_else(|| "pgmem".to_owned());
             let options = pgmig_lint::Options { last, git_base };
@@ -1736,13 +1763,7 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             }
             let report = pgmig_lint::lint_migrations(&migrations, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options)
                 .map_err(lint_error)?;
-            match lint_format {
-                LintFormat::Text => print!("{}", report.to_text()),
-                LintFormat::Github => print!("{}", report.to_github()),
-                LintFormat::Json => print_json(&report)?,
-            }
-            std::io::stdout().flush()?;
-            return Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+            return print_report(&report, lf, format);
         }
         // Handled by `run`, which knows where `url` came from.
         MigrateCommand::Apply { .. } | MigrateCommand::Status { .. } | MigrateCommand::Set { .. } | MigrateCommand::Down { .. } => {
@@ -1798,6 +1819,32 @@ fn migrate_import_command(from: ImportLayoutArg, dir: PathBuf, dry_run: bool, fo
         }
     }
     Ok(())
+}
+
+/// Print a lint report. The lint flag wins; without it, the shared format (a config `format =
+/// "json"` included) decides between text and json. Fails when there is an error-level finding.
+fn print_report(report: &pgmig_lint::Report, flag: LintFormatArg, format: Format) -> anyhow::Result<ExitCode> {
+    let lint_format = flag.format.unwrap_or(match format {
+        Format::Json => LintFormat::Json,
+        Format::Text => LintFormat::Text,
+    });
+    match lint_format {
+        LintFormat::Text => print!("{}", report.to_text()),
+        LintFormat::Github => print!("{}", report.to_github()),
+        LintFormat::Json => print_json(report)?,
+    }
+    std::io::stdout().flush()?;
+    Ok(if report.has_errors() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// `schema lint`: load the desired state statement by statement and judge the schema it describes.
+fn schema_lint(source: &Source, shadow: &ShadowSpec, options: &Options, s: &Settings) -> anyhow::Result<pgmig_lint::Report> {
+    options.validate().map_err(|e| ApiError::from(&e))?;
+    let (config, rules) = (lint_config(s)?, pgmig_lint::default_schema_rules());
+    let mut lint = pgmig_lint::SchemaLint::new(&config, &rules).map_err(lint_error)?;
+    let model = pgmig::schema_steps(source, shadow, &mut |step| lint.step(step.path, step.file, step.index, step.objects))
+        .map_err(|e| ApiError::from(&e))?;
+    Ok(lint.finish(&model, &options.managed(&model)))
 }
 
 /// `[lint.rules]` as the lint engine reads it: levels were checked when the config file was
@@ -2120,15 +2167,55 @@ fn migrate_status(req: &api::MigrateStatusRequest, target: &Target, format: Form
     Ok(code)
 }
 
-/// `drift check`: the plan on stdout; the history's problems and warnings (before the plan),
-/// pending files, skipped and unsupported changes and a one-line verdict on stderr. Exits 3 on drift.
-fn drift_check(req: &api::DriftCheckRequest, target: &Target, format: Format) -> anyhow::Result<ExitCode> {
+/// What became of the report `drift check` posted.
+#[derive(Serialize)]
+struct Delivery<'a> {
+    /// The scheme and host of the webhook's URL: the rest may be a secret.
+    host: &'a str,
+    delivered: bool,
+    error: Option<String>,
+}
+
+/// What `drift check --format json` prints: the report, as posted, and what became of posting it.
+#[derive(Serialize)]
+struct DriftOutput<'a> {
+    #[serde(flatten)]
+    report: &'a TargetOutput<'a, &'a pgmig::DriftCheck>,
+    /// Absent when nothing was posted: no webhook, or no drift.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook: Option<Delivery<'a>>,
+}
+
+/// `drift check`: posts the report when there is drift and a webhook, then prints it. Exits 3 on
+/// drift, 1 when the report could not be posted.
+fn drift_check(req: &api::DriftCheckRequest, target: &Target, webhook: Option<&DriftWebhook>, format: Format) -> anyhow::Result<ExitCode> {
     let res = api::drift_check(req)?;
-    let code = if res.drifted { ExitCode::from(CHANGES) } else { ExitCode::SUCCESS };
+    let report = TargetOutput { target, result: &res };
+    let webhook = webhook.filter(|_| res.drifted).map(|w| {
+        let error = w.send(&report).err().map(|e| e.to_string());
+        Delivery { host: w.host(), delivered: error.is_none(), error }
+    });
+    let code = match &webhook {
+        Some(d) if !d.delivered => ExitCode::FAILURE,
+        _ if res.drifted => ExitCode::from(CHANGES),
+        _ => ExitCode::SUCCESS,
+    };
     if format == Format::Json {
-        print_json(&TargetOutput { target, result: &res })?;
+        print_json(&DriftOutput { report: &report, webhook })?;
         return Ok(code);
     }
+    print_drift(&res, target)?;
+    match webhook {
+        Some(Delivery { error: Some(e), .. }) => eprintln!("error: {e}"),
+        Some(d) => eprintln!("report posted to {}", d.host),
+        None => {}
+    }
+    Ok(code)
+}
+
+/// `drift check` as text: the plan on stdout; the history's problems and warnings (before the plan),
+/// pending files, skipped and unsupported changes and a one-line verdict on stderr.
+fn print_drift(res: &pgmig::DriftCheck, target: &Target) -> anyhow::Result<()> {
     eprintln!("Target: {} (from {})", target.display, target.source);
     if let Some(h) = &res.history {
         match (&h.revisions_table, &h.current) {
@@ -2171,7 +2258,7 @@ fn drift_check(req: &api::DriftCheckRequest, target: &Target, format: Format) ->
             eprintln!("drift: {}", parts.join(", "));
         }
     }
-    Ok(code)
+    Ok(())
 }
 
 /// `migrate set`: each row changed, on stdout.

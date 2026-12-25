@@ -100,17 +100,25 @@ impl LintConfig {
         self.statements.iter().map(|(name, rule)| NamedStatementRule::new(name, rule)).collect()
     }
 
-    /// Refuse a registry with a rule twice, and a configured name or pattern that
-    /// matches no rule (a typo must not silence a rule unnoticed), and a `statement/*` rule that
-    /// is not one.
-    pub(crate) fn validate(&self, rules: &[&dyn crate::Rule]) -> crate::Result<()> {
+    /// Refuse a registry (`rules`, by name) with a rule twice, a configured name or pattern that
+    /// matches no rule (a typo must not silence a rule unnoticed), and a `statement/*` rule that is
+    /// not one. `migrate lint` and `schema lint` share one configuration, so the built-in rules of
+    /// both and the `statement/*` rules it defines are known to either.
+    pub(crate) fn validate(&self, rules: &[&str]) -> crate::Result<()> {
         for (name, rule) in &self.statements {
             statement::validate(name, rule)?;
         }
-        if let Some(name) = crate::duplicate(rules.iter().map(|r| r.name())) {
+        if let Some(name) = crate::duplicate(rules.iter().copied()) {
             return Err(crate::Error::DuplicateRule { name });
         }
-        let known: Vec<&str> = rules.iter().map(|r| r.name()).collect();
+        let (migrate, schema) = (crate::default_rules(), crate::default_schema_rules());
+        let mut known = rules.to_vec();
+        let built_in = migrate.iter().map(|r| r.name()).chain(schema.iter().map(|r| r.name()));
+        for name in built_in.chain(self.statements.keys().map(String::as_str)) {
+            if !known.contains(&name) {
+                known.push(name);
+            }
+        }
         for (name, config) in &self.rules {
             if known.iter().any(|r| rule_matches(name, r)) {
                 continue;

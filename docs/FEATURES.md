@@ -86,7 +86,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | DEC-4 | Saved plans: `schema plan` writes a plan file containing SQL plus the from- and to-fingerprints. `schema apply --plan` runs it only if the target's fingerprint still matches, so the reviewed SQL is exactly the executed SQL. | M5 |
 | DEC-5 | Pre-apply policy checks: deny or allow rules over the planned statements (for example a cap on statements, or no index builds in a time window). Done: `[policy.rules.<name>]` with `deny`, `allow` or `max_statements`, limited by `between` and `days`; checked before `schema apply`, `schema clean`, `migrate apply` and `migrate down` run anything. | M6 |
 | DEC-6 | `schema clean`: drop every object in a database, with confirmation. For local use. | M2 |
-| DEC-7 | Schema lint: rules that judge the desired state itself (naming, missing primary keys, unindexed foreign keys). | M4 |
+| DEC-7 | Schema lint (`schema lint`): rules that judge the desired state itself (naming, missing primary keys, unindexed foreign keys). | M4 |
 
 ## 6. Versioned workflow
 
@@ -131,6 +131,10 @@ files). Levels and `force` are configured under `[lint.rules]` in `pgmig.toml`. 
 catalogue below lands rule by rule on top of it; the M4 rules of `destructive/*`, `compat/*`,
 `constraint/*`, `data/*`, `naming/*` and `history/*` are built in, and so are the M6 rules.
 
+`schema lint` runs the `schema/*` and `naming/*` rules over the schema a desired state describes,
+whatever statements describe it. A finding points at the statement that created the object, and
+takes the same configuration, suppression and output.
+
 Rules (ID = `category/name`):
 
 | Rule | Detects | Milestone |
@@ -174,6 +178,8 @@ Rules (ID = `category/name`):
 | `ops/autovacuum-off` | Autovacuum disabled on a table. | M4 |
 | `ops/int-key-overflow` | A 32-bit integer key or foreign key that should be `bigint`. | M6 |
 | `ops/column-alignment` | A new table's column order wastes space to alignment padding. | M6 |
+| `schema/missing-primary-key` | A table has no primary key (`schema lint`). | M4 |
+| `schema/unindexed-foreign-key` | No index starts with a foreign key's columns, so deleting a referenced row scans the table (`schema lint`). | M4 |
 | `naming/*` | Schema, table, column, index, foreign key and check names that don't match configured patterns. | M4 |
 | `security/dynamic-sql` | Dynamic SQL built by string concatenation in a function body (injection risk). | M6 |
 | `history/non-linear` | A new migration not at the end relative to the base branch, or an edit to an already-merged file. | M4 |
@@ -186,7 +192,7 @@ Rules (ID = `category/name`):
 | DRF-1 | `drift check`: compare a live database to what it should be (the migration directory at its applied version, or the desired state) and report the difference as SQL and JSON, with a non-zero exit code on drift. | M3 |
 | DRF-2 | Compare two live databases (for example staging and production). | M3 |
 | DRF-3 | Check that the revisions table and the actual schema agree, and explain how to recover after a partial failure. | M3 |
-| DRF-4 | Optional webhook on drift, for cron or CI. | M7 |
+| DRF-4 | Optional webhook on drift, for cron or CI: `drift check --webhook <url>` (or `[drift] webhook`) posts the JSON report when the database drifted. | M7 |
 
 ## 9. Testing
 

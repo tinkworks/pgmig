@@ -6,6 +6,7 @@ mod clean;
 mod concurrent_indexes;
 mod config;
 mod drift;
+mod drift_webhook;
 #[cfg(unix)]
 mod edit;
 mod filters;
@@ -22,6 +23,7 @@ mod remote;
 mod rename_hints;
 mod rollout;
 mod saved_plan;
+mod schema_lint;
 mod schema_views;
 #[cfg(unix)]
 mod sources;

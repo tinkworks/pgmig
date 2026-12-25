@@ -95,7 +95,11 @@ pub enum Object {
     /// A table's declared rows: settled by the steps that insert, update and delete them, and waited
     /// for by the steps that check or read them. Only in [`Deps::settles`] and [`Deps::after`].
     Rows(QualName),
-    /// Every declared row: the steps changing rows alter it, so they keep the diff's order.
+    /// The defaults and identities that a table's new declared rows take their left-out columns from:
+    /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
+    Defaults(QualName),
+    /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
+    /// it for the materialized views the plan creates.
     AllRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those

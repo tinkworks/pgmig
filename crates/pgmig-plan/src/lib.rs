@@ -517,7 +517,13 @@ pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, 
             _ => None,
         })
         .collect();
-    let tables = Tables { whole, rekeyed, partitions: Partitions::of(changes), continued: Continued::of(changes) };
+    let tables = Tables {
+        whole,
+        rekeyed,
+        partitions: Partitions::of(changes),
+        continued: Continued::of(changes),
+        defaulted: Defaulted::of(changes),
+    };
     // Hinted renames run first, whatever else is planned: every other change names the objects as
     // they are called once the renames are made (see [`pgmig_diff::rename`]). A detached
     // partition's renames of its copies of its parent's indexes are sorted with the rest: they
@@ -569,6 +575,7 @@ struct Tables<'a> {
     rekeyed: BTreeSet<&'a QualName>,
     partitions: Partitions<'a>,
     continued: Continued<'a>,
+    defaulted: Defaulted<'a>,
 }
 
 /// The sequences a plan replaces with new ones that go on from their position: a `serial` column's
@@ -712,6 +719,51 @@ impl<'a> Continued<'a> {
             }
             _ => return None,
         })
+    }
+}
+
+/// The columns whose default or identity a plan sets, while it inserts declared rows that leave them
+/// out: the rows take their value from it.
+struct Defaulted<'a> {
+    columns: BTreeSet<(&'a QualName, &'a str)>,
+    /// Those that become an identity.
+    identities: BTreeSet<(&'a QualName, &'a str)>,
+}
+
+impl<'a> Defaulted<'a> {
+    fn of(changes: &'a [Change]) -> Defaulted<'a> {
+        let mut inserts: BTreeMap<&QualName, &[String]> = BTreeMap::new();
+        for c in changes {
+            if let Change::InsertRows { table, columns, .. } = c {
+                inserts.insert(table, columns);
+            }
+        }
+        let (mut columns, mut identities) = (BTreeSet::new(), BTreeSet::new());
+        for c in changes {
+            let (Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }) = c else { continue };
+            if inserts.get(table).is_some_and(|listed| !listed.contains(column)) {
+                columns.insert((table, column.as_str()));
+                if matches!(c, Change::AddIdentity { .. }) {
+                    identities.insert((table, column.as_str()));
+                }
+            }
+        }
+        Defaulted { columns, identities }
+    }
+
+    fn deps(&self, change: &Change, d: &mut Deps) {
+        match change {
+            Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }
+                if self.columns.contains(&(table, column.as_str())) =>
+            {
+                d.settles.push(Object::Defaults(table.clone()));
+            }
+            // An identity needs its column to be NOT NULL first, and the rows need the identity.
+            Change::SetNotNull { table, column, .. } if self.identities.contains(&(table, column.as_str())) => {
+                d.after.retain(|o| *o != Object::Rows(table.clone()));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1079,7 +1131,11 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
-        .map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions, &tables.continued) })
+        .map(|c| {
+            let mut deps = deps(c, &tables.partitions, &tables.continued);
+            tables.defaulted.deps(c, &mut deps);
+            Node { phase: phase(c, &tables.partitions), deps }
+        })
         .collect();
     loop {
         match graph::sort(&nodes) {
@@ -1276,6 +1332,10 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
     }
     d.after.extend(waits_for_rows(change).into_iter().cloned().map(Object::Rows));
+    if matches!(change, Change::CreateMaterializedView(_)) {
+        // Its query can read a declared table through a view or a function, which the change does not say.
+        d.after.push(Object::AllRows);
+    }
     // Tables, sequences and indexes share the relation namespace (see [`Object::Relation`]).
     let relations = |objects: &[Object]| -> Vec<Object> {
         objects
@@ -1324,7 +1384,6 @@ fn waits_for_rows(change: &Change) -> Vec<&QualName> {
         Change::AddConstraint { table, constraint } => {
             std::iter::once(table).chain(constraint.references.as_ref().map(|r| &r.table)).collect()
         }
-        Change::CreateMaterializedView(m) => m.dependencies.iter().map(|d| &d.name).collect(),
         _ => Vec::new(),
     }
 }
@@ -1837,9 +1896,12 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
         }
-        Change::InsertRows { table, columns, .. } | Change::DeleteRows { table, columns, .. } => {
-            rows_deps(table, columns.iter().map(String::as_str))
+        Change::InsertRows { table, columns, .. } => {
+            let mut d = rows_deps(table, columns.iter().map(String::as_str));
+            d.after.push(Object::Defaults(table.clone()));
+            d
         }
+        Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
         Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
     }
 }
@@ -1851,7 +1913,7 @@ fn rows_deps<'a>(table: &QualName, columns: impl Iterator<Item = &'a str>) -> De
     Deps {
         alters: vec![Object::AllRows],
         requires,
-        settles: vec![Object::Rows(table.clone())],
+        settles: vec![Object::Rows(table.clone()), Object::AllRows],
         after: vec![Object::ReadyForRows(table.clone())],
         ..Deps::default()
     }

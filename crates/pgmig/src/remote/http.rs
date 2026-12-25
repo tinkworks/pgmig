@@ -8,10 +8,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider};
 
+/// The most a posted request may take, from connecting to the status of the answer.
+const POST_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The most one response may hold.
 const MAX_BODY: u64 = 256 << 20;
 
-pub(super) struct Http {
+pub(crate) struct Http {
     agent: ureq::Agent,
 }
 
@@ -26,11 +29,9 @@ impl Http {
     /// For requests to the host of `url`: https, or plain http to this machine.
     // rustls deprecates its ring provider in favor of aws-lc, which this workspace does not build.
     #[allow(deprecated)]
-    pub(super) fn new(url: &str) -> Result<Http, String> {
-        let plain = url.starts_with("http://") && super::is_loopback(url);
-        if !plain && !url.starts_with("https://") {
-            return Err("plain http is refused: use https".into());
-        }
+    pub(crate) fn new(url: &str) -> Result<Http, String> {
+        check_scheme(url)?;
+        let plain = url.starts_with("http://");
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -65,6 +66,26 @@ impl Http {
         let body = response.body_mut().with_config().limit(MAX_BODY).read_to_vec().map_err(|e| reason(&e))?;
         Ok(Reply { status: response.status().as_u16(), challenges, body })
     }
+
+    /// Posts `json` and returns the status of the answer, whose body is not read. A redirect is not
+    /// followed: its status is returned.
+    pub(crate) fn post_json(&self, url: &str, json: &[u8], auth: Option<&str>) -> Result<u16, String> {
+        let mut request = self.agent.post(url).header("Content-Type", "application/json");
+        if let Some(auth) = auth {
+            request = request.header("Authorization", auth);
+        }
+        let request = request.config().max_redirects(0).timeout_global(Some(POST_TIMEOUT)).build();
+        let response = request.send(json).map_err(|e| reason(&e))?;
+        Ok(response.status().as_u16())
+    }
+}
+
+/// Whether `url` may be requested: https, or plain http to this machine.
+pub(crate) fn check_scheme(url: &str) -> Result<(), String> {
+    if url.starts_with("https://") || (url.starts_with("http://") && super::is_loopback(url)) {
+        return Ok(());
+    }
+    Err("plain http is refused: use https".into())
 }
 
 /// What went wrong, without the URL some of these errors hold: a redirect's may be signed.
@@ -98,7 +119,7 @@ pub(super) fn basic(user: &str, password: &str) -> String {
 }
 
 /// `url` without its `user:password@`, and the header that sends them.
-pub(super) fn take_userinfo(url: &str) -> Result<(String, Option<String>), String> {
+pub(crate) fn take_userinfo(url: &str) -> Result<(String, Option<String>), String> {
     let Some((scheme, rest)) = url.split_once("://") else { return Ok((url.to_owned(), None)) };
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     let Some((userinfo, _)) = rest[..end].rsplit_once('@') else { return Ok((url.to_owned(), None)) };

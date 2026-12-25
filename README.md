@@ -346,6 +346,8 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   takes its default in a new row and is never compared. List the columns when a default changes from one load
   to the next (`now()`, `gen_random_uuid()`): without a list that is an error. A key column with such a default is
   always an error, even when the rows give its value: name other columns with `key`.
+- A new row gets the default the plan sets for a column left out. When the default stays and the plan only replaces a
+  function it calls, the row can still get the value of the old function: replace the function first.
 - `upsert` and `sync` refuse a `GENERATED ALWAYS AS IDENTITY` column outside the key, which an `UPDATE` cannot
   set: list the other columns.
 - The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
@@ -360,7 +362,7 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   first apply a desired state that keeps the value and gives no row it, then remove the value.
 - Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
   constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
-  If the plan also drops a column of the partitioned table while it attaches, detaches or drops a partition, it can end in
+  If the plan also drops a column of the partitioned table, or makes a column the rows leave out an identity, while it attaches, detaches or drops a partition, it can end in
   a cycle: change the rows on their own. So too when a partition is detached: rows declared in it are taken as still there,
   and only the next diff inserts them again.
 - Rows are matched by the key as the database prints it now. Change the type of a key column in one step and the rows in
@@ -751,10 +753,33 @@ JSON `unsupported`) and the plan is then empty. `--format json` prints `target`,
 `current`, `replayed`, `partial`, `pending` (not the partial ones), `warnings`, `issues` with `kind`, `version`, `message` and `hint`;
 null with `--to`). It exits `3` on drift and `0` without; it only reads the database.
 
+For cron or CI, `--webhook <url>` posts the report to a URL when the database drifted (never without
+drift): one `POST` whose body is the document `--format json` prints. In `pgmig.toml` a secret in the URL
+stays out of the file and the command line. Put it under the environment the job uses: every command reads
+the top-level `[drift]`, and fails where `DRIFT_TOKEN` is not set:
+
+```toml
+[env.prod.drift]
+webhook = "https://hooks.example.com/pgmig/${DRIFT_TOKEN}"
+```
+
+- The report holds the target (password redacted) and the SQL of the difference, so the receiver learns
+  that much of the schema.
+- `user:password@` in the URL (percent-encoded) is sent as basic authentication. Only the URL's scheme and
+  host are ever printed.
+- Plain `http` is refused except to this machine, and a URL that cannot be used is a usage error before the
+  check starts. `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE` work as for remote migration directories.
+- Any answer but 2xx is a failure (redirects are not followed), and so is none within a minute; there is no
+  retry. The report is then still printed, with the error, and the exit code is `1` instead of `3`.
+- With `--format json`, the printed document has one more field when a post was tried: `webhook` (`host`,
+  `delivered`, `error`).
+
+Library: `pgmig::DriftWebhook` (crate feature `remote`).
+
 Exit codes: `0` success; `1` error (including `validate` finding errors); `2` usage (bad flags, or `apply` with no way to approve);
 `3` with `--exit-code` (`diff`, or `apply --dry-run`) when the plan is not empty (skipped changes
 do not count: a diff with only skipped changes exits `0`), and from `drift check` (always) when the
-database drifted.
+database drifted (`1` when its `--webhook` could not be reached).
 
 ## Library for services
 

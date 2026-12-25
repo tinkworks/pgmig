@@ -1,0 +1,5 @@
+ALTER TABLE public.t ALTER COLUMN id SET NOT NULL;
+ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY;
+INSERT INTO public.t (code) VALUES
+    ('a'),
+    ('b');

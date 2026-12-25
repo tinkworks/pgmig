@@ -7,3 +7,4 @@ views/recreated_with_function  # tinkworks/pgmem#286
 views/replaced_away_from_recreated  # tinkworks/pgmem#286
 enums/remove_value_used_by_view_as_array  # tinkworks/pgmem#482
 sequences/identity_to_serial_used_by_view  # tinkworks/pgmem#477
+data/new_default_for_left_out_column  # tinkworks/pgmem#413
