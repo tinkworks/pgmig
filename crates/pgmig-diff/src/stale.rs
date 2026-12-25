@@ -1,0 +1,189 @@
+//! What Postgres keeps from a function's old results when the function changes (see the crate doc,
+//! "Functions and stored values").
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pgmig_model::{Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, Routine, RoutineId};
+
+use crate::Change;
+
+/// The changed functions, and what holds values computed with their old versions.
+#[derive(Debug, Default)]
+pub(crate) struct Stale {
+    /// For each changed function, and each that calls one: the changed functions it reaches.
+    reached: BTreeMap<RoutineId, BTreeSet<RoutineId>>,
+    /// The stored generated columns to compute again, by table: those in both models whose unchanged
+    /// expression calls one.
+    columns: BTreeMap<QualName, BTreeSet<String>>,
+}
+
+impl Stale {
+    pub(crate) fn of(a: &Model, b: &Model) -> Stale {
+        let mut stale = Stale { reached: reached(a, b), columns: BTreeMap::new() };
+        if stale.reached.is_empty() {
+            return stale;
+        }
+        for table in b.tables.values() {
+            let Some(old) = a.tables.get(&table.name) else { continue };
+            let columns = table.columns.iter().filter(|c| old.column(&c.name).is_some_and(|o| stale.computed(o, c)));
+            let columns: BTreeSet<String> = columns.map(|c| c.name.clone()).collect();
+            if !columns.is_empty() {
+                stale.columns.insert(table.name.clone(), columns);
+            }
+        }
+        stale
+    }
+
+    /// Whether the stored values of a column were computed with a changed function.
+    fn computed(&self, old: &Column, new: &Column) -> bool {
+        new.generated.as_ref().is_some_and(|g| g.kind == GeneratedKind::Stored)
+            && old.generated == new.generated
+            && self.calls(&old.default_functions, &new.default_functions)
+    }
+
+    /// Whether one of these functions, as either model has them, is or calls a changed one.
+    fn calls(&self, old: &[RoutineId], new: &[RoutineId]) -> bool {
+        old.iter().chain(new).any(|f| self.reached.contains_key(f))
+    }
+
+    /// Whether `table` has a column of `columns` to compute again. Its unique indexes go first: Postgres
+    /// checks them row by row, and a new value may be one another row is about to lose.
+    fn recomputes(&self, table: &QualName, columns: &[String]) -> bool {
+        self.columns.get(table).is_some_and(|stale| columns.iter().any(|c| stale.contains(c)))
+    }
+
+    /// Whether an index of `table` must be built again though its definition stays.
+    pub(crate) fn index(&self, table: &QualName, old: &Index, new: &Index) -> bool {
+        self.calls(&old.functions, &new.functions) || new.unique && self.recomputes(table, &new.columns)
+    }
+
+    /// Whether a constraint of `table` must be added again, for its index, though its definition stays.
+    pub(crate) fn constraint(&self, table: &QualName, old: &Constraint, new: &Constraint) -> bool {
+        match new.kind {
+            ConstraintKind::Exclusion => self.calls(&old.functions, &new.functions) || self.recomputes(table, &new.columns),
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique => self.recomputes(table, &new.columns),
+            ConstraintKind::Check | ConstraintKind::ForeignKey => false,
+        }
+    }
+
+    /// The changed functions that `functions` reach.
+    fn changed<'a>(&self, functions: impl IntoIterator<Item = &'a RoutineId>) -> BTreeSet<RoutineId> {
+        functions.into_iter().filter_map(|f| self.reached.get(f)).flatten().cloned().collect()
+    }
+
+    /// Adds the changes computing the stale columns again, and names in each change that builds an index
+    /// the changed functions it reaches, for the planner to order it after them.
+    pub(crate) fn finish(&self, a: &Model, b: &Model, changes: &mut Vec<Change>) {
+        if self.reached.is_empty() {
+            return;
+        }
+        let add = |functions: &mut Vec<RoutineId>, old: &[RoutineId]| {
+            let mut all = self.changed(functions.iter().chain(old));
+            all.extend(functions.iter().cloned());
+            *functions = all.into_iter().collect();
+        };
+        for change in changes.iter_mut() {
+            match change {
+                Change::CreateIndex { table, index, .. } => {
+                    let tables = a.tables.get(table).and_then(|t| t.index(&index.name));
+                    let old = tables.or_else(|| a.materialized_views.get(table).and_then(|m| m.index(&index.name)));
+                    add(&mut index.functions, old.map_or(&[], |o| &o.functions));
+                }
+                Change::AddConstraint { table, constraint } if constraint.kind == ConstraintKind::Exclusion => {
+                    let old = a.tables.get(table).and_then(|t| t.constraint(&constraint.name));
+                    add(&mut constraint.functions, old.map_or(&[], |o| &o.functions));
+                }
+                _ => {}
+            }
+        }
+        for (table, columns) in &self.columns {
+            // An `UPDATE` of a partitioned table computes its partitions' columns too.
+            let ancestors = b.partition_ancestors(table);
+            let own = |c: &&String| !ancestors.iter().any(|t| self.columns.get(&t.name).is_some_and(|stale| stale.contains(*c)));
+            changes.extend(self.recompute(a, b, table, columns.iter().filter(own)));
+        }
+    }
+
+    /// The changes computing `columns` of `table` again: one for all that an `UPDATE` can, and one for each it
+    /// cannot, which the planner refuses.
+    fn recompute<'a>(&self, a: &Model, b: &Model, table: &QualName, columns: impl Iterator<Item = &'a String>) -> Vec<Change> {
+        let all = b.table_columns(table).unwrap_or_default();
+        let find = |name: &str| all.iter().find(|c| c.name == name);
+        let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always);
+        let mut out = Vec::new();
+        let (mut computed, mut through) = (Vec::new(), BTreeSet::new());
+        let mut functions: BTreeSet<RoutineId> = BTreeSet::new();
+        for name in columns {
+            let Some(column) = find(name) else { continue };
+            let old = a.tables.get(table).and_then(|t| t.column(name));
+            let changed = self.changed(column.default_functions.iter().chain(old.iter().flat_map(|o| &o.default_functions)));
+            let from = || column.generated_from.iter().filter_map(|c| find(c)).filter(|c| c.generated.is_none());
+            match from().find(|c| !always(c)).or_else(|| from().next()) {
+                Some(c) => {
+                    through.insert((c.name.clone(), always(c)));
+                    computed.push(name.clone());
+                    functions.extend(changed);
+                }
+                None => out.push(Change::RecomputeGenerated {
+                    table: table.clone(),
+                    columns: vec![name.clone()],
+                    through: Vec::new(),
+                    always_identities: Vec::new(),
+                    functions: changed.into_iter().collect(),
+                }),
+            }
+        }
+        if !computed.is_empty() {
+            out.push(Change::RecomputeGenerated {
+                table: table.clone(),
+                columns: computed,
+                always_identities: through.iter().filter(|(_, always)| *always).map(|(c, _)| c.clone()).collect(),
+                through: through.into_iter().map(|(c, _)| c).collect(),
+                functions: functions.into_iter().collect(),
+            });
+        }
+        out
+    }
+}
+
+/// For each function of `b` whose results may differ from those of its version in `a`, and each that
+/// calls one as far as the catalog says (a SQL-standard body; nothing is recorded of a body in a
+/// string): the changed functions it reaches.
+fn reached(a: &Model, b: &Model) -> BTreeMap<RoutineId, BTreeSet<RoutineId>> {
+    let changed = b.functions.iter().filter(|(id, new)| a.functions.get(*id).is_some_and(|old| results_may_differ(old, new)));
+    let mut out: BTreeMap<RoutineId, BTreeSet<RoutineId>> = changed.map(|(id, _)| (id.clone(), BTreeSet::from([id.clone()]))).collect();
+    if out.is_empty() {
+        return out;
+    }
+    loop {
+        let mut grew = false;
+        for (id, f) in &b.functions {
+            let old = a.functions.get(id).into_iter().flat_map(|f| &f.routine_dependencies);
+            let called: BTreeSet<RoutineId> =
+                f.routine_dependencies.iter().chain(old).filter_map(|c| out.get(c)).flatten().cloned().collect();
+            if called.is_empty() {
+                continue;
+            }
+            let all = out.entry(id.clone()).or_default();
+            let before = all.len();
+            all.extend(called);
+            grew |= all.len() > before;
+        }
+        if !grew {
+            return out;
+        }
+    }
+}
+
+/// Whether a function can give another result than before for the same arguments. Its cost, rows,
+/// parallel safety, leakproofness and volatility say how it is run, not what it returns.
+fn results_may_differ(old: &Routine, new: &Routine) -> bool {
+    old.args != new.args
+        || old.result != new.result
+        || old.language != new.language
+        || old.strict != new.strict
+        || old.security_definer != new.security_definer
+        || old.config != new.config
+        || old.body != new.body
+        || old.sql_body != new.sql_body
+}

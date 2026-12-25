@@ -1,0 +1,4 @@
+CREATE TABLE t (id int PRIMARY KEY, n int);
+CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+ALTER TABLE t ADD CONSTRAINT t_excl EXCLUDE USING btree (f(n) WITH =) WHERE (n > 0);
+INSERT INTO t SELECT i, i FROM generate_series(1, 5000) i;

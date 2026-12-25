@@ -59,6 +59,8 @@
 //! - a skipped `drop_function` or `drop_procedure` keeps the types its signature releases (they are
 //!   not dropped), and skips creating or replacing the same signature again and its comments; a
 //!   skipped `create_function`/`create_procedure` skips comments waiting for it;
+//! - a function whose `replace_function` is skipped keeps returning what it did: an index or exclusion
+//!   constraint that calls it is not made (again), and a stored generated column not computed again;
 //!
 //! and on one column:
 //!
@@ -101,7 +103,7 @@ use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
-use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, object_deps, statement};
+use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, object_deps, statement, stores_results_of};
 
 /// A change the policy left out. Serialized as `{"kind", "object", "statement", "because"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +388,13 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
                 return true;
             }
         }
+        // A function not replaced: what is made again to hold its new results waits with it.
+        Change::ReplaceFunction { to, .. }
+            if matches!(c, Change::CreateIndex { .. } | Change::AddConstraint { .. } | Change::RecomputeGenerated { .. })
+                && stores_results_of(c).contains(&&to.id()) =>
+        {
+            return true;
+        }
         // An identity not dropped keeps its sequence, whose name the new one may need.
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
         // An enum value not added (or not renamed): what names it as a literal waits with it.
@@ -539,6 +548,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | RenameColumn { table, .. }
         | InsertRows { table, .. }
         | UpdateRow { table, .. }
+        | RecomputeGenerated { table, .. }
         | DeleteRows { table, .. }
         | RenameIndex { table, .. } => vec![table],
         AddConstraint { table, constraint } | DropConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
@@ -650,6 +660,7 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -734,6 +745,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "o_uid_fkey".into(),
@@ -837,6 +849,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
@@ -918,6 +931,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             recreate(),
@@ -1039,6 +1053,7 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
@@ -1071,6 +1086,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "c_pid_fkey".into(),
@@ -1084,6 +1100,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
@@ -1135,6 +1152,7 @@ mod tests {
                 columns: vec!["id".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }],
             dependencies: Vec::new(),
             routine_dependencies: Vec::new(),

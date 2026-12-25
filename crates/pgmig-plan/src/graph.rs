@@ -98,6 +98,10 @@ pub enum Object {
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
     Defaults(QualName),
+    /// A function as the plan leaves it: settled by the step that replaces it, and waited for by the steps
+    /// that store what it returns (an index, a generated column). Only in [`Deps::settles`] and
+    /// [`Deps::after`].
+    Replaced(RoutineId),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

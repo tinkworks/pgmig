@@ -256,6 +256,17 @@
 //! rows go first and must fit the partitions there are. The rows run in the plan's transaction. Values are written as quoted
 //! literals, which the server converts to the column's type.
 //!
+//! # Functions and stored values
+//!
+//! An index, an exclusion constraint and a stored generated column hold what a function returned. Those
+//! the diff makes or computes again because the function changed (see `pgmig_diff`), and new ones,
+//! come after the function's `CREATE [OR REPLACE]` ([`graph::Object::Replaced`]). A stored generated column is
+//! computed again by `UPDATE <table> SET <column> = <column>` with a column its expression uses (one setting only the generated
+//! column computes nothing), in order with the declared rows: after the unique indexes over
+//! it are dropped, before indexes and constraints are made. A `GENERATED ALWAYS` identity is `BY
+//! DEFAULT` around it. An expression that uses no column cannot be computed again:
+//! [`Error::Unsupported`].
+//!
 //! # Locks
 //!
 //! [`plan_with_kinds`] also says what kind of step each statement is; [`locks`] says which locks a
@@ -892,6 +903,13 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     if let Some(steps) = tables.continued.steps(change, opts) {
         return steps;
     }
+    if let Change::RecomputeGenerated { table, always_identities, .. } = change {
+        let set = |generated: &str| {
+            let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(table), quote_ident(c));
+            always_identities.iter().map(|c| Step::new(StepKind::AlterIdentity, sql(c))).collect::<Vec<_>>()
+        };
+        return set("BY DEFAULT").into_iter().chain([Step::of(change, opts)]).chain(set("ALWAYS")).collect();
+    }
     let whole = &tables.whole;
     if opts.not_valid_constraints
         && let Some(pair) = not_valid_add(change, opts, tables)
@@ -1197,6 +1215,11 @@ fn unsupported(change: &Change) -> Option<String> {
             if used_by.len() == 1 { "uses" } else { "use" }
         )),
         Change::UnsupportedPartitionChange { name, detail } => Some(format!("table {name}: {detail}")),
+        Change::RecomputeGenerated { table, columns, through, functions, .. } if through.is_empty() => Some(format!(
+            "column {table}.{}: function {} changes, and the stored generated column cannot be computed again: its expression uses no column, so no UPDATE does it; drop the column and add it again in a migration, or skip recompute_generated to keep the old values",
+            columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", "),
+            functions.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        )),
         Change::UnsupportedGeneratedChange { table, column, from, to } => {
             let describe = |g: &Option<GeneratedColumn>| match g {
                 Some(GeneratedColumn { expression, kind }) => {
@@ -1292,7 +1315,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::SetTablePersistence { .. }
         | Change::AlterTableOptions { .. } => 9,
         // After the columns they set have settled, before the constraints that check them.
-        Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } => 9,
+        Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } | Change::RecomputeGenerated { .. } => 9,
         // Resetting the replica identity releases its old index, so it runs before a new one is
         // set (and before the index is dropped or replaced).
         Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
@@ -1332,6 +1355,10 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
     }
     d.after.extend(waits_for_rows(change).into_iter().cloned().map(Object::Rows));
+    if let Change::ReplaceFunction { to, .. } = change {
+        d.settles.push(Object::Replaced(to.id()));
+    }
+    d.after.extend(stores_results_of(change).into_iter().cloned().map(Object::Replaced));
     if matches!(change, Change::CreateMaterializedView(_)) {
         // Its query can read a declared table through a view or a function, which the change does not say.
         d.after.push(Object::AllRows);
@@ -1384,6 +1411,21 @@ fn waits_for_rows(change: &Change) -> Vec<&QualName> {
         Change::AddConstraint { table, constraint } => {
             std::iter::once(table).chain(constraint.references.as_ref().map(|r| &r.table)).collect()
         }
+        _ => Vec::new(),
+    }
+}
+
+/// The functions whose results `change` stores, so it runs after they are replaced
+/// ([`Object::Replaced`]).
+fn stores_results_of(change: &Change) -> Vec<&RoutineId> {
+    let stored = |c: &Column| c.generated.as_ref().is_some_and(|g| g.kind == GeneratedKind::Stored);
+    match change {
+        Change::CreateIndex { index, .. } => index.functions.iter().collect(),
+        Change::AddConstraint { constraint, .. } => constraint.functions.iter().collect(),
+        Change::RecomputeGenerated { functions, .. } => functions.iter().collect(),
+        Change::AddColumn { column, .. } if stored(column) => column.default_functions.iter().collect(),
+        // Its rows are inserted after it.
+        Change::CreateTable(t) => t.columns.iter().filter(|c| stored(c)).flat_map(|c| &c.default_functions).collect(),
         _ => Vec::new(),
     }
 }
@@ -1498,6 +1540,7 @@ fn object_deps(change: &Change) -> Deps {
             requires.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             requires.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
             requires.extend(routine_objects(t.columns.iter().flat_map(|c| &c.default_functions)));
+            requires.extend(routine_objects(t.constraints.iter().flat_map(|c| &c.functions)));
             requires.extend(new_values(t.columns.iter().map(|c| &c.type_ref)));
             let mut creates = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
             creates.extend(t.columns.iter().filter_map(|c| Some(identity_sequence(&t.name, &c.name, c.identity.as_ref()?))));
@@ -1749,7 +1792,7 @@ fn object_deps(change: &Change) -> Deps {
                 // Added once its columns, and those a foreign key references, have their final type
                 // and nullability.
                 alters: [columns.clone(), referenced_column_types(c)].concat(),
-                requires: [vec![in_table(table)], columns, referenced(c)].concat(),
+                requires: [vec![in_table(table)], columns, referenced(c), routine_objects(&c.functions)].concat(),
                 ..Deps::default()
             }
         }
@@ -1759,7 +1802,7 @@ fn object_deps(change: &Change) -> Deps {
                 drops: [vec![constraint(table, &c.name)], constraint_index(table, c, &c.name)].concat(),
                 // Dropped before the columns it uses, or a foreign key references, change type.
                 alters: [columns.clone(), referenced_column_types(c)].concat(),
-                releases: [vec![in_table(table)], columns, referenced(c)].concat(),
+                releases: [vec![in_table(table)], columns, referenced(c), routine_objects(&c.functions)].concat(),
                 ..Deps::default()
             }
         }
@@ -1783,6 +1826,7 @@ fn object_deps(change: &Change) -> Deps {
             // table and a materialized view cannot share a name, so the other object is inert).
             let mut requires: Vec<Object> =
                 std::iter::once(in_table(table)).chain(std::iter::once(Object::MaterializedView(table.clone()))).chain(columns).collect();
+            requires.extend(routine_objects(&index.functions));
             requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
             let mut creates = vec![index_object(table, &index.name)];
             for p in partitions {
@@ -1799,6 +1843,7 @@ fn object_deps(change: &Change) -> Deps {
                 releases: std::iter::once(in_table(table))
                     .chain(std::iter::once(Object::MaterializedView(table.clone())))
                     .chain(columns)
+                    .chain(routine_objects(&index.functions))
                     .collect(),
                 ..Deps::default()
             }
@@ -1902,6 +1947,12 @@ fn object_deps(change: &Change) -> Deps {
             d
         }
         Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
+        Change::RecomputeGenerated { table, columns, through, .. } => {
+            let mut d = rows_deps(table, columns.iter().chain(through).map(String::as_str));
+            // An identity it goes through has settled.
+            d.alters.extend(through.iter().map(|c| column(table, c)));
+            d
+        }
         Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
     }
 }
@@ -2906,6 +2957,10 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let key = row_condition(key.iter().map(|v| (&v.column, &v.value)));
             format!("UPDATE {} SET {} WHERE {key}", n(table), set.join(", "))
         }
+        Change::RecomputeGenerated { table, through, .. } => {
+            let set: Vec<String> = through.iter().map(|c| format!("{0} = {0}", quote_ident(c))).collect();
+            format!("UPDATE {} SET {}", n(table), set.join(", "))
+        }
         Change::DeleteRows { table, columns, keys } => format!("DELETE FROM {} WHERE {}", n(table), rows_condition(columns, keys)),
         Change::CreateView(_)
         | Change::DropView(_)
@@ -3222,6 +3277,7 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -3668,6 +3724,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::RecreateEnum {
@@ -3829,6 +3886,7 @@ mod tests {
             default: Some(format!("nextval('{seq}'::regclass)")),
             default_sequences: vec![QualName::new("public", seq)],
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             not_null: true,
             ..col("id", None)
         }
@@ -4058,6 +4116,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -4272,6 +4331,7 @@ mod tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -4778,6 +4838,7 @@ mod tests {
                 columns: vec!["x".into()],
                 comment: None,
                 on_partitioned_table: partitioned,
+                functions: Vec::new(),
             },
         }
     }
@@ -4790,6 +4851,7 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: true,
+            functions: Vec::new(),
         };
         Change::CreateIndex { table: QualName::new("public", "p"), index, partitions }
     }
@@ -5638,6 +5700,7 @@ mod tests {
         let i = pgmig_model::Index {
             definition: "CREATE INDEX p_x_idx ON ONLY public.p USING btree (x)".into(),
             on_partitioned_table: true,
+            functions: Vec::new(),
             ..index("p", "p_x_idx", "(x)", &["x"])
         };
         assert_eq!(

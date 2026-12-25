@@ -695,6 +695,7 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -801,6 +802,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         a.tables.get_mut(&q("public", "t")).expect("t").indexes.push(index("old_idx"));
         b.tables.get_mut(&q("public", "u")).expect("u").indexes.push(index("new_idx"));

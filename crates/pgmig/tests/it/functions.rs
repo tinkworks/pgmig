@@ -1056,3 +1056,66 @@ fn a_function_that_stops_using_a_recreated_object_is_replaced() {
         }
     }
 }
+
+/// Plans `to` for a target loaded with `from` and `rows`, applies it, and checks that nothing is left.
+fn migrate(from: &str, rows: &str, to: &str, shadow: &ShadowSpec) -> (TestDb, String) {
+    let db = target(from);
+    db.connect().batch(rows).expect("rows");
+    let desired = SqlFile::new(to);
+    let plan = |what: &str| schema_plan_apply(&db.conninfo, &desired.source(), shadow, &Options::default()).expect(what);
+    let planned = plan("plan");
+    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+    let left = plan("plan again");
+    assert!(left.is_empty() || postgres_dsn().is_some() && *shadow == ShadowSpec::Pgmem, "left after apply:\n{}", left.to_sql());
+    (db, planned.to_sql())
+}
+
+const INDEXED: &str = "CREATE TABLE t (id int PRIMARY KEY, n int); \
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+    CREATE INDEX t_f ON t (f(n)); CREATE INDEX t_n ON t (n) WHERE f(n) > 3;";
+
+/// Also with a pgmem shadow of a Postgres target, whose index definitions pgmem prints in its own way
+/// (tinkworks/pgmem#282).
+#[test]
+fn an_index_is_built_again_after_the_function_it_calls_changes() {
+    let (own, _shadow_db) = shadow_spec();
+    for shadow in [own, ShadowSpec::Pgmem] {
+        let rows = "INSERT INTO t SELECT i, i FROM generate_series(1, 5000) i;";
+        let (db, sql) = migrate(INDEXED, rows, &INDEXED.replace("x + 1", "x + 2"), &shadow);
+        let replaced = sql.find("CREATE OR REPLACE FUNCTION public.f").expect("the function is replaced");
+        for index in ["t_f", "t_n"] {
+            assert!(sql.find(&format!("CREATE INDEX {index}")).is_some_and(|created| created > replaced), "{index}:\n{sql}");
+        }
+        let mut conn = db.connect();
+        for scan in ["enable_seqscan", "enable_indexscan"] {
+            let found = conn.query(&format!("SET {scan} = off; SELECT n FROM t WHERE f(n) = 12")).expect("query");
+            assert_eq!(found, [[Some("10".to_owned())]], "with {scan} off");
+            conn.batch(&format!("RESET {scan}")).expect("reset");
+        }
+    }
+}
+
+#[test]
+fn inspect_reads_the_functions_and_columns_that_stored_values_come_from() {
+    let db = target(&format!("{INDEXED} CREATE TABLE g (a int, b int, c int GENERATED ALWAYS AS (f(b)) STORED);"));
+    let model = inspect(&mut db.connect()).expect("inspect");
+    let f = function_id(QualName::new("public", "f"), &["integer"]);
+    let t = &model.tables[&QualName::new("public", "t")];
+    assert_eq!(t.indexes.iter().map(|i| i.functions.clone()).collect::<Vec<_>>(), [vec![f.clone()], vec![f.clone()]]);
+    let c = &model.tables[&QualName::new("public", "g")].columns[2];
+    assert_eq!((&c.default_functions, &c.generated_from), (&vec![f], &vec!["b".to_owned()]));
+}
+
+#[test]
+fn a_stored_generated_column_that_no_update_computes_again_is_refused() {
+    let from = "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+        CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(3)) STORED);";
+    let (shadow, _shadow_db) = shadow_spec();
+    let db = target(from);
+    let desired = SqlFile::new(&from.replace("x + 1", "x + 2"));
+    let err = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect_err("refused").to_string();
+    assert!(err.contains("column public.t.g: function public.f(integer) changes"), "{err}");
+    let skip = Options { skip: vec![pgmig::ChangeKind::RecomputeGenerated], ..Options::default() };
+    let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &skip).expect("plan");
+    apply(&db.conninfo, &planned).expect("apply");
+}

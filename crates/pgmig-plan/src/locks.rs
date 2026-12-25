@@ -232,7 +232,8 @@ kinds! {
     InsertRows,
     /// `UPDATE` or `DELETE` of declared rows, found by their key; the other tables are those with a foreign key to
     /// it, whose `ON DELETE` or `ON UPDATE` action may change them, and those it references. The scan is for
-    /// a key, or a foreign key, without an index the server uses.
+    /// a key, or a foreign key, without an index the server uses. Also the `UPDATE` of every row that computes stored generated
+    /// columns again.
     ChangeRows,
 }
 
@@ -380,7 +381,7 @@ impl StepKind {
             // costliest.
             Change::RecreateEnum { .. } => StepKind::AlterColumnType,
             Change::InsertRows { .. } => StepKind::InsertRows,
-            Change::UpdateRow { .. } | Change::DeleteRows { .. } => StepKind::ChangeRows,
+            Change::UpdateRow { .. } | Change::DeleteRows { .. } | Change::RecomputeGenerated { .. } => StepKind::ChangeRows,
             Change::CreateSchema(_)
             | Change::DropSchema(_)
             | Change::CreateExtension(_)

@@ -340,6 +340,20 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "a function kept as it is keeps what stores its results",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
+            &[ChangeKind::ReplaceFunction],
+            &[
+                "drop_index public.t_f (because create_index public.t_f is skipped)",
+                "create_index public.t_f (because replace_function public.f(integer) is skipped)",
+                "replace_function public.f(integer) (policy)",
+                "recompute_generated public.t.g (because replace_function public.f(integer) is skipped)",
+            ],
+        ),
+        (
             "replaced unique constraint under a kept foreign key",
             "CREATE TABLE p (id int CONSTRAINT p_id_key UNIQUE); CREATE TABLE c (pid int REFERENCES p (id));",
             "CREATE TABLE p (id int CONSTRAINT p_id_key UNIQUE NULLS NOT DISTINCT); CREATE TABLE c (pid int REFERENCES p (id));",

@@ -170,6 +170,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A plan that changes a function also builds again the indexes and exclusion constraints that call it, after the function, and
+  computes stored generated columns that call it again (`UPDATE t SET n = n`; the new change kind `recompute_generated`) (#243).
+  They kept the values of the old function, so an index scan and a sequential scan found different rows. An index is also created
+  after a new function it calls.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now

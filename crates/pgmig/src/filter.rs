@@ -756,6 +756,7 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -782,6 +783,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let index = |name: &str, col: &str| Index {
             name: name.into(),
@@ -790,6 +792,7 @@ mod tests {
             columns: vec![col.into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let t = Table {
             name: q("public", "t"),
@@ -968,6 +971,7 @@ mod tests {
             columns: vec![col.into()],
             comment: None,
             on_partitioned_table: table == "t",
+            functions: Vec::new(),
         };
         let mut m = Model::empty_database();
         let parent = Table {
@@ -1042,6 +1046,7 @@ mod tests {
             columns: cols.iter().map(|c| (*c).into()).collect(),
             comment: None,
             on_partitioned_table: table != "t_1_a",
+            functions: Vec::new(),
         };
         let unique = |name: &str, cols: &[&str]| Constraint {
             name: name.into(),
@@ -1055,6 +1060,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let table = |name: &str,
                      partition_key: Option<&str>,

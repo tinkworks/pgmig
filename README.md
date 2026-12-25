@@ -125,6 +125,15 @@ first). Such a plan cannot be combined with `--edit`. `-- pgmig:notx` belongs to
 (`schema diff` output, `--edit`); a migration file holding it is refused, so save such a plan with
 `migrate diff` rather than from `schema diff`.
 
+Postgres keeps what a function returned in an index on an expression and in a stored generated column, and changes
+neither when the function changes. When a plan changes what a function does, it therefore also drops and creates again the indexes
+(and exclusion constraints) that call it, and computes stored generated columns again with an
+`UPDATE` of every row that sets a column to itself (`UPDATE t SET n = n`), which takes time on a large table and fires its `UPDATE` triggers.
+`--skip recompute_generated` leaves the old values, and `--skip replace_function` leaves out the function's change
+with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
+A function called by another one is only seen when the caller has a SQL-standard body (`RETURN ...` or `BEGIN ATOMIC`):
+Postgres does not record what a body in a string calls, so run `REINDEX` yourself then.
+
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`
 override the config) change the statements a plan writes, and are off by default. With

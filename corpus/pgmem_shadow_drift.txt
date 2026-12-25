@@ -7,3 +7,11 @@ extensions/into_new_schema  # tinkworks/pgmem#341
 views/recreated_with_function  # tinkworks/pgmem#286
 views/replaced_away_from_recreated  # tinkworks/pgmem#286
 data/new_default_for_left_out_column  # tinkworks/pgmem#413
+functions/argument_name_change_used_by_index  # tinkworks/pgmem#282
+functions/body_change_behind_sql_body  # tinkworks/pgmem#282
+functions/body_change_used_by_exclusion  # tinkworks/pgmem#282
+functions/body_change_used_by_generated_column  # tinkworks/pgmem#282
+functions/body_change_used_by_index  # tinkworks/pgmem#282
+functions/body_change_used_by_index_concurrently  # tinkworks/pgmem#282
+functions/body_change_used_by_partitions  # tinkworks/pgmem#282
+functions/cost_change_used_by_index  # tinkworks/pgmem#282
