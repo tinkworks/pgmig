@@ -68,7 +68,7 @@ fn the_sequences_of_defaults_are_not_looked_up_one_by_one() {
 
 /// The two sources load at the same time in embedded shadows; the error is still the first one's.
 #[test]
-fn when_both_sources_fail_the_error_is_froms() {
+fn when_both_sources_fail_the_first_error_is_reported() {
     let dir = std::env::temp_dir().join(format!("pgmig-both-fail-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let (from, to) = (dir.join("from.sql"), dir.join("to.sql"));
