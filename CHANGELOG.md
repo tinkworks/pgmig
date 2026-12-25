@@ -20,6 +20,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   that created the object. `[lint.rules]`, `-- pgmig:nolint`, the output formats and the exit code are
   those of `migrate lint`; `--include`, `--exclude` and `--schema` choose what is reported. Library:
   `schema_steps`, `Model::objects`, `pgmig_inspect::object_names` and `pgmig_lint::SchemaLint`.
+- `pgmig drift check --webhook <url>` (DRF-4, #88; config: `[drift] webhook`) posts the JSON report to a URL
+  when the database drifted. A report that cannot be delivered is still printed, and the exit code is then
+  `1`. Library: `DriftWebhook` (crate feature `remote`); the new error code is `webhook`.
 - `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
   `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
   tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is

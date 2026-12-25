@@ -192,7 +192,7 @@ Rules (ID = `category/name`):
 | DRF-1 | `drift check`: compare a live database to what it should be (the migration directory at its applied version, or the desired state) and report the difference as SQL and JSON, with a non-zero exit code on drift. | M3 |
 | DRF-2 | Compare two live databases (for example staging and production). | M3 |
 | DRF-3 | Check that the revisions table and the actual schema agree, and explain how to recover after a partial failure. | M3 |
-| DRF-4 | Optional webhook on drift, for cron or CI. | M7 |
+| DRF-4 | Optional webhook on drift, for cron or CI: `drift check --webhook <url>` (or `[drift] webhook`) posts the JSON report when the database drifted. | M7 |
 
 ## 9. Testing
 
