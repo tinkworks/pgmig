@@ -570,6 +570,12 @@ corpus, and that each case's desired state inspects as the same model once forma
 in the revisions table, or the desired-state files) and the live state, and diffs them. The output is
 the plan that would bring the live database back to the expected state, plus a non-zero exit code.
 
+`--webhook` posts that report once, on drift only. Its URL may be a secret as a whole, so messages name
+the host alone, and redirects are not followed. The URL is checked before the comparison runs: a webhook
+that can never work should fail the first run, not the first drift. A failed delivery exits `1`, not `3`:
+whoever waits for the post would otherwise not learn that it is missing. The HTTP client is that of
+remote migration directories, in the same crate feature.
+
 ## Configuration
 
 `pgmig.toml`, TOML so it needs no new language:
@@ -621,6 +627,9 @@ skip = ["drop_table"]
 concurrent_indexes = true
 if_exists = true
 cascade = false
+
+[drift]
+webhook = "https://hooks.example.com/pgmig/${DRIFT_TOKEN}"
 
 [lint.rules]
 "lock/*" = "error"

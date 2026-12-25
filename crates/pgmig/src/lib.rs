@@ -17,6 +17,8 @@ mod checkpoint;
 pub mod clean;
 mod down_statements;
 pub mod drift;
+#[cfg(feature = "remote")]
+mod drift_webhook;
 pub mod edit;
 mod files;
 pub mod filter;
@@ -39,6 +41,8 @@ pub mod verify;
 pub use checkpoint::{MigrateCheckpoint, migrate_checkpoint};
 pub use clean::{Kept, SchemaClean, clean_confirmed, clean_desired, schema_plan_clean};
 pub use drift::{DriftCheck, DriftHistory, Expected, drift_check};
+#[cfg(feature = "remote")]
+pub use drift_webhook::DriftWebhook;
 pub use edit::{EDITED_PLAN, edit_sql, plan_from_sql};
 pub use filter::{Filter, Pattern, PatternError, filter_model, scope_model, without_schema};
 pub use hints::{UnusedHint, rename_hints, renamed_copy};
@@ -122,6 +126,10 @@ pub enum Error {
     /// is its URL without user, password and query.
     #[error("{dir}: {reason}")]
     Remote { dir: String, reason: String },
+    /// A drift report could not be posted (`DriftWebhook`, crate feature `remote`). `host` is the
+    /// scheme and host of its URL: the rest may be a secret.
+    #[error("the drift webhook at {host}: {reason}")]
+    Webhook { host: String, reason: String },
     /// The migration directory changed between planning and writing: another run wrote to it.
     #[error("{} changed while planning (another run wrote to it); run again", path.display())]
     MigrationDirChanged { path: PathBuf },
