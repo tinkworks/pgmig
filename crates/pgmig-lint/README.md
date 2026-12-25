@@ -18,6 +18,30 @@ A rule is `error`, `warn` or `off`; `force = true` means `-- pgmig:nolint` canno
 Suppression is `-- pgmig:nolint [rule...]` on a file (separated from the next statement by a
 blank line) or directly above (or inside) a statement.
 
+## Destructive, compatibility, constraint and data rules
+
+`destructive/*` rules are errors by default, the others warnings. Each compares the schema before
+and after a statement, and follows objects by their catalog identity (oid, `attnum`): a renamed
+table is not a dropped one, and a column dropped and added again is another column.
+
+| Rule | Reports | Leaves alone |
+|---|---|---|
+| `destructive/drop-schema` | a schema is gone | a renamed schema |
+| `destructive/drop-table` | a table is gone | a renamed or moved table |
+| `destructive/drop-column` | a stored column is gone | a virtual generated column; a column gone with its table |
+| `compat/rename-table` | a table's qualified name changed (`RENAME`, `SET SCHEMA`, its schema renamed) | a table the file made |
+| `compat/rename-column` | a column's name changed | a column the file made |
+| `compat/narrowed-type` | a column's new type does not hold every value of the old one, or is not known to | a wider type; an enum with the same labels and more; a column the file made |
+| `constraint/drop-foreign-key` | a foreign key is gone, also through `CASCADE` | one the same statement replaces, by name or definition; one gone with its table |
+| `constraint/drop-check` | a table's or domain's check is gone | as for foreign keys |
+| `constraint/drop-primary-key` | a table has no primary key any more | one the same statement replaces |
+| `data/unique-on-existing` | a unique index, unique constraint or primary key is added over columns that were there | a column the statement adds; `USING INDEX` of a unique index; a table the file made |
+| `data/make-unique` | an index gives way to a unique one of the same name or over the same columns, within a file | a table the file made |
+| `data/not-null-no-default` | a `NOT NULL` column is added with no default, identity or generation expression | a table the file made |
+| `data/set-not-null` | a nullable column becomes `NOT NULL`, also through a primary key | a table the file made |
+
+A change to a partitioned table is reported on it, not again for each partition.
+
 ## Naming rules
 
 `naming/schema`, `naming/table`, `naming/column`, `naming/index`, `naming/foreign-key` and
