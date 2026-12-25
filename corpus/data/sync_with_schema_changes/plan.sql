@@ -8,4 +8,4 @@ DELETE FROM public.statuses WHERE code = 'shut';
 ALTER TABLE public.statuses ALTER COLUMN sort SET NOT NULL;
 CREATE UNIQUE INDEX statuses_label ON public.statuses USING btree (label);
 ALTER TABLE public.orders ADD CONSTRAINT orders_status_fkey FOREIGN KEY (status) REFERENCES public.statuses(code);
-ALTER TABLE public.statuses ADD CONSTRAINT labelled CHECK ((label <> ''::text));
+ALTER TABLE public.statuses ADD CONSTRAINT has_label CHECK ((label <> ''::text));
