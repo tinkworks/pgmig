@@ -1748,8 +1748,6 @@ const KNOWN: &[Known] = &[
     },
     // A self-referencing foreign key added or dropped with the primary key it references.
     Known { issue: "tinkworks/pgmig#251", on: On::Both, matches: |f, pair| cycle(f).is_some_and(|c| self_fk_cycle(c, pair)) },
-    // A constraint dropped from a partitioned table stays on its partitions (fixed in pgmem 0.2.1).
-    Known { issue: "tinkworks/pgmem#337", on: On::Pgmem, matches: stays_on_partitions },
     // `DROP IDENTITY` on a partitioned table does not reach its partitions.
     Known {
         issue: "tinkworks/pgmem#473",
@@ -1827,52 +1825,6 @@ fn self_fk_cycle(statements: &str, pair: &(Schema, Schema)) -> bool {
         && others.iter().all(|o| o == first)
         && (*what == "DROP" || statements.contains(&format!(" REFERENCES {table}(")))
         && (references_itself(&pair.0) || references_itself(&pair.1))
-}
-
-/// Whether what failed is a constraint that stayed on partitions after the plan dropped it from their
-/// table: it is all that is left to change, or a later statement of the unit runs into it.
-fn stays_on_partitions(f: &Failure, pair: &(Schema, Schema)) -> bool {
-    if !alters_partitioned(f, pair, "DROP CONSTRAINT") {
-        return false;
-    }
-    let first = f.detail.lines().next().unwrap_or("");
-    match f.stage {
-        "left to change" => {
-            let partitions = partitions(&pair.1);
-            let mut drops = f.detail.lines().skip(1).take_while(|l| !l.starts_with('[')).peekable();
-            drops.peek().is_some()
-                && drops.all(|l| {
-                    let table = l.strip_prefix("ALTER TABLE ").and_then(|l| l.split_once(" DROP CONSTRAINT ")).map(|(t, _)| t);
-                    table.is_some_and(|t| partitions.iter().any(|p| p == t))
-                })
-        }
-        "apply" if first.contains(" is in a primary key ") => true,
-        // A check that stayed doesn't fit the column's new type.
-        "apply" if first.ends_with("(SQLSTATE 42883)") || first.ends_with("(SQLSTATE 22P02)") => pair.0.objs.iter().any(|(k, o)| {
-            matches!(o, Obj::Table(t) if t.partition.is_some() && !t.checks.is_empty()
-                && f.plan.contains(&format!("ALTER TABLE {} DROP CONSTRAINT ", q(t.schema, k)))
-                && f.plan.lines().any(|l| l.starts_with(&format!("ALTER TABLE {} ALTER COLUMN ", q(t.schema, k))) && l.contains(" TYPE ")))
-        }),
-        "apply" if first.ends_with(" already exists (SQLSTATE 42710)") || first.starts_with("multiple primary keys for table ") => {
-            partitions(&pair.0).iter().any(|p| {
-                let name = p.split_once('.').map_or(p.as_str(), |(_, n)| n);
-                first.contains(&format!("relation \"{name}\"")) || first.contains(&format!("table \"{name}\""))
-            })
-        }
-        // The object that cannot be dropped, after the constraint was dropped from the table.
-        "apply" if first.starts_with("cannot drop ") && first.contains("because other objects depend on it") => {
-            let object = first.split_whitespace().nth(3).unwrap_or("");
-            let drops = |l: &&str| l.contains("DROP ");
-            let failing = |l: &str| l.contains(object);
-            f.detail.lines().filter(drops).take_while(|l| !failing(l)).any(|l| {
-                let table = l.strip_prefix("ALTER TABLE ").and_then(|l| l.split_once(" DROP CONSTRAINT ")).map(|(t, _)| t);
-                table.is_some_and(|t| {
-                    pair.0.objs.iter().any(|(k, o)| matches!(o, Obj::Table(x) if x.partition.is_some() && q(x.schema, k) == t))
-                })
-            })
-        }
-        _ => false,
-    }
 }
 
 /// The partitions of a schema's tables, with their schema.
@@ -2542,35 +2494,6 @@ mod tests {
         ] {
             assert_eq!(known_issue(&fail("plan", format!("the changes depend on each other in a cycle: {other}"), ""), &pair), None);
         }
-    }
-
-    /// A key that cannot be dropped because its foreign key stayed on the partitions is pgmem's bug; one
-    /// the plan drops before that foreign key is pgmig's.
-    #[test]
-    fn a_wrong_order_on_a_partitioned_table_is_not_a_constraint_that_stayed() {
-        let id = Column { name: "c1".into(), ty: Ty::Int4, not_null: true, default: None, identity: None, comment: None };
-        let table = Table {
-            schema: "public",
-            cols: vec![id],
-            pk: Some(Key { id: "pk1".into(), named: true, cols: vec!["c1".into()] }),
-            uniques: vec![],
-            checks: vec![],
-            fks: vec![Fk { id: "fk1".into(), named: true, col: "c1".into(), table: "t1".into(), on_delete: 0 }],
-            partition: Some(PartitionBy {
-                kind: PartKind::List,
-                key: "c1".into(),
-                parts: vec![Part { name: "p1".into(), bound: Some(1) }],
-            }),
-            comment: None,
-        };
-        let pair = (Schema { objs: BTreeMap::from([("t1".to_owned(), Obj::Table(table))]) }, Schema::default());
-        let (fk, pk) = ("ALTER TABLE public.t1 DROP CONSTRAINT fk1;", "ALTER TABLE public.t1 DROP CONSTRAINT pk1;");
-        let failure = |plan: String| {
-            let error = "cannot drop constraint pk1 on table public.t1 because other objects depend on it (SQLSTATE 2BP01)";
-            fail("apply", format!("{error}\n-- in the unit\n{plan}"), &plan)
-        };
-        assert!(stays_on_partitions(&failure(format!("{fk}\n{pk}\n")), &pair));
-        assert!(!stays_on_partitions(&failure(format!("{pk}\n{fk}\n")), &pair));
     }
 
     #[test]
