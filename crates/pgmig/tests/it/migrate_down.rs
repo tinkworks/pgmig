@@ -77,6 +77,12 @@ impl Env {
         env
     }
 
+    /// Another directory, database and shadow, as this one is now: `files` are those applied to it.
+    fn copy(&self, files: &[&str]) -> Env {
+        let (shadow, _shadow_db) = shadow_spec();
+        Env { m: Migrations::new(&named(files)), db: self.db.copy(), shadow, _shadow_db }
+    }
+
     fn up(&self) {
         migrate_apply(&self.db.conninfo, self.m.path(), &ApplyOptions::default()).expect("apply");
     }
@@ -1235,6 +1241,11 @@ fn run_down_shard(shard: usize) {
     let base = if postgres_dsn().is_some() { format!("{BASE}\n{}", PG_BASE.replace("{role}", &role)) } else { BASE.to_owned() };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let (mut ran, mut refused) = (0, 0);
+    // Every case starts from a copy of this one.
+    let start = Env::new(&[&base], true);
+    start.batch(PRE);
+    start.batch("INSERT INTO t VALUES (1, 5, 6, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL, NULL); INSERT INTO u VALUES (1); INSERT INTO e VALUES ('a'), ('b'); INSERT INTO i (v) VALUES (1), (2)");
+    let before = snapshot(&start);
     for case in 0..cases {
         // Every shard draws every case, so that a case is the same whatever the number of shards.
         let steps: Vec<&str> = (0..1 + rng.pick(4))
@@ -1245,10 +1256,7 @@ fn run_down_shard(shard: usize) {
             continue;
         }
         let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
-        let env = Env::new(&[&base], true);
-        env.batch(PRE);
-        env.batch("INSERT INTO t VALUES (1, 5, 6, '2024-05-06 07:08:09', 1.2345), (2, NULL, NULL, NULL, NULL); INSERT INTO u VALUES (1); INSERT INTO e VALUES ('a'), ('b'); INSERT INTO i (v) VALUES (1), (2)");
-        let before = snapshot(&env);
+        let env = start.copy(&[&base]);
         env.m.write("2_m2.sql", &file2);
         if migrate_apply(&env.db.conninfo, env.m.path(), &ApplyOptions::default()).is_err() {
             continue; // an impossible sequence (a column dropped and then used, ...)
@@ -1272,6 +1280,7 @@ fn run_down_shard(shard: usize) {
             }
         }
     }
+    drop(start); // it has objects of the role
     if postgres_dsn().is_some()
         && let Ok(mut admin) = Conn::connect(&postgres_dsn().unwrap_or_default())
     {

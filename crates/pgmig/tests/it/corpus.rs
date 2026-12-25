@@ -4,7 +4,8 @@
 //! `plan.sql` (`PGMIG_BLESS=1` rewrites it), apply the plan to the target (one transaction per
 //! transactional [`pgmig::Plan::units`] entry, each non-transactional statement on its own outside
 //! one), and check that nothing is left to change. Then run `after.sql`, if the case has one, on the
-//! target: it uses the migrated data, and an error in it fails the case.
+//! target: it uses the migrated data, and an error in it fails the case. On Postgres the plan is also applied
+//! to a second copy of `from`, statement by statement, to compare its locks with the lock table.
 //!
 //! A `-- pgmig:rename` hint in `to.sql` is applied as `schema diff` applies it: the plan starts with
 //! the renames, and the rest is diffed against `from` as it is once they ran (see
@@ -28,13 +29,14 @@ use pgmig::{
     rename_hints, renamed_copy, resolve,
 };
 
+use crate::locks::check_corpus_plan;
 use crate::support::{TestDb, backend_name, postgres_dsn, shadow};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
 
-pub fn cases() -> Vec<(String, PathBuf)> {
+fn cases() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for area in dirs(&root()) {
         for case in dirs(&area) {
@@ -56,12 +58,12 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-pub fn read_opt(p: &Path) -> String {
+fn read_opt(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
 /// The plan options of the case in `dir`: `options.toml`, or the defaults.
-pub fn case_options(dir: &Path) -> Result<PlanOptions, String> {
+fn case_options(dir: &Path) -> Result<PlanOptions, String> {
     let text = read_opt(&dir.join("options.toml"));
     let table: toml::Table = text.parse().map_err(|e| format!("options.toml: {e}"))?;
     let mut opts = PlanOptions::default();
@@ -108,7 +110,8 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
     changes.extend(rows);
-    let planned = plan_with(&changes, &case_options(dir)?).map_err(|e| format!("planning: {e}"))?;
+    let opts = case_options(dir)?;
+    let planned = plan_with(&changes, &opts).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
     let write = bless() && should_write_plan(postgres_dsn().is_some(), name, known);
@@ -122,6 +125,10 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         if expected != sql {
             return Err(format!("plan differs from plan.sql (PGMIG_BLESS=1 to update)\n--- expected\n{expected}--- actual\n{sql}"));
         }
+    }
+
+    if postgres_dsn().is_some() {
+        check_corpus_plan(&from, &changes, &opts).map_err(|e| format!("the plan does more than the lock table says:\n{e}"))?;
     }
 
     // One transaction per unit, a statement outside a transaction on its own: a new enum value is
@@ -144,13 +151,13 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
 }
 
 /// `b` with the views `a` already has, as `schema diff` compares them on this backend.
-pub fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
+fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
     let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
     pgmig::same_views(a, b, b, &spec).map(|s| s.to).map_err(|e| format!("comparing views: {e}"))
 }
 
 /// The changes from `a` to `b` (loaded into `sh` from `to_sql`) with the hints `to_sql` carries.
-pub fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
+fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
     let hints = rename_hints(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
     let renames: Vec<Change> = resolve(a, b, &hints).applied.into_iter().map(|(_, c)| c).collect();
     if renames.is_empty() {
@@ -173,7 +180,7 @@ pub fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Sh
 
 /// The changes that give the target the rows `to_sql` declares (and left in `sh`) once `changes` are
 /// made. A renamed copy on Postgres is made in a database of its own, so `sh` still holds `to_sql`.
-pub(crate) fn row_changes(to_sql: &str, target: &mut Conn, sh: &mut pgmig::Shadow, changes: &[Change]) -> Result<Vec<Change>, String> {
+fn row_changes(to_sql: &str, target: &mut Conn, sh: &mut pgmig::Shadow, changes: &[Change]) -> Result<Vec<Change>, String> {
     let declared = declared_data(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
     reference_data_changes(&declared, target, sh.conn(), changes).map_err(|e| format!("comparing rows: {e}"))
 }

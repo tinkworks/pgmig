@@ -22,7 +22,7 @@ pub struct TestDb {
 enum Keep {
     #[cfg(feature = "shadow")]
     Pgmem {
-        _server: pgmem::Server,
+        server: pgmem::Server,
     },
     Postgres {
         admin: String,
@@ -43,17 +43,33 @@ impl TestDb {
                 #[cfg(feature = "shadow")]
                 {
                     let server = pgmem::Server::start().expect("start pgmem");
-                    TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { _server: server } }
+                    TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { server } }
                 }
                 #[cfg(not(feature = "shadow"))]
                 no_database()
             }
-            Some(admin) => {
-                static NEXT: AtomicU32 = AtomicU32::new(0);
-                let name = format!("pgmig_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-                create_database(&admin, &name);
-                TestDb { conninfo: format!("{admin} dbname={name}"), keep: Keep::Postgres { admin, name } }
+            Some(admin) => TestDb::on_postgres(admin, None),
+        }
+    }
+
+    /// A new database on the server `admin` connects to: empty, or a copy of the database `template`.
+    fn on_postgres(admin: String, template: Option<&str>) -> TestDb {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("pgmig_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        create_database(&admin, &name, template);
+        TestDb { conninfo: format!("{admin} dbname={name}"), keep: Keep::Postgres { admin, name } }
+    }
+
+    /// A new database that holds what this one holds now. Postgres copies only a database nobody is connected
+    /// to, so this ends every session on this one.
+    pub fn copy(&self) -> TestDb {
+        match &self.keep {
+            #[cfg(feature = "shadow")]
+            Keep::Pgmem { server } => {
+                let server = server.fork().expect("fork pgmem");
+                TestDb { conninfo: server.conninfo(), keep: Keep::Pgmem { server } }
             }
+            Keep::Postgres { admin, name } => TestDb::on_postgres(admin.clone(), Some(name)),
         }
     }
 
@@ -87,14 +103,19 @@ fn with_admin(admin: &str, f: impl FnOnce(&mut Conn) -> pgmig_conn::Result<()>) 
     Ok(())
 }
 
-/// Creates a test database. Copying the template's files takes about half the time of writing its pages to the
-/// WAL, but waits for two checkpoints: only on a server that never waits for the disk (`fsync` off, as in CI) is
-/// it the faster way.
-fn create_database(admin: &str, name: &str) {
+/// Creates a test database, empty or a copy of `template`. Copying files takes about half the time of writing
+/// their pages to the WAL, but waits for two checkpoints: only on a server that never waits for the disk (`fsync`
+/// off, as in CI) is it the faster way.
+fn create_database(admin: &str, name: &str, template: Option<&str>) {
     with_admin(admin, |c| {
+        let mut from = String::new();
+        if let Some(template) = template {
+            end_sessions(c, template);
+            from = format!(" TEMPLATE {template}");
+        }
         let fsync = c.query("SHOW fsync")?.remove(0).remove(0);
         let strategy = if fsync.as_deref() == Some("off") { "FILE_COPY" } else { "WAL_LOG" };
-        c.batch(&format!("CREATE DATABASE {name} STRATEGY {strategy}"))
+        c.batch(&format!("CREATE DATABASE {name}{from} STRATEGY {strategy}"))
     })
     .expect("create test database");
 }
@@ -156,4 +177,16 @@ fn a_test_database_has_no_sessions_left_when_it_is_dropped() {
     assert_eq!(sessions(&mut admin), [[Some("2".to_owned())]]);
     end_sessions(&mut admin, &name);
     assert_eq!(sessions(&mut admin), [[Some("0".to_owned())]]);
+}
+
+#[test]
+fn a_copy_of_a_test_database_holds_its_contents_and_is_independent() {
+    let db = TestDb::new();
+    let mut open = db.connect();
+    open.batch("CREATE TABLE t (id int); INSERT INTO t VALUES (1)").expect("fill");
+    let copy = db.copy();
+    let count = |db: &TestDb| db.connect().query("SELECT count(*) FROM t").expect("count").remove(0).remove(0);
+    assert_eq!(count(&copy).as_deref(), Some("1"));
+    copy.connect().batch("INSERT INTO t VALUES (2)").expect("insert");
+    assert_eq!((count(&db).as_deref(), count(&copy).as_deref()), (Some("1"), Some("2")));
 }
