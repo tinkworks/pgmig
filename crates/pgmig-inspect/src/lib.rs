@@ -16,6 +16,8 @@ use pgmig_model::{
 
 mod identity;
 pub use identity::{ColumnIdentity, ColumnLayout, Identities, Oid, identities};
+mod sizes;
+pub use sizes::{RelationSizes, relation_sizes};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

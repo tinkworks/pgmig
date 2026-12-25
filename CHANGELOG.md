@@ -12,6 +12,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
+  database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
+  `api::schema_stats` and the `schema_stats` method of the C ABI.
+- `pgmig schema diagram [SOURCE ...] [--syntax mermaid|graphviz]` (INS-8, #85) prints an entity-relationship
+  diagram: tables, columns with their keys, and foreign keys with their cardinality. Library:
+  `schema_diagram`, `api::schema_diagram` and the `schema_diagram` method of the C ABI.
 - `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
   format: a line for each column of a table, other statements on one line or with a line for each clause,
   keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays
