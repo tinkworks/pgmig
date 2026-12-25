@@ -223,9 +223,10 @@ jobs:
       - run: shellcheck scripts/*.sh
       - run: typos
 
-  # The same tests against every supported Postgres major version: proves the corpus describes
-  # real Postgres, not just pgmem. Each version is split into the parts of the matrix, as in `rust`:
-  # four, so that the four shards of each long test, next to each other in the list, land in one part each.
+  # The integration tests against every supported Postgres major version: proves the corpus describes
+  # real Postgres, not just pgmem. The unit tests use no server, so only `rust` runs them. Each version is
+  # split into the parts of the matrix, as in `rust`: four, so that the four shards of each long test, next to
+  # each other in the list, land in one part each.
   postgres:
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.only != 'true' && (inputs.job == '' || inputs.job == 'all') }}
@@ -241,9 +242,12 @@ jobs:
         image: postgres:${{ matrix.version }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
+          PGDATA: /pgdata/data
         ports:
           - 5432:5432
+        # The data lives in memory: every test creates and drops databases, a few hundred files each.
         options: >-
+          --tmpfs /pgdata
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
           --health-timeout 5s
@@ -273,8 +277,9 @@ jobs:
           psql -h 127.0.0.1 -U postgres -c "SELECT pg_reload_conf()"
       - if: ${{ !inputs.test || matrix.part == '1/4' }}
         run: |
+          # Without a filter, only the integration tests are built; a filter may name any test.
           if [ -z "$TEST" ]; then
-            set -- --partition "slice:$PART"
+            set -- --test '*' --partition "slice:$PART"
           else
             set -- -E "$TEST" --stress-count "${REPEAT:-1}"
           fi
