@@ -64,8 +64,10 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        if let Keep::Postgres { admin, name } = &self.keep {
-            drop_database(admin, name);
+        match &self.keep {
+            #[cfg(feature = "shadow")]
+            Keep::Pgmem { .. } => {}
+            Keep::Postgres { admin, name } => drop_database(admin, name),
         }
     }
 }
