@@ -95,7 +95,7 @@ pub struct ListedCheckpoint {
 /// revisions table (in `revisions_schema`) says about each. The directory is not checked against
 /// its sum file and the target is only read.
 pub fn migrate_ls(dir: &Path, target: Option<&str>, revisions_schema: &str) -> Result<MigrateLs> {
-    let d = MigrationDir::open(dir)?;
+    let d = crate::open_migrations(dir)?;
     let rows = match target {
         Some(t) => Some(read_revisions(t, revisions_schema)?.map(|(_, rows)| rows).unwrap_or_default()),
         None => None,
@@ -132,7 +132,7 @@ pub fn migrate_ls(dir: &Path, target: Option<&str>, revisions_schema: &str) -> R
             stale: d.checkpoint_covers(c).err().map(|e| e.to_string()),
         })
         .collect();
-    Ok(MigrateLs { dir: dir.to_owned(), files, missing, checkpoints })
+    Ok(MigrateLs { dir: d.path.clone(), files, missing, checkpoints })
 }
 
 /// The revisions table of `target` and its rows; `None` when there is no table. Never writes.
@@ -162,7 +162,7 @@ pub struct MigrateShow {
 /// `migrate show`: the migration `migration` (file name, version or unique version prefix) of the
 /// directory at `dir`. A file that is not UTF-8 is an error.
 pub fn migrate_show(dir: &Path, migration: &str) -> Result<MigrateShow> {
-    let d = MigrationDir::open(dir)?;
+    let d = crate::open_migrations(dir)?;
     let f = d.find(migration)?;
     let file = d.path.join(&f.name);
     let sql = String::from_utf8(f.bytes.clone())
@@ -191,7 +191,7 @@ pub fn migrate_edit(dir: &Path, migration: &str, editor: &[String]) -> Result<Mi
     if editor.is_empty() {
         return Err(Error::Options("no editor: set VISUAL or EDITOR".into()));
     }
-    let (_lock, d) = open_validated(dir)?;
+    let (_lock, d) = open_validated(dir, "migrate edit")?;
     let f = d.find(migration)?.clone();
     crate::checkpoint::check_not_covered(&d, &f)?;
     let file = d.path.join(&f.name);
@@ -251,7 +251,7 @@ pub struct MigrateRm {
 /// `migrate rm`: delete the migration `migration` of the directory at `dir` and rehash. The
 /// directory must match its sum file first; with a target, see [`Guard`].
 pub fn migrate_rm(dir: &Path, migration: &str, guard: &Guard) -> Result<MigrateRm> {
-    let (_lock, d) = open_validated(dir)?;
+    let (_lock, d) = open_validated(dir, "migrate rm")?;
     let f = d.find(migration)?;
     crate::checkpoint::check_not_covered(&d, f)?;
     // No history names a checkpoint, only the migrations it covers.
@@ -293,6 +293,7 @@ fn migrate_rebase_at(dir: &Path, migrations: &[String], guard: &Guard, now: Syst
     if migrations.is_empty() {
         return Err(Error::Options("rebase needs at least one migration".into()));
     }
+    crate::remote::on_disk(dir, "migrate rebase")?;
     // Held until the sum file is written.
     let _lock = if dir.is_dir() { Some(pgmig_migrate::DirLock::acquire(dir)?) } else { None };
     let d = MigrationDir::open(dir)?;
@@ -336,7 +337,8 @@ fn validate_rebase(d: &MigrationDir, names: &[&str]) -> Result<()> {
 
 /// The directory at `dir`, checked against its sum file, and its lock: keep it until the sum file
 /// is written. A missing directory has no lock; opening it reports the error.
-fn open_validated(dir: &Path) -> Result<(Option<pgmig_migrate::DirLock>, MigrationDir)> {
+fn open_validated(dir: &Path, command: &str) -> Result<(Option<pgmig_migrate::DirLock>, MigrationDir)> {
+    crate::remote::on_disk(dir, command)?;
     let lock = if dir.is_dir() { Some(pgmig_migrate::DirLock::acquire(dir)?) } else { None };
     let d = MigrationDir::open(dir)?;
     pgmig_migrate::validate(&d)?;
