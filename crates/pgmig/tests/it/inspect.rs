@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use pgmig::{ShadowSpec, Source};
 
+use crate::sensitive::logged;
 use crate::support::{TestDb, postgres_dsn};
 
 #[test]
@@ -164,4 +165,36 @@ fn object_names_has_every_object_of_the_model() {
         assert!(objects.contains(object), "{object:?} not in {objects:?}");
     }
     assert!(!names.iter().any(|o| matches!(o, Object::Column(t, c) if *t == items && c != "id" && c != "Code")), "{names:?}");
+}
+
+/// Inspection does not ask for the details of views, routines, domains, composite types and expression indexes
+/// where there are none, nor which schemas hold only a migration history when each holds something.
+#[test]
+fn details_of_what_a_database_lacks_are_not_queried() {
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch("CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, n int DEFAULT 1)").expect("load");
+    let details = [
+        "FROM pg_rewrite",
+        "c.relkind IN ('v', 'm')",
+        "p.proallargtypes",
+        "FROM pg_attrdef",
+        "co.contypid",
+        "WHERE c.relkind = 'c'",
+        "JOIN pg_index x ON x.indexrelid = d.objid",
+        "SELECT DISTINCT n.nspname FROM pg_class",
+    ];
+    let (_, log) = logged(|| pgmig::inspect(&mut conn).expect("inspect"));
+    assert!(log.contains("FROM pg_constraint"), "the capture works: {log}");
+    let asked: Vec<_> = details.iter().filter(|d| log.contains(**d)).collect();
+    assert!(asked.is_empty(), "queried for nothing: {asked:?}");
+
+    conn.batch(
+        "CREATE FUNCTION app.f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW app.v AS SELECT id FROM app.t; \
+         CREATE DOMAIN app.d AS int CHECK (VALUE > 0); CREATE TYPE app.c AS (a int); CREATE INDEX ON app.t ((n + 1)); CREATE SCHEMA bare;",
+    )
+    .expect("load");
+    let (_, log) = logged(|| pgmig::inspect(&mut conn).expect("inspect"));
+    let missing: Vec<_> = details.iter().filter(|d| !log.contains(**d)).collect();
+    assert!(missing.is_empty(), "not queried: {missing:?}");
 }

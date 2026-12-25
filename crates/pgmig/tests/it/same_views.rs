@@ -1,6 +1,6 @@
 //! Views printed by two servers ([`pgmig::same_views`]). The current state is a model as Postgres
 //! prints it, written here by hand, so these tests need no server; the same shapes printed by a real one are
-//! compared in `corpus::a_pgmem_shadow_leaves_nothing_to_change_on_postgres_N`.
+//! compared by the corpus runner on Postgres (`corpus::shard_N`).
 
 use pgmig::{Change, Model, SameViews, Shadow, ShadowSpec, diff, inspect, same_views};
 use pgmig_model::{Extension, QualName, ViewColumn};
