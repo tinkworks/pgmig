@@ -1,7 +1,7 @@
-//! The `destructive/*`, `compat/*`, `constraint/*` and `data/*` rules: what each reports, and what
+//! The `destructive/*`, `compat/*`, `constraint/*`, `data/*`, `ops/*` and `security/*` rules: what each reports, and what
 //! looks like it but is fine. On pgmem, or on real Postgres with `PGMIG_TEST_DSN`.
 
-use pgmig_lint::{Level, LintConfig, Options, default_rules, lint_dir};
+use pgmig_lint::{Level, LintConfig, Options, RuleConfig, default_rules, lint_dir};
 
 use crate::support::{Dir, ShadowDb, postgres_version};
 
@@ -11,8 +11,12 @@ fn findings(rule: &str, setup: &str, change: &str) -> Vec<String> {
     let dir = Dir::new(&[("1_setup.sql", setup), ("2_change.sql", change)]);
     let shadow = ShadowDb::new();
     let options = Options { last: Some(1), ..Options::default() };
-    let report = lint_dir(dir.path(), &LintConfig::default(), &default_rules(), &shadow.spec, &options)
-        .unwrap_or_else(|e| panic!("{e}\n{setup}\n{change}"));
+    let mut config = LintConfig::default();
+    if default_rules().iter().any(|r| r.name() == rule && r.default_level() == Level::Off) {
+        config.set(rule, RuleConfig::new(Level::Warn));
+    }
+    let report =
+        lint_dir(dir.path(), &config, &default_rules(), &shadow.spec, &options).unwrap_or_else(|e| panic!("{e}\n{setup}\n{change}"));
     report.findings.iter().filter(|f| f.rule == rule).map(|f| format!("{}: {}", f.line, f.message)).collect()
 }
 
@@ -38,6 +42,8 @@ const EVENTS: &str = "CREATE TABLE events (id integer, note text) PARTITION BY R
 fn default_levels() {
     let errors: Vec<String> = default_rules().iter().filter(|r| r.default_level() == Level::Error).map(|r| r.name().to_owned()).collect();
     assert_eq!(errors, ["destructive/drop-schema", "destructive/drop-table", "destructive/drop-column", "history/non-linear"]);
+    let off: Vec<String> = default_rules().iter().filter(|r| r.default_level() == Level::Off).map(|r| r.name().to_owned()).collect();
+    assert_eq!(off, ["compat/restrictive"]);
 }
 
 #[test]
@@ -344,4 +350,143 @@ fn set_not_null_is_reported_where_it_was_set() {
         "ALTER TABLE events_1 ALTER COLUMN note SET NOT NULL;",
         &["1: column public.events_1.note becomes NOT NULL; it fails if the column holds nulls"],
     );
+}
+
+#[test]
+fn restrictive_not_null() {
+    let rule = "compat/restrictive";
+    let null = "becomes NOT NULL; a null the previous app version writes is refused";
+    let left_out = "is NOT NULL without a default; a row the previous app version writes without it is refused";
+    let email = format!("1: column public.users.email {null}");
+    flags(rule, USERS, "ALTER TABLE users ALTER COLUMN email SET NOT NULL;", &[&email]);
+    flags(rule, USERS, "ALTER TABLE users ADD COLUMN name text NOT NULL;", &[&format!("1: column public.users.name {left_out}")]);
+    // Filling the rows there are does nothing for the ones the previous version adds.
+    flags(
+        rule,
+        USERS,
+        "ALTER TABLE users ADD COLUMN name text;\nUPDATE users SET name = '';\nALTER TABLE users ALTER COLUMN name SET NOT NULL;",
+        &[&format!("3: column public.users.name {left_out}")],
+    );
+    let filled = "CREATE TABLE t (id integer, v text NOT NULL DEFAULT 'x');";
+    flags(rule, filled, "ALTER TABLE t ALTER COLUMN v DROP DEFAULT;", &[&format!("1: column public.t.v {left_out}")]);
+    flags(rule, EVENTS, "ALTER TABLE events ALTER COLUMN note SET NOT NULL;", &[&format!("1: column public.events.note {null}")]);
+    passes(rule, USERS, "ALTER TABLE users ADD COLUMN name text NOT NULL DEFAULT '', ADD COLUMN note text;");
+    passes(rule, USERS, "ALTER TABLE users ALTER COLUMN email SET DEFAULT 'x';");
+    passes(rule, filled, "ALTER TABLE t ALTER COLUMN v DROP NOT NULL;\nALTER TABLE t ALTER COLUMN v SET NOT NULL;");
+    passes(rule, filled, "ALTER TABLE t RENAME COLUMN v TO w;\nALTER TABLE t RENAME TO t2;");
+    // No previous version writes to a table the file made.
+    passes(rule, USERS, "CREATE TABLE t (id integer);\nALTER TABLE t ADD COLUMN v text NOT NULL, ADD CHECK (id > 0);");
+}
+
+#[test]
+fn restrictive_check() {
+    let rule = "compat/restrictive";
+    let new = |name: &str| format!("1: check {name} is new; a value the previous app version writes may be refused");
+    flags(rule, USERS, "ALTER TABLE users ADD CONSTRAINT adult CHECK (age > 17);", &[&new("public.users.adult")]);
+    // It holds for new rows whether or not the old ones were looked at.
+    flags(rule, USERS, "ALTER TABLE users ADD CONSTRAINT adult CHECK (age > 17) NOT VALID;", &[&new("public.users.adult")]);
+    passes(rule, ORDERS, "ALTER TABLE orders DROP CONSTRAINT orders_id;\nALTER TABLE orders ADD CONSTRAINT positive CHECK (id > 0);");
+    passes(rule, ORDERS, "ALTER TABLE orders RENAME CONSTRAINT orders_id TO positive;");
+    passes(rule, ORDERS, "ALTER TABLE orders ALTER COLUMN id TYPE bigint;");
+    passes(rule, ORDERS, "ALTER TABLE orders DROP CONSTRAINT orders_id;");
+    // The previous version leaves the column out.
+    passes(rule, USERS, "ALTER TABLE users ADD COLUMN n integer CHECK (n > 0);");
+    let domain = "CREATE DOMAIN score AS integer;\nCREATE TABLE t (s score);";
+    flags(rule, domain, "ALTER DOMAIN score ADD CONSTRAINT above CHECK (VALUE > 0);", &[&new("public.score.above")]);
+    passes(rule, domain, "ALTER DOMAIN score RENAME TO points;\nCREATE DOMAIN other AS integer CHECK (VALUE > 0);");
+}
+
+#[test]
+fn int_key_overflow() {
+    let rule = "ops/int-key-overflow";
+    let ends = "is integer, which ends at 2147483647; use bigint";
+    flags(rule, "", "CREATE TABLE t (id serial PRIMARY KEY);", &[&format!("1: primary key column public.t.id {ends}")]);
+    flags(
+        rule,
+        "CREATE TABLE t (id integer);",
+        "ALTER TABLE t ADD PRIMARY KEY (id);",
+        &[&format!("1: primary key column public.t.id {ends}")],
+    );
+    let big = "CREATE TABLE big (id bigint PRIMARY KEY);\nCREATE TABLE small (id smallint PRIMARY KEY);";
+    flags(rule, big, "CREATE TABLE t (big_id integer REFERENCES big);", &[&format!("1: foreign key column public.t.big_id {ends}")]);
+    flags(rule, big, "ALTER TABLE big ALTER COLUMN id TYPE integer;", &[&format!("1: primary key column public.big.id {ends}")]);
+    flags(
+        rule,
+        "CREATE DOMAIN user_id AS integer;",
+        "CREATE TABLE t (id user_id PRIMARY KEY);",
+        &[&format!("1: primary key column public.t.id {ends}")],
+    );
+    // Of several columns, the one that is numbered.
+    flags(
+        rule,
+        "",
+        "CREATE TABLE t (part integer, id integer GENERATED ALWAYS AS IDENTITY, PRIMARY KEY (part, id));",
+        &[&format!("1: primary key column public.t.id {ends}")],
+    );
+    passes(rule, big, "CREATE TABLE t (id bigserial PRIMARY KEY, big_id bigint REFERENCES big, n integer UNIQUE);");
+    passes(rule, big, "CREATE TABLE t (small_id integer REFERENCES small);");
+    passes(rule, big, "CREATE TABLE lines (big_id bigint REFERENCES big, line integer, PRIMARY KEY (big_id, line));");
+    // Not once more for a key that was there.
+    passes(
+        rule,
+        USERS,
+        "ALTER TABLE users RENAME TO people;\nALTER TABLE people RENAME COLUMN id TO pid;\nALTER TABLE people ADD COLUMN x text;",
+    );
+    passes(rule, USERS, "ALTER TABLE users DROP CONSTRAINT users_pkey;\nALTER TABLE users ADD PRIMARY KEY (id);");
+}
+
+#[test]
+fn column_alignment() {
+    let rule = "ops/column-alignment";
+    flags(
+        rule,
+        "",
+        "CREATE TABLE t (a boolean, b bigint, c boolean, d timestamptz, e text, f integer);",
+        &["1: table public.t loses 14 bytes of every row to alignment padding; this column order does not: b, d, f, a, c, e"],
+    );
+    flags(
+        rule,
+        "",
+        "CREATE TABLE t (id integer, at timestamptz, n integer);",
+        &["1: table public.t loses 8 bytes of every row to alignment padding; this column order does not: at, id, n"],
+    );
+    passes(rule, "", "CREATE TABLE t (b bigint, d timestamptz, f integer, s smallint, a boolean, u uuid, e text);");
+    // The row is as long either way: its end is aligned too.
+    passes(rule, "", "CREATE TABLE t (id integer, at timestamptz);");
+    // An existing table cannot be put in another order.
+    passes(
+        rule,
+        "CREATE TABLE t (id integer);",
+        "ALTER TABLE t ADD COLUMN at timestamptz, ADD COLUMN n integer;\nALTER TABLE t RENAME TO t2;",
+    );
+    let parent = "CREATE TABLE p (id integer, at timestamptz, n integer) PARTITION BY RANGE (id);";
+    passes(rule, parent, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (10);");
+}
+
+#[test]
+fn dynamic_sql() {
+    let rule = "security/dynamic-sql";
+    let function = |name: &str, run: &str| {
+        format!("CREATE OR REPLACE FUNCTION {name}(tab text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE {run}; END $$;")
+    };
+    let runs = |line: u32, what: &str| {
+        format!(
+            "{line}: {what} runs SQL concatenated from unquoted parts, which can inject SQL; \
+             use format() with %I and %L, or EXECUTE ... USING"
+        )
+    };
+    let (unsafe_run, quoted_run) = ("'DROP TABLE ' || tab", "'DROP TABLE ' || quote_ident(tab)");
+    flags(rule, "", &function("f", unsafe_run), &[&runs(1, "function public.f(text)")]);
+    // One that was fine and is replaced.
+    flags(rule, &function("f", quoted_run), &function("f", unsafe_run), &[&runs(1, "function public.f(text)")]);
+    flags(
+        rule,
+        "",
+        "CREATE PROCEDURE p(tab text) LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DROP TABLE ' || tab; END $$;",
+        &[&runs(1, "procedure public.p(text)")],
+    );
+    passes(rule, "", &function("f", quoted_run));
+    passes(rule, "", &function("f", "format('DROP TABLE %I', tab)"));
+    passes(rule, &function("f", unsafe_run), "ALTER FUNCTION f(text) RENAME TO g;\nCREATE TABLE t (id bigint);");
+    passes(rule, "", "CREATE FUNCTION f(a text) RETURNS text LANGUAGE sql AS $$ SELECT 'EXECUTE ' || a $$;");
 }

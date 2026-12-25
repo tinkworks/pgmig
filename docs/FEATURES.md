@@ -119,7 +119,8 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 
 Lint runs on migration files (the last *n*, or everything new since a git base ref) and on declarative
 plans. It works on the semantic change each statement makes, using the shadow database, not on text
-patterns. Rules can be suppressed per file or per statement with `-- pgmig:nolint [rule...]`; a rule
+patterns; the exceptions are `statement/*`, whose rules are patterns over statements, and
+`security/dynamic-sql`, which reads function bodies. Rules can be suppressed per file or per statement with `-- pgmig:nolint [rule...]`; a rule
 can be configured as error, warning or off, and can be forced so that it can't be suppressed.
 Output: text, JSON, and GitHub annotations.
 
@@ -128,7 +129,7 @@ each file's predecessors in the shadow database, then runs the file one statemen
 judges the model before and after (`--last <n>` replays without linting all but the last `n`
 files). Levels and `force` are configured under `[lint.rules]` in `pgmig.toml`. The rule
 catalogue below lands rule by rule on top of it; the M4 rules of `destructive/*`, `compat/*`,
-`constraint/*`, `data/*`, `naming/*` and `history/*` are built in.
+`constraint/*`, `data/*`, `naming/*` and `history/*` are built in, and so are the M6 rules.
 
 Rules (ID = `category/name`):
 
@@ -176,7 +177,7 @@ Rules (ID = `category/name`):
 | `naming/*` | Schema, table, column, index, foreign key and check names that don't match configured patterns. | M4 |
 | `security/dynamic-sql` | Dynamic SQL built by string concatenation in a function body (injection risk). | M6 |
 | `history/non-linear` | A new migration not at the end relative to the base branch, or an edit to an already-merged file. | M4 |
-| `statement/*` | User-defined allow/deny rules over statements, with conditions on neighbouring statements (for example require `SET lock_timeout` before DDL). | M6 |
+| `statement/*` | User-defined allow/deny rules over statements, with conditions on neighboring statements (for example require `SET lock_timeout` before DDL). | M6 |
 
 ## 8. Drift
 

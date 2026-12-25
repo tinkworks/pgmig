@@ -238,6 +238,13 @@ Rules have IDs like `lock/index-not-concurrent`, a default severity, and a confi
 (`error`/`warn`/`off`, `force`). Suppression: `-- pgmig:nolint [rule ...]` on a file or statement.
 Reporters: human text, JSON, GitHub annotations.
 
+Two kinds of rule look at text, because the catalog does not hold what they judge.
+`security/dynamic-sql` reads the tokens of a PL/pgSQL body the catalog returns, follows the variables
+an executed string is built from, and does not follow other functions. `statement/<name>` rules are
+defined in the configuration: `deny` or `allow` patterns over a whole statement, excused by
+`unless_before` or `unless_after` patterns over the file's earlier or later statements. They see the
+statement on one line without its comments, and ignore letter case.
+
 ## Versioned workflow
 
 ### Directory
@@ -547,6 +554,7 @@ cascade = false
 [lint.rules]
 "lock/*" = "error"
 "naming/table" = { level = "warn", pattern = "^[a-z_]+$" }
+"statement/lock-timeout" = { level = "error", deny = "ALTER TABLE *", unless_before = "SET lock_timeout*" }
 ```
 
 ## Errors

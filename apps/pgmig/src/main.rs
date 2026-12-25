@@ -40,7 +40,10 @@ is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
 (`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true, pattern = ... }`
 (`force` means `-- pgmig:nolint` cannot suppress the rule; `pattern` is the name glob for a
-`naming/*` rule: `*`, `?` and `[...]` character classes). `[env.NAME]` sections, selected with --env NAME,
+`naming/*` rule: `*`, `?` and `[...]` character classes). A table named `\"statement/NAME\"` defines a
+rule over statements: `deny` and `allow` (patterns, matched against the whole statement without
+regard to case, comments or layout), `unless_before` and `unless_after` (patterns: no finding when an
+earlier or later statement of the file matches) and `message`. `[env.NAME]` sections, selected with --env NAME,
 override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
@@ -1632,6 +1635,18 @@ fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
             .transpose()
             .map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
         config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false), pattern: entry.pattern.clone() });
+        let statement = &entry.statement;
+        if *statement != pgmig::config::LintStatementSetting::default() {
+            let patterns = |v: &Option<Vec<String>>| v.clone().unwrap_or_default();
+            let rule = pgmig_lint::StatementRule {
+                deny: patterns(&statement.deny),
+                allow: patterns(&statement.allow),
+                unless_before: patterns(&statement.unless_before),
+                unless_after: patterns(&statement.unless_after),
+                message: statement.message.clone(),
+            };
+            config.define(name.clone(), rule);
+        }
     }
     Ok(config)
 }
@@ -1697,6 +1712,7 @@ fn lint_error(e: pgmig_lint::Error) -> ApiError {
         pgmig_lint::Error::Json(_)
         | pgmig_lint::Error::UnknownRule { .. }
         | pgmig_lint::Error::DuplicateRule { .. }
+        | pgmig_lint::Error::StatementRule { .. }
         | pgmig_lint::Error::Git { .. } => {
             err.code = ErrorCode::Usage;
         }

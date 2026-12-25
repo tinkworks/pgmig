@@ -8,11 +8,17 @@ mod compat;
 mod constraint;
 mod data;
 mod destructive;
+mod ops;
+mod restrictive;
+mod security;
 
 pub use compat::{NarrowedType, RenameColumn, RenameTable};
 pub use constraint::{DropCheck, DropForeignKey, DropPrimaryKey};
 pub use data::{MakeUnique, NotNullNoDefault, SetNotNull, UniqueOnExisting};
 pub use destructive::{DropColumn, DropSchema, DropTable};
+pub use ops::{ColumnAlignment, IntKeyOverflow};
+pub use restrictive::Restrictive;
+pub use security::DynamicSql;
 
 #[derive(Clone, Copy)]
 enum NamingKind {
@@ -167,6 +173,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
         Box::new(RenameTable),
         Box::new(RenameColumn),
         Box::new(NarrowedType),
+        Box::new(Restrictive),
         Box::new(DropForeignKey),
         Box::new(DropCheck),
         Box::new(DropPrimaryKey),
@@ -174,12 +181,15 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
         Box::new(MakeUnique),
         Box::new(NotNullNoDefault),
         Box::new(SetNotNull),
+        Box::new(IntKeyOverflow),
+        Box::new(ColumnAlignment),
         Box::new(NamingRule { name: "naming/schema", kind: NamingKind::Schema }),
         Box::new(NamingRule { name: "naming/table", kind: NamingKind::Table }),
         Box::new(NamingRule { name: "naming/column", kind: NamingKind::Column }),
         Box::new(NamingRule { name: "naming/index", kind: NamingKind::Index }),
         Box::new(NamingRule { name: "naming/foreign-key", kind: NamingKind::ForeignKey }),
         Box::new(NamingRule { name: "naming/check", kind: NamingKind::Check }),
+        Box::new(DynamicSql),
         Box::new(HistoryNonLinear),
     ]
 }
