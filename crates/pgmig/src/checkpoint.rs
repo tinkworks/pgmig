@@ -83,7 +83,8 @@ pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec
     // A Postgres shadow is one database: wiped here, before the checkpoint runs in it.
     drop(replay);
     let plan = plan_with(&diff(&Model::empty_database(), &replayed.model), &PlanOptions::default())?;
-    let sql = format!("{}{}", pgmig_migrate::checkpoint_header(&covered), plan.to_sql());
+    let header = pgmig_migrate::checkpoint_header(&covered);
+    let sql = if replayed.sensitive { mark_sensitive(&header, &split(&path, &plan.to_sql())?) } else { header + &plan.to_sql() };
     let file = split(&path, &sql)?;
     let made = run(&path, &file, shadow)?;
     reasons.extend(replayed.differences(&made, shadow)?);
@@ -106,6 +107,14 @@ pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec
         statements: file.statements.len(),
         sum_file: d.sum_path(),
     })
+}
+
+/// The text of a checkpoint with every statement marked `-- pgmig:sensitive`: a covered migration has
+/// one that is, and the schema does not say which part of it came from there (a function's body, a
+/// default).
+fn mark_sensitive(header: &str, file: &pgmig_sql::File) -> String {
+    let marked = file.statements.iter().map(|s| format!("\n-- pgmig:{}\n{};\n", pgmig_sql::SENSITIVE, s.sql));
+    std::iter::once(header.to_owned()).chain(marked).collect()
 }
 
 /// Every checkpoint of `d` was made from the migrations that are there now.
@@ -236,6 +245,8 @@ struct Replay {
     /// something may have called it.
     bodies: Vec<String>,
     runs_code: bool,
+    /// A statement so far is marked `-- pgmig:sensitive`: no text or value it may have left is shown.
+    sensitive: bool,
 }
 
 impl Replay {
@@ -246,17 +257,20 @@ impl Replay {
         if let Some(left) = before.iter().find(|name| !name.starts_with("database ")) {
             return Err(Error::CheckpointUnreadable(format!("the shadow database is not a new one, it has the {left}; drop it")));
         }
-        Ok(Replay { sh, before, reasons: Vec::new(), bodies: Vec::new(), runs_code: false })
+        Ok(Replay { sh, before, reasons: Vec::new(), bodies: Vec::new(), runs_code: false, sensitive: false })
     }
 
     fn run(&mut self, d: &MigrationDir, f: &pgmig_migrate::File) -> Result<()> {
         let file = crate::split_migration(d, f)?;
         for s in &file.statements {
-            let at = |why: &str| format!("{}:{}: `{}`: {why}", f.name, s.pos.line, excerpt(&s.sql));
+            let at = |why: &str| format!("{}:{}: `{}`: {why}", f.name, s.pos.line, excerpt(s.shown()));
+            self.sensitive |= s.is_sensitive();
             // As for a step of a plan: `IF NOT EXISTS` and `OR REPLACE` adopt nothing in a new
             // database, and must not hide what the rest of the statement says.
             for effect in classify_plan(&s.sql) {
                 if let Effect::Unmodelled(what) = effect {
+                    // What it is names words of the statement.
+                    let what = if s.is_sensitive() { "it" } else { &what };
                     self.reasons.push(at(&format!("{what} is not modelled")));
                 }
             }
@@ -278,13 +292,18 @@ impl Replay {
 
     /// The state now, and why a checkpoint cannot make it.
     fn state(&mut self) -> Result<(State, Vec<String>)> {
-        let state = State::read(self.sh.conn())?;
+        let mut state = State::read(self.sh.conn())?;
+        state.sensitive = self.sensitive;
         let mut reasons = self.reasons.clone();
         if self.runs_code {
             reasons.extend(self.bodies.iter().cloned());
         }
         let now = lasting(self.sh.conn())?;
-        reasons.extend(now.difference(&self.before).map(|name| format!("{name}: made by the migrations, and not modelled")));
+        for name in now.difference(&self.before) {
+            // A setting's value is part of its name here.
+            let name = if self.sensitive { name.split('=').next().unwrap_or_default() } else { name };
+            reasons.push(format!("{name}: made by the migrations, and not modelled"));
+        }
         Ok((state, reasons))
     }
 }
@@ -438,6 +457,8 @@ struct State {
     /// The rows of each table and materialized view (their number and digest), and the position of
     /// each sequence, by object.
     data: BTreeMap<String, String>,
+    /// [`Replay::sensitive`].
+    sensitive: bool,
 }
 
 impl State {
@@ -460,7 +481,7 @@ impl State {
                 }
             }
         }
-        Ok(State { model, facts: found, data: data(conn)? })
+        Ok(State { model, facts: found, data: data(conn)?, sensitive: false })
     }
 
     /// What `made`, the state of a checkpoint, has that this one, of a replay, does not, and the
@@ -474,6 +495,8 @@ impl State {
             for (name, had) in replayed {
                 match made.get(name) {
                     Some(has) if has == had => {}
+                    Some(_) if self.sensitive => out.push(format!("{name}{what}: differs from the checkpoint")),
+                    None if self.sensitive => out.push(format!("{name}{what}: not made by the checkpoint")),
                     Some(has) => out.push(format!("{name}{what}: {had} when replayed, {has} from the checkpoint")),
                     None => out.push(format!("{name}{what}: not made by the checkpoint {had}").trim_end().to_owned()),
                 }

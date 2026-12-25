@@ -94,6 +94,13 @@
 //! shadow database (`migrate diff`, drift checks, `--verify`, fingerprints) skips them, as do
 //! `--dry-run`, `status` and `--baseline`: the shadow has no data to check them against.
 //!
+//! # Sensitive statements
+//!
+//! The text of a statement (or assertion) marked `-- pgmig:sensitive` is in no message, report or
+//! revisions row: a placeholder stands for it, and the server's message is withheld (it can quote the
+//! text), leaving the SQLSTATE and the position. The row's and the report's statement hashes are
+//! SHA-256 of the text, unsalted: someone who reads them can test guesses of a weak secret.
+//!
 //! # Hooks
 //!
 //! [`ApplyOptions::before_sql`] runs right after each `BEGIN`, [`ApplyOptions::after_sql`] right
@@ -453,6 +460,14 @@ pub(crate) struct Assertion {
     sql: String,
     /// `-- pgmig:assert any`.
     any: bool,
+    /// `-- pgmig:sensitive`: neither its text, the server's message nor what it returned is shown.
+    sensitive: bool,
+}
+
+impl Assertion {
+    fn shown(&self) -> String {
+        if self.sensitive { pgmig_sql::WITHHELD.to_owned() } else { self.sql.clone() }
+    }
 }
 
 /// An assertion that was not true or could not be evaluated, in [`Error::AssertionFailed`].
@@ -460,6 +475,7 @@ pub(crate) struct Assertion {
 pub struct FailedAssertion {
     /// 1-based line in its file where the statement starts.
     pub line: u32,
+    /// Its text, or a placeholder when it is marked `-- pgmig:sensitive`.
     pub statement: String,
     /// What it returned: `Some(false)`, or `None` for NULL.
     pub value: Option<bool>,
@@ -684,8 +700,8 @@ fn take_assertions(path: &Path, sql: &mut pgmig_sql::File) -> Result<Vec<Asserti
                 "assertion error: an assertion must be a query (SELECT, WITH, VALUES, TABLE or a parenthesized query) returning one row with one boolean column",
             ));
         }
-        assertions.push(Assertion { pos: s.pos, sql: s.sql, any });
-        moved.extend(s.directives.into_iter().filter(|d| d.name != "assert"));
+        assertions.push(Assertion { pos: s.pos, sensitive: s.is_sensitive(), sql: s.sql, any });
+        moved.extend(s.directives.into_iter().filter(|d| d.name != "assert" && d.name != pgmig_sql::SENSITIVE));
     }
     sql.statements = kept;
     sql.directives.extend(moved);
@@ -725,13 +741,14 @@ fn check_assertions(conn: &mut Conn, p: &Prepared, in_transaction: bool, applied
 fn evaluate(conn: &mut Conn, p: &Prepared, in_transaction: bool, applied_files: usize) -> Result<()> {
     // An assertion that cannot run, or returns another shape, stops the run like a false one.
     let broken = |a: &Assertion, error: String, sqlstate: Option<String>| {
-        let failed = FailedAssertion { line: a.pos.line, statement: a.sql.clone(), value: None, any: a.any, error: Some(error), sqlstate };
+        let failed = FailedAssertion { line: a.pos.line, statement: a.shown(), value: None, any: a.any, error: Some(error), sqlstate };
         assertion_error(p, vec![failed], in_transaction, applied_files)
     };
     let mut group: Vec<FailedAssertion> = Vec::new();
     let mut group_passed = false;
     for a in &p.assertions {
-        let rows = match conn.query(&a.sql) {
+        let res = if a.sensitive { conn.query_sensitive(&a.sql) } else { conn.query(&a.sql) };
+        let rows = match res {
             Ok(rows) => rows,
             Err(source) => return Err(broken(a, source.message.clone(), source.code.clone())),
         };
@@ -740,6 +757,7 @@ fn evaluate(conn: &mut Conn, p: &Prepared, in_transaction: bool, applied_files: 
                 Some("t") => Some(true),
                 Some("f") => Some(false),
                 None => None,
+                Some(_) if a.sensitive => return Err(broken(a, "an assertion must return a boolean".to_owned(), None)),
                 Some(other) => return Err(broken(a, format!("an assertion must return a boolean, not {other:?}"), None)),
             },
             _ => {
@@ -751,7 +769,7 @@ fn evaluate(conn: &mut Conn, p: &Prepared, in_transaction: bool, applied_files: 
                 ));
             }
         };
-        let failed = FailedAssertion { line: a.pos.line, statement: a.sql.clone(), value, any: a.any, error: None, sqlstate: None };
+        let failed = FailedAssertion { line: a.pos.line, statement: a.shown(), value, any: a.any, error: None, sqlstate: None };
         match (a.any, value) {
             (false, Some(true)) => {}
             (false, _) => return Err(assertion_error(p, vec![failed], in_transaction, applied_files)),
@@ -896,7 +914,7 @@ pub(crate) fn run_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> 
             })?;
         }
         for stmt in &file.statements[seg.range.clone()] {
-            if let Err(source) = conn.batch(&stmt.sql) {
+            if let Err(source) = run_statement(conn, stmt) {
                 if seg.transaction {
                     let _ = conn.batch("ROLLBACK");
                 }
@@ -912,6 +930,27 @@ pub(crate) fn run_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> 
         }
     }
     Ok(())
+}
+
+/// Run a statement of a file. One marked `-- pgmig:sensitive` runs so that neither the driver's log
+/// nor the error shows its text ([`Conn::run_sensitive`]).
+pub(crate) fn run_statement(conn: &mut Conn, s: &pgmig_sql::Statement) -> std::result::Result<(), pgmig_conn::Error> {
+    if s.is_sensitive() { conn.run_sensitive(&s.sql) } else { conn.batch(&s.sql) }
+}
+
+/// `source` with the leftover-index hint of [`Error::MigrationFailed`] when `s` is a sensitive `CREATE
+/// INDEX CONCURRENTLY`: that error has only the placeholder to go by. It leaves the index's name out.
+fn sensitive_index_hint(s: &pgmig_sql::Statement, mut source: pgmig_conn::Error) -> pgmig_conn::Error {
+    if s.is_sensitive() && source.code.as_deref() != Some("25001") {
+        let tokens = pgmig_sql::tokens(&s.sql);
+        let mut words = tokens.iter().map(AsRef::<str>::as_ref).filter(|w| *w != "UNIQUE");
+        if ["CREATE", "INDEX", "CONCURRENTLY"].iter().all(|w| words.next() == Some(*w)) {
+            source.message.push_str(
+                "; a failed CREATE INDEX CONCURRENTLY can leave an INVALID index behind (`pg_index.indisvalid` is false): remove it with DROP INDEX CONCURRENTLY, then try again",
+            );
+        }
+    }
+    source
 }
 
 /// Take the session-level advisory lock `key`, polling until `timeout`.
@@ -1451,7 +1490,7 @@ fn run(
                 // statement that ran and could not be recorded, the row keeps its in-flight mark.
                 let mut outcome = MigrationOutcome::Partial;
                 let error = match &f {
-                    Failure::Statement { index, source } => Some((source.to_string(), j.p.sql.statements[*index].sql.clone())),
+                    Failure::Statement { index, source } => Some((source.to_string(), j.p.sql.statements[*index].shown().to_owned())),
                     Failure::Step { step, source } => Some((source.to_string(), step.clone())),
                     Failure::Revisions(e) => Some((e.to_string(), String::new())),
                     Failure::Assertion(_) => None,
@@ -1551,7 +1590,7 @@ fn in_transaction(
             hook(conn, "before_sql", opts.before_sql.as_deref())?;
         }
         let began = Instant::now();
-        conn.batch(&s.sql).map_err(|source| Failure::Statement { index, source })?;
+        run_statement(conn, s).map_err(|source| Failure::Statement { index, source })?;
         rep.statement_timings.push(timing(index, s, began));
         rev.progress(&history::statement_hash(&s.sql));
     }
@@ -1576,11 +1615,11 @@ fn no_transaction(
 ) -> std::result::Result<(), Failure> {
     for (index, s) in j.p.sql.statements.iter().enumerate().skip(j.start()) {
         let mut marked = rev.clone();
-        marked.start_statement(index, &s.sql);
+        marked.start_statement(index, s.shown());
         marked.execution_ms = elapsed(t);
         table.update(conn, &marked)?;
         let began = Instant::now();
-        conn.batch(&s.sql).map_err(|source| Failure::Statement { index, source })?;
+        run_statement(conn, s).map_err(|source| Failure::Statement { index, source: sensitive_index_hint(s, source) })?;
         rep.statement_timings.push(timing(index, s, began));
         rev.progress(&history::statement_hash(&s.sql));
         rev.execution_ms = elapsed(t);
@@ -1605,7 +1644,7 @@ fn fail(
     // Nothing of a checkpoint stays, and no migration of its version ran: there is no row to write.
     if outcome != MigrationOutcome::Unknown && !j.is_checkpoint() {
         let (message, stmt) = match &f {
-            Failure::Statement { index, source } => (source.to_string(), j.p.sql.statements[*index].sql.clone()),
+            Failure::Statement { index, source } => (source.to_string(), j.p.sql.statements[*index].shown().to_owned()),
             Failure::Step { step, source } => (source.to_string(), step.clone()),
             Failure::Revisions(e) | Failure::Record { source: e, .. } => (e.to_string(), String::new()),
             Failure::Assertion(e) => (e.to_string(), String::new()),
@@ -1652,7 +1691,7 @@ fn failure_error(j: Option<&Job>, f: Failure, outcome: MigrationOutcome, applied
                 path: j.p.path.clone(),
                 pos: source.position.map_or(s.pos, |n| s.locate(n)),
                 statement_index: index,
-                statement: s.sql.clone(),
+                statement: s.shown().to_owned(),
                 source: Box::new(source),
                 outcome,
                 applied_files,

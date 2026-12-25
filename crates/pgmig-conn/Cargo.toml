@@ -22,6 +22,7 @@ default = ["tls"]
 tls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
 
 [dependencies]
+log = { workspace = true }
 postgres = { workspace = true }
 rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

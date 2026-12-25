@@ -318,6 +318,11 @@ it back). Otherwise `schema apply` against a migrated database would drop the ta
    pooler.
 4. Emit a structured report (`MIG-22`).
 
+A statement marked `-- pgmig:sensitive` (`SRC-11`) is shown as `<sensitive statement>` everywhere, the
+revisions row included, and the server's message about it is withheld (it can quote the text). It runs
+through `Conn::run_sensitive`, the extended protocol without a named statement, because the driver logs
+the text of the others (`Conn::query_sensitive` for an assertion, whose rows matter). The splitter refuses a mark that marks nothing, so every reader of SQL files does.
+
 ### Checkpoints
 
 `migrate checkpoint [version]` writes `<version>_<description>.checkpoint.sql`: `schema inspect` of the
@@ -339,6 +344,9 @@ lint, drift and down never see it; only `migrate apply` on a new database does.
   its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
   other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
   migration (`now()`, a random key) would be frozen in a file and shared by every database.
+- **Sensitive.** When a covered migration has a statement marked `-- pgmig:sensitive`, which part of the
+  schema came from it is not known, so every statement of the checkpoint is marked, and a refusal
+  names what differs without its values.
 - **Used** when there is no history, no object, and the inspected model is that of an empty database
   (a schema or extension already there may be what an `IF NOT EXISTS` allows for), and the current
   schema is `public`, where the shadow put unqualified names. The newest one within the limit wins.

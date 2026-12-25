@@ -359,6 +359,37 @@ fn a_session_setting_left_behind_is_refused() {
     m.checkpoint(None).expect("local to the file");
 }
 
+/// The text of a sensitive statement is in no refusal, and what it made is marked in the checkpoint.
+#[test]
+fn a_sensitive_statement_stays_so() {
+    let table = "CREATE TABLE t (id int);";
+    for sql in [
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY, ALTER COLUMN id SET DEFAULT 2222",
+        "SET search_path TO hunter2222",
+        "DO $$ BEGIN IF current_user = 'hunter2222' THEN CREATE ROLE pgmig_never; END IF; END $$",
+        "SET hunter2222.x = '2222'",
+    ] {
+        let m = Migrations::new(&[(A, table), (B, &format!("-- pgmig:sensitive\n{sql};"))]);
+        let err = m.checkpoint(None).expect_err(sql);
+        assert!(!err.to_string().contains("2222") && !format!("{err:?}").contains("2222"), "{sql}: {err}");
+    }
+
+    let secret = "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'hunter2222'::text $$;";
+    let m = Migrations::new(&[(A, table), (B, &format!("-- pgmig:sensitive\n{secret}"))]);
+    let made = m.checkpoint(None).expect("a function is modelled");
+    m.validate().expect("valid");
+    assert!(std::fs::read_to_string(&made.file).expect("read").contains("hunter2222"), "it has to make the function");
+    let shown = pgmig::migrate_show(m.path(), "2_b.checkpoint.sql").expect("show").sql;
+    assert!(!shown.contains("hunter2222") && shown.contains("<sensitive statement>"), "{shown}");
+    let db = TestDb::new();
+    let r = apply(&db, &m, &ApplyOptions::default()).expect("apply");
+    assert_eq!(r.checkpoint.map(|c| c.statements), Some(made.statements));
+    assert_eq!(db.connect().query("SELECT f()").expect("f"), [[Some("hunter2222".to_owned())]]);
+    // Made on its own, the state before it has nothing to hide.
+    let first = m.checkpoint(Some("1")).expect("first");
+    assert!(!std::fs::read_to_string(&first.file).expect("read").contains("sensitive"));
+}
+
 /// Real Postgres only: the catalogs show what a `DO` block hides. pgmem has none of these.
 #[test]
 fn what_a_do_block_hides_is_refused() {

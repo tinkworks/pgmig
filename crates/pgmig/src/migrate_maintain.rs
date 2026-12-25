@@ -154,7 +154,8 @@ pub struct MigrateShow {
     pub file: PathBuf,
     pub version: String,
     pub description: String,
-    /// The file's text, exactly as on disk.
+    /// The file's text as on disk, but for the statements marked `-- pgmig:sensitive`: each is
+    /// replaced by `<sensitive statement>`.
     pub sql: String,
 }
 
@@ -166,6 +167,7 @@ pub fn migrate_show(dir: &Path, migration: &str) -> Result<MigrateShow> {
     let file = d.path.join(&f.name);
     let sql = String::from_utf8(f.bytes.clone())
         .map_err(|e| Error::Io { path: file.clone(), source: std::io::Error::new(std::io::ErrorKind::InvalidData, e) })?;
+    let sql = pgmig_sql::withhold(&sql).map_err(|source| Error::Split { path: file.clone(), source })?;
     Ok(MigrateShow { file, version: f.version.clone(), description: f.description.clone(), sql })
 }
 

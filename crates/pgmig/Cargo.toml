@@ -46,6 +46,7 @@ thiserror = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+log = { workspace = true }
 toml = { workspace = true }
 
 [package.metadata.cargo-shear]
