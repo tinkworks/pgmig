@@ -193,10 +193,10 @@
 //! checks, generated columns and indexes call, so Postgres refuses to drop such a function, and one a
 //! column default keeps calling.
 //!
-//! A dropped table's defaults go with it, except one that calls a dropped function which uses the
-//! table (in a SQL-standard body, or as an argument's type; directly, or through other drops,
-//! detaches and column type changes). It is dropped first ([`Change::DropDefault`]) so the two drops
-//! don't depend on each other in a cycle.
+//! A dropped table's defaults go with it, except one that calls a dropped function which uses other
+//! objects (in a SQL-standard body, or as the type of an argument or the result). It is dropped first
+//! ([`Change::DropDefault`]): what the function uses may be the table, or lead to it through other
+//! changes, and then the two drops would depend on each other in a cycle.
 //!
 //! # Extensions
 //!
@@ -496,7 +496,7 @@ pub enum Change {
         ancestors: Vec<QualName>,
     },
     /// `sequences` are the dropped default's. `functions` are those it calls, given when the table is
-    /// dropped too and they use it (see the module doc, "Dependent objects"); absent from older JSON,
+    /// dropped too (see the module doc, "Dependent objects"); absent from older JSON,
     /// and left out of it when empty.
     DropDefault {
         table: QualName,

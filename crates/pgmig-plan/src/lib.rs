@@ -1000,14 +1000,40 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 }
 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
-    let nodes: Vec<Node> = changes
+    let mut nodes: Vec<Node> = changes
         .iter()
         .map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions, &tables.continued) })
         .collect();
-    match graph::sort(&nodes) {
-        Ok(order) => Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
-        Err(graph::Cycle(steps)) => Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect())),
+    loop {
+        match graph::sort(&nodes) {
+            Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
+            Err(graph::Cycle(steps)) => {
+                if !release_generated(changes, &mut nodes, &steps) {
+                    return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
+                }
+            }
+        }
     }
+}
+
+/// Lets a function go before a dropped table whose generated column calls it, when the table going
+/// first is part of `cycle`. Only `CASCADE` can drop them in that order, but the expression cannot be
+/// dropped by itself, as a default is (see `pgmig_diff`, "Dependent objects"). Whether it changed
+/// `nodes`: each time it takes away a release, so sorting again comes to an end.
+fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&table, &function) in cycle.iter().zip(next) {
+        let Change::DropTable { table: t, .. } = changes[table] else { continue };
+        let (Change::DropFunction(f) | Change::DropProcedure(f)) = changes[function] else { continue };
+        let id = f.id();
+        if t.columns.iter().any(|c| c.generated.is_some() && c.default_functions.contains(&id)) {
+            let releases = &mut nodes[table].deps.releases;
+            let before = releases.len();
+            releases.retain(|o| *o != Object::Routine(id.clone()));
+            return releases.len() < before;
+        }
+    }
+    false
 }
 
 /// Whether `change` is one the planner refuses ([`Error::Unsupported`]): it has no statement.

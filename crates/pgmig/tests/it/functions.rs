@@ -493,9 +493,10 @@ fn a_table_is_dropped_with_the_function_its_default_calls_which_reads_the_table(
 }
 
 /// As above, where what the function reads is tied to the table by another table's sequence, by a
-/// column of a table that stays, or by the partitioned table the table is detached from. Real Postgres only (tinkworks/pgmem#387).
+/// column of a table that stays, by the partitioned table the table is detached from, or by a view
+/// that is created again. Real Postgres only (tinkworks/pgmem#387).
 #[test]
-fn a_default_is_dropped_first_when_its_function_reaches_the_table_through_a_sequence_or_a_column() {
+fn a_default_is_dropped_first_when_its_function_reaches_the_table_through_other_changes() {
     if postgres_dsn().is_none() {
         eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
         return;
@@ -552,6 +553,16 @@ fn a_default_is_dropped_first_when_its_function_reaches_the_table_through_a_sequ
             "CREATE TABLE public.t (id integer PRIMARY KEY, n integer) PARTITION BY RANGE (id); \
              CREATE TABLE public.r (id integer REFERENCES public.t (id));",
         ),
+        (
+            "a view moves from the table to a recreated view the function reads",
+            format!(
+                "{pos}CREATE VIEW public.v AS SELECT 1 AS id, 2 AS x; \
+                 CREATE VIEW public.w AS SELECT id FROM public.pos; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+            "CREATE VIEW public.v AS SELECT 1 AS id; CREATE VIEW public.w AS SELECT id FROM public.v;",
+        ),
     ];
     for (name, from, to) in &cases {
         let desired = SqlFile::new(to);
@@ -577,16 +588,56 @@ fn a_table_is_dropped_by_cascade_with_the_function_its_generated_column_calls_wh
         eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
         return;
     }
+    let generated = "ALTER TABLE public.pos ADD n bigint GENERATED ALWAYS AS (public.f()) STORED;";
+    let cases = [
+        (
+            "directly",
+            format!(
+                "CREATE TABLE public.pos (id integer); \
+                 CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql \
+                   BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
+                 {generated}"
+            ),
+            "",
+        ),
+        (
+            "through a recreated view",
+            format!(
+                "CREATE TABLE public.pos (id integer); \
+                 CREATE VIEW public.v AS SELECT 1 AS id, 2 AS x; \
+                 CREATE VIEW public.w AS SELECT id FROM public.pos; \
+                 CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql \
+                   BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 {generated}"
+            ),
+            "CREATE VIEW public.v AS SELECT 1 AS id; CREATE VIEW public.w AS SELECT id FROM public.v;",
+        ),
+    ];
+    for (name, from, to) in &cases {
+        let db = target(from);
+        let desired = SqlFile::new(to);
+        let (shadow, _shadow_db) = shadow_spec();
+        let options = Options { if_exists: true, cascade: true, ..Options::default() };
+        let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+        apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+        let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+        assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+    }
+}
+
+/// A generated column and the dropped function it calls, which uses something else: the table goes
+/// first, as it must without `CASCADE`.
+#[test]
+fn a_table_is_dropped_before_the_function_its_generated_column_calls() {
     let db = target(
-        "CREATE TABLE public.pos (id integer); \
-         CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
-         ALTER TABLE public.pos ADD n bigint GENERATED ALWAYS AS (public.f()) STORED;",
+        "CREATE TYPE public.e AS ENUM ('a', 'b'); \
+         CREATE FUNCTION public.f(x public.e) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+         CREATE TABLE public.pos (id integer, n integer GENERATED ALWAYS AS (public.f('a'::public.e)) STORED);",
     );
     let desired = SqlFile::new("");
     let (shadow, _shadow_db) = shadow_spec();
-    let options = Options { if_exists: true, cascade: true, ..Options::default() };
-    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan");
-    apply(&db.conninfo, &plan).expect("apply");
-    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("apply: {e}\n{}", plan.to_sql()));
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
     assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
 }
