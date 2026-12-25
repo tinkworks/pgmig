@@ -1222,23 +1222,28 @@ fn same(a: &str, b: &str, context: &str) {
 
 /// Done when: for a generated migration, a down either refuses, or gives back everything `snapshot`
 /// holds, exactly as it was before the migration, and applying the migration again gives the schema
-/// the first apply gave; and a refused or failed one changes nothing.
-#[test]
-fn a_down_either_refuses_or_gives_back_what_was_before() {
+/// the first apply gave; and a refused or failed one changes nothing. Case `i` runs in shard
+/// `i % DOWN_SHARDS`, so nextest runs the shards side by side.
+fn run_down_shard(shard: usize) {
     let (cases, wanted) = if postgres_dsn().is_some() { (160, 40) } else { (24, 4) };
     // More cases, or another seed, to look further: `PGMIG_DOWN_CASES=600 PGMIG_DOWN_SEED=7`.
     let env_number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let cases = env_number("PGMIG_DOWN_CASES").map_or(cases, |n| n as usize);
     let seed = env_number("PGMIG_DOWN_SEED").unwrap_or(0);
-    let role = format!("pgmig_weak_{}", std::process::id());
+    // A role of the shard's own: under `cargo test` the shards share a process, and each drops its role at the end.
+    let role = format!("pgmig_weak_{}_{shard}", std::process::id());
     let base = if postgres_dsn().is_some() { format!("{BASE}\n{}", PG_BASE.replace("{role}", &role)) } else { BASE.to_owned() };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let (mut ran, mut refused) = (0, 0);
     for case in 0..cases {
+        // Every shard draws every case, so that a case is the same whatever the number of shards.
         let steps: Vec<&str> = (0..1 + rng.pick(4))
             .map(|_| POOL[rng.pick(POOL.len())])
             .filter(|s| postgres_dsn().is_some() || !(*s == "DROP TYPE r" || s.contains("OPERATOR(")))
             .collect();
+        if case % DOWN_SHARDS != shard {
+            continue;
+        }
         let file2 = steps.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
         let env = Env::new(&[&base], true);
         env.batch(PRE);
@@ -1272,9 +1277,29 @@ fn a_down_either_refuses_or_gives_back_what_was_before() {
     {
         let _ = admin.batch(&format!("DROP ROLE IF EXISTS {role}"));
     }
-    assert!(ran >= wanted, "only {ran} of {cases} generated migrations applied");
+    assert!(ran >= wanted / DOWN_SHARDS, "only {ran} of the shard's {} generated migrations applied", cases / DOWN_SHARDS);
     assert!(refused > 0, "no generated migration was refused: the generator is not reaching what a down cannot undo");
 }
+
+const DOWN_SHARDS: usize = 4;
+
+macro_rules! down_shards {
+    ($($name:ident = $n:expr),* $(,)?) => {
+        $(#[test] fn $name() { run_down_shard($n); })*
+        /// Fails if `DOWN_SHARDS` and the tests above disagree: a shard without a test would skip its cases.
+        #[test]
+        fn every_down_shard_has_a_test() {
+            assert_eq!([$($n),*], std::array::from_fn::<usize, DOWN_SHARDS, _>(|i| i));
+        }
+    };
+}
+
+down_shards!(
+    a_down_either_refuses_or_gives_back_what_was_before_0 = 0,
+    a_down_either_refuses_or_gives_back_what_was_before_1 = 1,
+    a_down_either_refuses_or_gives_back_what_was_before_2 = 2,
+    a_down_either_refuses_or_gives_back_what_was_before_3 = 3,
+);
 
 /// What the undone files did to a view that the plan cannot see: they drop it and make it again with the
 /// same definition (an empty plan), and the new one has no grants, no owner of the old one and no trigger.

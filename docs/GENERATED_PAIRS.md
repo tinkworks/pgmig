@@ -132,5 +132,5 @@ The plan options `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constr
   indexes or views; views with subqueries, `WITH` or `UNION`, check options, indexes on materialized
   views;
 - rename hints (`-- pgmig:rename`) and `matview_no_data`;
-- a pgmem shadow against a Postgres target: both sides run on the same backend. The corpus test
-  `a_pgmem_shadow_leaves_nothing_to_change_on_postgres` compares the two.
+- a pgmem shadow against a Postgres target: both sides run on the same backend. The corpus
+  shards `a_pgmem_shadow_leaves_nothing_to_change_on_postgres_N` compare the two.
