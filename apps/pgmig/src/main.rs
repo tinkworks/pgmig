@@ -94,10 +94,11 @@ enum DriftCommand {
         /// The migration directory, at the version the database records (config: `[migrations] dir`).
         #[arg(long, conflicts_with = "to")]
         dir: Option<PathBuf>,
-        /// SQL file, directory of SQL files, migration directory, or database URL to compare with
-        /// (config: `to`, when there is no `[migrations] dir`).
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL, to compare with (config: `to`, when there is no
+        /// `[migrations] dir`). Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -137,10 +138,11 @@ enum MigrateCommand {
         name: String,
         #[command(flatten)]
         dir: DirArg,
-        /// The desired state: SQL file, directory of SQL files, migration directory or database
-        /// URL (config: `to`).
-        #[arg(long)]
-        to: Option<String>,
+        /// The desired state: SQL file, directory of SQL files, migration directory, database URL,
+        /// or `exec:<command>` whose output is SQL (config: `to`). Repeat it to merge several, in
+        /// order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -570,12 +572,14 @@ struct DirArg {
 enum SchemaCommand {
     /// Print the SQL that turns one state into another.
     Diff {
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        from: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        from: Vec<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -590,8 +594,10 @@ enum SchemaCommand {
     },
     /// Print SQL that recreates a state's schema in a new database.
     Inspect {
-        /// SQL file, directory of SQL files, migration directory, or database URL (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -602,8 +608,10 @@ enum SchemaCommand {
     /// Print the fingerprint of a state's schema: `h1:<base64 SHA-256>` of its managed objects, the
     /// same for a database and for SQL or migrations describing the same schema.
     Fingerprint {
-        /// SQL file, directory of SQL files, migration directory, or database URL (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -619,9 +627,10 @@ enum SchemaCommand {
         /// The database to plan for.
         #[arg(long)]
         url: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -641,9 +650,10 @@ enum SchemaCommand {
         /// The database to change.
         #[arg(long)]
         url: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         /// Run a plan file written by `schema plan` instead of planning: refused, with nothing
         /// applied, when the database's managed schema is no longer the one the file was planned
         /// for. The file carries its own filters, schema mode and policy, so none of those flags,
@@ -701,8 +711,9 @@ enum SchemaCommand {
     },
     /// Load SQL files into the shadow database and report errors; prints nothing on success.
     Validate {
-        /// SQL file, directory of SQL files, or migration directory (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, or `exec:<command>` whose output
+        /// is SQL (config: `to`). Several are merged, in order.
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -974,6 +985,13 @@ fn need<T>(flag: Option<T>, config: Option<T>, name: &str, key: &str) -> anyhow:
         Some(v) => Ok(v),
         None => Err(ApiError::usage(format!("missing {name}: pass it, or set `{key}` in pgmig.toml (see --config, --env)")).into()),
     }
+}
+
+/// The state a command reads: the sources given on the command line, else the config file's; several
+/// are merged.
+fn sources(given: Vec<String>, config: &Option<Vec<String>>, name: &str, key: &str) -> anyhow::Result<Source> {
+    let given = Some(given).filter(|g| !g.is_empty());
+    Ok(Source::parse_all(&need(given, config.clone(), name, key)?))
 }
 
 /// The settings in use, and where their `url` came from (`env.prod.url in pgmig.toml`).
@@ -1252,7 +1270,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let s = settings;
             let (target, shown) = target(url, loaded)?;
             // A flag wins; then `[migrations] dir`, then `to`.
-            let (dir, to) = match (dir, to) {
+            let (dir, to) = match (dir, Some(to).filter(|to| !to.is_empty())) {
                 (None, None) => match (&s.migrations_dir, &s.to) {
                     (Some(d), _) => (Some(PathBuf::from(d)), None),
                     (None, Some(t)) => (None, Some(t.clone())),
@@ -1268,7 +1286,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let req = api::DriftCheckRequest {
                 target,
                 dir,
-                to: to.as_deref().map(Source::parse),
+                to: to.as_deref().map(Source::parse_all),
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
             };
@@ -1298,7 +1316,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let (target, shown) = target(url, loaded)?;
             let req = api::SchemaPlanRequest {
                 target,
-                desired: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                desired: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 verify: verify.on(s),
@@ -1306,7 +1324,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             return schema_plan(&req, &shown, out.as_deref(), format);
         }
         SchemaCommand::Apply { url, to, plan: Some(file), dry_run, auto_approve, format: _, exit_code, .. } => {
-            debug_assert!(to.is_none());
+            debug_assert!(to.is_empty());
             let (target, shown) = target(url, loaded)?;
             let saved = pgmig::SavedPlan::read(&file).map_err(ApiError::from)?;
             return schema_apply_saved(api::ApplySavedRequest { target, plan: saved }, &shown, dry_run, auto_approve, exit_code, format);
@@ -1323,7 +1341,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let shown = Target { display: pgmig::config::redact(&target), source };
             let req = api::PlanApplyRequest {
                 target,
-                desired: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                desired: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 verify: false,
@@ -1338,8 +1356,8 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
         }
         SchemaCommand::Diff { from, to, shadow, scope, skip, format: _, exit_code } => {
             let req = api::DiffRequest {
-                from: Source::parse(&need(from, s.from.clone(), "--from", "from")?),
-                to: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                from: sources(from, &s.from, "--from", "from")?,
+                to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
             };
@@ -1359,7 +1377,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
         }
         SchemaCommand::Validate { source, shadow, format: _ } => {
-            let req = api::ValidateRequest { source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?), shadow: shadow.spec(s) };
+            let req = api::ValidateRequest { source: sources(source, &s.to, "SOURCE", "to")?, shadow: shadow.spec(s) };
             let res = api::schema_validate(&req)?;
             match format {
                 Format::Text => {
@@ -1374,11 +1392,8 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
         }
         SchemaCommand::Inspect { source, shadow, scope, format: _ } => {
-            let req = api::InspectRequest {
-                source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?),
-                shadow: shadow.spec(s),
-                options: scope.options(s)?,
-            };
+            let req =
+                api::InspectRequest { source: sources(source, &s.to, "SOURCE", "to")?, shadow: shadow.spec(s), options: scope.options(s)? };
             let res = api::schema_inspect(&req)?;
             match format {
                 Format::Text => print!("{}", res.plan.to_sql()),
@@ -1387,7 +1402,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
         }
         SchemaCommand::Fingerprint { source, shadow, scope, format: _ } => {
             let req = api::FingerprintRequest {
-                source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?),
+                source: sources(source, &s.to, "SOURCE", "to")?,
                 shadow: shadow.spec(s),
                 options: scope.options(s)?,
             };
@@ -1422,7 +1437,7 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             let req = api::MigrateDiffRequest {
                 dir: dir(d)?,
                 name,
-                to: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 editor: edit.then(editor),
