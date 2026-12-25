@@ -521,7 +521,7 @@ fn a_kept_sequence_does_not_recreate_what_uses_it() {
             let res = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
             assert!(run == 0 || res.plan.is_empty(), "{name}: run {run}: {:?}", res.plan.statements);
             assert!(res.plan.statements.iter().all(|s| !s.starts_with("DROP ")), "{name}: run {run}: {:?}", res.plan.statements);
-            api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone() })
+            api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone(), policy: Default::default() })
                 .unwrap_or_else(|e| panic!("{name}: apply {:?}: {e}", res.plan.statements));
         }
         let rows = db.connect().query("SELECT count(*) FROM pg_class WHERE relname = 'v' AND relacl IS NOT NULL").expect("query");
