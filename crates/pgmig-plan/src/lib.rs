@@ -249,14 +249,21 @@
 //! indexes and materialized views. The rows run in the plan's transaction. Values are written as quoted
 //! literals, which the server converts to the column's type.
 //!
+//! # Locks
+//!
+//! [`plan_with_kinds`] also says what kind of step each statement is; [`locks`] says which locks a
+//! kind takes and whether it rewrites or scans a table, per Postgres version.
+//!
 //! # Policy
 //!
 //! [`skip`] leaves chosen kinds of change out before planning, with the changes that depend on
 //! them (see [`policy`]).
 
 pub mod graph;
+pub mod locks;
 pub mod policy;
 
+pub use locks::{Effects, StepKind, TableLock};
 pub use policy::{Cause, Skipped, skip};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -470,6 +477,11 @@ pub fn plan(changes: &[Change]) -> Result<Plan, Error> {
 }
 
 pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> {
+    plan_with_kinds(changes, opts).map(|(plan, _)| plan)
+}
+
+/// [`plan_with`], and the kind of each of [`Plan::statements`].
+pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, Vec<StepKind>), Error> {
     let unsupported: Vec<String> = changes.iter().filter_map(unsupported).collect();
     if !unsupported.is_empty() {
         return Err(Error::Unsupported(unsupported));
@@ -508,9 +520,11 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
         changes.iter().filter(|c| !hinted(c)).partition(|c| matches!(c, Change::AddEnumValue { .. }));
     let mut plan = Plan::default();
     plan.statements.extend(renames.iter().map(|c| statement(c, opts)));
+    let mut kinds: Vec<StepKind> = renames.iter().map(|c| StepKind::of(c, opts.matview_no_data)).collect();
     let renamed = plan.statements.len();
     for step in sorted(&adds, opts, &tables)?.into_iter().flatten() {
         plan.statements.push(step.sql);
+        kinds.push(step.kind);
     }
     plan.commit_after = (plan.statements.len() > renamed && !rest.is_empty()).then(|| plan.statements.len() - 1);
     for step in sorted(&rest, opts, &tables)?.into_iter().flatten() {
@@ -518,8 +532,9 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
             plan.non_transactional.push(plan.statements.len());
         }
         plan.statements.push(step.sql);
+        kinds.push(step.kind);
     }
-    Ok(plan)
+    Ok((plan, kinds))
 }
 
 /// Where a hinted rename runs among the renames: types and tables first, then the columns and
@@ -643,36 +658,41 @@ impl<'a> Continued<'a> {
             let reached = if options.increment > 0 { ">=" } else { "<=" };
             if same_start { sql } else { format!("{sql} WHERE last_value {reached} {}", options.start) }
         };
-        let sql = match change {
+        let on_sequence = |sql: String| Step::new(StepKind::NoTable, sql);
+        Some(match change {
             Change::AddIdentity { table, column, identity, continues: Some(from), .. } => {
-                let owned_by = |owner: &str| format!("ALTER SEQUENCE {} OWNED BY {owner}", n(&from.name));
-                let mut sql = Vec::new();
+                let owned_by =
+                    |owner: &str| Step::new(StepKind::SetSequenceOwner, format!("ALTER SEQUENCE {} OWNED BY {owner}", n(&from.name)));
+                let mut steps = Vec::new();
                 // `pg_get_serial_sequence` finds an owned sequence as well as the identity's.
                 if from.owned {
-                    sql.push(owned_by("NONE"));
+                    steps.push(owned_by("NONE"));
                 }
                 let old = self.renamed.get(&from.name);
-                sql.extend(old.map(|old| rename(&from.name, old)));
-                sql.push(statement(change, opts));
+                steps.extend(old.map(|old| on_sequence(rename(&from.name, old))));
+                steps.push(Step::of(change, opts));
                 let new = format!("pg_get_serial_sequence({}, {})", quote_literal(&n(table)), quote_literal(column));
-                sql.push(copy(new, &identity.options, old.unwrap_or(&from.name), from.same_start));
+                steps.push(on_sequence(copy(new, &identity.options, old.unwrap_or(&from.name), from.same_start)));
                 if from.owned && old.is_none() {
-                    sql.push(owned_by(&format!("{}.{}", n(table), quote_ident(column))));
+                    steps.push(owned_by(&format!("{}.{}", n(table), quote_ident(column))));
                 }
-                sql
+                steps
             }
             Change::CreateSequence(s) => {
                 let (from, same_start) = *self.created.get(&s.name)?;
                 let old = self.renamed.get(from)?;
-                vec![rename(from, old), statement(change, opts), copy(quote_literal(&n(&s.name)), &s.options, old, same_start)]
+                vec![
+                    on_sequence(rename(from, old)),
+                    Step::of(change, opts),
+                    on_sequence(copy(quote_literal(&n(&s.name)), &s.options, old, same_start)),
+                ]
             }
             Change::DropSequence(s) => {
                 let old = self.renamed.get(&s.name)?;
-                vec![statement(&Change::DropSequence(Sequence { name: old.clone(), ..s.clone() }), opts)]
+                vec![Step::of(&Change::DropSequence(Sequence { name: old.clone(), ..s.clone() }), opts)]
             }
             _ => return None,
-        };
-        Some(sql.into_iter().map(|sql| Step { sql, non_transactional: false }).collect())
+        })
     }
 }
 
@@ -757,8 +777,26 @@ impl<'a> Partitions<'a> {
 /// A planned statement.
 struct Step {
     sql: String,
+    kind: StepKind,
     /// It runs outside a transaction.
     non_transactional: bool,
+}
+
+impl Step {
+    /// A step that runs in a transaction.
+    fn new(kind: StepKind, sql: String) -> Step {
+        Step { sql, kind, non_transactional: false }
+    }
+
+    /// A step that runs outside one.
+    fn outside(kind: StepKind, sql: String) -> Step {
+        Step { sql, kind, non_transactional: true }
+    }
+
+    /// The plain statement of `change`.
+    fn of(change: &Change, opts: &PlanOptions) -> Step {
+        Step::new(StepKind::of(change, opts.matview_no_data), statement(change, opts))
+    }
 }
 
 /// `change` as steps: one statement, or with a policy, more than one in the change's place in
@@ -769,12 +807,12 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     // An extension alters by moving schema (see `statement`); a hand-built change that moves
     // nothing (a version-only difference, which the diff never emits) plans no statement.
     if let Change::AlterExtension { from, to } = change {
-        return alter_extension_statements(from, to).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
+        return alter_extension_statements(from, to).into_iter().map(|sql| Step::new(StepKind::NoTable, sql)).collect();
     }
-    // A recreated enum is its own sequence of statements (see [`recreate_statements`]), all in
+    // A recreated enum is its own sequence of statements (see [`recreate_steps`]), all in
     // the transaction that holds the change's place in the order.
     if matches!(change, Change::RecreateEnum { .. }) {
-        return recreate_statements(change, opts).into_iter().map(|sql| Step { sql, non_transactional: false }).collect();
+        return recreate_steps(change, opts);
     }
     if let Some(steps) = tables.continued.steps(change, opts) {
         return steps;
@@ -800,13 +838,14 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     {
         return sequence;
     }
-    let sql = statement(change, opts);
+    let step = Step::of(change, opts);
     if opts.concurrent_indexes
-        && let Some(sql) = concurrently(change, &sql, whole, opts)
+        && let Some(sql) = concurrently(change, &step.sql, whole, opts)
     {
-        return vec![Step { sql, non_transactional: true }];
+        let create = matches!(change, Change::CreateIndex { .. });
+        return vec![Step::outside(if create { StepKind::CreateIndexConcurrently } else { StepKind::DropIndexConcurrently }, sql)];
     }
-    vec![Step { sql, non_transactional: false }]
+    vec![step]
 }
 
 /// The steps that build a new index on an existing partitioned table without blocking writes:
@@ -832,12 +871,17 @@ fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables)
     }
     let mut order: Vec<usize> = (0..partitions.len()).collect();
     order.sort_by(|&a, &b| (depths[a], &partitions[a].table).cmp(&(depths[b], &partitions[b].table)));
-    let mut steps = vec![Step { sql: create_index_if_not_exists(&index.definition, opts), non_transactional: false }];
+    let mut steps = vec![Step::new(StepKind::CreateIndexOnly, create_index_if_not_exists(&index.definition, opts))];
     for &i in &order {
         let p = &partitions[i];
         let sql = partition_index_create(p, opts, tables)?;
-        let concurrent = !p.index.on_partitioned_table && !tables.whole.contains(&p.table);
-        steps.push(Step { sql, non_transactional: concurrent });
+        steps.push(if p.index.on_partitioned_table {
+            Step::new(StepKind::CreateIndexOnly, sql)
+        } else if tables.whole.contains(&p.table) {
+            Step::new(StepKind::CreateIndex, sql)
+        } else {
+            Step::outside(StepKind::CreateIndexConcurrently, sql)
+        });
     }
     order.sort_by(|&a, &b| (std::cmp::Reverse(depths[a]), &partitions[a].table).cmp(&(std::cmp::Reverse(depths[b]), &partitions[b].table)));
     for &i in &order {
@@ -846,7 +890,7 @@ fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables)
         let parent = opts.name(&QualName::new(p.parent.schema.clone(), parent_name.clone()));
         let child = opts.name(&QualName::new(p.table.schema.clone(), p.index.name.clone()));
         let ie = if opts.if_exists { " IF EXISTS" } else { "" };
-        steps.push(Step { sql: format!("ALTER INDEX{ie} {parent} ATTACH PARTITION {child}"), non_transactional: false });
+        steps.push(Step::new(StepKind::AttachIndex, format!("ALTER INDEX{ie} {parent} ATTACH PARTITION {child}")));
     }
     Some(steps)
 }
@@ -945,11 +989,11 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
         (true, true) => " DEFERRABLE INITIALLY DEFERRED",
     };
     Some([
-        Step { sql: concurrent_create(index, opts.if_exists)?, non_transactional: true },
-        Step {
-            sql: format!("ALTER TABLE {} ADD CONSTRAINT {name} {kind} USING INDEX {name}{timing}", opts.name(table)),
-            non_transactional: false,
-        },
+        Step::outside(StepKind::CreateIndexConcurrently, concurrent_create(index, opts.if_exists)?),
+        Step::new(
+            StepKind::AddKeyUsingIndex,
+            format!("ALTER TABLE {} ADD CONSTRAINT {name} {kind} USING INDEX {name}{timing}", opts.name(table)),
+        ),
     ])
 }
 
@@ -969,12 +1013,14 @@ fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option
         return None;
     }
     let name = quote_ident(&c.name);
+    let (add, validate) = if c.kind == ConstraintKind::Check {
+        (StepKind::AddCheckNotValid, StepKind::ValidateCheck)
+    } else {
+        (StepKind::AddForeignKeyNotValid, StepKind::ValidateForeignKey)
+    };
     Some([
-        Step {
-            sql: format!("ALTER TABLE {} ADD CONSTRAINT {name} {} NOT VALID", opts.name(table), c.definition),
-            non_transactional: false,
-        },
-        Step { sql: format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table)), non_transactional: false },
+        Step::new(add, format!("ALTER TABLE {} ADD CONSTRAINT {name} {} NOT VALID", opts.name(table), c.definition)),
+        Step::new(validate, format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table))),
     ])
 }
 
@@ -999,12 +1045,11 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     let on = opts.name(table);
     let ie = if opts.if_exists { " IF EXISTS" } else { "" };
     let cascade = if opts.cascade { " CASCADE" } else { "" };
-    let step = |sql: String| Step { sql, non_transactional: false };
     Some(vec![
-        step(format!("ALTER TABLE {on} ADD CONSTRAINT {check} CHECK ({column} IS NOT NULL) NOT VALID")),
-        step(format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
-        step(format!("ALTER TABLE {on} ALTER COLUMN {column} SET NOT NULL")),
-        step(format!("ALTER TABLE {on} DROP CONSTRAINT{ie} {check}{cascade}")),
+        Step::new(StepKind::AddCheckNotValid, format!("ALTER TABLE {on} ADD CONSTRAINT {check} CHECK ({column} IS NOT NULL) NOT VALID")),
+        Step::new(StepKind::ValidateCheck, format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
+        Step::new(StepKind::SetNotNullProven, format!("ALTER TABLE {on} ALTER COLUMN {column} SET NOT NULL")),
+        Step::new(StepKind::DropConstraint, format!("ALTER TABLE {on} DROP CONSTRAINT{ie} {check}{cascade}")),
     ])
 }
 
@@ -2446,9 +2491,9 @@ fn temp_enum_name(name: &QualName) -> QualName {
 /// under its temporary name, the conversions, the old type dropped and the new one renamed into
 /// place, then what the conversion dropped restored. Defaults are set again only when they do not
 /// change (`preserve_default`): a changed default is its own change, ordered after this one.
-fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
+fn recreate_steps(change: &Change, opts: &PlanOptions) -> Vec<Step> {
     let Change::RecreateEnum { name, from, to, columns, constraints, indexes, comment } = change else {
-        unreachable!("recreate_statements is called only for a RecreateEnum")
+        unreachable!("recreate_steps is called only for a RecreateEnum")
     };
     let n = |q: &QualName| opts.name(q);
     let temp = temp_enum_name(name);
@@ -2466,21 +2511,22 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
                 format!("SELECT 1 FROM {} WHERE {}::text = {}", n(&col.table), quote_ident(&col.column), quote_literal(label))
             };
             let message = format!("pgmig: enum {name} value {label} is still used by {}.{}", col.table, quote_ident(&col.column));
-            out.push(format!("DO $$ BEGIN IF EXISTS ({held}) THEN RAISE EXCEPTION {}; END IF; END $$", quote_literal(&message)));
+            let check = format!("DO $$ BEGIN IF EXISTS ({held}) THEN RAISE EXCEPTION {}; END IF; END $$", quote_literal(&message));
+            out.push(Step::new(StepKind::CheckRows, check));
         }
     }
     let new_type = Enum { name: temp.clone(), labels: to.to_vec(), comment: None };
-    out.push(statement(&Change::CreateEnum(new_type), opts));
+    out.push(Step::of(&Change::CreateEnum(new_type), opts));
     for c in constraints {
-        out.push(statement(&Change::DropConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
+        out.push(Step::of(&Change::DropConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
     }
     for i in indexes {
-        out.push(statement(&Change::DropIndex { table: i.table.clone(), index: i.index.clone() }, opts));
+        out.push(Step::of(&Change::DropIndex { table: i.table.clone(), index: i.index.clone() }, opts));
     }
     for col in columns {
         let column = quote_ident(&col.column);
         if col.default.is_some() {
-            out.push(statement(
+            out.push(Step::of(
                 &Change::DropDefault { table: col.table.clone(), column: col.column.clone(), sequences: vec![], ancestors: vec![] },
                 opts,
             ));
@@ -2490,18 +2536,21 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
         } else {
             (format!("{column}::text::{}", n(&temp)), n(&temp))
         };
-        out.push(format!("ALTER TABLE {} ALTER COLUMN {column} TYPE {ty} USING {cast}", n(&col.table)));
+        out.push(Step::new(
+            StepKind::AlterColumnType,
+            format!("ALTER TABLE {} ALTER COLUMN {column} TYPE {ty} USING {cast}", n(&col.table)),
+        ));
     }
     let old_type = Enum { name: name.clone(), labels: from.to_vec(), comment: None };
-    out.push(statement(&Change::DropEnum(old_type), opts));
-    out.push(format!("ALTER TYPE {} RENAME TO {}", n(&temp), quote_ident(&name.name)));
+    out.push(Step::of(&Change::DropEnum(old_type), opts));
+    out.push(Step::new(StepKind::NoTable, format!("ALTER TYPE {} RENAME TO {}", n(&temp), quote_ident(&name.name))));
     if comment.is_some() {
-        out.push(statement(&Change::SetComment { target: CommentTarget::Type(name.clone()), comment: comment.clone() }, opts));
+        out.push(Step::of(&Change::SetComment { target: CommentTarget::Type(name.clone()), comment: comment.clone() }, opts));
     }
     for c in constraints {
-        out.push(statement(&Change::AddConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
+        out.push(Step::of(&Change::AddConstraint { table: c.table.clone(), constraint: c.constraint.clone() }, opts));
         if c.constraint.comment.is_some() {
-            out.push(statement(
+            out.push(Step::of(
                 &Change::SetComment {
                     target: CommentTarget::Constraint { table: c.table.clone(), name: c.constraint.name.clone() },
                     comment: c.constraint.comment.clone(),
@@ -2511,9 +2560,9 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
         }
     }
     for i in indexes {
-        out.push(statement(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone(), partitions: Vec::new() }, opts));
+        out.push(Step::of(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone(), partitions: Vec::new() }, opts));
         if i.index.comment.is_some() {
-            out.push(statement(
+            out.push(Step::of(
                 &Change::SetComment {
                     target: CommentTarget::Index { table: i.table.clone(), name: i.index.name.clone() },
                     comment: i.index.comment.clone(),
@@ -2526,7 +2575,7 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
         if col.preserve_default
             && let Some(default) = &col.default
         {
-            out.push(statement(
+            out.push(Step::of(
                 &Change::SetDefault {
                     table: col.table.clone(),
                     column: col.column.clone(),
@@ -2794,7 +2843,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
                 quote_literal(to)
             )
         }
-        change @ Change::RecreateEnum { .. } => recreate_statements(change, opts).join("\n"),
+        change @ Change::RecreateEnum { .. } => recreate_steps(change, opts).into_iter().map(|s| s.sql).collect::<Vec<_>>().join("\n"),
         Change::UnsupportedEnumChange { name, .. } => format!("-- unsupported change to enum {}", n(name)),
         Change::UnsupportedDomainChange { name, .. } => format!("-- unsupported change to domain {}", n(name)),
         Change::UnsupportedCompositeChange { name, .. } => format!("-- unsupported change to composite type {}", n(name)),

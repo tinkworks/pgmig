@@ -233,12 +233,16 @@ are two databases, which are compared by their text.
 
 ### Lock knowledge
 
-pgmem doesn't take or report locks, so lock and rewrite analysis is static: a table in `pgmig-plan`
-maps each kind of step to the lock it takes and whether it rewrites or scans the table, per Postgres
-major version (for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
+Lock and rewrite analysis is static, so that it needs no server: a table in `pgmig-plan`
+(`locks::StepKind::effects`) maps each kind of step to the locks it takes and whether it rewrites or scans the
+table, per Postgres major version, and `plan_with_kinds` gives the kind of each planned statement
+(for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
 `text` is binary-coercible; `SET NOT NULL` skips the scan when a validated check exists). The table
 is tested against real Postgres in CI by running each step in a transaction and reading `pg_locks`
-and the relation's `relfilenode` before and after.
+and the relation's `relfilenode` and scan count before and after (a `CONCURRENTLY` step, which has no
+transaction, is read while it waits for its lock). The statements of the diff corpus are run the same
+way, to see that none does more than its kind says. A change does not always say which kind it is
+(whether a default is volatile, say); then the plan gives the kind that does more.
 
 ## Lint
 

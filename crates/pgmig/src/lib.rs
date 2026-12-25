@@ -75,7 +75,9 @@ pub use pgmig_migrate::history;
 pub use pgmig_migrate::revisions;
 pub use pgmig_migrate::{Dir as MigrationDir, SUM_FILE, SumFile, SumLine, ValidateError as ChecksumError};
 pub use pgmig_model::{Model, fingerprint};
-pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with};
+/// What each kind of planned step locks, rewrites and scans.
+pub use pgmig_plan::locks;
+pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with, plan_with_kinds};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 use reference_data::CurrentRows;
 pub use reference_data::{DeclaredData, declared_data, reference_data_changes};

@@ -34,7 +34,7 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
 
-fn cases() -> Vec<(String, PathBuf)> {
+pub fn cases() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for area in dirs(&root()) {
         for case in dirs(&area) {
@@ -56,12 +56,12 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn read_opt(p: &Path) -> String {
+pub fn read_opt(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
 /// The plan options of the case in `dir`: `options.toml`, or the defaults.
-fn case_options(dir: &Path) -> Result<PlanOptions, String> {
+pub fn case_options(dir: &Path) -> Result<PlanOptions, String> {
     let text = read_opt(&dir.join("options.toml"));
     let table: toml::Table = text.parse().map_err(|e| format!("options.toml: {e}"))?;
     let mut opts = PlanOptions::default();
@@ -106,12 +106,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     let to_sql = read_opt(&dir.join("to.sql"));
     let same = same_as(&a, &b)?;
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
-    let declared = declared_data(Path::new("to.sql"), &to_sql).map_err(|e| e.to_string())?;
-    // A renamed copy on Postgres is made in a database of its own, so the shadow still holds `to`.
-    let row_changes = |conn: &mut Conn, sh: &mut pgmig::Shadow, changes: &[Change]| {
-        reference_data_changes(&declared, conn, sh.conn(), changes).map_err(|e| format!("comparing rows: {e}"))
-    };
-    let rows = row_changes(&mut conn, &mut sh, &changes)?;
+    let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
     changes.extend(rows);
     let planned = plan_with(&changes, &case_options(dir)?).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
@@ -138,7 +133,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
     }
     let applied = inspect(&mut conn).map_err(|e| format!("inspecting after apply: {e}"))?;
     let mut left = diff(&applied, &same_as(&applied, &b)?);
-    left.extend(row_changes(&mut conn, &mut sh, &[])?);
+    left.extend(row_changes(&to_sql, &mut conn, &mut sh, &[])?);
     if !left.is_empty() {
         return Err(format!("changes left after applying the plan: {left:?}"));
     }
@@ -149,13 +144,13 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
 }
 
 /// `b` with the views `a` already has, as `schema diff` compares them on this backend.
-fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
+pub fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
     let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
     pgmig::same_views(a, b, b, &spec).map(|s| s.to).map_err(|e| format!("comparing views: {e}"))
 }
 
 /// The changes from `a` to `b` (loaded into `sh` from `to_sql`) with the hints `to_sql` carries.
-fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
+pub fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
     let hints = rename_hints(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
     let renames: Vec<Change> = resolve(a, b, &hints).applied.into_iter().map(|(_, c)| c).collect();
     if renames.is_empty() {
@@ -174,6 +169,13 @@ fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow
     let mut changes = renames;
     changes.extend(diff_with_casts(&renamed, b, sh.conn()));
     Ok(changes)
+}
+
+/// The changes that give the target the rows `to_sql` declares (and left in `sh`) once `changes` are
+/// made. A renamed copy on Postgres is made in a database of its own, so `sh` still holds `to_sql`.
+pub(crate) fn row_changes(to_sql: &str, target: &mut Conn, sh: &mut pgmig::Shadow, changes: &[Change]) -> Result<Vec<Change>, String> {
+    let declared = declared_data(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
+    reference_data_changes(&declared, target, sh.conn(), changes).map_err(|e| format!("comparing rows: {e}"))
 }
 
 fn bless() -> bool {
