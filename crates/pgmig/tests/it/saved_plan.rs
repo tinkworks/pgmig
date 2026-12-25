@@ -63,7 +63,7 @@ fn plan(db: &TestDb, desired: &Source, spec: &ShadowSpec, options: Options) -> S
 }
 
 fn apply(db: &TestDb, plan: &SavedPlan) -> Result<api::ApplySavedResponse, api::ApiError> {
-    api::apply_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: plan.clone() })
+    api::apply_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: plan.clone(), policy: Default::default() })
 }
 
 fn public_only() -> Filter {
@@ -118,7 +118,8 @@ fn a_database_changed_since_planning_is_refused_and_nothing_is_applied() {
     assert!(err.message.contains(&actual), "{}", err.message);
     assert!(err.message.contains("nothing was applied"), "{}", err.message);
     // The check alone says the same, and neither changed anything: no `name` column.
-    let check = api::schema_check_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: saved }).expect_err("stale");
+    let check = api::schema_check_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: saved, policy: Default::default() })
+        .expect_err("stale");
     assert_eq!(check.code, ErrorCode::PlanStale);
     assert_eq!(column_count(&db, "t"), "2");
     let names = db.connect().query("SELECT column_name FROM information_schema.columns WHERE table_name = 't' ORDER BY 1").expect("query");
@@ -333,7 +334,9 @@ fn a_detached_partitions_renamed_copy_makes_the_plan_stale_naming_it() {
     assert_eq!(err.code, ErrorCode::PlanStale);
     assert!(err.message.contains("t_2_v_idx"), "{}", err.message);
     assert_eq!(
-        api::schema_check_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: saved.clone() }).expect_err("check").code,
+        api::schema_check_saved(&ApplySavedRequest { target: db.conninfo.clone(), plan: saved.clone(), policy: Default::default() })
+            .expect_err("check")
+            .code,
         ErrorCode::PlanStale
     );
     // Nothing was applied: t_2 is still a partition, under the name it was renamed to.

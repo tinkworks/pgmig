@@ -311,6 +311,54 @@ of the apply, another session can still change the schema. Use it to keep a revi
 running against a database that has moved on, not as mutual exclusion. Library: `pgmig::SavedPlan`,
 `api::schema_plan`, `api::apply_saved`.
 
+### Policy rules: `[policy.rules]`
+
+Rules in `pgmig.toml` judge the statements about to run, before `schema apply` (saved plans
+included), `schema clean`, `migrate apply` or `migrate down` runs any of them:
+
+```toml
+[policy.rules.small-changes]
+max_statements = 50
+message = "split this change: at most 50 statements in one run"
+
+[policy.rules.no-index-builds-by-day]
+deny = ["build_index"]
+between = "08:00-18:00"                  # UTC; past midnight when the end is before the start
+days = ["mon", "tue", "wed", "thu", "fri"]
+message = "index builds wait for the evening"
+
+[env.prod.policy.rules.additive]
+allow = ["create_*", "add_column", "build_index"]
+
+[env.local.policy.rules]
+small-changes = "off"
+```
+
+A rule has one of `deny` (no statement does this), `allow` (every statement does only this) and
+`max_statements` (`0`: a freeze); `between` and `days` limit when it applies, by the clock of the
+machine running pgmig. A denied run changes nothing and exits `1` with the rule's `message` and the
+statements that broke it (error code `policy_denied`; `migrate down` lists it with its other
+blockers), a dry run too. No flag overrides a rule. An environment's rule replaces the top level's
+rule of the same name.
+
+What a statement does is named by kind: `create_`, `alter_` or `drop_` and the object
+(`create_table`, `drop_index`, `alter_type`); its word (`insert`, `update`, `delete`, `truncate`,
+`do`, `reindex`, `grant`, ...; `SELECT ... INTO` is `create_table`, `DROP OWNED` is `drop_owned`);
+for `ALTER TABLE` also what each subcommand does (`add_column`, `drop_column`, `alter_column_type`,
+`set_not_null`, `add_constraint`, `validate_constraint`, `rename_column`, `attach_partition`, ...);
+`build_index` for `CREATE INDEX`, `REINDEX`, and a primary key, unique or exclusion constraint added
+to an existing table without `USING INDEX`; and `other`.
+An `allow` rule must cover each thing a statement does, and an index built by `ALTER TABLE` is a thing
+of its own: `ADD COLUMN a int UNIQUE` needs `add_column` and `build_index`, `ADD PRIMARY KEY` needs
+`add_constraint` and `build_index` (`alter_table` covers the subcommand, not the index). `CREATE INDEX`
+and `REINDEX` do nothing else, so `create_index` (or `create_*`) and `reindex` cover them without
+`build_index`; to stop every index build, use `deny = ["build_index"]`.
+`*` matches any run of characters. A name that matches no kind is an error (`pgmig config validate`).
+Rules see statements, not their consequences: what `CASCADE` drops, what the code in a `DO` block or
+a function runs, and indexes rebuilt by a type change are not judged, nor are the `before_sql` and
+`after_sql` hooks. `migrate apply` judges the statements of every file the run would apply together; on a new database
+that starts from a checkpoint, the checkpoint's instead of those of the migrations it covers.
+
 ### `schema clean`
 
 `pgmig schema clean --url <db>` (or `url` in `pgmig.toml`) drops every managed object in a

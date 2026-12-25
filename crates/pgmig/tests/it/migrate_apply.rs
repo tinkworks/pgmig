@@ -757,3 +757,49 @@ fn a_dry_run_and_a_baseline_do_not_evaluate_assertions() {
     let row = rows(&db).remove(0);
     assert_eq!((row.total, row.applied), (1, 1));
 }
+
+#[test]
+fn a_policy_judges_only_what_the_run_would_do_and_leaves_nothing_behind() {
+    let db = TestDb::new();
+    let m = Migrations::new(&[
+        ("1_a.sql", "-- pgmig:txmode none\nCREATE TABLE a (x int);\nCREATE TABLE b (x int);\nINSERT INTO nope VALUES (1);\n"),
+        ("2_c.sql", "CREATE TABLE c (x int);\n"),
+    ]);
+    let cap = |n: usize, limit: Option<usize>| {
+        let rule = pgmig::StatementRule { max_statements: Some(n), ..Default::default() };
+        let policy = pgmig::StatementPolicy { rules: [("cap".to_owned(), rule)].into() };
+        ApplyOptions { policy, limit, ..opts() }
+    };
+    let denied = |r: pgmig::Result<MigrateApplyReport>| match r {
+        Err(Error::PolicyDenied { violations }) => violations[0].message.clone(),
+        other => panic!("expected a denied run, got {other:?}"),
+    };
+    assert_eq!(denied(apply(&db, &m, &cap(3, None))), "4 statements to run, more than the 3 allowed");
+    // Not even the revisions table (or its schema) was made.
+    let schemas = db.connect().query("SELECT count(*) FROM pg_namespace WHERE nspname = 'pgmig'").expect("query");
+    assert_eq!(schemas[0][0].as_deref(), Some("0"));
+
+    // The limit leaves the second file out; the first stops at its last statement.
+    apply(&db, &m, &cap(3, Some(1))).expect_err("the third statement fails");
+    m.write("1_a.sql", "-- pgmig:txmode none\nCREATE TABLE a (x int);\nCREATE TABLE b (x int);\nCREATE TABLE d (x int);\n");
+    // The resumed file has one statement left, and the second file one.
+    assert_eq!(denied(apply(&db, &m, &cap(1, None))), "2 statements to run, more than the 1 allowed");
+    assert!(!has_table(&db, "d"));
+    assert_eq!(apply(&db, &m, &cap(2, None)).expect("two statements").statements, 2);
+    apply(&db, &m, &cap(0, None)).expect("nothing to run");
+}
+
+#[test]
+fn a_denied_baseline_run_records_no_baseline() {
+    let db = TestDb::new();
+    db.connect().batch("CREATE TABLE a (x int)").expect("existing");
+    let m = Migrations::new(&[("1_a.sql", "CREATE TABLE a (x int);\n"), ("2_b.sql", "DROP TABLE a;\n")]);
+    let rule = pgmig::StatementRule { deny: Some(vec!["drop_*".into()]), ..Default::default() };
+    let policy = pgmig::StatementPolicy { rules: [("keep".to_owned(), rule)].into() };
+    let run = ApplyOptions { policy, baseline: Some("1".into()), ..opts() };
+    assert!(matches!(apply(&db, &m, &run), Err(Error::PolicyDenied { .. })));
+    assert_eq!(rows(&db), []);
+    // The baselined file is not judged.
+    apply(&db, &m, &ApplyOptions { limit: Some(0), ..run }).expect("baseline only");
+    assert_eq!(rows(&db).len(), 1);
+}

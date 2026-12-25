@@ -159,7 +159,7 @@ fn plan_apply_then_apply() {
     };
     let res = api::schema_plan_apply(&req).expect("plan");
     assert!(matches!(res.changes.as_slice(), [Change::CreateTable(_)]), "{:?}", res.changes);
-    let report = api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan }).expect("apply");
+    let report = api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan, policy: Default::default() }).expect("apply");
     assert_eq!((report.batches, report.statements), (1, 1));
     assert!(api::schema_plan_apply(&req).expect("plan again").plan.is_empty());
 }
