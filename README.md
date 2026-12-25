@@ -505,6 +505,51 @@ A failure prints the usual error object (`code` `migration`, `message`, `sqlstat
 | `checkpoint` | The checkpoint this new database started from, with the fields of `files[]`; else null. It is not in `files[]` or `applied`; its statements are in `statements`. |
 | `checkpoint_skipped` | Why the newest checkpoint was not used on this new database; else null. |
 
+### `migrate apply --rollout`
+
+`pgmig migrate apply --rollout` applies the migrations to many databases, in stages. A stage is a list
+of environments in `pgmig.toml`:
+
+```toml
+[migrations]
+dir = "migrations"
+
+[env.staging]
+url = "${STAGING_URL}"
+[env.eu]
+url = "${EU_URL}"
+[env.us]
+url = "${US_URL}"
+
+[[rollout.stages]]
+name = "canary"
+envs = ["staging"]
+
+[[rollout.stages]]
+name = "production"
+envs = ["eu", "us"]
+```
+
+Stages run in order, and the databases of a stage one after another. Every database of a stage is
+tried, also after one failed; when any failed, the later stages do not run and the exit status is 1.
+What was applied stays applied: after a fix, run the same command again, and it finds nothing to do in
+the databases that are done. Every environment's settings are read before the first database is
+touched, so an undefined variable in the last stage stops the rollout at once. An environment is in one
+stage at most and needs a `url` of its own (the top level's would be some other database). Its other
+settings apply as with `--env`, and the flags of `migrate apply` hold for every database; `--url` and
+`--env` are refused. With `--dry-run` every stage is checked, also after a failure. A migration directory is
+read once for the whole rollout, so a remote one that changes meanwhile is the same for every database.
+
+For tenants in schemas of one database, give each its own environment, with the schema in the `url`
+(`options=-csearch_path%3Dtenant_a`) and a `migrations.revisions_schema` of its own.
+The schemas must exist, and a new tenant's first run needs `--allow-dirty`: the database already holds the
+other tenants' objects.
+
+`--format json` prints `succeeded` and `stages[]`: `name`, `status` (`succeeded`, `failed` or `not_run`)
+and `databases[]` with `name`, `target` (the password as `***`), `report` (as above) or `error` (the
+usual error object); both are null for a database that was not run. Library: `migrate_rollout`,
+`api::migrate_rollout`.
+
 ### `migrate checkpoint`
 
 `pgmig migrate checkpoint [VERSION] --dir migrations/` writes the full schema the migrations make up

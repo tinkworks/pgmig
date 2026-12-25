@@ -580,6 +580,18 @@ pub struct MigrateApplyRequest {
 /// Every file of the directory with its status, and what this run applied.
 pub type MigrateApplyResponse = MigrateApplyReport;
 
+/// `migrate apply --rollout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateRolloutRequest {
+    /// In the order they run.
+    pub stages: Vec<crate::RolloutStage>,
+}
+
+/// Every stage with its databases' results. A database that failed is in here, not an error:
+/// check `succeeded`.
+pub type MigrateRolloutResponse = crate::MigrateRollout;
+
 fn default_revisions_schema() -> String {
     crate::revisions::DEFAULT_SCHEMA.to_owned()
 }
@@ -1565,6 +1577,17 @@ pub fn migrate_apply(req: &MigrateApplyRequest) -> Result<MigrateApplyResponse, 
     Ok(crate::migrate_apply(&req.target, &req.dir, &req.options)?)
 }
 
+/// [`crate::migrate_rollout`]. Without a stage, or with one that has no database, a `usage` error.
+pub fn migrate_rollout(req: &MigrateRolloutRequest) -> Result<MigrateRolloutResponse, ApiError> {
+    if req.stages.is_empty() {
+        return Err(ApiError::usage("a rollout needs at least one stage"));
+    }
+    if let Some(stage) = req.stages.iter().find(|s| s.databases.is_empty()) {
+        return Err(ApiError::usage(format!("rollout stage {:?} has no database", stage.name)));
+    }
+    Ok(crate::migrate_rollout(&req.stages, &mut |_| {}))
+}
+
 /// [`crate::migrate_ls`].
 pub fn migrate_ls(req: &MigrateLsRequest) -> Result<MigrateLsResponse, ApiError> {
     Ok(crate::migrate_ls(&req.dir, req.target.as_deref(), &req.revisions_schema)?)
@@ -2103,6 +2126,14 @@ mod tests {
         round_trip(&req);
         assert!(serde_json::from_str::<MigrateApplyRequest>(r#"{"target":"h","dir":"m","options":{"txmode":"none"}}"#).is_err());
         assert_eq!(ApplyOptions::default().lock_name(), "pgmig:pgmig");
+    }
+
+    #[test]
+    fn a_rollout_needs_a_database_in_every_stage() {
+        for stages in ["[]", r#"[{"name":"s","databases":[]}]"#] {
+            let req: MigrateRolloutRequest = serde_json::from_str(&format!(r#"{{"stages":{stages}}}"#)).expect("request");
+            assert_eq!(migrate_rollout(&req).expect_err("usage").code, ErrorCode::Usage);
+        }
     }
 
     #[test]
