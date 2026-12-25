@@ -2,8 +2,8 @@
 //! transaction, and its locks (`pg_locks`), new files (`relfilenode`) and scans
 //! (`pg_stat_xact_user_tables`) are compared with what the table says for the server's version.
 //!
-//! These tests need `PGMIG_TEST_DSN`: the table is about Postgres itself, and pgmem's `pg_locks` came
-//! with tinkworks/pgmem#161 but it has no `pg_stat_xact_user_tables` to count scans in.
+//! These tests need `PGMIG_TEST_DSN`: pgmem has no counters of scans, and a rewrite there keeps
+//! `relfilenode` (tinkworks/pgmem#503).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -75,6 +75,8 @@ fn table_and_column_cases() -> Vec<Case> {
         case(NoTable, DOMAIN, "ALTER DOMAIN d SET DEFAULT 1"),
         case(NoTable, DOMAIN, "ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0) NOT VALID"),
         case(NoTable, "CREATE INDEX i ON t (a)", "COMMENT ON INDEX i IS 'x'"),
+        case(CreateRoutine, "", "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM public.t'"),
+        case(CreateRoutine, "", "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.t; END"),
         case(CreateTable, "", "CREATE TABLE x (id int PRIMARY KEY)"),
         case(
             CreatePartition,
@@ -90,6 +92,7 @@ fn table_and_column_cases() -> Vec<Case> {
         case(AddColumnNotNull, "", "ALTER TABLE t ADD COLUMN x int GENERATED ALWAYS AS (a + 1) VIRTUAL NOT NULL").since(18),
         case(AddColumnVolatileDefault, "", "ALTER TABLE t ADD COLUMN x uuid DEFAULT gen_random_uuid()"),
         case(AddColumnConstrainedDomain, "CREATE DOMAIN d AS int CHECK (VALUE > 0)", "ALTER TABLE t ADD COLUMN x d"),
+        case(AddColumnConstrainedDomain, "", "ALTER TABLE t ADD COLUMN x information_schema.cardinal_number"),
         case(AddColumnStoredGenerated, "", "ALTER TABLE t ADD COLUMN x int GENERATED ALWAYS AS (a + 1) STORED"),
         case(AddColumnVirtualGenerated, "", "ALTER TABLE t ADD COLUMN x int GENERATED ALWAYS AS (a + 1) VIRTUAL").since(18),
         case(AddColumnIdentity, "", "ALTER TABLE t ADD COLUMN x int GENERATED ALWAYS AS IDENTITY"),
@@ -237,7 +240,14 @@ fn on_no_table(kind: StepKind) -> bool {
     use StepKind::*;
     matches!(
         kind,
-        NoTable | CreateTable | CreatePartition | CreateView | CreateMaterializedView | CreateMaterializedViewNoData | RestrictDomain
+        NoTable
+            | CreateRoutine
+            | CreateTable
+            | CreatePartition
+            | CreateView
+            | CreateMaterializedView
+            | CreateMaterializedViewNoData
+            | RestrictDomain
     )
 }
 
@@ -478,6 +488,9 @@ const TYPE_CHANGES: &[(&str, &str, bool)] = &[
     ("bigint", "integer", false),
     ("json", "jsonb", false),
     ("character varying(10)[]", "text[]", false),
+    ("timestamp(3) without time zone[]", "timestamp(6) without time zone[]", false),
+    ("timestamp(0) with time zone[]", "timestamp(3) with time zone[]", false),
+    ("time(3) without time zone[]", "time(6) without time zone[]", false),
 ];
 
 #[test]

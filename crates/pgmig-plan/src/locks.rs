@@ -124,9 +124,11 @@ macro_rules! kinds {
 }
 
 kinds! {
-    /// Touches no existing table: schemas, extensions, sequences, functions, types, and comments
-    /// on them.
+    /// Touches no existing table: schemas, extensions, sequences, types, dropped functions, and
+    /// comments on them.
     NoTable,
+    /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE`; the other tables are those its SQL body uses.
+    CreateRoutine,
     /// `CREATE TABLE`. It may take an `ACCESS SHARE` lock on a table whose row type a column has.
     CreateTable,
     /// `CREATE TABLE ... PARTITION OF`; it scans the default partition, when there is one.
@@ -300,7 +302,7 @@ impl StepKind {
             StepKind::SetSequenceOwner | StepKind::CommentOnConstraint => Effects::on(AccessShare),
             StepKind::ReplaceView => Effects::on(AccessExclusive).and(AccessShare),
 
-            StepKind::CreateView | StepKind::CreateMaterializedViewNoData => Effects::on_others(AccessShare),
+            StepKind::CreateRoutine | StepKind::CreateView | StepKind::CreateMaterializedViewNoData => Effects::on_others(AccessShare),
             StepKind::CreateMaterializedView => Effects::on_others(AccessShare).scan(),
             StepKind::CheckRows => Effects::on(AccessShare).scan(),
 
@@ -350,6 +352,9 @@ impl StepKind {
             Change::RenameIndex { .. } => StepKind::RenameIndex,
             Change::AttachPartition { .. } => StepKind::AttachPartitionBesideDefault,
             Change::DetachPartition { .. } => StepKind::DetachPartitionReferenced,
+            Change::CreateFunction(_) | Change::ReplaceFunction { .. } | Change::CreateProcedure(_) | Change::ReplaceProcedure { .. } => {
+                StepKind::CreateRoutine
+            }
             Change::CreateView(_) => StepKind::CreateView,
             Change::ReplaceView { .. } => StepKind::ReplaceView,
             Change::AlterViewOptions { .. } => StepKind::AlterViewOptions,
@@ -368,11 +373,7 @@ impl StepKind {
             | Change::CreateExtension(_)
             | Change::AlterExtension { .. }
             | Change::DropExtension(_)
-            | Change::CreateFunction(_)
-            | Change::ReplaceFunction { .. }
             | Change::DropFunction(_)
-            | Change::CreateProcedure(_)
-            | Change::ReplaceProcedure { .. }
             | Change::DropProcedure(_)
             | Change::CreateSequence(_)
             | Change::AlterSequence { .. }
@@ -415,7 +416,8 @@ fn add_column(c: &Column) -> StepKind {
     }
     if c.identity.is_some() {
         StepKind::AddColumnIdentity
-    } else if c.type_ref.is_some() && !c.type_name.ends_with("[]") {
+    } else if (c.type_ref.is_some() || c.type_name.starts_with("information_schema.")) && !c.type_name.ends_with("[]") {
+        // The model names no type of a system schema, but `information_schema` has domains with checks.
         StepKind::AddColumnConstrainedDomain
     } else {
         match &c.default {
@@ -479,6 +481,10 @@ fn never_volatile(default: &str) -> bool {
 /// ([`StepKind::AlterColumnTypeCoercible`]). A pair it does not know is taken to rewrite, and so is
 /// `timestamp` to `timestamptz`, which does not only when the session's time zone is UTC.
 pub fn keeps_values(old: &str, new: &str) -> bool {
+    // An array is converted element by element, whatever its elements need.
+    if old.ends_with("[]") || new.ends_with("[]") {
+        return old == new;
+    }
     let ((old_base, old_mods), (new_base, new_mods)) = (type_parts(old), type_parts(new));
     // No modifier is no limit; a limit on a type that had none needs a check of every value.
     let widens = |i: usize| match (old_mods.get(i), new_mods.get(i)) {
