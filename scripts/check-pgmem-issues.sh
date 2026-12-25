@@ -7,11 +7,15 @@
 set -euo pipefail
 export LC_ALL=C
 
-# api <path>: GitHub's answer, tried three times. No answer fails the check: it can't tell.
+# api <path>: GitHub's answer, tried three times. No answer fails the check: it can't tell. `gh` prints the
+# body of an error too, so only a successful answer is passed on.
 api() {
-  local try
+  local try out
   for try in 1 2 3; do
-    gh api "repos/tinkworks/pgmem/$1" && return
+    if out=$(gh api "repos/tinkworks/pgmem/$1"); then
+      printf '%s\n' "$out"
+      return
+    fi
     [ "$try" -eq 3 ] || sleep "$try"
   done
   echo "error: GitHub did not answer for tinkworks/pgmem $1" >&2
