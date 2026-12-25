@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{Dependency, MaterializedView, Model, QualName, Routine, RoutineId, Table, View};
 
-use crate::{Change, ViewColumn, casts_to, matview_recreated, reach, routine_changed};
+use crate::{Change, ViewColumn, casts_to_qualified, matview_recreated, reach, routine_changed};
 
 /// The objects of the current state that must go before a change they are in the way of.
 #[derive(Debug, Default)]
@@ -97,7 +97,7 @@ impl InTheWay {
             .iter()
             .any(|d| self.names.contains(&d.name) || d.columns.iter().any(|c| self.columns.contains(&(d.name.clone(), c.clone()))))
             || uses.routines.iter().any(|r| self.routines.contains(r))
-            || uses.definition.is_some_and(|text| self.names.iter().any(|name| casts_to(text, name)))
+            || uses.definition.is_some_and(|text| self.names.iter().any(|name| casts_to_qualified(text, name)))
     }
 
     fn len(&self) -> usize {
@@ -155,7 +155,7 @@ impl Later {
         }
         self.gone.routines.extend(uses.routines.iter().filter(|r| way.routines.contains(r)).cloned());
         if let Some(text) = uses.definition {
-            self.gone.names.extend(way.names.iter().filter(|name| casts_to(text, name)).cloned());
+            self.gone.names.extend(way.names.iter().filter(|name| casts_to_qualified(text, name)).cloned());
         }
     }
 }

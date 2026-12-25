@@ -2070,12 +2070,21 @@ fn fk_touches_converted(c: &Constraint, table: &QualName, a: &Model, b: &Model, 
 /// `::name` or `::schema.name`, also `::name[]`. Textual and conservative, like the planner's
 /// policy matching.
 fn casts_to(text: &str, name: &QualName) -> bool {
-    let bare = quote_ident(&name.name);
-    let qualified = name.to_string();
+    casts_to_any(text, &[&name.to_string(), &quote_ident(&name.name)])
+}
+
+/// Whether `text`, which inspection had the server print with only `pg_catalog` in the `search_path`
+/// (a view's definition), casts to `name`. There a type of the model always has its schema: a bare
+/// `::date` is the built-in type, also when a table is called `public.date`.
+fn casts_to_qualified(text: &str, name: &QualName) -> bool {
+    casts_to_any(text, &[&name.to_string()])
+}
+
+fn casts_to_any(text: &str, printed: &[&str]) -> bool {
     text.match_indices("::").any(|(i, _)| {
         let rest = &text[i + 2..];
-        [&qualified, &bare].iter().any(|n| {
-            rest.strip_prefix(n.as_str()).is_some_and(|after| !after.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        printed.iter().any(|n| {
+            rest.strip_prefix(n).is_some_and(|after| !after.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$'))
         })
     })
 }

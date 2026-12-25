@@ -703,7 +703,10 @@ fn moves_off_dropped_objects(all: bool) {
     let f = |body: &str| format!("CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC {body}; END; ");
     let g = |ty: &str| format!("CREATE FUNCTION public.g() RETURNS {ty} LANGUAGE sql AS 'SELECT 1'; ");
     let parent = "CREATE TABLE public.p (id integer, k public.e) PARTITION BY LIST (id); ";
-    // A name, both states, and whether `v` or `f` is dropped and created again.
+    let at = "CREATE TABLE public.y (id integer, at timestamp); \
+              CREATE MATERIALIZED VIEW public.vm AS SELECT id, at::pg_catalog.date AS d FROM public.y; ";
+    let by_day = of("SELECT id, at::pg_catalog.date AS d FROM public.y");
+    // A name, both states, and whether `v` (or `vm`) or `f` is dropped and created again.
     let cases = [
         ("a table", [&old[..], x, &of_x].concat(), [&new[..], &of_y].concat(), true),
         ("a table, to what is there", [&old[..], x, &of_x].concat(), [&new[..], &of("SELECT id FROM public.y")].concat(), false),
@@ -756,6 +759,24 @@ fn moves_off_dropped_objects(all: bool) {
             true,
         ),
         (
+            "a table named like a built-in type, which others cast to",
+            ["CREATE TABLE public.date (id integer); ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
+            "a domain named like a built-in type, which others cast to",
+            ["CREATE DOMAIN public.date AS text; ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
+            "a composite type named like a built-in type, which others cast to",
+            ["CREATE TYPE public.date AS (n integer); ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
             "a parent whose partition stays",
             [&old[..], parent, "CREATE TABLE public.x PARTITION OF public.p FOR VALUES IN (1); ", &of_x].concat(),
             [&new[..], x, &of_x].concat(),
@@ -800,9 +821,10 @@ fn moves_off_dropped_objects(all: bool) {
         if !again.is_empty() {
             failed.push(format!("{name}: changes left after apply:\n{}", again.to_sql()));
         }
-        let dropped = sql
-            .lines()
-            .any(|l| (l.starts_with("DROP VIEW") || l.starts_with("DROP FUNCTION")) && (l.contains("public.v") || l.contains("public.f(")));
+        let dropped = sql.lines().any(|l| {
+            ["DROP VIEW", "DROP MATERIALIZED VIEW", "DROP FUNCTION"].iter().any(|d| l.starts_with(d))
+                && (l.contains("public.v") || l.contains("public.f("))
+        });
         if dropped != *recreated {
             failed.push(format!("{name}: recreated: {dropped}\n{sql}"));
         }
