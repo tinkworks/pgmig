@@ -33,7 +33,7 @@ impl TestDb {
             }
             Some(admin) => {
                 let name = format!("pgmig_cli_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-                Conn::connect(&admin).and_then(|mut c| c.batch(&format!("CREATE DATABASE {name}"))).expect("create test database");
+                create_database(&admin, &name);
                 TestDb { conninfo: format!("{admin} dbname={name}"), keep: Keep::Postgres { admin, name } }
             }
         }
@@ -52,6 +52,16 @@ impl Drop for TestDb {
             drop_database(&mut c, name);
         }
     }
+}
+
+/// Creates a test database. Copying the template's files takes about half the time of writing its pages to the
+/// WAL, but waits for two checkpoints: only on a server that never waits for the disk (`fsync` off, as in CI) is
+/// it the faster way.
+fn create_database(admin: &str, name: &str) {
+    let mut c = Conn::connect(admin).expect("connect to create a test database");
+    let fsync = c.query("SHOW fsync").expect("read fsync").remove(0).remove(0);
+    let strategy = if fsync.as_deref() == Some("off") { "FILE_COPY" } else { "WAL_LOG" };
+    c.batch(&format!("CREATE DATABASE {name} STRATEGY {strategy}")).expect("create test database");
 }
 
 /// Drops a test database. `DROP DATABASE` sleeps 100 ms when it finds a session still connected, `FORCE` or
