@@ -251,7 +251,7 @@ Library: `pgmig::schema_stats`, `api::schema_stats`.
 ### `schema diagram`
 
 `pgmig schema diagram schema/` prints an entity-relationship diagram of the tables: their columns, marked
-`PK`, `FK` and `UK` (unique on its own), and a line for each foreign key, labelled with its columns.
+`PK`, `FK` and `UK` (unique on its own), and a line for each foreign key, labeled with its columns.
 `--syntax mermaid` (the default) or `--syntax graphviz`, for `dot -Tsvg`.
 
 ```mermaid
