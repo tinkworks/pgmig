@@ -16,6 +16,7 @@
 //! (`/* pgmig:sensitive */`) it is plain text and marks nothing.
 
 use std::fmt;
+use std::ops::Range;
 
 /// A 1-based line and column; columns count characters, not bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,10 +157,32 @@ pub fn withhold(text: &str) -> Result<String, Error> {
 /// (of any form, a dollar-quoted body included) is the single token `'`, a comment is skipped and any
 /// other character is a token of its own. So `a "Where"` and `'where'` never read as the keyword.
 pub fn tokens(sql: &str) -> Vec<String> {
+    scan(sql).0
+}
+
+/// One statement's text on one line: without its comments, and with one space for each run of
+/// whitespace and comments between tokens. String literals and quoted identifiers stay as written.
+pub fn one_line(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut end = None;
+    for span in scan(sql).1 {
+        if end.is_some_and(|end| end < span.start) {
+            out.push(' ');
+        }
+        out.push_str(&sql[span.clone()]);
+        end = Some(span.end);
+    }
+    out
+}
+
+/// The [`tokens`] of `sql`, and where each one is in it.
+fn scan(sql: &str) -> (Vec<String>, Vec<Range<usize>>) {
     let b = sql.as_bytes();
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     let mut i = 0;
     while i < b.len() {
+        let token_start = i;
         let c = b[i];
         let at = |j: usize| b.get(j).copied();
         if c.is_ascii_whitespace() {
@@ -233,8 +256,11 @@ pub fn tokens(sql: &str) -> Vec<String> {
             out.push(sql[i..i + n].to_owned());
             i += n;
         }
+        if out.len() > spans.len() {
+            spans.push(token_start..i.min(b.len()));
+        }
     }
-    out
+    (out, spans)
 }
 
 struct Splitter<'a> {
@@ -537,6 +563,18 @@ mod tests {
 
     fn pos(line: u32, col: u32) -> Pos {
         Pos { line, col }
+    }
+
+    #[test]
+    fn one_line_drops_comments_and_layout_but_not_what_is_quoted() {
+        assert_eq!(one_line("ALTER  TABLE\n\tt -- why\n ADD/* c */COLUMN a int"), "ALTER TABLE t ADD COLUMN a int");
+        assert_eq!(
+            one_line("SELECT 'a  -- b', \"x  y\", $q$ /* c */ $q$, E'\\'  '"),
+            "SELECT 'a  -- b', \"x  y\", $q$ /* c */ $q$, E'\\'  '"
+        );
+        assert_eq!(one_line("f(a.b)::text"), "f(a.b)::text");
+        assert_eq!(one_line("SELECT 'é' , é"), "SELECT 'é' , é");
+        assert_eq!(one_line("-- only a comment"), "");
     }
 
     #[test]

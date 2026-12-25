@@ -28,7 +28,7 @@ pub fn rehash_file(dir: &Dir, name: &str) -> Result<(File, SumFile)> {
     let path = dir.path.join(name);
     let bytes = std::fs::read(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
     let file = File::new(name, bytes).map_err(|reason| Error::Name { path, reason })?;
-    let mut files = dir.without(&[name]).files().to_vec();
+    let mut files: Vec<File> = dir.without(&[name]).all_files().into_iter().cloned().collect();
     files.push(file.clone());
     let (sum, _) = Dir::from_files(&dir.path, files)?.write_sum()?;
     Ok((file, sum))
@@ -78,7 +78,7 @@ pub fn rebase(dir: &Dir, names: &[&str], now: SystemTime) -> Result<(Vec<Move>, 
         }
     }
     let mut synced = false;
-    let mut files = dir.without(names).files().to_vec();
+    let mut files: Vec<File> = dir.without(names).all_files().into_iter().cloned().collect();
     for f in dir.files().iter().filter(|f| names.contains(&f.name.as_str())) {
         match moves.iter().find(|m| m.from == f.name) {
             Some(m) => {

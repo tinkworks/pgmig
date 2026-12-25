@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 pub mod api;
+mod checkpoint;
 pub mod clean;
 mod down_statements;
 pub mod drift;
@@ -32,6 +33,7 @@ pub mod sql_test;
 mod test_file;
 pub mod verify;
 
+pub use checkpoint::{MigrateCheckpoint, migrate_checkpoint};
 pub use clean::{Kept, SchemaClean, clean_confirmed, clean_desired, schema_plan_clean};
 pub use drift::{DriftCheck, DriftHistory, Expected, drift_check};
 pub use edit::{EDITED_PLAN, edit_sql, plan_from_sql};
@@ -45,8 +47,8 @@ pub use migrate_down::{
     Blocker, BlockerKind, DownCheck, DownOptions, DownTarget, Irreversible, MigrateDown, RolledBack, Unmodelled, migrate_down,
 };
 pub use migrate_maintain::{
-    Guard, ListedMigration, MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateShow, MissingRevision, RebasedFile, RevisionStatus,
-    migrate_edit, migrate_ls, migrate_rebase, migrate_rm, migrate_show,
+    Guard, ListedCheckpoint, ListedMigration, MigrateEdit, MigrateLs, MigrateRebase, MigrateRm, MigrateShow, MissingRevision, RebasedFile,
+    RevisionStatus, migrate_edit, migrate_ls, migrate_rebase, migrate_rm, migrate_show,
 };
 pub use migrate_status::{
     IssueKind, MigrateSet, MigrateStatus, SetAction, SetChange, SetOptions, StatusFile, StatusIssue, migrate_set, migrate_status,
@@ -226,6 +228,21 @@ pub enum Error {
         if *.partial { "started (not finished)" } else { "applied" }
     )]
     MigrationApplied { path: PathBuf, table: String, partial: bool },
+    /// A checkpoint does not stand for the migrations up to its version as they are now.
+    #[error(
+        "{path}: stale checkpoint: {reason}; remove it with `pgmig migrate rm` and its file name, then write it again with `pgmig migrate checkpoint`"
+    )]
+    CheckpointStale { path: PathBuf, reason: pgmig_migrate::StaleCheckpoint },
+    /// A checkpoint does not make what replaying the migrations it covers makes: rows, a sequence's
+    /// position, or an object pgmig does not model. `migrate checkpoint` then writes nothing.
+    #[error("{}", checkpoint::mismatch_message(.path, .reasons))]
+    CheckpointMismatch { path: PathBuf, reasons: Vec<String> },
+    /// The shadow database's catalogs could not be read, so a checkpoint cannot be compared.
+    #[error("cannot compare the checkpoint with the migrations it covers: {0}")]
+    CheckpointUnreadable(String),
+    /// `migrate edit`, `rm` or `rebase` of a migration a checkpoint covers.
+    #[error("{path}: covered by the checkpoint {checkpoint}, which would be stale; remove that first with `pgmig migrate rm {checkpoint}`")]
+    CheckpointCovers { path: PathBuf, checkpoint: String },
     /// `migrate edit` or `--edit`: the editor could not be run or failed.
     #[error("editor `{command}`: {reason}")]
     Editor { command: String, reason: String },
@@ -651,6 +668,7 @@ impl Options {
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
             matview_no_data: false,
+            ..PlanOptions::default()
         }
     }
 
@@ -840,14 +858,15 @@ pub fn migrate_hash(dir: &Path) -> Result<(SumFile, bool)> {
 }
 
 /// `migrate validate`: check the migration directory at `dir` against its sum file and, with a
-/// shadow database, replay every migration into it in order, statement by statement. Reports the
-/// first problem.
+/// shadow database, replay every migration into it in order, statement by statement, and compare each
+/// checkpoint with the replay. A stale checkpoint is an error either way. Reports the first problem.
 pub fn migrate_validate(dir: &Path, shadow: Option<&ShadowSpec>) -> Result<()> {
     let dir = MigrationDir::open(dir)?;
     pgmig_migrate::validate(&dir)?;
     check_no_imports(&dir)?;
+    checkpoint::check_fresh(&dir)?;
     if let Some(spec) = shadow {
-        replay(&dir, spec)?;
+        checkpoint::validate(&dir, spec)?;
     }
     Ok(())
 }
@@ -1279,14 +1298,14 @@ fn write_migrations(
             std::fs::create_dir_all(path).map_err(|source| Error::Io { path: path.to_owned(), source })?;
             let lock = pgmig_migrate::DirLock::acquire(path)?;
             let fresh = open_checked(path)?;
-            let planned = existing.as_ref().map(|d| d.files()).unwrap_or_default();
-            if fresh.files() != planned {
+            let planned = existing.as_ref().map(|d| d.all_files()).unwrap_or_default();
+            if fresh.all_files() != planned {
                 return Err(Error::MigrationDirChanged { path: path.to_owned() });
             }
             (lock, existing)
         }
     };
-    let mut all = existing.map(|d| d.files().to_vec()).unwrap_or_default();
+    let mut all: Vec<_> = existing.iter().flat_map(|d| d.all_files()).cloned().collect();
     let mut written: Vec<NewMigration> = Vec::new();
     for (description, sql) in items {
         let version = pgmig_migrate::next_version(all.last().map(|f| f.version.as_str()), now);

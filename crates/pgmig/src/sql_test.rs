@@ -39,7 +39,7 @@
 //!
 //! In a migration test, `-- pgmig:migrate <version>` (a version, a file name, or `latest`) applies
 //! the files up to and including that one as `migrate apply` does, `-- pgmig:assert`, transactions and
-//! revisions table included. Settings and the role of the test's session are reset before and after.
+//! revisions table included. A checkpoint is never used: every file runs. Settings and the role of the test's session are reset before and after.
 //!
 //! # Isolation
 //!
@@ -161,6 +161,8 @@ pub fn migrate_test(
         lock: false,
         // A test may hold data before its first migration.
         allow_dirty: true,
+        // The migrations are what is tested: a checkpoint would stand in for them.
+        checkpoints: false,
         ..ApplyOptions::default()
     };
     run(shadow.open()?, &cases, Some(&Migrations { dir, apply }), opts)

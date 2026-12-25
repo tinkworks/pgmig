@@ -296,6 +296,24 @@ INSERT INTO people VALUES (1, NULL);
 }
 
 #[test]
+fn a_migration_test_runs_the_migrations_a_checkpoint_covers() {
+    let files = with_test(
+        "\
+-- pgmig:test every file runs
+-- pgmig:migrate latest
+-- pgmig:expect row 1 | 1
+-- pgmig:expect row 2 | 1
+-- pgmig:expect row 3 | 1
+SELECT version, applied FROM pgmig.pgmig_revisions WHERE kind = 0 ORDER BY version;
+",
+    );
+    let (shadow, _db) = shadow_spec();
+    pgmig::migrate_checkpoint(&files.path("migrations"), None, &shadow).expect("checkpoint");
+    let report = files.migrate(&ApplyOptions::default()).expect("run");
+    assert!(report.is_success(), "{report:#?}");
+}
+
+#[test]
 fn migrations_run_with_the_given_settings_in_a_clean_session() {
     let test = "\
 -- pgmig:test t

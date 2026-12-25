@@ -136,7 +136,7 @@ fn scan(dir: &Path, mode: Mode) -> Result<Scan> {
     }
     // Duplicate versions and ordering are checked before anything is touched.
     let ordered = Dir::from_files(dir, files.clone())?;
-    Ok(Scan { files: ordered.files().to_vec(), up, down_files })
+    Ok(Scan { files: ordered.all_files().into_iter().cloned().collect(), up, down_files })
 }
 
 fn run_import(dir: &Path, mode: Mode, dry_run: bool) -> Result<Imported> {

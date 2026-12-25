@@ -752,7 +752,7 @@ const VIEW_FACTS: &str = ", ' rules=', coalesce((SELECT string_agg(pg_get_rulede
 /// What pgmig does not model, of every relation, routine, type and schema, as the server holds it: the
 /// owner (`<me>` for the role the session runs as, so two replays compare), privileges, columns'
 /// privileges, row security, policies, triggers, and of a view its rules (but `_RETURN`) and column defaults. Keyed by kind and name.
-fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> BTreeMap<String, String> {
+pub(crate) fn facts(conn: &mut Conn, revisions_schema: &str, errors: &mut Vec<String>) -> BTreeMap<String, String> {
     let hidden = quote_literal(revisions_schema);
     let owner = |column: &str| {
         format!("'owner=' || CASE WHEN pg_get_userbyid({column}) = current_user THEN '<me>' ELSE pg_get_userbyid({column}) END")
@@ -912,7 +912,7 @@ fn recreated(changes: &[Change]) -> Vec<String> {
 }
 
 /// The range and base types of a database, which the model does not hold.
-fn user_types(conn: &mut Conn, errors: &mut Vec<String>) -> BTreeSet<String> {
+pub(crate) fn user_types(conn: &mut Conn, errors: &mut Vec<String>) -> BTreeSet<String> {
     let sql = "SELECT t.oid::regtype::text FROM pg_type t WHERE t.typtype IN ('r', 'b') AND t.typcategory <> 'A' \
                AND t.typnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) \
                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')";
@@ -959,7 +959,7 @@ fn quoted(labels: &[&String]) -> String {
     labels.iter().map(|l| quote_literal(l)).collect::<Vec<_>>().join(", ")
 }
 
-fn excerpt(sql: &str) -> String {
+pub(crate) fn excerpt(sql: &str) -> String {
     let one: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 60 { format!("{}...", one.chars().take(60).collect::<String>()) } else { one }
 }

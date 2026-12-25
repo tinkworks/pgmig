@@ -12,6 +12,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig migrate checkpoint [VERSION]` (MIG-16, #71) writes the full schema the migrations make up to a
+  version as `<version>_<description>.checkpoint.sql`, and `migrate apply` starts a new database from the
+  newest one, recording the migrations it covers as applied (kind `checkpoint`) in the same
+  transaction and running only the files after it. The checkpoint is compared with a replay in the
+  shadow database before it is written, and refused when a database made from it would differ (rows,
+  a moved sequence, objects pgmig does not model); `migrate validate --shadow` compares it again. A
+  checkpoint whose migrations changed is stale: not used, and an error in `migrate validate`.
+  `migrate apply --no-checkpoint` runs every file. The apply report has `checkpoint` and
+  `checkpoint_skipped`, `migrate ls` has `checkpoints`. Library: `migrate_checkpoint`,
+  `ApplyOptions::checkpoints`, `api::migrate_checkpoint` and the C ABI method; the new error codes are
+  `checkpoint_mismatch`, `checkpoint_stale` and `checkpoint_covers`. A file named `*.checkpoint.sql`
+  was an ordinary migration before.
 - `pgmig migrate down [N] [--to <version>]` (MIG-15, #70) undoes the newest migrations with SQL
   computed from the database: the directory is replayed in the shadow database to what the history
   says is applied and to the target version, and the plan goes from the live database to the
@@ -37,6 +49,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- The remaining lint rules (#76). `compat/restrictive` (off by default) reports a write of the previous
+  app version that is now refused: a new `NOT NULL` or a new check. `ops/int-key-overflow` reports a new
+  `integer` primary key or foreign key, `ops/column-alignment` a new table whose column order wastes
+  space, with a better one, and `security/dynamic-sql` a PL/pgSQL body that executes a string
+  concatenated from unquoted parts; these three warn by default, so `migrate lint` can report more than
+  before. `"statement/<name>"` tables under `[lint.rules]` define rules over statements with `deny`,
+  `allow`, `unless_before`, `unless_after` and `message`. Library: `StatementContext::statements`,
+  `StatementRule`, `LintConfig::define`, `pgmig_sql::one_line` and `pgmig_inspect::ColumnLayout`.
 - External schema commands and merged sources (SRC-6, SRC-7, #74). `exec:<program> [argument ...]`
   is a source wherever one is accepted: its standard output is the SQL, for an ORM's schema dump. It
   runs without a shell; failing or printing no SQL statement is an error (code `command`). `--to`,
