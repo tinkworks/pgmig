@@ -778,6 +778,8 @@ pub enum ErrorCode {
     MigrationApplied,
     /// The editor of `migrate edit` could not be run or failed.
     Editor,
+    /// A command source could not be run, failed, or printed no SQL.
+    Command,
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
@@ -856,6 +858,7 @@ impl ErrorCode {
             ErrorCode::MigrationAmbiguous => "migration_ambiguous",
             ErrorCode::MigrationApplied => "migration_applied",
             ErrorCode::Editor => "editor",
+            ErrorCode::Command => "command",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
             ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
@@ -1039,6 +1042,7 @@ impl From<&Error> for ApiError {
             },
             Error::MigrationApplied { path, .. } => err(ErrorCode::MigrationApplied).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
+            Error::Command { .. } => err(ErrorCode::Command),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
             Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
@@ -1257,6 +1261,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::ImportCycle { .. }
         | Error::MigrationImport { .. }
         | Error::Directive { .. }
+        | Error::Command { .. }
         | Error::Migrate(_)
         | Error::Checksum(_) => true,
         Error::NotSql
@@ -1533,6 +1538,12 @@ mod tests {
         let sql = Source::Sql("schema/".into());
         let db = Source::Database("postgres://localhost/db".into());
         let pg = ShadowSpec::Postgres("host=localhost dbname=shadow".into());
+        let merged = Source::Merged(vec![Source::Command(vec!["dump".into(), "--all".into()]), sql.clone()]);
+        let json = round_trip(&ValidateRequest { source: merged, shadow: ShadowSpec::Pgmem });
+        assert!(
+            json.contains(r#"{"kind":"merged","data":[{"kind":"command","data":["dump","--all"]},{"kind":"sql","data":"schema/"}]}"#),
+            "{json}"
+        );
         round_trip(&DiffRequest { from: db.clone(), to: sql.clone(), shadow: pg.clone(), options: options() });
         round_trip(&InspectRequest { source: db.clone(), shadow: ShadowSpec::Pgmem, options: Options::default() });
         round_trip(&FingerprintRequest { source: db, shadow: pg.clone(), options: options() });

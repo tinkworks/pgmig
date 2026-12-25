@@ -7,8 +7,8 @@
 //! |---|---|---|
 //! | `url` | `--url` (the target database) | string |
 //! | `shadow` | `--shadow` | string |
-//! | `from` | `--from` | string |
-//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string |
+//! | `from` | `--from` | string, or array of strings (sources to merge, in order) |
+//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string, or array of strings (sources to merge, in order) |
 //! | `include` | `--include` | array of strings |
 //! | `exclude` | `--exclude` | array of strings |
 //! | `schema` | `--schema` (manage only this schema's objects) | string |
@@ -66,8 +66,10 @@ pub const FILE_NAME: &str = "pgmig.toml";
 pub struct Settings {
     pub url: Option<String>,
     pub shadow: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
+    /// The sources of `from`: one for a string, those of an array (never empty) in order.
+    pub from: Option<Vec<String>>,
+    /// The sources of `to`, like `from`.
+    pub to: Option<Vec<String>>,
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
     pub schema: Option<String>,
@@ -115,11 +117,12 @@ pub struct LintRuleSetting {
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = |v: &Option<String>| v.as_deref().map(redact);
+        let sources = |v: &Option<Vec<String>>| v.as_ref().map(|v| v.iter().map(|s| redact_source(s)).collect::<Vec<_>>());
         f.debug_struct("Settings")
             .field("url", &r(&self.url))
             .field("shadow", &r(&self.shadow))
-            .field("from", &r(&self.from))
-            .field("to", &r(&self.to))
+            .field("from", &sources(&self.from))
+            .field("to", &sources(&self.to))
             .field("include", &self.include)
             .field("exclude", &self.exclude)
             .field("schema", &self.schema)
@@ -367,8 +370,8 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
         match key.as_str() {
             "url" => s.url = string(problems),
             "shadow" => s.shadow = string(problems),
-            "from" => s.from = string(problems),
-            "to" => s.to = string(problems),
+            "from" => s.from = sources_setting(value, &path, problems),
+            "to" => s.to = sources_setting(value, &path, problems),
             "schema" => s.schema = string(problems),
             "include" => s.include = strings(problems),
             "exclude" => s.exclude = strings(problems),
@@ -457,6 +460,41 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
         }
     }
     s
+}
+
+/// Parses `from` or `to`: a source, or an array of sources to merge.
+fn sources_setting(value: &toml::Value, path: &str, problems: &mut Vec<Problem>) -> Option<Vec<String>> {
+    let items = match value {
+        toml::Value::String(_) => std::slice::from_ref(value),
+        toml::Value::Array(items) if !items.is_empty() => items,
+        toml::Value::Array(_) => {
+            problems.push(Problem::key(path, "expected at least one source"));
+            return None;
+        }
+        _ => {
+            problems.push(Problem::key(path, "expected a string or an array of strings"));
+            return None;
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let path = source_path(path, i, items.len());
+        match item {
+            toml::Value::String(v) => {
+                if let Err(p) = interpolate(v, &path, &|_| Some(String::new())) {
+                    problems.push(p);
+                }
+                out.push(v.clone());
+            }
+            _ => problems.push(Problem::key(&path, "expected a string")),
+        }
+    }
+    Some(out)
+}
+
+/// The key of source `i` of `n` in `path`: a single one is the key itself, as when written as a string.
+fn source_path(path: &str, i: usize, n: usize) -> String {
+    if n == 1 { path.to_owned() } else { format!("{path}[{i}]") }
 }
 
 /// Parses `[lint]`: only `rules` is known, a table of rule name/pattern entries.
@@ -731,8 +769,6 @@ impl Config {
         };
         let url = one(&section.url, &self.top.url, "url");
         let shadow = one(&section.shadow, &self.top.shadow, "shadow");
-        let from = one(&section.from, &self.top.from, "from");
-        let to = one(&section.to, &self.top.to, "to");
         let schema = one(&section.schema, &self.top.schema, "schema");
         let format = one(&section.format, &self.top.format, "format");
         let migrations_dir = one(&section.migrations_dir, &self.top.migrations_dir, "migrations.dir");
@@ -753,13 +789,16 @@ impl Config {
             };
             let mut out = Vec::with_capacity(values.len());
             for (i, v) in values.iter().enumerate() {
-                match interpolate(v, &format!("{path}[{i}]"), &lookup) {
+                let path = if matches!(key, "from" | "to") { source_path(&path, i, values.len()) } else { format!("{path}[{i}]") };
+                match interpolate(v, &path, &lookup) {
                     Ok(v) => out.push(v),
                     Err(p) => problems.push(p),
                 }
             }
             Some(out)
         };
+        let from = many(&section.from, &self.top.from, "from");
+        let to = many(&section.to, &self.top.to, "to");
         let include = many(&section.include, &self.top.include, "include");
         let exclude = many(&section.exclude, &self.top.exclude, "exclude");
         let diff_skip = many(&section.diff_skip, &self.top.diff_skip, "diff.skip");
@@ -890,6 +929,11 @@ pub fn redact(target: &str) -> String {
         return target.to_owned();
     }
     redact_kv(target).unwrap_or_else(|| "***".to_owned())
+}
+
+/// [`redact`] for a value of `from` or `to`: a command's arguments may be anything, so none is shown.
+fn redact_source(source: &str) -> String {
+    if source.starts_with("exec:") { "exec:***".to_owned() } else { redact(source) }
 }
 
 fn redact_url(s: &str, start: usize) -> String {
@@ -1043,8 +1087,8 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
         let want = Settings {
             url: Some("u".into()),
             shadow: Some("s".into()),
-            from: Some("f".into()),
-            to: Some("t".into()),
+            from: Some(vec!["f".into()]),
+            to: Some(vec!["t".into()]),
             include: Some(vec!["i".into()]),
             exclude: Some(vec!["e".into()]),
             schema: Some("app".into()),
@@ -1089,7 +1133,10 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
         // Arrays replace, they do not extend.
         assert_eq!(local.include, Some(vec!["app".to_owned(), "audit".to_owned()]));
         // Inherited from the top level.
-        assert_eq!((local.shadow.as_deref(), local.to.as_deref(), local.format.as_deref()), (Some("pgmem"), Some("schema/"), Some("json")));
+        assert_eq!(
+            (local.shadow.as_deref(), local.to.as_deref(), local.format.as_deref()),
+            (Some("pgmem"), Some(&["schema/".to_owned()][..]), Some("json"))
+        );
         assert_eq!(local.migrations_dir.as_deref(), Some("migrations"));
 
         assert_eq!((top.migrations_revisions_schema.as_deref(), local.migrations_revisions_schema.as_deref()), (None, None));
@@ -1368,9 +1415,9 @@ skip = true
         // PATH comes from the environment; --var wins over it.
         let path = std::env::var("PATH").expect("PATH is set");
         let env = Vars::from_args(&["HOST=db", "USER_NAME=app"]).expect("vars");
-        assert_eq!(c.resolve(None, &env).expect("resolve").to, Some(format!("{path}/schema")));
+        assert_eq!(c.resolve(None, &env).expect("resolve").to, Some(vec![format!("{path}/schema")]));
         let over = Vars::from_args(&["HOST=db", "USER_NAME=app", "PATH=mine"]).expect("vars");
-        assert_eq!(c.resolve(None, &over).expect("resolve").to.as_deref(), Some("mine/schema"));
+        assert_eq!(c.resolve(None, &over).expect("resolve").to, Some(vec!["mine/schema".to_owned()]));
         // A value may contain `=`.
         assert_eq!(Vars::from_args(&["A=b=c"]).expect("vars").get("A").as_deref(), Some("b=c"));
     }
@@ -1445,8 +1492,11 @@ skip = true
         // Not a connection string, and one that does not parse.
         assert_eq!(redact("pgmem"), "pgmem");
         assert_eq!(redact("host=db password='hunter2"), "***");
-        let s =
-            Settings { url: Some("host=h password=hunter2".into()), to: Some("postgres://u:hunter2@h/d".into()), ..Settings::default() };
+        let s = Settings {
+            url: Some("host=h password=hunter2".into()),
+            to: Some(vec!["postgres://u:hunter2@h/d".into(), "exec:dump --password hunter2".into()]),
+            ..Settings::default()
+        };
         assert!(!format!("{s:?} {:?}", Vars::only([("PW".to_owned(), "hunter2".to_owned())].into())).contains("hunter2"));
     }
 
@@ -1475,5 +1525,22 @@ skip = true
         assert!(matches!(Config::discover(Some(&dir.join("missing.toml")), &dir), Err(ConfigError::Io { .. })));
         std::fs::remove_file(&path).expect("rm");
         std::fs::remove_dir(&dir).expect("rmdir");
+    }
+
+    #[test]
+    fn sources_are_a_string_or_an_array_to_merge() {
+        let text = "from = \"a.sql\"\nto = [\"exec:dump\", \"${DIR}/b.sql\"]\n[env.one]\nto = \"c.sql\"\n";
+        let c = Config::parse(text, "pgmig.toml").expect("parse");
+        let strings = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let top = c.resolve(None, &vars(&[("DIR", "schema")])).expect("top");
+        assert_eq!((top.from, top.to), (strings(&["a.sql"]), strings(&["exec:dump", "schema/b.sql"])));
+        // An environment's value replaces the array; the shadowed one is not interpolated.
+        assert_eq!(c.resolve(Some("one"), &vars(&[])).expect("one").to, strings(&["c.sql"]));
+        let e = c.resolve(None, &vars(&[])).expect_err("undefined").to_string();
+        assert!(e.starts_with("pgmig.toml: to[1]: undefined variable `DIR`"), "{e}");
+        let problems = |text: &str| Config::parse(text, "pgmig.toml").expect_err("invalid").to_string();
+        assert_eq!(problems("to = []"), "pgmig.toml: to: expected at least one source");
+        assert_eq!(problems("to = 1"), "pgmig.toml: to: expected a string or an array of strings");
+        assert_eq!(problems("from = [\"a\", 1]"), "pgmig.toml: from[1]: expected a string");
     }
 }
