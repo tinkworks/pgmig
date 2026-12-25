@@ -205,6 +205,32 @@ pretty-printed JSON document on stdout and nothing on stderr; a failure prints t
 still reported as text on stderr. `apply` never asks
 in JSON mode: pass `--auto-approve` or `--dry-run`.
 
+### `schema fmt`
+
+`pgmig schema fmt schema/` rewrites schema files (and the files they import; `to` in `pgmig.toml` without
+an argument) in one format, and prints the files that changed. `--check` writes nothing and exits
+with status `3` when a file is not formatted, for CI; with `--format json` the response has `files`, each
+with `path` and `changed`.
+
+```sql
+CREATE TABLE app.users (
+    id bigint PRIMARY KEY,
+    -- shown in the header
+    name text NOT NULL DEFAULT ''
+);
+CREATE INDEX users_name_idx ON app.users (lower(name)) WHERE name <> '';
+```
+
+- Only whitespace and the case of unquoted keywords change, so the files describe the same schema,
+  and formatting again changes nothing. No database is used.
+- The columns of a table and the attributes of a composite type have a line each. Another statement is
+  one line when it fits in 100 columns, and else has a line for each clause, list item or condition.
+- Names, types, literals, function bodies and comments stay as written, and so does one blank line
+  between statements. A statement the formatter does not understand is left alone.
+- Migrations are refused: `pgmig.sum` and the revisions table hold hashes of their text.
+
+Library: `pgmig::schema_fmt`, `api::schema_fmt`.
+
 ### Rename hints: `-- pgmig:rename`
 
 pgmig never guesses a rename: a column that disappears while another of the same type appears is a

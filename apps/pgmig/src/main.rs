@@ -749,6 +749,18 @@ enum SchemaCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Rewrite SQL files in a canonical format, and print the files that changed. Only whitespace and
+    /// the case of keywords change, so the schema stays the same; no database is used.
+    Fmt {
+        /// SQL file or directory of SQL files, with the files they import (config: `to`).
+        source: Vec<String>,
+        /// Write nothing: print the files that are not formatted, and exit with status 3 when there
+        /// are any.
+        #[arg(long)]
+        check: bool,
+        #[command(flatten)]
+        format: FormatArg,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1098,7 +1110,8 @@ impl Cli {
                 | SchemaCommand::Plan { format, .. }
                 | SchemaCommand::Apply { format, .. }
                 | SchemaCommand::Clean { format, .. }
-                | SchemaCommand::Validate { format, .. },
+                | SchemaCommand::Validate { format, .. }
+                | SchemaCommand::Fmt { format, .. },
             )
             | Command::Migrate(
                 MigrateCommand::Hash { format, .. }
@@ -1136,7 +1149,7 @@ fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Status 3: `--exit-code` and a plan with statements.
+/// Status 3: `--exit-code` and a plan with statements, or `schema fmt --check` and a file to format.
 const CHANGES: u8 = 3;
 
 /// Builds each command's request from the flags and the config file's settings, calls the library
@@ -1437,6 +1450,16 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
             if !res.is_valid() {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        SchemaCommand::Fmt { source, check, format: _ } => {
+            let res = api::schema_fmt(&api::FmtRequest { source: sources(source, &s.to, "SOURCE", "to")?, check })?;
+            match format {
+                Format::Text => res.changed().for_each(|path| println!("{}", path.display())),
+                Format::Json => print_json(&res)?,
+            }
+            if check && res.changed().next().is_some() {
+                return Ok(ExitCode::from(CHANGES));
             }
         }
         SchemaCommand::Inspect { source, shadow, scope, format: _ } => {

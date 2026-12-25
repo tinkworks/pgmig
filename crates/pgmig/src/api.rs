@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
     ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase,
-    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions,
-    ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SchemaFmt,
+    SetOptions, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -121,6 +121,19 @@ impl ValidateResponse {
         self.diagnostics.is_empty()
     }
 }
+
+/// `schema fmt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FmtRequest {
+    /// SQL files, or several of them merged; other sources are a `usage` error.
+    pub source: Source,
+    /// Write nothing: only report the files that are not in the canonical format.
+    #[serde(default)]
+    pub check: bool,
+}
+
+pub type FmtResponse = SchemaFmt;
 
 /// `schema apply`, first half: what would change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1391,6 +1404,11 @@ pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiErr
     }
 }
 
+/// [`crate::schema_fmt`].
+pub fn schema_fmt(req: &FmtRequest) -> Result<FmtResponse, ApiError> {
+    Ok(crate::schema_fmt(&req.source, req.check)?)
+}
+
 /// [`crate::migrate_hash`].
 pub fn migrate_hash(req: &MigrateHashRequest) -> Result<MigrateHashResponse, ApiError> {
     let (sum, written) = crate::migrate_hash(&req.dir)?;
@@ -1615,6 +1633,9 @@ mod tests {
         let req: FingerprintRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
         assert_eq!((req.shadow, req.options), (ShadowSpec::Pgmem, Options::default()));
         round_trip(&ValidateRequest { source: sql.clone(), shadow: pg.clone() });
+        round_trip(&FmtRequest { source: sql.clone(), check: true });
+        let req: FmtRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
+        assert!(!req.check);
         round_trip(&PlanApplyRequest { target: "host=localhost".into(), desired: sql, shadow: pg, options: options(), verify: false });
         round_trip(&PlanApplyRequest {
             target: "t".into(),

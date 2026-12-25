@@ -28,7 +28,7 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
 
-fn cases() -> Vec<(String, PathBuf)> {
+pub fn cases() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for area in dirs(&root()) {
         for case in dirs(&area) {
@@ -50,12 +50,12 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn read_opt(p: &Path) -> String {
+pub fn read_opt(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
 /// The plan options of the case in `dir`: `options.toml`, or the defaults.
-fn case_options(dir: &Path) -> Result<PlanOptions, String> {
+pub fn case_options(dir: &Path) -> Result<PlanOptions, String> {
     let text = read_opt(&dir.join("options.toml"));
     let table: toml::Table = text.parse().map_err(|e| format!("options.toml: {e}"))?;
     let mut opts = PlanOptions::default();
@@ -135,13 +135,13 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
 }
 
 /// `b` with the views `a` already has, as `schema diff` compares them on this backend.
-fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
+pub fn same_as(a: &Model, b: &Model) -> Result<Model, String> {
     let spec = postgres_dsn().map_or(ShadowSpec::Pgmem, ShadowSpec::Postgres);
     pgmig::same_views(a, b, b, &spec).map(|s| s.to).map_err(|e| format!("comparing views: {e}"))
 }
 
 /// The changes from `a` to `b` (loaded into `sh` from `to_sql`) with the hints `to_sql` carries.
-fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
+pub fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Shadow) -> Result<Vec<Change>, String> {
     let hints = rename_hints(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
     let renames: Vec<Change> = resolve(a, b, &hints).applied.into_iter().map(|(_, c)| c).collect();
     if renames.is_empty() {

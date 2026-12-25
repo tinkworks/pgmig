@@ -69,7 +69,7 @@ one integration-test binary per crate, injected clock, doctests off).
 | Crate | Responsibility |
 |---|---|
 | `pgmig-model` | The schema model: object kinds, identities, references; canonical serialization and the schema fingerprint (`INS-4`). No I/O. |
-| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), SQL quoting and printing helpers, source positions for diagnostics. |
+| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), the layout of `schema fmt`, SQL quoting and printing helpers, source positions for diagnostics. |
 | `pgmig-conn` | A synchronous `Conn` (`batch`, `query` returning text values, SQLSTATE errors) over the `postgres` crate, used for real servers and for pgmem alike. TLS on rustls (`ring`), chosen by the conninfo's `sslmode` (`disable` to `verify-full`) and `sslrootcert`. |
 | `pgmig-shadow` | The shadow database: create, wipe, load SQL files with errors mapped back to file and line, and fork (`SHD-1..4`). |
 | `pgmig-inspect` | Catalog queries → `Model`, per Postgres major version, scoped by include/exclude filters. |
@@ -219,12 +219,16 @@ are two databases, which are compared by their text.
 
 ### Lock knowledge
 
-pgmem doesn't take or report locks, so lock and rewrite analysis is static: a table in `pgmig-plan`
-maps each kind of step to the lock it takes and whether it rewrites or scans the table, per Postgres
-major version (for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
+Lock and rewrite analysis is static, so that it needs no server: a table in `pgmig-plan`
+(`locks::StepKind::effects`) maps each kind of step to the locks it takes and whether it rewrites or scans the
+table, per Postgres major version, and `plan_with_kinds` gives the kind of each planned statement
+(for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
 `text` is binary-coercible; `SET NOT NULL` skips the scan when a validated check exists). The table
 is tested against real Postgres in CI by running each step in a transaction and reading `pg_locks`
-and the relation's `relfilenode` before and after.
+and the relation's `relfilenode` and scan count before and after (a `CONCURRENTLY` step, which has no
+transaction, is read while it waits for its lock). The statements of the diff corpus are run the same
+way, to see that none does more than its kind says. A change does not always say which kind it is
+(whether a default is volatile, say); then the plan gives the kind that does more.
 
 ## Lint
 
@@ -540,6 +544,15 @@ changes: a plan may be edited or saved, and a migration file has no changes. A s
 read from its tokens, as `migrate down` does, and what is not recognized is `other`, so an `allow` rule
 fails closed. The CLI checks before it asks for approval, and `api::apply` checks again with the time
 at which it runs. `migrate apply` checks under the advisory lock, before the revisions table is made.
+
+### Formatting
+
+`schema fmt` (`INS-6`) works on tokens, not on parsed SQL, so there is no grammar that could disagree
+with the server's. It changes whitespace and the case of unquoted keywords, which the server folds, and
+nothing else. Each statement's result is compared with the original token by token, and the file's
+statements and directives with those it had; what differs is left as written. A statement is laid out
+until the result no longer changes, so formatting twice is formatting once. Tests check both over the
+corpus, and that each case's desired state inspects as the same model once formatted.
 
 ## Drift
 
