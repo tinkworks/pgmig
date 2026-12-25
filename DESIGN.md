@@ -330,9 +330,14 @@ lint, drift and down never see it; only `migrate apply` on a new database does.
   used, and replaying is always correct, so `apply` warns and replays; `validate` fails.
 - **Checked.** Before it is written (and by `validate --shadow`) it runs in a fresh shadow database,
   which must equal the replay: the model, the facts `migrate down` compares (owners, privileges, row
-  security, policies, triggers, rules), other catalogs the model leaves out, a digest of each table's rows and each
-  sequence's position. When writing, a statement of a kind that is not modelled refuses it as well,
-  since a shadow need not show its effect. Rows are not copied into a checkpoint: values computed by a
+  security, policies, triggers, rules), other catalogs the model leaves out (inheritance, storage,
+  column statistics, ...), a digest of each table's rows (extensions' too), each sequence's position, and
+  the session's settings, which later files would inherit from the covered ones in a replay. What is in
+  no schema (publications, event triggers, casts, database settings, ...) survives the wipe of a Postgres shadow, so it would be on both
+  sides: it is compared before and after the replay, and a shadow that has any to begin with is
+  refused. A statement of a kind that is not modelled refuses it as well, since a shadow need not show
+  its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
+  other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
   migration (`now()`, a random key) would be frozen in a file and shared by every database.
 - **Used** when there is no history, no object, and the inspected model is that of an empty database
   (a schema or extension already there may be what an `IF NOT EXISTS` allows for), and the current

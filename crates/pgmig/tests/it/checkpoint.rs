@@ -87,7 +87,7 @@ fn assert_same_schema(a: &TestDb, b: &TestDb) {
     let (a, b) = (model(a), model(b));
     assert_eq!(pgmig::fingerprint(&a), pgmig::fingerprint(&b));
     // Real Postgres only: the fingerprint leaves out the catalog dependencies of a view, and pgmem
-    // does not record the one on an enum when the view was made with an uncast literal (`mood = 'ok'`).
+    // does not record the one on an enum when the view was made with an uncast literal (`mood = 'ok'`, tinkworks/pgmem#502).
     if postgres_dsn().is_some() {
         assert_eq!(a, b);
     }
@@ -273,6 +273,126 @@ fn a_checkpoint_that_would_lose_something_is_refused() {
         // The state before it can still be a checkpoint.
         m.checkpoint(Some("1")).expect(sql);
     }
+}
+
+/// Refused with `why` for each case: a migration after `CREATE TABLE t`.
+fn assert_refused(cases: &[(&str, &str)]) {
+    for (sql, why) in cases {
+        let m = Migrations::new(&[(A, "CREATE TABLE t (id int, v text);"), (B, sql)]);
+        let err = m.checkpoint(None).expect_err(sql);
+        assert!(matches!(&err, Error::CheckpointMismatch { .. }) && err.to_string().contains(why), "{sql}: {err}");
+    }
+}
+
+/// `IF NOT EXISTS` and `OR REPLACE` do not hide the rest of the statement.
+#[test]
+fn adopting_statements_are_read_to_the_end() {
+    assert_refused(&[(
+        "CREATE TABLE IF NOT EXISTS child (extra int) INHERITS (t);",
+        "INHERITS, TABLESPACE, USING or TOAST options is not modelled",
+    )]);
+    // pgmem does not parse the two actions in one statement (tinkworks/pgmem#195).
+    if postgres_dsn().is_some() {
+        assert_refused(&[(
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS x int, ALTER COLUMN v SET STATISTICS 500;",
+            "SET STATISTICS is not modelled",
+        )]);
+    }
+    let m = Migrations::new(&[
+        (A, "CREATE TABLE IF NOT EXISTS t (id int); ALTER TABLE t ADD COLUMN IF NOT EXISTS x int; CREATE SCHEMA IF NOT EXISTS app;"),
+        (B, "CREATE OR REPLACE VIEW v AS SELECT id FROM t; CREATE INDEX IF NOT EXISTS i ON t (id);"),
+        (C, "CREATE EXTENSION IF NOT EXISTS citext; ALTER TABLE t ADD COLUMN mail citext;"),
+    ]);
+    m.checkpoint(None).expect("nothing is lost");
+    m.validate().expect("valid");
+}
+
+/// What only looks different: storage options in another order, and the settings PL/pgSQL adds to a
+/// session that has run a `DO` block.
+#[test]
+fn a_checkpoint_is_not_refused_for_how_it_was_made() {
+    let m = Migrations::new(&[
+        (A, "CREATE TABLE t (id int) WITH (fillfactor = 90); ALTER TABLE t SET (autovacuum_enabled = true, fillfactor = 80);"),
+        (
+            B,
+            "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok'); EXCEPTION WHEN duplicate_object THEN NULL; END $$; ALTER TABLE t ADD COLUMN m mood;",
+        ),
+        (C, "DO $$ BEGIN EXECUTE 'ALTER TABLE t ADD COLUMN x int'; END $$; SET statement_timeout = '5s'; RESET statement_timeout;"),
+    ]);
+    m.checkpoint(None).expect("nothing is lost");
+    m.validate().expect("valid");
+}
+
+/// Roles and the database's settings are named by code that ran, whether or not they are there already.
+#[test]
+fn code_that_changes_roles_or_the_database_is_refused() {
+    let why = "roles and database settings are not in a checkpoint";
+    assert_refused(&[
+        // Never true, so the server gets no role from the test.
+        ("DO $$ BEGIN IF current_user = '' THEN CREATE ROLE pgmig_never; END IF; END $$;", why),
+        (
+            "DO $$ BEGIN IF current_user = '' THEN EXECUTE format('ALTER DATABASE %I SET timezone = 1', current_database()); END IF; END $$;",
+            why,
+        ),
+        ("DO $$ BEGIN IF current_user = '' THEN GRANT pg_monitor TO pgmig_never; END IF; END $$;", why),
+        (
+            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF current_user = '' THEN DROP ROLE pgmig_never; END IF; RETURN 1; END $$; SELECT f();",
+            why,
+        ),
+    ]);
+    // A function nothing called is only a function.
+    let m =
+        Migrations::new(&[(A, "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE ROLE pgmig_never; RETURN 1; END $$;")]);
+    m.checkpoint(None).expect("not called");
+}
+
+/// The files after a checkpoint would run in another session than the one the covered files left.
+#[test]
+fn a_session_setting_left_behind_is_refused() {
+    assert_refused(&[
+        ("CREATE SCHEMA app; SET search_path TO app;", "session setting search_path"),
+        ("SELECT set_config('search_path', 'pg_temp', false);", "session setting search_path"),
+    ]);
+    let m = Migrations::new(&[(A, "CREATE SCHEMA app; SET search_path TO app; CREATE TABLE t (id int); RESET search_path;")]);
+    m.checkpoint(None).expect("set back");
+    let m = Migrations::new(&[(A, "CREATE SCHEMA app; SET LOCAL search_path TO app; CREATE TABLE t (id int);")]);
+    m.checkpoint(None).expect("local to the file");
+}
+
+/// Real Postgres only: the catalogs show what a `DO` block hides. pgmem has none of these.
+#[test]
+fn what_a_do_block_hides_is_refused() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let hidden = |sql: &str| format!("DO $$ BEGIN {sql} END $$;");
+    let cases = [
+        ("CREATE TABLE child (extra int) INHERITS (t);", "inheritance public.child from public.t"),
+        ("ALTER TABLE t ALTER COLUMN v SET STATISTICS 500;", "column options of public.t.v"),
+        ("ALTER TABLE t SET (toast.autovacuum_enabled = false);", "storage of public.t"),
+        ("CREATE INDEX i ON t (id); ALTER TABLE t CLUSTER ON i;", "clustering of public.i"),
+        ("SET search_path TO pg_temp;", "session setting search_path"),
+        // In no schema, so the shadow's wipe leaves it.
+        ("CREATE PUBLICATION pgmig_pub;", "publication pgmig_pub: made by the migrations"),
+        ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;", "default privilege r"),
+        ("EXECUTE 'ALTER ' || 'DATA' || 'BASE ' || quote_ident(current_database()) || ' SET work_mem = 4097';", "database setting"),
+        // The table of an extension, with a row in it.
+        (
+            "CREATE EXTENSION citext; CREATE TABLE jobs (id int); ALTER EXTENSION citext ADD TABLE jobs; INSERT INTO jobs VALUES (1);",
+            "table public.jobs (data)",
+        ),
+    ];
+    for (sql, why) in cases {
+        assert_refused(&[(&hidden(sql), why)]);
+    }
+
+    // What is left in the shadow would hide itself the next time.
+    let m = Migrations::new(&[(A, &hidden("CREATE PUBLICATION pgmig_pub;"))]);
+    let db = TestDb::new();
+    let shadow = ShadowSpec::Postgres(db.conninfo.clone());
+    migrate_checkpoint(m.path(), None, &shadow).expect_err("made");
+    let err = migrate_checkpoint(m.path(), None, &shadow).expect_err("left");
+    assert!(matches!(&err, Error::CheckpointUnreadable(e) if e.contains("publication pgmig_pub")), "{err}");
 }
 
 #[test]

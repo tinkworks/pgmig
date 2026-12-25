@@ -11,12 +11,16 @@
 //!
 //! A database started from a checkpoint must equal one that replayed the migrations, so before it is
 //! written the checkpoint is run in a fresh shadow database and compared with the replay: the model;
-//! what pgmig does not model (owners, privileges, row security, policies, triggers, rules, and the
-//! catalogs in [`UNMODELLED`]); the rows of every table and materialized view; and the position of
-//! every sequence. Statements of a kind pgmig does not model are refused too, because a shadow need not
-//! show what they did. Any difference refuses the checkpoint ([`Error::CheckpointMismatch`]): a
-//! migration that inserts rows, or creates a trigger or a grant, cannot be under a checkpoint.
-//! `migrate validate --shadow` makes the comparison again for every checkpoint of the directory.
+//! what pgmig does not model (owners, privileges, row security, policies, triggers, rules, and
+//! [`UNMODELLED`]); the rows of every table and materialized view; the position of every sequence; and
+//! the session's settings, which the files after a checkpoint would otherwise not find. What is in no
+//! schema ([`LASTING`]) outlives a Postgres shadow, so it is compared before and after the replay.
+//! Statements of a kind pgmig does not model are refused too, because a shadow need not show what they
+//! did, and so is code that runs and names a role or a database setting ([`touches_shared`]): roles belong
+//! to the server, so one that exists already hides that a migration makes it. Any difference refuses
+//! the checkpoint ([`Error::CheckpointMismatch`]): a migration that inserts rows, or creates a trigger
+//! or a grant, cannot be under a checkpoint. `migrate validate --shadow` makes the comparison again for
+//! every checkpoint of the directory.
 //!
 //! # Used only on a new database
 //!
@@ -27,13 +31,13 @@
 //! checkpoint that cannot be used is left out and the report says why
 //! ([`crate::MigrateApplyReport::checkpoint_skipped`]): replaying every file is always correct.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
-use crate::down_statements::{Effect, classify};
+use crate::down_statements::{Effect, classify_plan};
 use crate::migrate_down::{excerpt, facts, user_types};
 use crate::{Conn, Error, MigrationDir, Model, PlanOptions, Result, Shadow, ShadowSpec, diff, inspect, migrate_apply, plan_with};
 
@@ -73,16 +77,11 @@ pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec
         return Err(pgmig_migrate::Error::Exists { path }.into());
     }
 
-    let mut reasons = Vec::new();
-    let mut sh = shadow.open()?;
-    for f in &covered {
-        let file = crate::split_migration(&d, f)?;
-        reasons.extend(unmodelled_statements(f, &file));
-        migrate_apply::run_file(sh.conn(), &d.path.join(&f.name), &file)?;
-    }
-    let replayed = State::read(sh.conn())?;
+    let mut replay = Replay::start(shadow)?;
+    covered.iter().try_for_each(|f| replay.run(&d, f))?;
+    let (replayed, mut reasons) = replay.state()?;
     // A Postgres shadow is one database: wiped here, before the checkpoint runs in it.
-    drop(sh);
+    drop(replay);
     let plan = plan_with(&diff(&Model::empty_database(), &replayed.model), &PlanOptions::default())?;
     let sql = format!("{}{}", pgmig_migrate::checkpoint_header(&covered), plan.to_sql());
     let file = split(&path, &sql)?;
@@ -122,20 +121,23 @@ pub(crate) fn check_fresh(d: &MigrationDir) -> Result<()> {
 /// Replay `d` in a fresh shadow database, and check that each of its checkpoints makes the state the
 /// replay has at its version. The checkpoints are not stale ([`check_fresh`]).
 pub(crate) fn validate(d: &MigrationDir, shadow: &ShadowSpec) -> Result<()> {
+    if d.checkpoints().is_empty() {
+        return crate::replay(d, shadow).map(drop);
+    }
     let mut states = Vec::new();
-    let mut sh = shadow.open()?;
+    let mut replay = Replay::start(shadow)?;
     for f in d.files() {
-        migrate_apply::run_file(sh.conn(), &d.path.join(&f.name), &crate::split_migration(d, f)?)?;
+        replay.run(d, f)?;
         let at = |c: &&pgmig_migrate::File| pgmig_migrate::compare_versions(&c.version, &f.version).is_eq();
         if let Some(c) = d.checkpoints().iter().find(at) {
-            states.push((c, State::read(sh.conn())?));
+            states.push((c, replay.state()?));
         }
     }
-    drop(sh);
-    for (c, replayed) in states {
+    drop(replay);
+    for (c, (replayed, mut reasons)) in states {
         let path = d.path.join(&c.name);
         let file = split(&path, text(&path, c)?)?;
-        let reasons = replayed.differences(&run(&path, &file, shadow)?, shadow)?;
+        reasons.extend(replayed.differences(&run(&path, &file, shadow)?, shadow)?);
         if !reasons.is_empty() {
             return Err(Error::CheckpointMismatch { path, reasons });
         }
@@ -223,43 +225,209 @@ fn run(path: &Path, file: &pgmig_sql::File, shadow: &ShadowSpec) -> Result<State
     State::read(sh.conn())
 }
 
-/// The statements of a migration that do what pgmig does not model.
-fn unmodelled_statements(f: &pgmig_migrate::File, file: &pgmig_sql::File) -> Vec<String> {
-    let mut out = Vec::new();
-    for s in &file.statements {
-        for effect in classify(&s.sql) {
-            if let Effect::Unmodelled(what) = effect {
-                out.push(format!("{}:{}: `{}`: {what} is not modelled", f.name, s.pos.line, excerpt(&s.sql)));
-            }
-        }
-    }
-    out
+/// The migrations of a directory run one by one in a fresh shadow database, with what they did that a
+/// checkpoint cannot make again and the state need not show.
+struct Replay {
+    sh: Shadow,
+    /// [`lasting`] before the first migration.
+    before: BTreeSet<String>,
+    reasons: Vec<String>,
+    /// Statements that touch roles or the database from inside a function's body, which matter once
+    /// something may have called it.
+    bodies: Vec<String>,
+    runs_code: bool,
 }
 
-/// Kinds of object pgmig does not model, each with a query of their names (or definitions), for the
-/// ones a statement hides (a `DO` block, a function call). A server without the catalog has none.
+impl Replay {
+    fn start(shadow: &ShadowSpec) -> Result<Replay> {
+        let mut sh = shadow.open()?;
+        let before = lasting(sh.conn())?;
+        // What an earlier run left would look like nothing new.
+        if let Some(left) = before.iter().find(|name| !name.starts_with("database ")) {
+            return Err(Error::CheckpointUnreadable(format!("the shadow database is not a new one, it has the {left}; drop it")));
+        }
+        Ok(Replay { sh, before, reasons: Vec::new(), bodies: Vec::new(), runs_code: false })
+    }
+
+    fn run(&mut self, d: &MigrationDir, f: &pgmig_migrate::File) -> Result<()> {
+        let file = crate::split_migration(d, f)?;
+        for s in &file.statements {
+            let at = |why: &str| format!("{}:{}: `{}`: {why}", f.name, s.pos.line, excerpt(&s.sql));
+            // As for a step of a plan: `IF NOT EXISTS` and `OR REPLACE` adopt nothing in a new
+            // database, and must not hide what the rest of the statement says.
+            for effect in classify_plan(&s.sql) {
+                if let Effect::Unmodelled(what) = effect {
+                    self.reasons.push(at(&format!("{what} is not modelled")));
+                }
+            }
+            let words = words(&s.sql);
+            let shared = touches_shared(&words);
+            match words.first().map(String::as_str) {
+                Some("do" | "select" | "call" | "execute" | "with") => {
+                    self.runs_code = true;
+                    self.reasons.extend(shared.then(|| at("roles and database settings are not in a checkpoint")));
+                }
+                Some("create") if shared => {
+                    self.bodies.push(at("it may have run, and roles and database settings are not in a checkpoint"));
+                }
+                _ => {}
+            }
+        }
+        migrate_apply::run_file(self.sh.conn(), &d.path.join(&f.name), &file)
+    }
+
+    /// The state now, and why a checkpoint cannot make it.
+    fn state(&mut self) -> Result<(State, Vec<String>)> {
+        let state = State::read(self.sh.conn())?;
+        let mut reasons = self.reasons.clone();
+        if self.runs_code {
+            reasons.extend(self.bodies.iter().cloned());
+        }
+        let now = lasting(self.sh.conn())?;
+        reasons.extend(now.difference(&self.before).map(|name| format!("{name}: made by the migrations, and not modelled")));
+        Ok((state, reasons))
+    }
+}
+
+/// The words of a statement, bodies and string literals included, in lower case.
+fn words(sql: &str) -> Vec<String> {
+    sql.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether a statement's text says, anywhere, that it changes a role, a membership or the settings of the
+/// database or the server. A role outlives the shadow database, so one that is there already hides
+/// that a migration makes it: only the text can tell.
+fn touches_shared(words: &[String]) -> bool {
+    let w = |i: usize| words.get(i).map_or("", String::as_str);
+    (0..words.len()).any(|i| match (w(i), w(i + 1)) {
+        ("create" | "alter" | "drop", "role" | "user" | "group") | ("alter", "database" | "system") => true,
+        // `GRANT role TO role`: any other grant has an `ON`.
+        ("grant", _) => w(i + 2) == "to",
+        ("revoke", _) => w(i + 2) == "from",
+        _ => false,
+    })
+}
+
+/// Kinds of object pgmig does not model and that are in no schema, each with its catalog and an
+/// expression naming one: wiping a Postgres shadow leaves them, so they are compared before and after
+/// the replay, not with what the checkpoint makes in the same database.
+const LASTING: &[(&str, &str, &str)] = &[
+    ("event trigger", "pg_event_trigger", "x.evtname || ' on ' || x.evtevent || ' ' || x.evtenabled::text"),
+    ("publication", "pg_publication", "x.pubname"),
+    ("subscription", "pg_subscription", "x.subname"),
+    ("foreign-data wrapper", "pg_foreign_data_wrapper", "x.fdwname"),
+    ("foreign server", "pg_foreign_server", "x.srvname"),
+    ("language", "pg_language", "x.lanname"),
+    ("access method", "pg_am", "x.amname"),
+    ("cast", "pg_cast", "format_type(x.castsource, NULL) || ' as ' || format_type(x.casttarget, NULL)"),
+    ("default privilege", "pg_default_acl", "x.defaclobjtype::text || ' ' || x.defaclacl::text"),
+    ("large object", "pg_largeobject_metadata", "x.oid::text"),
+];
+
+/// The objects of the [`LASTING`] kinds, those of extensions left out, and the settings and privileges
+/// of the database itself (named `database ...`).
+fn lasting(conn: &mut Conn) -> Result<BTreeSet<String>> {
+    let mut queries: Vec<(&str, String)> = LASTING
+        .iter()
+        .map(|(kind, catalog, name)| {
+            let sql = format!(
+                "SELECT {name} FROM {catalog} x WHERE x.oid >= 16384 AND NOT EXISTS \
+                 (SELECT 1 FROM pg_depend d WHERE d.classid = '{catalog}'::regclass AND d.objid = x.oid AND d.deptype = 'e')"
+            );
+            (*kind, sql)
+        })
+        .collect();
+    let database = "(SELECT oid FROM pg_database WHERE datname = current_database())";
+    queries.push((
+        "database setting",
+        format!("SELECT array_to_string(s.setconfig, ', ') FROM pg_db_role_setting s WHERE s.setdatabase = {database}"),
+    ));
+    queries.push(("database privileges", "SELECT datacl::text FROM pg_database WHERE datname = current_database()".to_owned()));
+    let mut out = BTreeSet::new();
+    for (kind, sql) in queries {
+        out.extend(optional(conn, &sql)?.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|name| format!("{kind} {name}")));
+    }
+    Ok(out)
+}
+
+/// What else pgmig does not model, each kind with a query of an object's name and what is set on it: the
+/// replay and the checkpoint must agree on them. They are for what no statement shows (a `DO` block, a
+/// function call).
 const UNMODELLED: &[(&str, &str)] = &[
-    ("event trigger", "SELECT evtname || ' ' || evtevent || ' ' || evtenabled::text FROM pg_event_trigger"),
-    ("publication", "SELECT pubname FROM pg_publication"),
-    ("foreign-data wrapper", "SELECT fdwname FROM pg_foreign_data_wrapper"),
-    ("foreign server", "SELECT srvname FROM pg_foreign_server"),
-    ("foreign table", "SELECT oid::regclass::text FROM pg_class WHERE relkind = 'f'"),
-    ("statistics object", "SELECT stxnamespace::regnamespace::text || '.' || stxname FROM pg_statistic_ext"),
-    ("operator", "SELECT oid::regoperator::text FROM pg_operator WHERE oid >= 16384"),
-    ("cast", "SELECT castsource::regtype::text || ' as ' || casttarget::regtype::text FROM pg_cast WHERE oid >= 16384"),
-    ("operator class", "SELECT opcnamespace::regnamespace::text || '.' || opcname FROM pg_opclass WHERE oid >= 16384"),
-    ("collation", "SELECT collnamespace::regnamespace::text || '.' || collname FROM pg_collation WHERE oid >= 16384"),
-    ("conversion", "SELECT connamespace::regnamespace::text || '.' || conname FROM pg_conversion WHERE oid >= 16384"),
-    ("language", "SELECT lanname FROM pg_language WHERE oid >= 16384"),
-    ("text search configuration", "SELECT cfgnamespace::regnamespace::text || '.' || cfgname FROM pg_ts_config WHERE oid >= 16384"),
-    ("text search dictionary", "SELECT dictnamespace::regnamespace::text || '.' || dictname FROM pg_ts_dict WHERE oid >= 16384"),
-    ("default privilege", "SELECT defaclnamespace::text || ' ' || defaclobjtype::text || ' ' || defaclacl::text FROM pg_default_acl"),
+    (
+        "foreign table",
+        "SELECT n.nspname || '.' || c.relname, '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f'",
+    ),
+    ("statistics object", "SELECT n.nspname || '.' || x.stxname, '' FROM pg_statistic_ext x JOIN pg_namespace n ON n.oid = x.stxnamespace"),
+    ("operator", "SELECT oid::regoperator::text, '' FROM pg_operator WHERE oid >= 16384"),
+    (
+        "operator class",
+        "SELECT n.nspname || '.' || x.opcname, '' FROM pg_opclass x JOIN pg_namespace n ON n.oid = x.opcnamespace WHERE x.oid >= 16384",
+    ),
+    (
+        "collation",
+        "SELECT n.nspname || '.' || x.collname, '' FROM pg_collation x JOIN pg_namespace n ON n.oid = x.collnamespace WHERE x.oid >= 16384",
+    ),
+    (
+        "conversion",
+        "SELECT n.nspname || '.' || x.conname, '' FROM pg_conversion x JOIN pg_namespace n ON n.oid = x.connamespace WHERE x.oid >= 16384",
+    ),
+    (
+        "text search configuration",
+        "SELECT n.nspname || '.' || x.cfgname, '' FROM pg_ts_config x JOIN pg_namespace n ON n.oid = x.cfgnamespace WHERE x.oid >= 16384",
+    ),
+    (
+        "text search dictionary",
+        "SELECT n.nspname || '.' || x.dictname, '' FROM pg_ts_dict x JOIN pg_namespace n ON n.oid = x.dictnamespace WHERE x.oid >= 16384",
+    ),
     (
         "rule",
-        "SELECT r.ev_class::regclass::text || ' ' || r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class \
+        "SELECT n.nspname || '.' || c.relname || ' ' || r.rulename, r.ev_enabled::text FROM pg_rewrite r \
+         JOIN pg_class c ON c.oid = r.ev_class JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'p') AND r.oid >= 16384",
     ),
-    ("large object", "SELECT oid::text FROM pg_largeobject_metadata"),
+    // A partition's parent is in the model.
+    (
+        "inheritance",
+        "SELECT n.nspname || '.' || c.relname || ' from ' || pn.nspname || '.' || p.relname, i.inhseqno::text FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_class p ON p.oid = i.inhparent JOIN pg_namespace pn ON pn.oid = p.relnamespace WHERE p.relkind = 'r'",
+    ),
+    (
+        "storage of",
+        "SELECT n.nspname || '.' || c.relname, 'access method ' || coalesce(a.amname, '-') || ', tablespace ' || coalesce(s.spcname, '-') \
+         || ', options ' || coalesce((SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(c.reloptions) o), '-') \
+         || ', TOAST options ' || coalesce((SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(t.reloptions) o), '-') \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_am a ON a.oid = c.relam \
+         LEFT JOIN pg_tablespace s ON s.oid = c.reltablespace LEFT JOIN pg_class t ON t.oid = c.reltoastrelid \
+         WHERE c.relkind IN ('r', 'p', 'm', 'i', 'I') AND c.oid >= 16384 AND n.nspname <> 'pg_toast'",
+    ),
+    // Ubuntu's Postgres 16.16 stamps every column with an option of its own, `pg_attver`: the WAL position
+    // of the statement that wrote it, different each time and set by no migration.
+    (
+        "column options of",
+        "SELECT n.nspname || '.' || c.relname || '.' || a.attname, 'statistics ' || a.target || ', options ' || a.options FROM \
+         (SELECT attrelid, attname, coalesce(attstattarget, -1) AS target, \
+          coalesce((SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(attoptions) o WHERE left(o, 10) <> 'pg_attver='), '-') AS options \
+          FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped) a \
+         JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.oid >= 16384 AND (a.target <> -1 OR a.options <> '-')",
+    ),
+    (
+        "clustering of",
+        "SELECT n.nspname || '.' || c.relname, 'clustered' FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE i.indisclustered AND c.oid >= 16384",
+    ),
+    (
+        "triggers switched off or changed on",
+        "SELECT n.nspname || '.' || c.relname, count(*)::text FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE g.tgenabled <> 'O' GROUP BY 1",
+    ),
+    // The files after a checkpoint run in the session of the files before it.
+    // Only what is not as the session began: a language adds settings of its own once it is loaded.
+    ("session setting", "SELECT name, setting FROM pg_settings WHERE setting IS DISTINCT FROM reset_val"),
+    ("session setting", "SELECT 'search_path', current_setting('search_path')"),
+    ("session", "SELECT 'role', CASE WHEN current_user = session_user THEN '-' ELSE current_user::text END"),
 ];
 
 /// Everything of a database that a checkpoint must make again.
@@ -286,8 +454,9 @@ impl State {
         }
         for (kind, sql) in UNMODELLED {
             for row in optional(conn, sql)? {
-                if let Some(name) = row.into_iter().next().flatten() {
-                    found.insert(format!("{kind} {name}"), String::new());
+                let mut row = row.into_iter().map(Option::unwrap_or_default);
+                if let (Some(name), Some(value)) = (row.next(), row.next()) {
+                    found.insert(format!("{kind} {name}"), value);
                 }
             }
         }
@@ -324,12 +493,12 @@ fn optional(conn: &mut Conn, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
     }
 }
 
-/// The rows and sequence positions of a database, those of extensions left out.
+/// The rows and sequence positions of a database. Those of an extension's tables are among them: what
+/// its script put there is in both databases, and what a migration did is not.
 fn data(conn: &mut Conn) -> Result<BTreeMap<String, String>> {
     let relations = conn.query(
         "SELECT n.nspname, c.relname, c.relkind::text, c.relispopulated::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE c.relkind IN ('r', 'm', 'S') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_' \
-         AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')",
+         WHERE c.relkind IN ('r', 'm', 'S') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_'",
     )?;
     let mut out = BTreeMap::new();
     for r in relations {

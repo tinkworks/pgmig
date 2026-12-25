@@ -283,8 +283,10 @@ history, `migrate diff`, `migrate down`, `drift check` and `migrate lint` use th
 
 A checkpoint is only written when it equals the migrations. It is run in a fresh shadow database and
 compared with a replay, and refused (`checkpoint_mismatch`, with the reasons) when the migrations
-leave rows in a table, move a sequence, or use what pgmig does not model (a trigger, a policy, a
-grant, ...). Data and those objects are not written to a checkpoint. If a later migration is the first
+leave rows in a table (an extension's tables included), move a sequence, use what pgmig does not
+model (a trigger, a policy, a grant, inheritance, ...), or leave a session setting such as
+`search_path` changed for the files after them (use `SET LOCAL`, or `RESET` it). Data and those objects
+are not written to a checkpoint. If a later migration is the first
 to do that, a checkpoint at the version before it still works.
 
 - **Used** only on a database without history that is like a new one: no objects, and no schema or
@@ -294,6 +296,12 @@ to do that, a checkpoint at the version before it still works.
 - **Assertions** (`-- pgmig:assert`) of the covered migrations are not evaluated, as with `--baseline`.
   If `--before-sql` changes the `search_path` that unqualified names in your migrations rely on, pass
   `--no-checkpoint`: a checkpoint's names are schema-qualified, as the shadow database made them.
+- **Roles and database settings** are not part of a schema, so a migration that changes them cannot be
+  covered. Statements say so themselves; in a `DO` block, or a function when a migration runs code, pgmig looks for the words
+  (`CREATE ROLE`, `ALTER DATABASE`, `GRANT a TO b`, ...). It cannot see a role made by SQL that is put
+  together from smaller pieces.
+- **Shadow**: a Postgres shadow keeps what is in no schema (a publication, an event trigger, ...) after a
+  refused run. The next run refuses the database until you drop it.
 - **Stale**: its first line has the hash of the migrations it covers. `migrate edit`, `rm` and `rebase`
   refuse a covered migration (`checkpoint_covers`): remove the checkpoint first with `migrate rm
   <file name>`. When one was changed some other way, `migrate validate` fails (`checkpoint_stale`) and

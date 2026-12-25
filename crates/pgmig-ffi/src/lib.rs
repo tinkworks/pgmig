@@ -346,6 +346,8 @@ mod tests {
             let out = envelope(&handle_request(&format!(r#"{{"method":"{method}","params":{{}}}}"#)));
             let message = out["error"]["message"].as_str().unwrap_or_default().to_owned();
             assert!(!message.contains("unknown method"), "{method} is not dispatched: {out}");
+            let listed = include_str!("../pgmig.h").split_whitespace().any(|w| w == method);
+            assert!(listed, "pgmig.h does not list {method}");
         }
     }
 
