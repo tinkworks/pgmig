@@ -436,7 +436,13 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
+          # Its own entry: dependencies built with another LTO setting would be compiled again in every run.
+          deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-build-lto-off-
+      # No LTO between the parts of a crate: this proves that the optimized build works, and what ships is
+      # built with the `dist` profile.
       - run: cargo build --locked --release -p pgmig-cli
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pgmig-linux-x86_64
