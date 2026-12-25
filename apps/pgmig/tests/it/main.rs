@@ -21,6 +21,7 @@ mod policy_rules;
 mod remote;
 mod rename_hints;
 mod saved_plan;
+mod schema_views;
 #[cfg(unix)]
 mod sources;
 mod support;
