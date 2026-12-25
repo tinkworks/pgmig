@@ -12,6 +12,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
+  `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
+  tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is
+  checked. Library: `migrate_rollout`, `api::migrate_rollout`, `Config::rollout` and the
+  `migrate_rollout` method of the C ABI.
 - Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
   (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
   artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against

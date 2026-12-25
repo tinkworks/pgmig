@@ -26,6 +26,7 @@ pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
 mod remote;
+pub mod rollout;
 pub mod same_views;
 pub mod saved_plan;
 mod schema_diagram;
@@ -82,6 +83,7 @@ pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as Pla
 pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as PolicyViolation, statement_rules};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 pub use remote::open_migrations;
+pub use rollout::{DatabaseReport, MigrateRollout, RolloutDatabase, RolloutEvent, RolloutStage, StageReport, StageStatus, migrate_rollout};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
 pub use schema_diagram::{DiagramSyntax, schema_diagram};

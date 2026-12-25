@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
 use pgmig::{
-    ChangeKind, ColumnOrderWarning, Filter, Options, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
+    ChangeKind, ColumnOrderWarning, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, ShadowSpec, Skipped, Source, StageStatus,
+    StatementPolicy, Suggestion, UncomparedView, UnusedHint,
 };
 use serde::Serialize;
 
@@ -29,10 +30,11 @@ git+ssh, git+file), `https://host/archive.tar.gz#DIR` or `oci://registry/reposit
 With `--format json`, a command prints one JSON document on stdout, and nothing on stderr. A
 failure prints the error object ({\"code\", \"message\", \"sqlstate\", \"file\", \"line\", \"col\",
 \"apply\"}) on stdout and exits 1, or 2 when its code is \"usage\". Bad flags are reported by the
-argument parser as text on stderr (exit 2).
+argument parser as text on stderr (exit 2). `migrate apply --rollout` prints its document, with
+each database's error in it, when a database fails too.
 
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
---baseline, --allow-dirty, --no-checkpoint and --no-lock can be set in
+--baseline, --allow-dirty, --no-checkpoint, --rollout and --no-lock can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
 (also the SOURCE of the `schema` commands that take one, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
@@ -53,7 +55,8 @@ statements about to run must pass before `schema apply`, `schema clean`, `migrat
 down` runs any (a dry run fails too): one of `deny` or `allow` (kinds of statement: `\"drop_*\"`,
 `\"build_index\"`, ...) and `max_statements`, with `between` (`\"08:00-18:00\"`, UTC), `days`
 (`[\"mon\"]`) and `message`; `\"off\"` turns it off in an environment. `[env.NAME]` sections, selected with --env NAME,
-override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
+override the top level. `[[rollout.stages]]`, each a `name` and `envs` (names of environments with a
+`url` of their own), lists what `migrate apply --rollout` migrates, in order. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
 #[derive(Parser)]
@@ -291,6 +294,12 @@ enum MigrateCommand {
         /// Run every file on a new database too, instead of starting it from the newest checkpoint.
         #[arg(long)]
         no_checkpoint: bool,
+        /// Migrate the databases of every environment in `[[rollout.stages]]` of the config file, stage
+        /// by stage. Every database of a stage is tried; when one fails, the later stages do not run
+        /// and the exit status is 1. The other flags hold for each database, over its environment's
+        /// settings. With --dry-run every stage is checked, also after a failure.
+        #[arg(long, conflicts_with = "url")]
+        rollout: bool,
         /// List the pending files and change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1087,15 +1096,25 @@ fn sources(given: Vec<String>, config: &Option<Vec<String>>, name: &str, key: &s
 struct Loaded {
     settings: Settings,
     url_source: Option<String>,
+    /// The file itself and the `--var` values, for the environments of a rollout.
+    config: Option<(Config, Vars)>,
 }
 
 /// The settings from the config file (--config, or ./pgmig.toml when there is one) for --env.
 fn load_settings(cli: &Cli) -> anyhow::Result<Loaded> {
     let vars = Vars::from_args(&cli.vars).map_err(ApiError::from)?;
     match Config::discover(cli.config.as_deref(), Path::new("")).map_err(ApiError::from)? {
+        // A rollout reads the settings of each of its environments itself (`rollout_stages`). Of the top
+        // level alone it uses `format`; a value there that every environment replaces need not resolve.
+        Some(config) if matches!(cli.command, Command::Migrate(MigrateCommand::Apply { rollout: true, .. })) => {
+            let top = Settings { format: config.top.format.clone(), ..Settings::default() };
+            let settings = Config { top, ..config.clone() }.resolve(None, &vars).map_err(ApiError::from)?;
+            Ok(Loaded { settings, url_source: None, config: Some((config, vars)) })
+        }
         Some(config) => Ok(Loaded {
             settings: config.resolve(cli.env.as_deref(), &vars).map_err(ApiError::from)?,
             url_source: config.url_key(cli.env.as_deref()).map(|key| format!("`{key}` in {}", config.path.display())),
+            config: Some((config, vars)),
         }),
         None if cli.env.is_some() => Err(ApiError::usage(format!(
             "--env needs a config file: there is no {} in the current directory (pass --config)",
@@ -1215,54 +1234,60 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             baseline,
             allow_dirty,
             no_checkpoint,
+            rollout,
             dry_run,
             format: _,
         }) => {
-            let s = settings;
+            // The request for the database `target`, under the settings `s`.
+            let request = |target: String, s: &Settings| -> anyhow::Result<api::MigrateApplyRequest> {
+                // Values in the config file were checked when it was read.
+                let tx_mode = match tx_mode {
+                    Some(TxModeArg::File) => pgmig::TxMode::File,
+                    Some(TxModeArg::All) => pgmig::TxMode::All,
+                    Some(TxModeArg::None) => pgmig::TxMode::None,
+                    None => s.migrations_tx_mode.as_deref().and_then(pgmig::TxMode::parse).unwrap_or_default(),
+                };
+                let exec_order = match exec_order {
+                    Some(ExecOrderArg::Linear) => pgmig::ExecOrder::Linear,
+                    Some(ExecOrderArg::LinearSkip) => pgmig::ExecOrder::LinearSkip,
+                    Some(ExecOrderArg::NonLinear) => pgmig::ExecOrder::NonLinear,
+                    None => s.migrations_exec_order.as_deref().and_then(pgmig::ExecOrder::parse).unwrap_or_default(),
+                };
+                let lock_timeout_ms = lock_timeout
+                    .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
+                    .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS);
+                let lock_mode = match lock_mode {
+                    Some(LockModeArg::Pgmig) => pgmig::LockMode::Pgmig,
+                    Some(LockModeArg::GolangMigrate) => pgmig::LockMode::GolangMigrate,
+                    None => s.migrations_lock_mode.as_deref().and_then(pgmig::LockMode::parse).unwrap_or_default(),
+                };
+                Ok(api::MigrateApplyRequest {
+                    target,
+                    dir: need(dir.dir.clone(), s.migrations_dir.clone().map(PathBuf::from), "--dir", "migrations.dir")?,
+                    options: pgmig::ApplyOptions {
+                        tx_mode,
+                        exec_order,
+                        lock: !no_lock,
+                        lock_name: lock_name.clone().or_else(|| s.migrations_lock_name.clone()),
+                        lock_mode,
+                        lock_timeout_ms,
+                        before_sql: before_sql.clone().or_else(|| s.migrations_before_sql.clone()),
+                        after_sql: after_sql.clone().or_else(|| s.migrations_after_sql.clone()),
+                        limit: n,
+                        dry_run,
+                        revisions_schema: revisions_schema(s),
+                        baseline: baseline.clone(),
+                        allow_dirty,
+                        checkpoints: !no_checkpoint,
+                        policy: statement_policy(s),
+                    },
+                })
+            };
+            if rollout {
+                return migrate_rollout(&rollout_stages(cli.env.as_deref(), loaded, &request)?, format);
+            }
             let (target, shown) = target(url, loaded)?;
-            // Values in the config file were checked when it was read.
-            let tx_mode = match tx_mode {
-                Some(TxModeArg::File) => pgmig::TxMode::File,
-                Some(TxModeArg::All) => pgmig::TxMode::All,
-                Some(TxModeArg::None) => pgmig::TxMode::None,
-                None => s.migrations_tx_mode.as_deref().and_then(pgmig::TxMode::parse).unwrap_or_default(),
-            };
-            let exec_order = match exec_order {
-                Some(ExecOrderArg::Linear) => pgmig::ExecOrder::Linear,
-                Some(ExecOrderArg::LinearSkip) => pgmig::ExecOrder::LinearSkip,
-                Some(ExecOrderArg::NonLinear) => pgmig::ExecOrder::NonLinear,
-                None => s.migrations_exec_order.as_deref().and_then(pgmig::ExecOrder::parse).unwrap_or_default(),
-            };
-            let lock_timeout_ms = lock_timeout
-                .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
-                .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS);
-            let lock_mode = match lock_mode {
-                Some(LockModeArg::Pgmig) => pgmig::LockMode::Pgmig,
-                Some(LockModeArg::GolangMigrate) => pgmig::LockMode::GolangMigrate,
-                None => s.migrations_lock_mode.as_deref().and_then(pgmig::LockMode::parse).unwrap_or_default(),
-            };
-            let req = api::MigrateApplyRequest {
-                target,
-                dir: need(dir.dir, s.migrations_dir.clone().map(PathBuf::from), "--dir", "migrations.dir")?,
-                options: pgmig::ApplyOptions {
-                    tx_mode,
-                    exec_order,
-                    lock: !no_lock,
-                    lock_name: lock_name.or_else(|| s.migrations_lock_name.clone()),
-                    lock_mode,
-                    lock_timeout_ms,
-                    before_sql: before_sql.or_else(|| s.migrations_before_sql.clone()),
-                    after_sql: after_sql.or_else(|| s.migrations_after_sql.clone()),
-                    limit: n,
-                    dry_run,
-                    revisions_schema: revisions_schema(s),
-                    baseline,
-                    allow_dirty,
-                    checkpoints: !no_checkpoint,
-                    policy: statement_policy(s),
-                },
-            };
-            return migrate_apply(&req, &shown, format);
+            return migrate_apply(&request(target, settings)?, &shown, format);
         }
         Command::Migrate(MigrateCommand::Status { url, dir, format: _, exit_code }) => {
             let (target, shown) = target(url, loaded)?;
@@ -1916,7 +1941,6 @@ struct MigrateApplyOutput<'a> {
 /// `migrate apply`: the files applied (or with --dry-run pending) on stdout, one per line; skipped
 /// files and the summary on stderr.
 fn migrate_apply(req: &api::MigrateApplyRequest, target: &Target, format: Format) -> anyhow::Result<ExitCode> {
-    use pgmig::FileStatus;
     if format == Format::Text {
         eprintln!("Target: {} (from {})", target.display, target.source);
     }
@@ -1925,30 +1949,37 @@ fn migrate_apply(req: &api::MigrateApplyRequest, target: &Target, format: Format
         print_json(&MigrateApplyOutput { target, report })?;
         return Ok(ExitCode::SUCCESS);
     }
+    print_migrate_apply(&report, "");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The text of a `migrate apply` report; `on` starts each line (a rollout: the database's name).
+fn print_migrate_apply(report: &api::MigrateApplyResponse, on: &str) {
+    use pgmig::FileStatus;
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     if report.baseline_skipped {
-        eprintln!("--baseline skipped: the database is empty (no history, no objects), so every file runs");
+        eprintln!("{on}--baseline skipped: the database is empty (no history, no objects), so every file runs");
     }
     if let Some(why) = &report.checkpoint_skipped {
-        eprintln!("warning: newest checkpoint not used: {why}");
+        eprintln!("{on}warning: newest checkpoint not used: {why}");
     }
     let covered = report.files.iter().filter(|f| f.status == FileStatus::Checkpointed).count();
     if let Some(c) = &report.checkpoint {
         let would = if report.dry_run { "would start from it, " } else { "" };
-        println!("{} (checkpoint: {would}{covered} migration{} recorded as applied, not run)", c.file, plural(covered));
+        println!("{on}{} (checkpoint: {would}{covered} migration{} recorded as applied, not run)", c.file, plural(covered));
     }
     for f in &report.files {
         match f.status {
             FileStatus::Skipped => {
-                eprintln!("warning: skipped {}: older than the newest applied migration (--exec-order linear-skip)", f.file);
+                eprintln!("{on}warning: skipped {}: older than the newest applied migration (--exec-order linear-skip)", f.file);
             }
             FileStatus::Applied => {
                 let resumed = if f.resumed_after > 0 { format!(", resumed after {}", f.resumed_after) } else { String::new() };
-                println!("{} ({} statement{}{resumed}, {} ms)", f.file, f.statements, plural(f.statements), f.execution_ms);
+                println!("{on}{} ({} statement{}{resumed}, {} ms)", f.file, f.statements, plural(f.statements), f.execution_ms);
             }
-            FileStatus::Baselined if report.dry_run => println!("{} (baseline: would be recorded as applied, not run)", f.file),
-            FileStatus::Baselined => println!("{} (baseline: recorded as applied, not run)", f.file),
-            FileStatus::Pending if report.dry_run => println!("{}", f.file),
+            FileStatus::Baselined if report.dry_run => println!("{on}{} (baseline: would be recorded as applied, not run)", f.file),
+            FileStatus::Baselined => println!("{on}{} (baseline: recorded as applied, not run)", f.file),
+            FileStatus::Pending if report.dry_run => println!("{on}{}", f.file),
             FileStatus::Checkpointed
             | FileStatus::Pending
             | FileStatus::AlreadyApplied
@@ -1960,22 +1991,82 @@ fn migrate_apply(req: &api::MigrateApplyRequest, target: &Target, format: Format
     let pending = report.files.iter().filter(|f| f.status == FileStatus::Pending).count();
     if report.dry_run {
         match pending {
-            0 if covered == 0 => eprintln!("nothing to apply"),
-            n => eprintln!("{n} migration{} pending (dry run: nothing applied)", plural(n)),
+            0 if covered == 0 => eprintln!("{on}nothing to apply"),
+            n => eprintln!("{on}{n} migration{} pending (dry run: nothing applied)", plural(n)),
         }
     } else if report.applied == 0 && covered == 0 {
-        eprintln!("nothing to apply");
+        eprintln!("{on}nothing to apply");
     } else {
         let left = if pending > 0 { format!("; {pending} left pending") } else { String::new() };
         eprintln!(
-            "applied {} migration{} ({} statement{}){left}",
+            "{on}applied {} migration{} ({} statement{}){left}",
             report.applied,
             plural(report.applied),
             report.statements,
             plural(report.statements)
         );
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+/// The stages of `migrate apply --rollout`. Every environment's settings are read here, so a wrong one
+/// stops the rollout before it starts.
+fn rollout_stages(
+    env: Option<&str>,
+    loaded: &Loaded,
+    request: &dyn Fn(String, &Settings) -> anyhow::Result<api::MigrateApplyRequest>,
+) -> anyhow::Result<Vec<RolloutStage>> {
+    if env.is_some() {
+        return Err(ApiError::usage("--rollout runs the environments of `[[rollout.stages]]`: it does not take --env").into());
+    }
+    let Some((config, vars)) = loaded.config.as_ref().filter(|(config, _)| !config.rollout.is_empty()) else {
+        return Err(ApiError::usage("--rollout needs `[[rollout.stages]]` in pgmig.toml (see --config)").into());
+    };
+    let database = |name: &String| -> anyhow::Result<RolloutDatabase> {
+        let s = config.resolve(Some(name), vars).map_err(ApiError::from)?;
+        let target = need(None, s.url.clone(), "--url", "url")?;
+        Ok(RolloutDatabase { name: name.clone(), apply: request(target, &s)? })
+    };
+    let stage = |s: &pgmig::config::RolloutStage| -> anyhow::Result<RolloutStage> {
+        Ok(RolloutStage { name: s.name.clone(), databases: s.envs.iter().map(database).collect::<anyhow::Result<_>>()? })
+    };
+    config.rollout.iter().map(stage).collect()
+}
+
+/// `migrate apply --rollout`: each database as `migrate apply` prints it, its name before every line,
+/// as the rollout goes; then a line for each stage on stderr. Exits 1 when a stage failed.
+fn migrate_rollout(stages: &[RolloutStage], format: Format) -> anyhow::Result<ExitCode> {
+    let text = format == Format::Text;
+    let res = pgmig::migrate_rollout(stages, &mut |event| match event {
+        RolloutEvent::Started { stage, database } if text => {
+            let shown = pgmig::config::redact(&database.apply.target);
+            eprintln!("Target: {shown} (stage {}, environment {})", stage.name, database.name);
+        }
+        RolloutEvent::Finished { database, .. } if text => {
+            if let Some(report) = &database.report {
+                print_migrate_apply(report, &format!("{}: ", database.name));
+            }
+            if let Some(e) = &database.error {
+                eprintln!("{}: error: {e}", database.name);
+            }
+        }
+        _ => {}
+    });
+    if text {
+        for stage in &res.stages {
+            let total = stage.databases.len();
+            let failed: Vec<&str> = stage.databases.iter().filter(|d| d.error.is_some()).map(|d| d.name.as_str()).collect();
+            match stage.status {
+                StageStatus::Succeeded => eprintln!("stage {}: succeeded ({total} of {total})", stage.name),
+                StageStatus::Failed => {
+                    eprintln!("stage {}: failed ({} of {total}): {}", stage.name, failed.len(), failed.join(", "));
+                }
+                StageStatus::NotRun => eprintln!("stage {}: not run", stage.name),
+            }
+        }
+    } else {
+        print_json(&res)?;
+    }
+    Ok(if res.succeeded { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// What `migrate status --format json` and `migrate set --format json` print: the target and the
