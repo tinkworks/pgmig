@@ -692,10 +692,11 @@ null with `--to`). It exits `3` on drift and `0` without; it only reads the data
 
 For cron or CI, `--webhook <url>` posts the report to a URL when the database drifted (never without
 drift): one `POST` whose body is the document `--format json` prints. In `pgmig.toml` a secret in the URL
-stays out of the file and the command line:
+stays out of the file and the command line. Put it under the environment the job uses: every command reads
+the top-level `[drift]`, and fails where `DRIFT_TOKEN` is not set:
 
 ```toml
-[drift]
+[env.prod.drift]
 webhook = "https://hooks.example.com/pgmig/${DRIFT_TOKEN}"
 ```
 
