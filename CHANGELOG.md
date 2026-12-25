@@ -12,6 +12,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
+  (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
+  artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
+  its `pgmig.sum` (and an artifact against its digests), and never written to disk; commands that write
+  to the directory refuse it. Library: the crate feature `remote` (off by default), `open_migrations`,
+  `Error::Remote`, `pgmig_migrate::Dir::in_memory` and `pgmig_lint::lint_migrations`; the new error code
+  is `remote`. A source that starts with `git+...://`, `http://`, `https://` or `oci://` was a path before.
 - Policy rules (DEC-5, #77): `[policy.rules.<name>]` in `pgmig.toml` denies a run by its number of
   statements (`max_statements`) or their kinds (`deny`, `allow`: `drop_*`, `build_index`, ...), always
   or in a time window (`between`, `days`, in UTC). `schema apply`, `schema apply --plan`, `schema

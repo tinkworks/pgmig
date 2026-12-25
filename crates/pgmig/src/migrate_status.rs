@@ -111,7 +111,7 @@ pub fn migrate_status(target: &str, dir: &Path, revisions_schema: &str) -> Resul
 /// [`migrate_status`], with the directory as read (not checked against its sum file) and the
 /// revisions table's rows, hand-edited ones included: what `drift check` replays.
 pub(crate) fn read_status(target: &str, dir: &Path, revisions_schema: &str) -> Result<(MigrateStatus, MigrationDir, Vec<Stored>)> {
-    let d = MigrationDir::open(dir)?;
+    let d = crate::open_migrations(dir)?;
     let mut conn = Conn::connect(target)?;
     let (status, rows) = status_with_conn(&mut conn, &d, revisions_schema)?;
     Ok((status, d, rows))
@@ -342,7 +342,7 @@ pub struct MigrateSet {
 /// at `dir` up to and including `version` (exact version or file name; see the module docs).
 pub fn migrate_set(target: &str, dir: &Path, version: &str, opts: &SetOptions) -> Result<MigrateSet> {
     check_set_options(opts)?;
-    let d = MigrationDir::open(dir)?;
+    let d = crate::open_migrations(dir)?;
     let wanted = wanted_files(&d, version)?;
     let mut conn = Conn::connect(target)?;
     set_with_conn(&mut conn, &d, &wanted, version, opts)

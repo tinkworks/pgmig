@@ -575,7 +575,7 @@ impl From<pgmig_migrate::revisions::Error> for Failure {
 pub fn migrate_apply(target: &str, dir: &Path, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
     // Options first, before the directory is read or any connection is made.
     check_options(opts)?;
-    let dir = MigrationDir::open(dir)?;
+    let dir = crate::open_migrations(dir)?;
     // Checked and split before connecting, as always: a bad sum file, an import or an unsplittable
     // file is reported even when the target cannot be reached.
     let prepared = prepare_all(&dir, opts)?;

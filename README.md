@@ -439,6 +439,41 @@ to do that, a checkpoint at the version before it still works.
 Library: `pgmig::migrate_checkpoint`, `ApplyOptions::checkpoints`, `api::migrate_checkpoint`; embedded
 migrations include a checkpoint like any other file.
 
+### Remote migration directories
+
+Wherever a migration directory is read (`--dir`, `[migrations] dir`, or a state such as `--to`), it can
+be a URL. `migrate apply`, `status`, `set`, `down`, `ls`, `show`, `validate` and `lint`, and `drift
+check`, then run without a checkout:
+
+| from | written as |
+|---|---|
+| a git branch, tag or full commit id | `git+https://github.com/acme/app.git#v1.4.0:db/migrations` |
+| a tar archive, plain or gzipped | `https://example.com/app-1.4.0.tar.gz#app-1.4.0/db/migrations` |
+| an OCI artifact | `oci://ghcr.io/acme/app-migrations:1.4.0` or `oci://...@sha256:<digest>` |
+
+After `#` comes the directory inside, the root when left out; for git the ref comes first (`#main`,
+`#main:db/migrations`, `#:db/migrations` for the default branch). A tag or branch can move between two
+commands: name a commit or a digest to run exactly what you reviewed.
+
+- The directory is fetched once per command and kept in memory. It is checked against its `pgmig.sum` as
+  a directory on disk is. One without any migrations is an error.
+- Commands that write to the directory (`migrate new`, `diff`, `hash`, ...) refuse a remote one, and
+  `migrate lint --git-base` needs one on disk.
+- Git runs the `git` program, so its credential helpers and ssh keys work (`git+ssh://git@host/repo.git`,
+  `git+file:///path`); it never prompts. Files are read as committed, without line-ending conversion.
+- An archive's URL can hold `user:password@` (percent-encoded), sent to that host only. pgmig prints URLs
+  without the user, the password and the query.
+- An OCI artifact's layers are archives, or single files named by their
+  `org.opencontainers.image.title`, as `oras push` makes them. A private registry uses the login in the
+  Docker config file (`auths` in `$DOCKER_CONFIG/config.json`, by default `~/.docker/config.json`);
+  credential helpers are not run.
+- Plain `http` is refused except to this machine. `HTTPS_PROXY` and `NO_PROXY` are honoured, and
+  `SSL_CERT_FILE` names a PEM file of root certificates to trust instead of the bundled ones.
+
+A failure to fetch has error code `remote`. Library: these are paths like any other with the crate
+feature `remote` (off by default; the CLI and the C ABI have it), and `pgmig::open_migrations` opens
+one.
+
 ### Migration directory layouts and `migrate import`
 
 A migration directory holds `<version>_<description>.sql` files directly in the directory plus
