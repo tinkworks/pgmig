@@ -53,6 +53,13 @@ milestones refer to [docs/ROADMAP.md](docs/ROADMAP.md).
 6. **Apply / write.** The declarative workflow executes the plan; the versioned workflow writes it as
    the next migration file and updates the sum file.
 
+Several sources (`Source::Merged`, `SRC-7`) are one desired state: each is executed in the order given
+in the same shadow database, and the result is inspected once, so merging needs no rules of its own
+and a conflict is the server's error. The session's settings and role are reset between them, since
+schema dumps change `search_path`. A database cannot be one of them: it has no SQL to execute. A
+command (`Source::Command`, `SRC-6`) is a program and its arguments, run without a shell; sources are
+read, and commands run, once per state, before the shadow database is opened.
+
 ## Crates
 
 Cargo workspace, `crates/pgmig-*` libraries plus the CLI in `apps/pgmig`, following the layout and
@@ -492,7 +499,7 @@ the plan that would bring the live database back to the expected state, plus a n
 
 ```toml
 shadow = "pgmem"                       # or a DSN
-to = "schema/"                         # the desired state
+to = "schema/"                         # the desired state; an array merges several sources
 exclude = ["public.tmp_*"]
 
 [migrations]

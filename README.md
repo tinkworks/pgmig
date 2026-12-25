@@ -44,6 +44,28 @@ to = "schema/"
 url = "postgres://localhost/app"
 ```
 
+A source can also be a command whose standard output is SQL, such as an ORM's schema dump, and
+several sources merge into one desired state: repeat `--to` (or `--from`, or the `SOURCE` argument),
+or give the key an array:
+
+```bash
+pgmig schema diff --from "$DATABASE_URL" --to 'exec:python manage.py dump_schema' --to extra.sql
+```
+
+```toml
+to = ["exec:python manage.py dump_schema", "extra.sql"]
+```
+
+- `exec:<program> [argument ...]` is split on whitespace outside single or double quotes and run
+  without a shell, in the current directory; for a pipe, write `exec:sh -c '...'`. Its standard error
+  is passed through. A command that fails or prints no SQL statement is an error, never an empty
+  schema. Errors name the program, not its arguments. A `pgmig.toml` with an `exec:` source runs
+  that program, so read the file before using one you did not write.
+- Merged sources (SQL files, migration directories and commands, not databases) run in the order given
+  in one shadow database, so a later one can refer to what an earlier one made; an object two of them
+  make is an error. A file that several of them name or import runs once. `SET search_path` and other
+  session settings do not carry over to the next source.
+
 `--shadow <url>` runs SQL files in an empty real Postgres database instead of pgmem (for
 extensions pgmem doesn't have).
 

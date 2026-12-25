@@ -37,6 +37,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- External schema commands and merged sources (SRC-6, SRC-7, #74). `exec:<program> [argument ...]`
+  is a source wherever one is accepted: its standard output is the SQL, for an ORM's schema dump. It
+  runs without a shell; failing or printing no SQL statement is an error (code `command`). `--to`,
+  `--from` and the `SOURCE` argument can be repeated, and `to` and `from` in `pgmig.toml` can be
+  arrays, to merge SQL files, migration directories and commands, in order, into one state. Library:
+  `Source::Command`, `Source::Merged`, `Source::parse_all`, `Error::Command`.
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
   step back to an earlier version) on the caller's connection, under the same advisory lock as
   `apply`, so a service that embeds its migrations can apply, read status and fix its history over
@@ -54,6 +60,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
   `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.
   With `default-features = false` neither pulls rustls, `ring`, tokio-rustls or webpki-roots:

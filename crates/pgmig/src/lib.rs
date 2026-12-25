@@ -3,7 +3,8 @@
 //!
 //! [`Source`] and [`ShadowSpec`] serialize adjacently tagged, like the changes of a plan:
 //! `{"kind": "sql", "data": "schema/"}`, `{"kind": "migrations", "data": "migrations/"}`,
-//! `{"kind": "database", "data": "postgres://..."}`, `{"kind": "pgmem"}`,
+//! `{"kind": "database", "data": "postgres://..."}`, `{"kind": "command", "data": ["python",
+//! "dump_schema.py"]}`, `{"kind": "merged", "data": [<source>, ...]}`, `{"kind": "pgmem"}`,
 //! `{"kind": "postgres", "data": "host=..."}`.
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ pub mod migrate_status;
 pub mod same_views;
 pub mod saved_plan;
 mod schema_migrations;
+mod source;
 pub mod verify;
 
 pub use clean::{Kept, SchemaClean, clean_confirmed, clean_desired, schema_plan_clean};
@@ -72,6 +74,7 @@ pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as Pla
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+use source::Prepared;
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +224,10 @@ pub enum Error {
     /// `migrate edit` or `--edit`: the editor could not be run or failed.
     #[error("editor `{command}`: {reason}")]
     Editor { command: String, reason: String },
+    /// A [`Source::Command`] could not be run, failed, or printed no SQL. `command` names the
+    /// program only: its arguments may hold a password.
+    #[error("{command}: {reason}")]
+    Command { command: String, reason: String },
     /// `migrate apply` onto a database without history that already holds objects.
     #[error(
         "the database has no migration history but already holds {count} object{} ({}{}): pass --baseline <version> to record the migrations up to that version as applied without running them (write a baseline file with `pgmig migrate baseline`), or --allow-dirty to apply every migration onto it anyway",
@@ -441,7 +448,8 @@ fn concurrent_index_name(statement: &str) -> Option<String> {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A schema state: SQL files describing it, or a live database.
+/// A schema state: SQL describing it (files, a command's output, or several of them merged), or a
+/// live database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
@@ -453,18 +461,40 @@ pub enum Source {
     Migrations(PathBuf),
     /// A connection string (URL or key/value).
     Database(String),
+    /// A program and its arguments whose standard output is SQL (a schema dump of an ORM, say). It
+    /// is run without a shell, in the current directory, with no standard input, each time a state
+    /// is loaded from it. A program that fails or prints no statement is an error, never an empty
+    /// state.
+    Command(Vec<String>),
+    /// Several sources executed in this order in one shadow database: SQL files, migration
+    /// directories and commands, but no database. A file more than one of them names or imports is
+    /// executed once, where it is first needed, and each source starts with the session's own
+    /// settings (`search_path`, role), whatever the one before it set.
+    Merged(Vec<Source>),
 }
 
 impl Source {
-    /// URLs and key/value connection strings are databases; a directory holding a sum file
-    /// ([`SUM_FILE`]) is a migration directory; anything else is a path to SQL files.
+    /// `exec:<program> [argument ...]` is a command, split on whitespace outside single or double
+    /// quotes (no escapes, no expansion: there is no shell); URLs and key/value connection strings
+    /// are databases; a directory holding a sum file ([`SUM_FILE`]) is a migration directory;
+    /// anything else is a path to SQL files (`./exec:x` for a file named like a command).
     pub fn parse(s: &str) -> Source {
-        if s.starts_with("postgres://") || s.starts_with("postgresql://") || s.contains('=') {
+        if let Some(command) = s.strip_prefix(source::EXEC_PREFIX) {
+            Source::Command(source::split_words(command))
+        } else if s.starts_with("postgres://") || s.starts_with("postgresql://") || s.contains('=') {
             Source::Database(s.to_owned())
         } else if Path::new(s).join(SUM_FILE).is_file() {
             Source::Migrations(PathBuf::from(s))
         } else {
             Source::Sql(PathBuf::from(s))
+        }
+    }
+
+    /// [`Source::parse`] of each string: one is that source, several are [`Source::Merged`].
+    pub fn parse_all<S: AsRef<str>>(sources: &[S]) -> Source {
+        match sources {
+            [one] => Source::parse(one.as_ref()),
+            many => Source::Merged(many.iter().map(|s| Source::parse(s.as_ref())).collect()),
         }
     }
 }
@@ -678,32 +708,25 @@ impl Loaded {
 
 /// [`load_model`], keeping the connection open.
 fn open_model(source: &Source, shadow: &ShadowSpec) -> Result<(Model, Loaded)> {
-    open_model_hinted(source, shadow).map(|(model, loaded, _)| (model, loaded))
+    open_model_hinted(source, shadow).map(|o| (o.model, o.loaded))
+}
+
+/// What [`open_model_hinted`] opened.
+struct Opened {
+    model: Model,
+    loaded: Loaded,
+    /// The rename hints of its files, checked before anything ran.
+    hints: Vec<hints::Hint>,
+    /// The source as read, to execute again without reading it (or running its commands) again.
+    prepared: Prepared,
 }
 
 /// [`open_model`], and the rename hints of the files (none for a source that is not SQL files).
-fn open_model_hinted(source: &Source, shadow: &ShadowSpec) -> Result<(Model, Loaded, Vec<hints::Hint>)> {
-    let (mut loaded, hints) = match source {
-        Source::Database(dsn) => (Loaded::Database(Conn::connect(dsn)?), Vec::new()),
-        Source::Sql(path) => {
-            let (sh, hints) = load_sql(path, shadow)?;
-            (Loaded::Shadow(sh), hints)
-        }
-        Source::Migrations(path) => (Loaded::Shadow(replay(&open_checked(path)?, shadow)?), Vec::new()),
-    };
-    Ok((inspect(loaded.conn())?, loaded, hints))
-}
-
-/// Execute the SQL files at `path` in a fresh shadow database, one statement at a time so an
-/// error points at its statement. Returns their rename hints, which are checked before anything runs.
-fn load_sql(path: &Path, shadow: &ShadowSpec) -> Result<(Shadow, Vec<hints::Hint>)> {
-    let files = files::load_files(path)?;
-    let hints = hints::collect(&files)?;
-    let mut sh = shadow.open()?;
-    for loaded in files {
-        exec_file(sh.conn(), &loaded.path, &loaded.file)?;
-    }
-    Ok((sh, hints))
+fn open_model_hinted(source: &Source, shadow: &ShadowSpec) -> Result<Opened> {
+    let prepared = Prepared::new(source)?;
+    let hints = prepared.hints()?;
+    let (model, loaded) = prepared.open(shadow)?;
+    Ok(Opened { model, loaded, hints, prepared })
 }
 
 /// Execute a split file's statements one at a time, so an error points at its statement in `path`.
@@ -1098,10 +1121,10 @@ fn migrate_diff_at(
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
         (clean::with_needs(&full, &a), a, verify_shadow)
     };
-    let (full, loaded, hints) = open_model_hinted(to, shadow)?;
+    let Opened { model: full, loaded, hints, prepared } = open_model_hinted(to, shadow)?;
     let b = opts.managed(&full);
     let names = opts.qualified_plan_options();
-    let desired = hints::Desired { source: to, full: &full, shadow, opts };
+    let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
     let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
@@ -1353,10 +1376,16 @@ pub(crate) fn check_no_imports(dir: &MigrationDir) -> Result<()> {
 /// runs it ([`migrate_apply::run_file`]).
 fn replay(dir: &MigrationDir, shadow: &ShadowSpec) -> Result<Shadow> {
     let mut sh = shadow.open()?;
-    for f in dir.files() {
-        migrate_apply::run_file(sh.conn(), &dir.path.join(&f.name), &split_migration(dir, f)?)?;
-    }
+    replay_into(sh.conn(), dir)?;
     Ok(sh)
+}
+
+/// [`replay`] in a shadow database that is already open.
+fn replay_into(conn: &mut Conn, dir: &MigrationDir) -> Result<()> {
+    for f in dir.files() {
+        migrate_apply::run_file(conn, &dir.path.join(&f.name), &split_migration(dir, f)?)?;
+    }
+    Ok(())
 }
 
 /// A migration file of `dir`, split into statements, without its assertions.
@@ -1377,14 +1406,15 @@ fn replay_or_empty(dir: Option<&MigrationDir>, shadow: &ShadowSpec) -> Result<Sh
     }
 }
 
-/// `schema validate`: load SQL files into the shadow database and report the first error.
+/// `schema validate`: load SQL files (or any source but a database) into the shadow database and report the first error.
 /// A database source has nothing to load and is rejected.
 pub fn schema_validate(source: &Source, shadow: &ShadowSpec) -> Result<()> {
-    match source {
-        Source::Database(_) => Err(Error::NotSql),
-        Source::Sql(path) => load_sql(path, shadow).map(drop),
-        Source::Migrations(path) => replay(&open_checked(path)?, shadow).map(drop),
+    if let Source::Database(_) = source {
+        return Err(Error::NotSql);
     }
+    let prepared = Prepared::new(source)?;
+    prepared.hints()?;
+    prepared.load(shadow).map(drop)
 }
 
 /// `schema diff`: the plan that turns `from` into `to`, for the objects `opts` manages, without the
@@ -1438,10 +1468,10 @@ fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &O
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
-    let (full, loaded, hints) = open_model_hinted(to, shadow)?;
+    let Opened { model: full, loaded, hints, prepared } = open_model_hinted(to, shadow)?;
     let b = opts.managed(&full);
     let from_fingerprint = pgmig_model::fingerprint(&a);
-    let desired = hints::Desired { source: to, full: &full, shadow, opts };
+    let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
     let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     let plan = plan_with(&changes, names)?;
@@ -1565,7 +1595,7 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let full = without_schema(&inspect(&mut conn)?, &opts.revisions_schema);
     drop(conn);
     let current = clean::with_needs(&full, &opts.managed(&full));
-    let (to, _, hints) = open_model_hinted(desired, shadow)?;
+    let Opened { model: to, hints, .. } = open_model_hinted(desired, shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
 }
@@ -1782,6 +1812,11 @@ mod tests {
         assert_eq!(Source::parse("schema.sql"), Source::Sql("schema.sql".into()));
         assert_eq!(Source::parse("postgres://localhost/db"), Source::Database("postgres://localhost/db".into()));
         assert_eq!(Source::parse("host=localhost user=me"), Source::Database("host=localhost user=me".into()));
+        let command = |words: &[&str]| Source::Command(words.iter().map(|w| (*w).to_owned()).collect());
+        assert_eq!(Source::parse("exec:dump --url 'host=a user=b'"), command(&["dump", "--url", "host=a user=b"]));
+        assert_eq!(Source::parse("./exec:dump"), Source::Sql("./exec:dump".into()));
+        assert_eq!(Source::parse_all(&["a.sql"]), Source::Sql("a.sql".into()));
+        assert_eq!(Source::parse_all(&["exec:dump", "a.sql"]), Source::Merged(vec![command(&["dump"]), Source::Sql("a.sql".into())]));
         // A directory without a sum file is SQL; with one it is a migration directory.
         let dir = std::env::temp_dir().join(format!("pgmig-source-parse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
