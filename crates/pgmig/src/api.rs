@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
-    ImportedMigration, Kept, MigrateApplyReport, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet,
-    MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source,
-    Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase,
+    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions,
+    ShadowSpec, Skipped, Source, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -317,8 +317,8 @@ impl MigrateHashResponse {
 pub struct MigrateValidateRequest {
     /// The migration directory.
     pub dir: PathBuf,
-    /// Also replay every migration in order into this shadow database. `None` checks only the sum
-    /// file.
+    /// Also replay every migration in order into this shadow database, and compare each checkpoint
+    /// with the replay. `None` checks only the sum file and that no checkpoint is stale.
     #[serde(default)]
     pub shadow: Option<ShadowSpec>,
 }
@@ -546,6 +546,22 @@ pub struct MigrateRebaseRequest {
 }
 
 pub type MigrateRebaseResponse = MigrateRebase;
+
+/// `migrate checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateCheckpointRequest {
+    /// The migration directory.
+    pub dir: PathBuf,
+    /// The last migration to cover: its version or file name, exactly. `None` is the newest.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Where the migrations are replayed and the checkpoint is compared with them.
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+}
+
+pub type MigrateCheckpointResponse = MigrateCheckpoint;
 
 /// `migrate baseline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,6 +792,12 @@ pub enum ErrorCode {
     MigrationAmbiguous,
     /// `migrate rm` or `rebase` of a file the target's revisions table records, without `force`.
     MigrationApplied,
+    /// `migrate validate`: a migration a checkpoint covers was edited, added or removed since.
+    CheckpointStale,
+    /// A checkpoint would not make, or does not make, what replaying its migrations makes.
+    CheckpointMismatch,
+    /// `migrate edit`, `rm` or `rebase` of a migration a checkpoint covers.
+    CheckpointCovers,
     /// The editor of `migrate edit` could not be run or failed.
     Editor,
     /// `migrate apply` onto a database without history that already holds objects, without
@@ -855,6 +877,9 @@ impl ErrorCode {
             ErrorCode::MigrationNotFound => "migration_not_found",
             ErrorCode::MigrationAmbiguous => "migration_ambiguous",
             ErrorCode::MigrationApplied => "migration_applied",
+            ErrorCode::CheckpointStale => "checkpoint_stale",
+            ErrorCode::CheckpointMismatch => "checkpoint_mismatch",
+            ErrorCode::CheckpointCovers => "checkpoint_covers",
             ErrorCode::Editor => "editor",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
@@ -1038,6 +1063,10 @@ impl From<&Error> for ApiError {
                 pgmig_migrate::Error::InMemory { .. } => err(ErrorCode::Usage),
             },
             Error::MigrationApplied { path, .. } => err(ErrorCode::MigrationApplied).at(path, None),
+            Error::CheckpointStale { path, .. } => err(ErrorCode::CheckpointStale).at(path, None),
+            Error::CheckpointMismatch { path, .. } => err(ErrorCode::CheckpointMismatch).at(path, None),
+            Error::CheckpointUnreadable(_) => err(ErrorCode::Shadow),
+            Error::CheckpointCovers { path, .. } => err(ErrorCode::CheckpointCovers).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
@@ -1258,7 +1287,9 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationImport { .. }
         | Error::Directive { .. }
         | Error::Migrate(_)
-        | Error::Checksum(_) => true,
+        | Error::Checksum(_)
+        | Error::CheckpointStale { .. }
+        | Error::CheckpointMismatch { .. } => true,
         Error::NotSql
         | Error::MigrationDescription { .. }
         | Error::MigrationDirChanged { .. }
@@ -1278,6 +1309,8 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationStep { .. }
         | Error::MigrationRecord { .. }
         | Error::MigrationApplied { .. }
+        | Error::CheckpointUnreadable(_)
+        | Error::CheckpointCovers { .. }
         | Error::Editor { .. }
         | Error::DirtyDatabase { .. }
         | Error::SchemaMigrationsDirty { .. }
@@ -1408,6 +1441,11 @@ pub fn migrate_rm(req: &MigrateRmRequest) -> Result<MigrateRmResponse, ApiError>
 /// [`crate::migrate_rebase`].
 pub fn migrate_rebase(req: &MigrateRebaseRequest) -> Result<MigrateRebaseResponse, ApiError> {
     Ok(crate::migrate_rebase(&req.dir, &req.migrations, &req.guard)?)
+}
+
+/// [`crate::migrate_checkpoint`].
+pub fn migrate_checkpoint(req: &MigrateCheckpointRequest) -> Result<MigrateCheckpointResponse, ApiError> {
+    Ok(crate::migrate_checkpoint(&req.dir, req.version.as_deref(), &req.shadow)?)
 }
 
 /// [`crate::migrate_baseline`].
@@ -1795,6 +1833,9 @@ mod tests {
             MigrationNotFound,
             MigrationAmbiguous,
             MigrationApplied,
+            CheckpointStale,
+            CheckpointMismatch,
+            CheckpointCovers,
             Editor,
             DirtyDatabase,
             SchemaMigrationsDirty,
@@ -1920,6 +1961,10 @@ mod tests {
         assert_eq!(req.options, SetOptions { force: true, ..SetOptions::default() });
         round_trip(&req);
         assert!(serde_json::from_str::<MigrateSetRequest>(r#"{"target":"h","dir":"m","version":"2","force":true}"#).is_err());
+        let req: MigrateCheckpointRequest = serde_json::from_str(r#"{"dir":"m"}"#).expect("request");
+        assert_eq!((req.version.as_deref(), &req.shadow), (None, &ShadowSpec::Pgmem));
+        round_trip(&req);
+        assert!(ApplyOptions::default().checkpoints);
         let req: MigrateBaselineRequest = serde_json::from_str(r#"{"dir":"m","name":"base","target":"host=a"}"#).expect("request");
         assert_eq!(req.options, Options::default());
         round_trip(&req);

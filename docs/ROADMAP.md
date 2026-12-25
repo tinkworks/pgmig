@@ -64,7 +64,7 @@ plans are verified against real Postgres with the lock table test.
 
 - `pgmig-ffi` and `bindings/go` with prebuilt static libraries per platform. (LIB-2)
 - Saved plans with fingerprint check. (DEC-4)
-- Computed down migrations (done, MIG-15), checkpoints, pre-migration assertions. (MIG-16, MIG-17)
+- Computed down migrations (done, MIG-15), checkpoints (done, MIG-16), pre-migration assertions. (MIG-16, MIG-17)
 - Rename hints, external schema commands, merged sources. (DIF-15, SRC-6, SRC-7)
 - First tagged release with prebuilt CLI binaries (needs the release tooling decision in DESIGN.md).
 

@@ -404,6 +404,41 @@ fn baseline_status_and_set() {
 }
 
 #[test]
+fn checkpoint_then_apply_to_a_new_database() {
+    let d = Dir::new(&[("1_users.sql", USERS), ("2_name.sql", "ALTER TABLE users ADD COLUMN name text;\n")]);
+    assert_eq!(pgmig(&["migrate", "hash", "--dir", &d.arg()]).status.code(), Some(0));
+    let run = |args: &[&str]| {
+        let (shadow, _keep) = shadow_arg();
+        pgmig(&[args, &["--dir", &d.arg(), "--shadow", &shadow]].concat())
+    };
+    let v = parse(&run(&["migrate", "checkpoint", "--format", "json"]));
+    assert_eq!((v["version"].as_str(), v["covers"].as_array().map(Vec::len)), (Some("2"), Some(2)), "{v}");
+    let out = run(&["migrate", "validate"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = pgmig(&["migrate", "ls", "--dir", &d.arg()]);
+    assert!(stderr(&out).contains("checkpoint: 2_name.checkpoint.sql"), "{}", stderr(&out));
+
+    let db = TestDb::new();
+    let out = pgmig(&["migrate", "apply", "--url", &db.conninfo, "--dir", &d.arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "2_name.checkpoint.sql (checkpoint: 2 migrations recorded as applied, not run)\n");
+    assert!(!stderr(&out).contains("nothing to apply"), "{}", stderr(&out));
+    let out = pgmig(&["migrate", "status", "--url", &db.conninfo, "--dir", &d.arg(), "--exit-code"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+
+    let db = TestDb::new();
+    let v = parse(&pgmig(&["migrate", "apply", "--no-checkpoint", "--url", &db.conninfo, "--dir", &d.arg(), "--format", "json"]));
+    assert_eq!((v["applied"].as_u64(), v["checkpoint"].is_null()), (Some(2), true), "{v}");
+
+    // What would be lost is an error with its code, and nothing is written.
+    std::fs::write(d.0.join("3_seed.sql"), "INSERT INTO users VALUES (1);\n").expect("write");
+    assert_eq!(pgmig(&["migrate", "hash", "--dir", &d.arg()]).status.code(), Some(0));
+    let out = run(&["migrate", "checkpoint", "--format", "json"]);
+    assert_eq!((out.status.code(), parse(&out)["code"].as_str()), (Some(1), Some("checkpoint_mismatch")));
+    assert!(!d.0.join("3_seed.checkpoint.sql").exists());
+}
+
+#[test]
 fn diff_verify_checks_the_migration_before_writing_it() {
     let t = Dir::new(&[("schema.sql", SCHEMA)]);
     let dir = t.0.join("migrations");

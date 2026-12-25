@@ -318,6 +318,29 @@ it back). Otherwise `schema apply` against a migrated database would drop the ta
    pooler.
 4. Emit a structured report (`MIG-22`).
 
+### Checkpoints
+
+`migrate checkpoint [version]` writes `<version>_<description>.checkpoint.sql`: `schema inspect` of the
+directory replayed up to that version. It is not a migration (`Dir::files` leaves it out), so replay,
+lint, drift and down never see it; only `migrate apply` on a new database does.
+
+- **Pinned.** The sum file lists it right after the migration of its version, chained like any file.
+  Its first line, `-- pgmig:checkpoint h1:<hash>`, is the chained hash of the migrations it covers
+  (checkpoints left out), so a change to one of them makes it stale. A stale checkpoint is never
+  used, and replaying is always correct, so `apply` warns and replays; `validate` fails.
+- **Checked.** Before it is written (and by `validate --shadow`) it runs in a fresh shadow database,
+  which must equal the replay: the model, the facts `migrate down` compares (owners, privileges, row
+  security, policies, triggers, rules), other catalogs the model leaves out, a digest of each table's rows and each
+  sequence's position. When writing, a statement of a kind that is not modelled refuses it as well,
+  since a shadow need not show its effect. Rows are not copied into a checkpoint: values computed by a
+  migration (`now()`, a random key) would be frozen in a file and shared by every database.
+- **Used** when there is no history, no object, and the inspected model is that of an empty database
+  (a schema or extension already there may be what an `IF NOT EXISTS` allows for), and the current
+  schema is `public`, where the shadow put unqualified names. The newest one within the limit wins.
+- **Recorded** as a row per covered migration, kind 2, with the migration's own hash, inserted in the
+  checkpoint's transaction. The history then reads as after a replay, so status, drift, down, set and
+  the execution order need no special case, and a failure leaves no row and no object.
+
 ### Existing databases, status and set
 
 `migrate baseline <name> --url <db>` adopts a database that predates pgmig: it writes `schema

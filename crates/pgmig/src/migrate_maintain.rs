@@ -8,6 +8,10 @@
 //! With a target database, `rm` and `rebase` refuse a file its revisions table records (applied or
 //! started), unless forced: the database's history would then name a file that no longer exists.
 //! The target is only read: a database without a revisions table has applied nothing.
+//!
+//! A migration a checkpoint covers is not edited, removed or moved until the checkpoint is removed
+//! ([`Error::CheckpointCovers`]): it would be stale. `show`, `edit` and `rm` take a checkpoint by its
+//! file name.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -73,6 +77,18 @@ pub struct MigrateLs {
     pub files: Vec<ListedMigration>,
     /// Versions the target records that have no file; empty without a target.
     pub missing: Vec<MissingRevision>,
+    /// The checkpoints, in version order.
+    pub checkpoints: Vec<ListedCheckpoint>,
+}
+
+/// A checkpoint of [`migrate_ls`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedCheckpoint {
+    /// The file name.
+    pub file: String,
+    pub version: String,
+    /// Why it does not stand for the migrations up to its version, and is not used; null when it does.
+    pub stale: Option<String>,
 }
 
 /// `migrate ls`: the migrations of the directory at `dir` in order and, with a `target`, what its
@@ -107,7 +123,16 @@ pub fn migrate_ls(dir: &Path, target: Option<&str>, revisions_schema: &str) -> R
         .filter(|r| !has_file(&r.version))
         .map(|r| MissingRevision { version: r.version.clone(), description: r.description.clone() })
         .collect();
-    Ok(MigrateLs { dir: dir.to_owned(), files, missing })
+    let checkpoints = d
+        .checkpoints()
+        .iter()
+        .map(|c| ListedCheckpoint {
+            file: c.name.clone(),
+            version: c.version.clone(),
+            stale: d.checkpoint_covers(c).err().map(|e| e.to_string()),
+        })
+        .collect();
+    Ok(MigrateLs { dir: dir.to_owned(), files, missing, checkpoints })
 }
 
 /// The revisions table of `target` and its rows; `None` when there is no table. Never writes.
@@ -166,6 +191,7 @@ pub fn migrate_edit(dir: &Path, migration: &str, editor: &[String]) -> Result<Mi
     }
     let (_lock, d) = open_validated(dir)?;
     let f = d.find(migration)?.clone();
+    crate::checkpoint::check_not_covered(&d, &f)?;
     let file = d.path.join(&f.name);
     crate::edit::launch(editor, &file, &format!("{} was not rehashed", file.display()))?;
     let (now, _) = pgmig_migrate::maintain::rehash_file(&d, &f.name)?;
@@ -225,7 +251,9 @@ pub struct MigrateRm {
 pub fn migrate_rm(dir: &Path, migration: &str, guard: &Guard) -> Result<MigrateRm> {
     let (_lock, d) = open_validated(dir)?;
     let f = d.find(migration)?;
-    let recorded = !guard.check(&d, &[f])?.is_empty();
+    crate::checkpoint::check_not_covered(&d, f)?;
+    // No history names a checkpoint, only the migrations it covers.
+    let recorded = !pgmig_migrate::is_checkpoint_file(&f.name) && !guard.check(&d, &[f])?.is_empty();
     pgmig_migrate::maintain::remove(&d, &f.name)?;
     Ok(MigrateRm { file: d.path.join(&f.name), version: f.version.clone(), sum_file: d.sum_path(), recorded })
 }
@@ -269,6 +297,9 @@ fn migrate_rebase_at(dir: &Path, migrations: &[String], guard: &Guard, now: Syst
     let mut names: Vec<&str> = Vec::new();
     for m in migrations {
         let name = d.find(m)?.name.as_str();
+        if pgmig_migrate::is_checkpoint_file(name) {
+            return Err(Error::Options(format!("{name} is a checkpoint: it stands for the migrations up to its version and cannot move")));
+        }
         if !names.contains(&name) {
             names.push(name);
         }
@@ -276,6 +307,9 @@ fn migrate_rebase_at(dir: &Path, migrations: &[String], guard: &Guard, now: Syst
     validate_rebase(&d, &names)?;
     let files: Vec<&pgmig_migrate::File> = d.files().iter().filter(|f| names.contains(&f.name.as_str())).collect();
     guard.check(&d, &files)?;
+    if !pgmig_migrate::maintain::rebase_moves(&d, &names, now).is_empty() {
+        files.iter().try_for_each(|f| crate::checkpoint::check_not_covered(&d, f))?;
+    }
     let (moves, _) = pgmig_migrate::maintain::rebase(&d, &names, now)?;
     let moved = moves
         .into_iter()
