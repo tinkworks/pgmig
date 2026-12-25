@@ -14,6 +14,7 @@ mod embedded;
 mod extensions;
 mod filters;
 mod fingerprint;
+mod fmt;
 mod fork;
 mod functions;
 mod generated;
