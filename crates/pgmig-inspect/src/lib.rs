@@ -594,7 +594,7 @@ fn inspect_views(
          JOIN pg_class rc ON d.refclassid = 'pg_class'::regclass AND rc.oid = d.refobjid \
          JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
          LEFT JOIN pg_attribute a ON a.attrelid = rc.oid AND a.attnum = d.refobjsubid \
-         WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} AND rc.relkind IN ('r', 'p', 'v', 'm', 'S') \
+         WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} AND rc.relkind IN ('r', 'p', 'v', 'm', 'S', 'c') \
            AND rc.oid <> c.oid /* PostgreSQL 15 records a normal dependency of a view's rule on itself */ \
            AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(rn.nspname, 3) <> 'pg_' \
          ORDER BY 1, 2, 4, 5"
@@ -606,13 +606,14 @@ fn inspect_views(
         add_dependency(model, &view, dep, column);
     }
     let types = format!(
-        "SELECT n.nspname, c.relname, tn.nspname, t.typname \
+        "SELECT n.nspname, c.relname, tn.nspname, COALESCE(te.typname, t.typname) \
          FROM pg_rewrite r \
          JOIN pg_class c ON c.oid = r.ev_class \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
          JOIN pg_type t ON d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid \
-         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+         LEFT JOIN pg_type te ON te.typarray = t.oid \
+         JOIN pg_namespace tn ON tn.oid = COALESCE(te.typnamespace, t.typnamespace) \
          WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} \
            AND tn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(tn.nspname, 3) <> 'pg_' \
          ORDER BY 1, 2, 4"
@@ -720,6 +721,7 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
             sql_body: row.get(18).cloned().flatten().as_deref() == Some("t"),
             comment: row.get(15).cloned().flatten(),
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         by_oid.insert(oid, (procedure, routine));
     }
@@ -780,6 +782,7 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
         let dep = QualName::new(text(&row, 1, what)?, text(&row, 2, what)?);
         add_routine_dependency(routine, dep);
     }
+    inspect_routine_bodies(conn, &mut by_oid)?;
     let what = "column default functions";
     let default_functions = format!(
         "SELECT n.nspname, c.relname, a.attname, d.refobjid::text \
@@ -855,6 +858,51 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
     }
     Ok(())
 }
+
+/// What the SQL-standard bodies (and argument defaults) of the routines in `by_oid` use: relations
+/// with their columns, and other routines. Postgres records nothing of a body in a string.
+fn inspect_routine_bodies(conn: &mut Conn, by_oid: &mut BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let what = "routine relations";
+    let owned = not_owned_by_extension("pg_proc", "p.oid");
+    let relations = format!(
+        "SELECT p.oid::text, rn.nspname, rc.relname, a.attname \
+         FROM pg_depend d \
+         JOIN pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_class rc ON d.refclassid = 'pg_class'::regclass AND rc.oid = d.refobjid \
+         JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+         LEFT JOIN pg_attribute a ON a.attrelid = rc.oid AND a.attnum = d.refobjsubid \
+         WHERE {USER_SCHEMA} AND {owned} AND p.prokind IN ('f', 'p') AND rc.relkind IN ('r', 'p', 'v', 'm', 'S', 'c') \
+           AND rn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(rn.nspname, 3) <> 'pg_' \
+         ORDER BY 1, 2, 3, d.refobjsubid"
+    );
+    for row in run(conn, what, &relations)? {
+        let Some((_, routine)) = by_oid.get_mut(&text(&row, 0, what)?) else { continue };
+        let name = QualName::new(text(&row, 1, what)?, text(&row, 2, what)?);
+        merge_dependency(&mut routine.dependencies, name, row.get(3).cloned().flatten());
+    }
+    let what = "routine calls";
+    let calls = format!(
+        "SELECT DISTINCT p.oid::text, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE d.refclassid = 'pg_proc'::regclass AND d.refobjid <> p.oid \
+           AND {USER_SCHEMA} AND {owned} AND p.prokind IN ('f', 'p') \
+         ORDER BY 1, 2"
+    );
+    for row in run(conn, what, &calls)? {
+        let Some(called) = by_oid.get(&text(&row, 1, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some((_, routine)) = by_oid.get_mut(&text(&row, 0, what)?) {
+            routine.routine_dependencies.push(called);
+        }
+    }
+    for (_, routine) in by_oid.values_mut() {
+        routine.routine_dependencies.sort();
+    }
+    Ok(())
+}
+
 fn add_routine_dependency(routine: &mut Routine, name: QualName) {
     if !routine.dependencies.iter().any(|d| d.name == name) {
         routine.dependencies.push(Dependency { name, columns: Vec::new() });
@@ -871,6 +919,11 @@ fn add_dependency(model: &mut Model, view: &QualName, dep: QualName, column: Opt
             None => return,
         },
     };
+    merge_dependency(dependencies, dep, column);
+}
+
+/// Adds `dep` (and a referenced column, when known) to `dependencies`, once each.
+fn merge_dependency(dependencies: &mut Vec<Dependency>, dep: QualName, column: Option<String>) {
     if let Some(existing) = dependencies.iter_mut().find(|d| d.name == dep) {
         if let Some(column) = column
             && !existing.columns.contains(&column)

@@ -366,23 +366,6 @@ impl Schema {
         out.sort_by_key(|(k, _)| (k.len(), *k));
         out
     }
-
-    /// What the view `key` reads, through other views too.
-    fn read_by(&self, key: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut next = vec![key.to_owned()];
-        while let Some(k) = next.pop() {
-            if let Some(Obj::View(v)) = self.objs.get(&k) {
-                let with = if let Shape::Join { with, .. } = &v.shape { Some(with) } else { None };
-                for r in [Some(&v.from), with].into_iter().flatten() {
-                    if out.insert(r.clone()) {
-                        next.push(r.clone());
-                    }
-                }
-            }
-        }
-        out
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1725,18 +1708,6 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // A dependent of a column whose type changes (here a view) is not dropped and recreated, nor is one of
-    // a view that is, or a materialized view of an enum that is; and the cycle of a view that is replaced
-    // while an enum its columns use is recreated.
-    Known {
-        issue: "tinkworks/pgmig#45",
-        on: On::Both,
-        matches: |f, pair| {
-            f.detail.starts_with("cannot alter type of a column used by a view or rule")
-                || view_stays_in_the_way(f, pair)
-                || cycle(f).is_some_and(|c| c.contains("CREATE OR REPLACE VIEW ") && c.contains("_pgmig_new AS ENUM "))
-        },
-    },
     // A type change with no cast between the types is planned as `USING col::type`, or without
     // `USING` when the old type's schema is gone.
     Known {
@@ -1836,49 +1807,6 @@ const KNOWN: &[Known] = &[
 fn owned_by_identity(s: &Schema, sq: &Sequence) -> bool {
     let owner = Render { s, out: String::new() }.sequence_owner(sq);
     owner.and_then(|(t, c)| s.table(t)?.cols.iter().find(|x| &x.name == c)).is_some_and(|c| Render::identity(c).is_some())
-}
-
-/// Whether the plan drops a view that another view of `from` reads and leaves that one alone (with
-/// `CASCADE` it is gone then) or only replaces it (a cycle), or recreates an enum in a schema with a
-/// materialized view.
-fn view_stays_in_the_way(f: &Failure, pair: &(Schema, Schema)) -> bool {
-    let views = pair.0.views();
-    let plan = cycle(f).map_or_else(|| f.plan.clone(), |c| c.replace("; ", "\n"));
-    let dropped = |k: &str, v: &View| {
-        let name = q(v.schema, k);
-        plan.lines().any(|l| {
-            l.starts_with("DROP ")
-                && l.contains("VIEW ")
-                && l.trim_end_matches(';').trim_end_matches(" CASCADE").ends_with(&format!(" {name}"))
-        })
-    };
-    // The views the plan drops and forgot what reads them, by key.
-    let forgot = |wanted: &str| {
-        views.iter().any(|(k, v)| {
-            (wanted.is_empty() || *k == wanted)
-                && dropped(k, v)
-                && views.iter().any(|(reader, r)| pair.0.read_by(reader).contains(*k) && !dropped(reader, r))
-        })
-    };
-    let first = f.detail.lines().next().unwrap_or("");
-    match f.stage {
-        "plan" => cycle(f).is_some() && plan.contains("CREATE OR REPLACE VIEW ") && forgot(""),
-        "left to change" => {
-            plan.contains(" CASCADE;") && first.split(", ").all(|c| ["CreateView", "CreateMaterializedView"].contains(&c)) && forgot("")
-        }
-        "apply" if first.contains(" because other objects depend on it") => {
-            let view = first.strip_prefix("cannot drop view ").or_else(|| first.strip_prefix("cannot drop materialized view "));
-            match view.and_then(|l| l.split_whitespace().next()) {
-                Some(name) => forgot(name.rsplit('.').next().unwrap_or(name)),
-                None => {
-                    first.starts_with("cannot drop type ")
-                        && plan.contains("_pgmig_new RENAME TO ")
-                        && views.iter().any(|(_, v)| v.materialized)
-                }
-            }
-        }
-        _ => false,
-    }
 }
 
 /// The statements of the cycle a plan failed with.
@@ -2607,49 +2535,13 @@ mod tests {
         );
         let pair = (s, Schema::default());
         assert_eq!(known_issue(&cycle, &pair), Some("tinkworks/pgmig#251"));
-        // Nor is another cycle in a schema that has one, and a view in a cycle is not enough for #45.
+        // Nor is another cycle in a schema that has one, or a cycle with a view.
         for other in [
             "ALTER TABLE public.t2 ADD CONSTRAINT x; ALTER TABLE public.t2 ADD CONSTRAINT y",
             "CREATE VIEW public.v1 AS SELECT c FROM public.t1",
         ] {
             assert_eq!(known_issue(&fail("plan", format!("the changes depend on each other in a cycle: {other}"), ""), &pair), None);
         }
-    }
-
-    /// A view the plan cannot drop is #45 only when a view that reads it is one the plan leaves.
-    #[test]
-    fn a_view_in_the_way_is_a_known_failure_only_when_the_plan_forgot_it() {
-        let view = |from: &str| {
-            Obj::View(View {
-                schema: "public",
-                materialized: false,
-                barrier: false,
-                from: from.into(),
-                shape: Shape::Columns,
-                cols: vec!["c1".into()],
-                filter: false,
-            })
-        };
-        let mut s = Schema::default();
-        s.objs.insert("v1".into(), view("t1"));
-        s.objs.insert("v2".into(), view("v1"));
-        let pair = (s, Schema::default());
-        let failure = |plan: &str| fail("apply", "cannot drop view v1 because other objects depend on it (SQLSTATE 2BP01)", plan);
-        assert_eq!(known_issue(&failure("DROP VIEW public.v1;"), &pair), Some("tinkworks/pgmig#45"));
-        assert_eq!(known_issue(&failure("DROP VIEW public.v1;\nDROP VIEW public.v2;"), &pair), None, "a wrong order");
-        let left = |plan: &str| fail("left to change", "CreateView\nCREATE VIEW public.v2", plan);
-        assert_eq!(known_issue(&left("DROP VIEW public.v1 CASCADE;"), &pair), Some("tinkworks/pgmig#45"));
-        assert_eq!(known_issue(&left("DROP VIEW public.v1;"), &pair), None, "nothing took v2 along");
-        let replaced = fail("left to change", "ReplaceView\n", "DROP VIEW public.v1 CASCADE;");
-        assert_eq!(known_issue(&replaced, &pair), None, "a view that drifts");
-        let cycle = |reader: &str| {
-            let steps = format!("CREATE VIEW public.v1 AS SELECT 1; CREATE OR REPLACE VIEW {reader} AS SELECT 2; DROP VIEW public.v1");
-            fail("plan", format!("the changes depend on each other in a cycle: {steps}"), "")
-        };
-        assert_eq!(known_issue(&cycle("public.v2"), &pair), Some("tinkworks/pgmig#45"));
-        assert_eq!(known_issue(&cycle("public.v2"), &(Schema::default(), Schema::default())), None);
-        let ty = |plan: &str| fail("apply", "cannot drop type e1 because other objects depend on it (SQLSTATE 2BP01)", plan);
-        assert_eq!(known_issue(&ty("ALTER TYPE public.e1_pgmig_new RENAME TO e1;"), &pair), None, "no materialized view");
     }
 
     /// A key that cannot be dropped because its foreign key stayed on the partitions is pgmem's bug; one

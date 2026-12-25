@@ -701,6 +701,7 @@ mod tests {
             body: "SELECT a".into(),
             comment: None,
             dependencies: vec![],
+            routine_dependencies: Vec::new(),
             sql_body: false,
         };
         let id = |schema: &str, name: &str| RoutineId::new(q(schema, name), vec!["integer".into()]);
