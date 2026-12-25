@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use pgmig::Conn;
 
@@ -46,29 +47,46 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        if let Keep::Postgres { admin, name } = &self.keep
-            && let Ok(mut c) = Conn::connect(admin)
-        {
-            drop_database(&mut c, name);
+        if let Keep::Postgres { admin, name } = &self.keep {
+            drop_database(admin, name);
         }
     }
+}
+
+/// Runs `f` on an idle admin session, or a new one, and keeps the session for the next call: a test makes and
+/// drops several databases, and opening a session for each step costs the server more than most of the steps. A
+/// session whose statement failed is not kept. The process ends the others when it exits.
+fn with_admin(admin: &str, f: impl FnOnce(&mut Conn) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    static IDLE: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
+    let idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    let mut conn = match idle {
+        Some(conn) => conn,
+        None => Conn::connect(admin)?,
+    };
+    f(&mut conn)?;
+    IDLE.lock().unwrap_or_else(PoisonError::into_inner).push(conn);
+    Ok(())
 }
 
 /// Creates a test database. Copying the template's files takes about half the time of writing its pages to the
 /// WAL, but waits for two checkpoints: only on a server that never waits for the disk (`fsync` off, as in CI) is
 /// it the faster way.
 fn create_database(admin: &str, name: &str) {
-    let mut c = Conn::connect(admin).expect("connect to create a test database");
-    let fsync = c.query("SHOW fsync").expect("read fsync").remove(0).remove(0);
-    let strategy = if fsync.as_deref() == Some("off") { "FILE_COPY" } else { "WAL_LOG" };
-    c.batch(&format!("CREATE DATABASE {name} STRATEGY {strategy}")).expect("create test database");
+    with_admin(admin, |c| {
+        let fsync = c.query("SHOW fsync")?.remove(0).remove(0);
+        let strategy = if fsync.as_deref() == Some("off") { "FILE_COPY" } else { "WAL_LOG" };
+        Ok(c.batch(&format!("CREATE DATABASE {name} STRATEGY {strategy}"))?)
+    })
+    .expect("create test database");
 }
 
 /// Drops a test database. `DROP DATABASE` sleeps 100 ms when it finds a session still connected, `FORCE` or
 /// not, and a test's own connection can be one: end the sessions first and look again every millisecond.
-fn drop_database(admin: &mut Conn, name: &str) {
-    end_sessions(admin, name);
-    let _ = admin.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+fn drop_database(admin: &str, name: &str) {
+    let _ = with_admin(admin, |c| {
+        end_sessions(c, name);
+        Ok(c.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?)
+    });
 }
 
 /// Ends every session on database `name` and waits, for a few seconds at most, until they are gone.
