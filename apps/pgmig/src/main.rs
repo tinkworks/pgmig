@@ -1101,6 +1101,13 @@ struct Loaded {
 fn load_settings(cli: &Cli) -> anyhow::Result<Loaded> {
     let vars = Vars::from_args(&cli.vars).map_err(ApiError::from)?;
     match Config::discover(cli.config.as_deref(), Path::new("")).map_err(ApiError::from)? {
+        // A rollout reads the settings of each of its environments itself (`rollout_stages`). Of the top
+        // level alone it uses `format`; a value there that every environment replaces need not resolve.
+        Some(config) if matches!(cli.command, Command::Migrate(MigrateCommand::Apply { rollout: true, .. })) => {
+            let top = Settings { format: config.top.format.clone(), ..Settings::default() };
+            let settings = Config { top, ..config.clone() }.resolve(None, &vars).map_err(ApiError::from)?;
+            Ok(Loaded { settings, url_source: None, config: Some((config, vars)) })
+        }
         Some(config) => Ok(Loaded {
             settings: config.resolve(cli.env.as_deref(), &vars).map_err(ApiError::from)?,
             url_source: config.url_key(cli.env.as_deref()).map(|key| format!("`{key}` in {}", config.path.display())),

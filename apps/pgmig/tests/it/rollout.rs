@@ -154,6 +154,25 @@ fn a_wrong_setting_in_a_later_stage_stops_the_rollout_before_it_starts() {
 }
 
 #[test]
+fn the_top_level_is_read_only_as_far_as_an_environment_uses_it() {
+    let f = Fleet::new(ONE_EACH);
+    let config = std::fs::read_to_string(f.path.join("pgmig.toml")).expect("read");
+    let top = "url = \"${NOT_SET_ANYWHERE}\"\nformat = \"${FORMAT}\"\n";
+    f.write("pgmig.toml", &format!("{top}{config}"));
+    // Every environment has its own `url`; `format` is the top level's.
+    let out = f.ok(&["migrate", "apply", "--rollout", "--var", "FORMAT=json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["succeeded"], true);
+    assert_eq!(f.migrated(), [true; 3]);
+
+    // A setting that no environment replaces is needed.
+    f.write("pgmig.toml", &format!("shadow = \"${{NOT_SET_ANYWHERE}}\"\n{config}"));
+    let out = f.run(&["migrate", "apply", "--rollout"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("shadow: undefined variable `NOT_SET_ANYWHERE`"), "{}", stderr(&out));
+}
+
+#[test]
 fn passwords_are_not_shown() {
     let f = Fleet::new(ONE_EACH);
     let config = std::fs::read_to_string(f.path.join("pgmig.toml")).expect("read");
