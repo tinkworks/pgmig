@@ -711,8 +711,11 @@ vim.lsp.enable("pgmig")
   and `--var` work as for every command.
 - The files are checked as they are on disk: at the start and after each save, not while you type. The
   schema check stops at the first error, and so does lint at a statement that fails.
-- An editor starts the server in any directory you open. So a command (`exec:`), a shadow server or a remote
-  directory that only `pgmig.toml` names is not used, and a message says so; `--trust-workspace` allows it.
+- An editor starts the server in any directory you open. So a command (`exec:`) or a remote directory in `to`,
+  or a shadow server, that only `pgmig.toml` names is not used, and a message says so; `--trust-workspace`
+  allows it.
+- Only a migration directory on disk is linted. A message says so when `[migrations] dir` or `--dir` is a remote
+  one, with `--trust-workspace` too, or cannot be read.
 - An error that is in no file, such as an import cycle, is shown as a message.
 
 ## Library for services

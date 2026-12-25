@@ -310,6 +310,44 @@ fn a_config_file_alone_runs_no_command() {
     assert!(ran.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_config_file_alone_fetches_nothing() {
+    // Nothing listens on port 1, so a fetch fails at once.
+    for to in ["http://127.0.0.1:1/x.tar.gz", "git+http://127.0.0.1:1/x.git#main:m"] {
+        let ws = Workspace::new(&[("pgmig.toml", &format!("to = \"{to}\"\n"))]);
+        // On disk the URL is a relative path too, and a repository can hold it.
+        for decoy in [false, true] {
+            if decoy {
+                ws.write(&format!("{to}/1_a.sql"), "CREATE TABLE a (id integer);\n");
+                assert!(ws.0.join(to).exists());
+            }
+            let mut editor = Editor::open(&ws, &[]);
+            editor.wait(|e| !e.messages.is_empty());
+            assert!(editor.messages[0].contains("--trust-workspace"), "{to}, decoy {decoy}: {:?}", editor.messages);
+            assert_eq!(editor.quit(), Some(0));
+        }
+
+        let mut editor = Editor::open(&ws, &["--trust-workspace"]);
+        editor.wait(|e| !e.messages.is_empty());
+        assert!(!editor.messages[0].contains("--trust-workspace"), "{to}: {:?}", editor.messages);
+    }
+}
+
+#[test]
+fn a_migration_directory_that_is_not_linted_is_named() {
+    let ws = Workspace::new(&[("pgmig.toml", "[migrations]\ndir = \"migratoins\"\n")]);
+    let mut editor = Editor::open(&ws, &[]);
+    editor.wait(|e| !e.messages.is_empty());
+    assert!(editor.messages[0].contains("migratoins"), "{:?}", editor.messages);
+
+    ws.write("pgmig.toml", "[migrations]\ndir = \"https://127.0.0.1:1/x.tar.gz\"\n");
+    editor.did("Save", &ws.uri("pgmig.toml"));
+    editor.wait(|e| e.messages.len() == 2);
+    assert!(editor.messages[1].contains("not linted"), "{:?}", editor.messages);
+    assert_eq!(editor.quit(), Some(0));
+}
+
 #[test]
 fn the_protocol_is_kept() {
     let ws = Workspace::new(&[("a.sql", "")]);

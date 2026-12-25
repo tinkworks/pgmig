@@ -3,8 +3,8 @@
 //! ready, and after each save.
 //!
 //! An editor starts the server by opening a directory, before anyone read its config file. So a command,
-//! a shadow server or a remote directory that only the config file names is not used without
-//! `--trust-workspace`.
+//! a shadow server or a remote directory in `to` that only the config file names is not used without
+//! `--trust-workspace`. A remote `[migrations] dir` is never linted here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Write};
@@ -264,8 +264,8 @@ impl Found {
     /// `migrate lint` of a migration directory on disk; a remote one has no files to show findings in.
     fn migrations(&mut self, args: &LspArgs, settings: &Settings) {
         let Some(dir) = args.dir.dir.clone().or_else(|| settings.migrations_dir.clone().map(PathBuf::from)) else { return };
-        if !dir.is_dir() {
-            return;
+        if dir.to_str().is_some_and(pgmig::is_remote) {
+            return self.message(SEVERITY_WARNING, "the migrations are not linted: the migration directory is a remote one".to_owned());
         }
         let Some(shadow) = self.shadow(args, settings) else { return };
         let report = crate::lint_config(settings).and_then(|config| {
@@ -362,12 +362,8 @@ impl Found {
 
 /// Whether using this source runs a command or fetches something.
 fn runs_or_fetches(source: &str) -> bool {
-    match Source::parse(source) {
-        Source::Command(_) => true,
-        // On disk it is only a migration directory when it exists.
-        Source::Migrations(path) => !path.exists(),
-        _ => false,
-    }
+    // By the text, as the library decides: a path spelled like the URL can exist in the workspace.
+    pgmig::is_remote(source) || matches!(Source::parse(source), Source::Command(_))
 }
 
 /// Makes the client's first workspace folder the current directory, where the config file and the paths

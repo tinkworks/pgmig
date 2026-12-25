@@ -107,9 +107,9 @@ struct LspArgs {
     dir: DirArg,
     #[command(flatten)]
     shadow: ShadowArg,
-    /// Also run the commands, connect to the shadow server and fetch the remote directories that the
-    /// config file names. Without it only those given as arguments are used, because an editor starts
-    /// the server in any directory you open.
+    /// Also run the commands and fetch the remote directories that `to` in the config file names, and
+    /// connect to its shadow server. Without it only those given as arguments are used, because an
+    /// editor starts the server in any directory you open.
     #[arg(long)]
     trust_workspace: bool,
     /// Accepted because some editors add it: stdin and stdout are the only transport.
