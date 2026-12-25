@@ -150,6 +150,12 @@ impl Remote {
             return Err(format!("{reference:?} is not a git branch, tag or commit"));
         }
         let scheme = url.split("://").next().unwrap_or_default();
+        // ssh takes no password from a URL, and git passes a part of it on as the host, which ssh prints.
+        if scheme == "ssh"
+            && url["ssh://".len()..].split('/').next().and_then(|a| a.rsplit_once('@')).is_some_and(|(user, _)| user.contains(':'))
+        {
+            return Err("a git+ssh URL takes no password: use an ssh key, or git+https".into());
+        }
         match (kind, scheme) {
             (_, "http") if !is_loopback(url) => return Err("plain http is refused: these files run on a database, so use https".into()),
             (Kind::Git, "https" | "http" | "ssh" | "file") | (Kind::Archive | Kind::Oci, _) => {}
@@ -172,7 +178,9 @@ impl Remote {
         let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
         let user = rest.split('/').next().and_then(|a| a.rsplit_once('@')).map_or("", |(user, _)| user);
         let password = user.split_once(':').map_or("", |(_, password)| password);
-        for secret in [query, user, password] {
+        // Git decodes the user and password, and may print them so.
+        let decoded = [user, password].map(|s| http::percent_decode(s).unwrap_or_default());
+        for secret in [query, user, password, &decoded[0], &decoded[1]] {
             // `git@` of an ssh URL is no secret, and replacing it would garble the message.
             if !secret.is_empty() && secret != "git" {
                 text = text.replace(secret, "...");
@@ -335,6 +343,7 @@ mod tests {
             "http://127.0.0.1.example.com/a",
             "git+ext://sh -c x",
             "git+https://h/r#--upload-pack=x",
+            "git+ssh://bob:hun%2Fter2@h/r",
             "git+https://h/r#+a",
             "git+https://h/r#a b",
             "git+https://h/r#main:../x",
@@ -373,6 +382,8 @@ mod tests {
         let r = parse("git+https://bob:hunter2@h/r.git?token=s3cret");
         let text = r.scrub("cannot read https://bob:hunter2@h/r.git?token=s3cret (hunter2, token=s3cret)");
         assert!(!text.contains("hunter2") && !text.contains("s3cret"), "{text}");
+        let text = parse("git+https://bob:hun%2Fter2@h/r.git").scrub("cannot read https://bob:hun/ter2@h/r.git (hun/ter2)");
+        assert!(!text.contains("ter2"), "{text}");
         assert_eq!(parse("git+ssh://git@h/r.git").scrub("fatal: git failed"), "fatal: git failed");
     }
 

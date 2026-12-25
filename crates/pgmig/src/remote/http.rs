@@ -108,7 +108,7 @@ pub(super) fn take_userinfo(url: &str) -> Result<(String, Option<String>), Strin
     Ok((format!("{scheme}://{}", &rest[userinfo.len() + 1..]), Some(auth)))
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub(super) fn percent_decode(s: &str) -> Option<String> {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
     while let Some((&b, tail)) = rest.split_first() {
