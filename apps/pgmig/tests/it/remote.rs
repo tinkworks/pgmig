@@ -479,6 +479,23 @@ fn commands_that_write_need_a_directory_on_disk() {
     assert_eq!(entries(&home.0), ["schema.sql"]);
 }
 
+/// No message repeats a password, not even of a URL that is refused because the password is not encoded.
+#[test]
+fn messages_hold_no_password() {
+    let home = Temp::new();
+    for scheme in ["https", "git+https", "git+ssh"] {
+        for password in ["hun%2Fter2", "hun/ter2", "hun#ter2", "hun?ter2"] {
+            let url = format!("{scheme}://bob:{password}@127.0.0.1:1/a.tgz#m");
+            for args in [&["migrate", "ls", "--dir", &url][..], &["migrate", "hash", "--dir", &url], &["schema", "fmt", &url]] {
+                let out = pgmig_in(&home, args);
+                let e = stderr(&out);
+                assert!(!out.status.success(), "{args:?}");
+                assert!(!e.contains("ter2") && !e.contains("hun") && e.contains("127.0.0.1:1/a.tgz#m"), "{args:?}: {e}");
+            }
+        }
+    }
+}
+
 fn entries(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir).expect("read").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect()
 }

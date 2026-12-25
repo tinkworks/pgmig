@@ -87,23 +87,30 @@ pub(crate) fn on_disk(path: &Path, command: &str) -> Result<()> {
     }
 }
 
-/// `url` without what may be a secret: the user and password, and the query.
-fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
-    let (rest, query) = match rest.split_once('?') {
-        Some((rest, _)) => (rest, "?..."),
-        None => (rest, ""),
-    };
-    let authority = rest.find('/').unwrap_or(rest.len());
-    let host = rest[..authority].rfind('@').map_or(0, |at| at + 1);
-    format!("{scheme}://{}{query}", &rest[host..])
+/// Where the host starts in `rest`, a URL after `://`, and whether what is before it (user and password)
+/// is written as a URL allows. A password with a bare `/`, `?` or `#` ends the authority early, so
+/// `bob:hun/ter2@h` looks like a host `bob` with the port `hun`: no port, and an `@` still to come.
+fn host_start(rest: &str) -> (usize, bool) {
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let start = authority.rfind('@').map_or(0, |at| at + 1);
+    let host = &authority[start..];
+    // An IPv6 address has colons of its own, inside brackets.
+    let port = host.rsplit_once(']').map_or(host, |(_, port)| port).split_once(':').map(|(_, port)| port);
+    let is_port = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    match rest.rfind('@') {
+        Some(at) if !is_port && at >= start => (at + 1, false),
+        _ => (start, true),
+    }
 }
 
-fn label(s: &str) -> String {
-    match s.split_once('#') {
-        Some((url, fragment)) => format!("{}#{fragment}", redact(url)),
-        None => redact(s),
-    }
+/// `s`, a remote directory or its URL, without what may be a secret: the user and password, and the
+/// query.
+pub(crate) fn label(s: &str) -> String {
+    let Some((scheme, rest)) = s.split_once("://") else { return s.to_owned() };
+    let rest = &rest[host_start(rest).0..];
+    let (url, fragment) = rest.find('#').map_or((rest, ""), |at| rest.split_at(at));
+    let (url, query) = url.split_once('?').map_or((url, ""), |(url, _)| (url, "?..."));
+    format!("{scheme}://{url}{query}{fragment}")
 }
 
 /// The parts of a path inside a repository or archive, `./a//b/` as `a/b`; `None` when it has `..`.
@@ -128,6 +135,11 @@ impl Remote {
     /// Parse `s`, which [`is_remote`]. The error is the reason alone.
     fn parse(s: &str) -> std::result::Result<Remote, String> {
         let kind = kind(s).ok_or("not a remote migration directory")?;
+        if !s.split_once("://").is_some_and(|(_, rest)| host_start(rest).1) {
+            return Err(
+                "the user or password in the URL has a character that must be percent-encoded (`/` is %2F, `?` %3F, `#` %23)".into()
+            );
+        }
         let (url, fragment) = s.split_once('#').unwrap_or((s, ""));
         let url = url.strip_prefix("git+").unwrap_or(url);
         let (reference, dir) = match kind {
@@ -155,7 +167,7 @@ impl Remote {
     /// `text`, a program's or library's message, without the secrets of the URL.
     #[cfg(feature = "remote")]
     fn scrub(&self, text: &str) -> String {
-        let mut text = text.replace(&self.url, &redact(&self.url));
+        let mut text = text.replace(&self.url, &label(&self.url));
         let rest = self.url.split_once("://").map_or("", |(_, rest)| rest);
         let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
         let user = rest.split('/').next().and_then(|a| a.rsplit_once('@')).map_or("", |(user, _)| user);
@@ -341,6 +353,16 @@ mod tests {
         assert_eq!(label("https://h/a.tgz?sig=hunter2#m"), "https://h/a.tgz?...#m");
         assert_eq!(label("https://h/a@b.tgz"), "https://h/a@b.tgz");
         assert_eq!(label("oci://r/x@sha256:00"), "oci://r/x@sha256:00");
+        assert_eq!(label("https://[::1]:80/a@b.tgz"), "https://[::1]:80/a@b.tgz");
+        // Not valid, and refused, but the message must not repeat the password either.
+        for password in ["hun/ter2", "hun#ter2", "hun?ter2", "/hunter2", "hun@x:/ter2"] {
+            for scheme in ["https", "git+https", "git+ssh"] {
+                let url = format!("{scheme}://bob:{password}@h:1/a.tgz#m");
+                assert_eq!(label(&url), format!("{scheme}://h:1/a.tgz#m"), "{url}");
+                let e = Remote::parse(&url).expect_err("refused");
+                assert!(e.contains("percent-encoded"), "{e}");
+            }
+        }
         let e = on_disk(Path::new("https://u:hunter2@h/a"), "migrate new").expect_err("remote").to_string();
         assert!(e.contains("https://h/a is remote") && !e.contains("hunter2"), "{e}");
     }

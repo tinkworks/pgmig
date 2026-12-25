@@ -507,7 +507,7 @@ commands: name a commit or a digest to run exactly what you reviewed.
   `migrate lint --git-base` needs one on disk.
 - Git runs the `git` program, so its credential helpers and ssh keys work (`git+ssh://git@host/repo.git`,
   `git+file:///path`); it never prompts. Files are read as committed, without line-ending conversion.
-- An archive's URL can hold `user:password@` (percent-encoded), sent to that host only. pgmig prints URLs
+- An archive's URL can hold `user:password@` (percent-encoded: `/` is `%2F`), sent to that host only. pgmig prints URLs
   without the user, the password and the query.
 - An OCI artifact's layers are archives, or single files named by their
   `org.opencontainers.image.title`, as `oras push` makes them. A private registry uses the login in the
