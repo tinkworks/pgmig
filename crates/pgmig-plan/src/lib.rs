@@ -247,8 +247,10 @@
 
 pub mod graph;
 pub mod policy;
+pub mod statement_rules;
 
 pub use policy::{Cause, Skipped, skip};
+pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, Violation};
 
 use std::collections::{BTreeMap, BTreeSet};
 

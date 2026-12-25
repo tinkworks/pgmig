@@ -94,6 +94,16 @@
 //! shadow database (`migrate diff`, drift checks, `--verify`, fingerprints) skips them, as do
 //! `--dry-run`, `status` and `--baseline`: the shadow has no data to check them against.
 //!
+//! # Policy
+//!
+//! With rules in [`ApplyOptions::policy`] ([`crate::statement_rules`]), the statements of all the
+//! files the run would apply are judged together, with the lock held and before anything runs or is
+//! written: a rule that denies them refuses the run ([`Error::PolicyDenied`]), a dry run included.
+//! On a new database that starts from a checkpoint they are the checkpoint's and those of the files
+//! after it, not those of the migrations it covers.
+//! Statements an interrupted run already applied, assertions and the hooks are not judged. The time is
+//! read once, so a run that starts before a window closes is not stopped by it.
+//!
 //! # Sensitive statements
 //!
 //! The text of a statement (or assertion) marked `-- pgmig:sensitive` is in no message, report or
@@ -144,7 +154,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::Choice;
 use crate::schema_migrations::SchemaMigrations;
-use crate::{Conn, Error, MigrationDir, Result};
+use crate::{Conn, Error, Judged, MigrationDir, Result, StatementPolicy};
 
 /// How pending files are grouped into transactions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +285,10 @@ pub struct ApplyOptions {
     pub allow_dirty: bool,
     /// Start a new database from the newest checkpoint (default true) instead of running every file.
     pub checkpoints: bool,
+    /// Rules the statements of every file to run must pass before anything runs (see the module
+    /// docs); checked in a dry run too.
+    #[serde(skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
 }
 
 impl Default for ApplyOptions {
@@ -294,6 +308,7 @@ impl Default for ApplyOptions {
             baseline: None,
             allow_dirty: false,
             checkpoints: true,
+            policy: StatementPolicy::default(),
         }
     }
 }
@@ -1073,9 +1088,11 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
             return Err(Error::DirtyDatabase { count: objects.len(), objects: objects.into_iter().take(5).collect() });
         }
     }
+    let new = no_history && baselined.is_empty();
+    check_policy(conn, dir, prepared, &effective_rows(&history, &baselined), &table_name, new, opts)?;
     let table = if opts.dry_run { before } else { Some(Table::ensure(conn, &opts.revisions_schema)?) };
     let rows = match &table {
-        _ if opts.dry_run => history.into_iter().chain(baselined.iter().cloned()).collect(),
+        _ if opts.dry_run => effective_rows(&history, &baselined),
         Some(t) => {
             if !baselined.is_empty() {
                 record_baseline(conn, t, &baselined)?;
@@ -1102,7 +1119,7 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
     let mut status = history::pending(dir, &rows, opts.exec_order.into(), &table_name)?;
     let mut limit = opts.limit.unwrap_or(usize::MAX);
     let mut jobs = Vec::new();
-    let choice = choose_checkpoint(conn, dir, no_history && baselined.is_empty(), limit, opts)?;
+    let choice = choose_checkpoint(conn, dir, new, limit, opts)?;
     let (checkpoint, covered) = choice.start.unzip();
     let checkpoint = checkpoint.map(|c| prepare_checkpoint(dir, c)).transpose()?;
     let covered: Vec<&Prepared> = covered.unwrap_or_default().iter().map(prepared_of).collect();
@@ -1129,6 +1146,8 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         };
         jobs.push(Job { p, resume, mode, numeric, covers: Vec::new() });
     }
+    // Judged above as it was going to be; this is what it is.
+    judge(&opts.policy, jobs.iter().map(|j| (j.p, j.start())))?;
 
     let mut reports: Vec<FileReport> = Vec::new();
     for f in &status.applied {
@@ -1253,6 +1272,51 @@ fn checkpoint_job<'a, 'b>(p: &'b Prepared<'a>, covered: &[&Prepared], tx_mode: T
     let numeric = if numbered { Some(crate::schema_migrations::numeric_version(&p.file.version, &p.path)?) } else { None };
     let covers = covered.iter().map(|p| unrun_revision(p, Kind::Checkpoint)).collect();
     Ok(Job { p, resume: None, mode, numeric, covers })
+}
+
+/// The history once `baselined` is recorded.
+fn effective_rows(history: &[Revision], baselined: &[Revision]) -> Vec<Revision> {
+    history.iter().chain(baselined).cloned().collect()
+}
+
+/// Refuse the run when a rule of [`ApplyOptions::policy`] denies the statements it would run: those of
+/// the checkpoint a new database starts from (`new`: it has no history), and of every pending file
+/// within the limit after the ones an interrupted run applied. Before anything is written, the
+/// revisions table included.
+fn check_policy(
+    conn: &mut Conn,
+    dir: &MigrationDir,
+    prepared: &[Prepared],
+    rows: &[Revision],
+    table_name: &str,
+    new: bool,
+    opts: &ApplyOptions,
+) -> Result<()> {
+    if opts.policy.is_empty() {
+        return Ok(());
+    }
+    let pending = history::pending(dir, rows, opts.exec_order.into(), table_name)?.pending;
+    let limit = opts.limit.unwrap_or(usize::MAX);
+    let (checkpoint, covered) = choose_checkpoint(conn, dir, new, limit, opts)?.start.unzip();
+    let checkpoint = checkpoint.map(|c| prepare_checkpoint(dir, c)).transpose()?;
+    let files = pending.iter().take(limit).skip(covered.map_or(0, <[_]>::len)).map(|Pending { file, resume }| {
+        let p = prepared.iter().find(|p| std::ptr::eq(p.file, *file)).expect("every file is prepared");
+        (p, resume.as_ref().map_or(0, |r| r.applied as usize))
+    });
+    judge(&opts.policy, checkpoint.iter().map(|p| (p, 0)).chain(files))
+}
+
+/// Judge the statements of `files`, each after the first ones that were applied before.
+fn judge<'a, 'b: 'a>(policy: &StatementPolicy, files: impl Iterator<Item = (&'a Prepared<'b>, usize)>) -> Result<()> {
+    if policy.is_empty() {
+        return Ok(());
+    }
+    let mut statements = Vec::new();
+    for (p, applied) in files {
+        statements.extend(p.sql.statements.iter().skip(applied).map(|s| (s, format!("{}:{}", p.path.display(), s.pos))));
+    }
+    let judged: Vec<Judged> = statements.iter().map(|(s, place)| Judged { sql: &s.sql, place, sensitive: s.is_sensitive() }).collect();
+    crate::check_policy(policy, &judged)
 }
 
 /// The files `--baseline` would record: on a database without history, every file up to and

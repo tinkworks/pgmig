@@ -12,6 +12,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Policy rules (DEC-5, #77): `[policy.rules.<name>]` in `pgmig.toml` denies a run by its number of
+  statements (`max_statements`) or their kinds (`deny`, `allow`: `drop_*`, `build_index`, ...), always
+  or in a time window (`between`, `days`, in UTC). `schema apply`, `schema apply --plan`, `schema
+  clean`, `migrate apply` and `migrate down` check the rules before anything runs, dry runs included,
+  and refuse with the rule's `message`. Library: `StatementPolicy`, `StatementRule`, `check_policy`,
+  `check_plan_policy`, a `policy` field on `ApplyOptions`, `DownOptions`, `api::ApplyRequest` and
+  `api::ApplySavedRequest`, and `api::check_policy` (also a method of the C ABI); the new error code
+  is `policy_denied`.
 - `pgmig migrate checkpoint [VERSION]` (MIG-16, #71) writes the full schema the migrations make up to a
   version as `<version>_<description>.checkpoint.sql`, and `migrate apply` starts a new database from the
   newest one, recording the migrations it covers as applied (kind `checkpoint`) in the same

@@ -17,6 +17,7 @@ doctest = false
 [dependencies]
 pgmig-diff = { workspace = true }
 pgmig-model = { workspace = true }
+pgmig-sql = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
