@@ -1,4 +1,5 @@
-CREATE OR REPLACE VIEW public.v AS SELECT n
-   FROM public.t
-  WHERE n > 0;
+CREATE OR REPLACE VIEW public.v AS SELECT t.n
+   FROM public.t,
+    public.u
+  WHERE t.n > u.m;
 ALTER TABLE public.t ALTER COLUMN id TYPE bigint;

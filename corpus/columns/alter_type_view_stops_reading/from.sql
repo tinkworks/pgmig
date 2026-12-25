@@ -1,2 +1,3 @@
 CREATE TABLE t (id int, n int);
-CREATE VIEW v AS SELECT n FROM t WHERE id > 0;
+CREATE TABLE u (m int);
+CREATE VIEW v AS SELECT t.n FROM t, u WHERE t.id > u.m;
