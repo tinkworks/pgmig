@@ -12,6 +12,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `api::migrate_lint_files` lints migrations held in memory (#228): `(file name, bytes)` pairs, and the base
+  branch's pairs in place of `--git-base`. The report is that of `migrate lint`, with no directory, no git and,
+  with the crate feature `shadow`, no database server. Library: `api::lint_config` reads the rules' levels from a
+  `pgmig.toml`, `pgmig::lint` is the lint engine, and `pgmig_lint::lint_against` takes the base's files.
 - Reference data (SRC-12, #84): `-- pgmig:data <insert|upsert|sync> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]`
   in a desired-state SQL file makes the rows the file inserts into the table part of the desired state.
   `schema diff`, `schema apply`, `schema plan` and `migrate diff` plan the rows to insert, with `upsert` also

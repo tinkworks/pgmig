@@ -21,6 +21,7 @@ mod generated;
 mod import;
 mod inspect;
 mod library;
+mod lint_files;
 mod load;
 mod locks;
 mod many_tables;

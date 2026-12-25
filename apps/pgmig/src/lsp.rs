@@ -273,9 +273,9 @@ impl Found {
             return self.untrusted("the migrations are not linted: only the config file names them (`dir`), and linting runs their SQL");
         }
         let Some(shadow) = self.shadow(args, settings) else { return };
-        let report = crate::lint_config(settings).and_then(|config| {
+        let report = api::lint_config(settings).and_then(|config| {
             let options = pgmig_lint::Options::default();
-            Ok(pgmig_lint::lint_dir(&dir, &config, &pgmig_lint::default_rules(), &shadow, &options).map_err(crate::lint_error)?)
+            Ok(pgmig_lint::lint_dir(&dir, &config, &pgmig_lint::default_rules(), &shadow, &options)?)
         });
         match report {
             Ok(report) => {
@@ -284,7 +284,7 @@ impl Found {
                     self.add(&f.file, (f.line, f.col), severity, &f.rule, &f.message);
                 }
             }
-            Err(e) => self.any_error(&e),
+            Err(e) => self.any_error(&e.into()),
         }
     }
 

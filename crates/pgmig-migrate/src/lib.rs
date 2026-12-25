@@ -159,6 +159,12 @@ pub fn is_down_file(name: &str) -> bool {
     name.ends_with(".down.sql")
 }
 
+/// Whether [`Dir::open`] reads a file named `name`. It ignores files that are not `.sql`, names
+/// starting with `.` and down files; a name it reads must then be a migration's or a checkpoint's.
+pub fn is_read(name: &str) -> bool {
+    name.ends_with(".sql") && !name.starts_with('.') && !is_down_file(name)
+}
+
 /// Whether `name` is a checkpoint: `<...>.checkpoint.sql`.
 pub fn is_checkpoint_file(name: &str) -> bool {
     name.ends_with(CHECKPOINT_SUFFIX)
@@ -236,7 +242,7 @@ impl Dir {
             let p = entry.path();
             let name = entry.file_name();
             let lossy = name.to_string_lossy();
-            if !p.extension().is_some_and(|e| e == "sql") || lossy.starts_with('.') || p.is_dir() || is_down_file(&lossy) {
+            if !is_read(&lossy) || p.is_dir() {
                 continue;
             }
             let Some(name) = name.to_str() else { return Err(Error::Name { path: p, reason: NameError::NotUtf8 }) };

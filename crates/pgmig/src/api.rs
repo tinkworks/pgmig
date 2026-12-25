@@ -8,7 +8,8 @@
 //! A request's `target`/`dir` are strings, so this serde surface cannot carry a caller's
 //! connection or embedded migrations: those go through the crate root ([`crate::Migrator`],
 //! [`crate::Conn::from_client`], [`crate::apply_conn`]), which take a built client instead of a
-//! conninfo. The responses and errors here are the same either way.
+//! conninfo. The responses and errors here are the same either way. [`migrate_lint_files`] is the
+//! exception: it is here, but takes files in memory, so its request is not a serde type.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -421,6 +422,31 @@ impl MigrateValidateResponse {
         self.diagnostics.is_empty()
     }
 }
+
+/// `migrate lint` over files in memory: no directory, no git and, with the default `shadow`, no
+/// database server. For a pull request whose files were read through an API, say. Not a serde type:
+/// it holds files' bytes and rules as Rust values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrateLintFilesRequest {
+    /// What stands for the directory in findings and errors (`crates/db/migrations`). It is never
+    /// opened. Empty names a file by itself.
+    pub dir: PathBuf,
+    /// `(file name, bytes)` of every file directly in the directory, in any order: the earlier
+    /// migrations too, since they are replayed. What a directory's reader ignores is ignored here
+    /// (`pgmig.sum`, down files, ...). A name with a `/` is a `usage` error.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The same directory's files at the base, in place of `--git-base`: only files that are not in it
+    /// are linted, and `history/non-linear` runs. Without it every file is linted.
+    pub base: Option<crate::lint::BaseFiles>,
+    /// `--last`: lint only the last `n` files.
+    pub last: Option<usize>,
+    /// The rules' levels and options; [`lint_config`] reads them from a `pgmig.toml`.
+    pub config: crate::lint::LintConfig,
+    pub shadow: ShadowSpec,
+}
+
+/// Findings are in the report, not an error.
+pub type MigrateLintFilesResponse = crate::lint::Report;
 
 /// `migrate test`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1369,6 +1395,24 @@ impl ApiError {
 
 /// An unreadable file is `io`, a bad `--var` is `usage`, the rest `config` (positioned at the first
 /// problem; the message has them all).
+/// A lint engine failure, with the codes the library's own errors get.
+impl From<pgmig_lint::Error> for ApiError {
+    fn from(e: pgmig_lint::Error) -> ApiError {
+        use pgmig_lint::Error as Lint;
+        let usage = ApiError::usage(e.to_string());
+        let err = |code| ApiError { code, ..usage.clone() };
+        match e {
+            Lint::Io { path, .. } | Lint::Utf8 { path, .. } => err(ErrorCode::Io).at(&path, None),
+            Lint::Split { path, source } => err(ErrorCode::Split).at(&path, Some(source.pos)),
+            Lint::Load { path, pos, source } => err(ErrorCode::Load).at(&path, Some(pos)).sqlstate(&source),
+            Lint::Migrate(e) => Error::Migrate(e).into(),
+            Lint::Shadow(e) => Error::Shadow(e).into(),
+            Lint::Inspect(e) => Error::Inspect(e).into(),
+            Lint::Json(_) | Lint::UnknownRule { .. } | Lint::DuplicateRule { .. } | Lint::StatementRule { .. } | Lint::Git { .. } => usage,
+        }
+    }
+}
+
 impl From<&crate::config::ConfigError> for ApiError {
     fn from(e: &crate::config::ConfigError) -> ApiError {
         use crate::config::ConfigError;
@@ -1539,6 +1583,56 @@ pub fn migrate_validate(req: &MigrateValidateRequest) -> Result<MigrateValidateR
         Err(e) if is_diagnostic(&e) => Ok(MigrateValidateResponse { diagnostics: vec![ApiError::from(&e)], replayed: false }),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `migrate lint` over files in memory: the report the command gives for a directory holding them.
+/// Like it, this does not check the sum file, and a statement that fails in the shadow database is an
+/// error.
+pub fn migrate_lint_files(req: &MigrateLintFilesRequest) -> Result<MigrateLintFilesResponse, ApiError> {
+    let base = req.base.iter().flat_map(|b| &b.files);
+    if let Some((name, _)) = req.files.iter().chain(base).find(|(name, _)| name.contains('/')) {
+        return Err(ApiError::usage(format!("{name:?} is a path: give the names of the files directly in the migration directory")));
+    }
+    let files = req
+        .files
+        .iter()
+        .filter(|(name, _)| pgmig_migrate::is_read(name))
+        .map(|(name, bytes)| {
+            pgmig_migrate::File::new(name, bytes.as_slice())
+                .map_err(|reason| Error::from(pgmig_migrate::Error::Name { path: req.dir.join(name), reason }))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let dir = crate::MigrationDir::in_memory(&req.dir, files, None).map_err(Error::from)?;
+    let shadow = match &req.shadow {
+        ShadowSpec::Pgmem => "pgmem",
+        ShadowSpec::Postgres(dsn) => dsn,
+    };
+    Ok(crate::lint::lint_against(&dir, req.base.as_ref(), &req.config, &crate::lint::default_rules(), shadow, req.last)?)
+}
+
+/// `[lint.rules]` of a resolved `pgmig.toml` as the lint engine reads it. Levels were checked when
+/// the file was read, so a bad one here is a `usage` error.
+pub fn lint_config(settings: &crate::config::Settings) -> Result<crate::lint::LintConfig, ApiError> {
+    use crate::lint::{Level, LintConfig, RuleConfig, StatementRule};
+    let mut config = LintConfig::default();
+    for (name, entry) in settings.lint_rules.iter().flatten() {
+        let level =
+            entry.level.as_deref().map(str::parse::<Level>).transpose().map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
+        config.set(name.clone(), RuleConfig { level, force: entry.force.unwrap_or(false), pattern: entry.pattern.clone() });
+        let statement = &entry.statement;
+        if *statement != crate::config::LintStatementSetting::default() {
+            let patterns = |v: &Option<Vec<String>>| v.clone().unwrap_or_default();
+            let rule = StatementRule {
+                deny: patterns(&statement.deny),
+                allow: patterns(&statement.allow),
+                unless_before: patterns(&statement.unless_before),
+                unless_after: patterns(&statement.unless_after),
+                message: statement.message.clone(),
+            };
+            config.define(name.clone(), rule);
+        }
+    }
+    Ok(config)
 }
 
 /// [`crate::migrate_test`].
