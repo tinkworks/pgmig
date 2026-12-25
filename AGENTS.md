@@ -78,8 +78,9 @@ CI splits the pgmem tests into 4 runs and each Postgres version into 4 (nextest 
 `part:` matrices of `ci.yml`; `scripts/check-ci-partitions.sh` fails when a matrix lacks a part). The required
 check is still `ci`. The `postgres` job runs the integration tests only, so a test that needs a server belongs in
 `tests/it/`. CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
-actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. `ci.yml` can run one job at a commit:
-`gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'`.
+actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. A new top-level file or folder needs a
+rule in `ci-verdict.toml`, and the same line in `mek/pull-request.js` (`scripts/check-mek-plan.sh` compares them).
+`ci.yml` can run one job at a commit: `gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'`.
 
 ## Releasing
 
