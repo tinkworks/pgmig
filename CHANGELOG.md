@@ -41,6 +41,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   scans a table, per Postgres major version, checked against Postgres 15 to 18 (#52). `plan_with_kinds`
   plans like `plan_with` and also gives the kind of each statement; `locks::keeps_values` says whether a
   column type change needs no rewrite.
+- External schema commands and merged sources (SRC-6, SRC-7, #74). `exec:<program> [argument ...]`
+  is a source wherever one is accepted: its standard output is the SQL, for an ORM's schema dump. It
+  runs without a shell; failing or printing no SQL statement is an error (code `command`). `--to`,
+  `--from` and the `SOURCE` argument can be repeated, and `to` and `from` in `pgmig.toml` can be
+  arrays, to merge SQL files, migration directories and commands, in order, into one state. Library:
+  `Source::Command`, `Source::Merged`, `Source::parse_all`, `Error::Command`.
 - `-- pgmig:sensitive` above or inside a statement of a migration or desired-state file (SRC-11, #64)
   keeps its text out of errors, JSON reports, `migrate show`, `migrate down`, the driver's log and the
   revisions table: `<sensitive statement>` stands for it, and when it fails the SQLSTATE and position
@@ -63,6 +69,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
   `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.
   With `default-features = false` neither pulls rustls, `ring`, tokio-rustls or webpki-roots:

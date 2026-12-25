@@ -1,8 +1,8 @@
 //! Rename hints (`-- pgmig:rename`, see [`pgmig_diff::rename`]): reading them from desired-state
 //! files, and diffing with them.
 //!
-//! A hint is file-level: it may stand anywhere in a file of a [`crate::Source::Sql`], above a
-//! statement or between statements, and is read before anything is executed, so a malformed one is
+//! A hint is file-level: it may stand anywhere in a file of a [`crate::Source::Sql`] (or
+//! the output of a [`crate::Source::Command`]), above a statement or between statements, and is read before anything is executed, so a malformed one is
 //! an error at its line ([`Error::Directive`]) in `schema validate` too. A hint in a migration file
 //! has no effect (migrations are the history, not a desired state).
 //!
@@ -24,7 +24,7 @@ use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_wa
 use pgmig_model::Model;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Loaded, Options, Result, ShadowSpec, Source, assignment_castable, diff, files, inspect, open_model, plan, verify};
+use crate::{Error, Loaded, Options, Result, ShadowSpec, assignment_castable, diff, files, inspect, plan, source::Prepared, verify};
 
 /// A rename hint in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ fn collect_file(path: &Path, file: &pgmig_sql::File, out: &mut Vec<Hint>) -> Res
 }
 
 /// The rename hints in SQL text, in line order; errors name `label` as the file. For SQL that is
-/// not loaded as a [`Source`] (the diff corpus).
+/// not loaded as a [`crate::Source`] (the diff corpus).
 pub fn rename_hints(label: &Path, text: &str) -> Result<Vec<Rename>> {
     let file = pgmig_sql::split(text).map_err(|source| Error::Split { path: label.to_owned(), source })?;
     let mut out = Vec::new();
@@ -107,7 +107,7 @@ pub(crate) struct Hinted {
 
 /// Where the desired state comes from, for diffing again once the current one has been copied.
 pub(crate) struct Desired<'a> {
-    pub source: &'a Source,
+    pub source: &'a Prepared,
     /// Its model, unmanaged objects included.
     pub full: &'a Model,
     pub shadow: &'a ShadowSpec,
@@ -139,7 +139,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     let mut reopen_failed = None;
     let mut probe = |from: &str, to: &str| {
         if loaded.is_none() {
-            match open_model(desired.source, desired.shadow) {
+            match desired.source.open(desired.shadow) {
                 Ok((_, l)) => loaded = Some(l),
                 Err(e) => {
                     reopen_failed = Some(e);
