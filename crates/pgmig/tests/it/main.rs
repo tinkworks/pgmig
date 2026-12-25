@@ -40,7 +40,9 @@ mod revisions;
 #[cfg(feature = "shadow")]
 mod same_views;
 mod saved_plan;
+mod schema_diagram;
 mod schema_migrations;
+mod schema_stats;
 mod search_path;
 mod sensitive;
 #[cfg(unix)]

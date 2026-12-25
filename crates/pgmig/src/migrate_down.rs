@@ -65,6 +65,7 @@ use pgmig_migrate::revisions::Stored;
 use pgmig_model::{Model, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
+use crate::StatementPolicy;
 use crate::down_statements::{Effect, classify, classify_plan};
 use crate::migrate_status::{IssueKind, status_with_conn};
 use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect, same_views};
@@ -104,6 +105,11 @@ pub struct DownOptions {
     pub lock_mode: crate::LockMode,
     /// How long to wait for the lock; 0 tries once.
     pub lock_timeout_ms: u64,
+    /// Rules the plan must pass before anything runs ([`crate::statement_rules`]): one that denies it
+    /// is a blocker, with no flag to override it. pgmig's own statements (locks, data checks, the
+    /// history) are not judged.
+    #[serde(skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
 }
 
 impl Default for DownOptions {
@@ -119,6 +125,7 @@ impl Default for DownOptions {
             lock_name: None,
             lock_mode: crate::LockMode::Pgmig,
             lock_timeout_ms: crate::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS,
+            policy: StatementPolicy::default(),
         }
     }
 }
@@ -186,9 +193,11 @@ pub enum BlockerKind {
     Unmodelled,
     /// The plan would destroy data ([`DownCheck`]).
     DataLoss,
+    /// A rule of [`DownOptions::policy`] denies the plan.
+    Policy,
 }
 
-/// A reason a down was not run, with the flag that overrides it (none for `History`).
+/// A reason a down was not run, with the flag that overrides it (none for `History` and `Policy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
     pub kind: BlockerKind,
@@ -473,6 +482,15 @@ fn locked(
                 hint: "empty them first, or pass --no-checks to destroy the data".into(),
             });
         }
+    }
+    match crate::check_plan_policy(&down.policy, &out.plan) {
+        Ok(()) => {}
+        Err(Error::PolicyDenied { violations }) => out.blockers.extend(violations.iter().map(|v| Blocker {
+            kind: BlockerKind::Policy,
+            message: v.to_string(),
+            hint: "no flag overrides a policy rule; the rules are in `[policy.rules]` of pgmig.toml".into(),
+        })),
+        Err(e) => return Err(e),
     }
     if down.dry_run || !out.blockers.is_empty() {
         return Ok(out);

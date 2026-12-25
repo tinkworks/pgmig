@@ -218,7 +218,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
         // An enum value not added (or not renamed): what names it as a literal waits with it.
         Change::AddEnumValue { name, value: label, .. } | Change::RenameEnumValue { name, to: label, .. }
-            if statement.is_some_and(|st| mentions_label(st, name, label)) || sets_value(c, label) =>
+            if statement.is_some_and(|st| mentions_label(st, name, label)) || names_value(c, label) =>
         {
             return true;
         }
@@ -306,11 +306,13 @@ fn mentions_label(statement: &str, name: &QualName, label: &str) -> bool {
     })
 }
 
-/// Whether `c` writes `text` to a declared row. Conservative: the column may not be of the enum.
-fn sets_value(c: &Change, text: &str) -> bool {
+/// Whether `c` writes `text` to a declared row, or finds rows by it. Conservative: the column may
+/// not be of the enum.
+fn names_value(c: &Change, text: &str) -> bool {
     match c {
         Change::InsertRows { rows, .. } => rows.iter().flatten().flatten().any(|v| v == text),
-        Change::UpdateRow { set, .. } => set.iter().any(|v| v.value.as_deref() == Some(text)),
+        Change::UpdateRow { key, set, .. } => key.iter().chain(set).any(|v| v.value.as_deref() == Some(text)),
+        Change::DeleteRows { keys, .. } => keys.iter().flatten().flatten().any(|v| v == text),
         _ => false,
     }
 }

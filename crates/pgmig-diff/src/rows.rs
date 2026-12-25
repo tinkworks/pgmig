@@ -167,8 +167,25 @@ impl DataSync {
         let synced =
             |c: &&Column| c.generated.is_none() && (self.columns.is_empty() || self.columns.contains(&c.name) || key.contains(&c.name));
         let columns: Vec<&Column> = table.columns.iter().filter(synced).collect();
+        let varying = |c: &&Column| c.default.clone().filter(|d| varies(d));
+        if let Some((c, default)) = columns.iter().filter(|c| key.contains(&c.name)).find_map(|c| Some((c, varying(c)?))) {
+            return Err(format!(
+                "key column {}'s default `{default}` may give another value each time the desired state is loaded, so its rows would \
+                 match no current row: name other columns that identify a row with `key (<column>, ...)`",
+                quote_ident(&c.name)
+            ));
+        }
+        if self.mode != DataMode::Insert
+            && let Some(c) = columns.iter().find(|c| always_identity(c) && !key.contains(&c.name))
+        {
+            return Err(format!(
+                "column {} is GENERATED ALWAYS AS IDENTITY, so an UPDATE cannot set it: list the columns to sync after the table, \
+                 without this one",
+                quote_ident(&c.name)
+            ));
+        }
         if self.columns.is_empty()
-            && let Some((c, default)) = columns.iter().find_map(|c| Some((c, c.default.as_ref().filter(|d| varies(d))?)))
+            && let Some((c, default)) = columns.iter().find_map(|c| Some((c, varying(c)?)))
         {
             return Err(format!(
                 "column {}'s default `{default}` may give another value each time the desired state is loaded, so its rows would never \
@@ -180,10 +197,14 @@ impl DataSync {
             mode: self.mode,
             table: table.name.clone(),
             key,
-            overriding: columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always)),
+            overriding: columns.iter().any(|c| always_identity(c)),
             rows: Rows { columns: columns.into_iter().map(|c| c.name.clone()).collect(), rows: Vec::new() },
         })
     }
+}
+
+fn always_identity(c: &Column) -> bool {
+    c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always)
 }
 
 /// Whether a column default may not be a constant: it calls a function other than `nextval` (which

@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use pgmig_diff::{Change, DataSync, Rename, Rows, WantedRows, diff_rows};
-use pgmig_model::{Model, QualName, quote_ident};
+use pgmig_diff::{Change, DataSync, EnumColumnUse, Rename, Rows, WantedRows, diff_rows};
+use pgmig_model::{Model, QualName, quote_ident, quote_literal};
 
 use crate::{Conn, Error, Options, Result, files};
 
@@ -158,12 +158,167 @@ pub(crate) fn read_wanted(conn: &mut Conn, full: &Model, declared: &[DeclaredDat
     Ok(out)
 }
 
+impl Wanted {
+    /// Leave out the tables whose current rows lack a key column, which cannot be compared: for a
+    /// diff that reports the missing column itself.
+    pub(crate) fn retain_comparable(&mut self, current: &CurrentRows) {
+        let comparable = |w: &WantedRows| {
+            current.0.get(&w.table).is_none_or(|rows| rows.rows.is_empty() || w.key.iter().all(|c| rows.columns.contains(c)))
+        };
+        let (rows, declared) = (std::mem::take(&mut self.rows), std::mem::take(&mut self.declared));
+        (self.rows, self.declared) = rows.into_iter().zip(declared).filter(|(w, _)| comparable(w)).unzip();
+    }
+}
+
+/// What [`changes`] found.
+pub(crate) struct RowChanges {
+    pub(crate) changes: Vec<Change>,
+    /// The enums that lose a value a current row of a declared table holds, with the error for it.
+    held: Vec<(QualName, Error)>,
+}
+
+impl RowChanges {
+    /// Refuse a plan that recreates an enum without a value the rows still hold: the recreation
+    /// checks for them before any row changes. `planned` is what the policy left of the changes.
+    pub(crate) fn check_held(self, planned: &[Change]) -> Result<()> {
+        let recreated = |name: &QualName| planned.iter().any(|c| matches!(c, Change::RecreateEnum { name: n, .. } if n == name));
+        self.held.into_iter().find(|(name, _)| recreated(name)).map_or(Ok(()), |(_, e)| Err(e))
+    }
+}
+
 /// The changes that give the declared tables their rows. `changes` are the other changes of the plan:
-/// the renames among them say what the current rows' table and columns will be called. `full` is
-/// the whole desired state, since a foreign key pgmig does not manage orders rows too.
-pub(crate) fn changes(wanted: &Wanted, current: CurrentRows, changes: &[Change], full: &Model) -> Result<Vec<Change>> {
-    let current = renamed(current.0, changes);
-    diff_rows(&wanted.rows, &current, full).map_err(|(i, message)| wanted.declared[i].error(message))
+/// the renames among them say what the current rows' table, columns and enum values will be called.
+/// `full` is the whole desired state, since a foreign key pgmig does not manage orders rows too.
+pub(crate) fn changes(wanted: &Wanted, current: CurrentRows, changes: &[Change], full: &Model) -> Result<RowChanges> {
+    let mut current = renamed(current.0, changes);
+    rename_enum_values(&mut current, changes, full);
+    let held = held_values(wanted, &current, changes);
+    let changes = diff_rows(&wanted.rows, &current, full).map_err(|(i, message)| wanted.declared[i].error(message))?;
+    Ok(RowChanges { changes, held })
+}
+
+/// Give the current rows the enum values they have once the plan's `RENAME VALUE`s ran. Tables and
+/// columns have their desired names by now.
+fn rename_enum_values(rows: &mut BTreeMap<QualName, Rows>, changes: &[Change], full: &Model) {
+    for change in changes {
+        let Change::RenameEnumValue { name, from, to } = change else { continue };
+        for (table, r) in &mut *rows {
+            for (i, column) in r.columns.iter().enumerate() {
+                // A column that changes to the enum holds no value of it yet.
+                let converted =
+                    changes.iter().any(|c| matches!(c, Change::AlterColumnType { table: t, column: n, .. } if t == table && n == column));
+                let Some((_, array)) = enum_of(full, table, column).filter(|(e, _)| e == name && !converted) else { continue };
+                let new = |label: &str| if label == from { to.clone() } else { label.to_owned() };
+                for v in r.rows.iter_mut().filter_map(|row| row[i].as_mut()) {
+                    *v = if array { map_array(v, new) } else { new(v) };
+                }
+            }
+        }
+    }
+}
+
+/// The enum a column holds values of, itself or through domains, and whether in an array.
+fn enum_of(model: &Model, table: &QualName, column: &str) -> Option<(QualName, bool)> {
+    let c = model.tables.get(table)?.column(column)?;
+    let (mut of, mut array) = (c.type_ref.as_ref()?, c.type_name.ends_with("[]"));
+    while let Some(d) = model.domains.get(of) {
+        if d.base_type.ends_with("[]") {
+            // Arrays of a domain over an array are not looked into.
+            if array {
+                return None;
+            }
+            array = true;
+        }
+        of = d.base_ref.as_ref()?;
+    }
+    Some((of.clone(), array))
+}
+
+/// The current rows of declared tables that hold an enum value the plan removes.
+fn held_values(wanted: &Wanted, current: &BTreeMap<QualName, Rows>, changes: &[Change]) -> Vec<(QualName, Error)> {
+    let mut out = Vec::new();
+    for change in changes {
+        let Change::RecreateEnum { name, from, to, columns, .. } = change else { continue };
+        let removed = |label: &str| from.iter().any(|l| l == label) && !to.iter().any(|l| l == label);
+        for (w, d) in wanted.rows.iter().zip(&wanted.declared) {
+            let Some(rows) = current.get(&w.table) else { continue };
+            for col in columns.iter().filter(|c| c.table == w.table) {
+                if let Some(label) = held_value(rows, col, removed) {
+                    let message = format!(
+                        "enum {name} loses the value {}, which a current row of {} holds in column {}, and the type changes before the \
+                         rows do: first apply a desired state that keeps the value and gives no row it, then remove the value",
+                        quote_literal(&label),
+                        w.table,
+                        quote_ident(&col.column)
+                    );
+                    out.push((name.clone(), d.error(message)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn held_value(rows: &Rows, column: &EnumColumnUse, removed: impl Fn(&str) -> bool) -> Option<String> {
+    let at = rows.columns.iter().position(|c| *c == column.column)?;
+    let mut found = None;
+    for v in rows.rows.iter().filter_map(|row| row[at].as_deref()) {
+        let mut look = |label: &str| {
+            if removed(label) {
+                found.get_or_insert_with(|| label.to_owned());
+            }
+            label.to_owned()
+        };
+        if column.array {
+            map_array(v, look);
+        } else {
+            look(v);
+        }
+    }
+    found
+}
+
+/// An array of enum values as the server prints it, with `f` applied to each that is not NULL.
+fn map_array(text: &str, mut f: impl FnMut(&str) -> String) -> String {
+    // Bounds other than 1 come first, as in `[0:1]={a,b}`.
+    let (bounds, body) = text.split_at(text.find('{').unwrap_or(text.len()));
+    let mut out = bounds.to_owned();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut label = String::new();
+        match c {
+            '{' | '}' | ',' => {
+                out.push(c);
+                continue;
+            }
+            '"' => {
+                while let Some(c) = chars.next_if(|c| *c != '"') {
+                    label.extend(if c == '\\' { chars.next() } else { Some(c) });
+                }
+                chars.next();
+            }
+            _ => {
+                label.push(c);
+                label.extend(std::iter::from_fn(|| chars.next_if(|c| !matches!(c, ',' | '}'))));
+                if label == "NULL" {
+                    out.push_str(&label);
+                    continue;
+                }
+            }
+        }
+        out.push_str(&array_element(&f(&label)));
+    }
+    out
+}
+
+/// An element as the server prints it in an array: quoted when it could be read as something else.
+fn array_element(label: &str) -> String {
+    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',' | ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c');
+    if label.is_empty() || label.eq_ignore_ascii_case("null") || label.contains(special) {
+        format!("\"{}\"", label.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        label.to_owned()
+    }
 }
 
 fn renamed(mut rows: BTreeMap<QualName, Rows>, changes: &[Change]) -> BTreeMap<QualName, Rows> {
@@ -210,5 +365,29 @@ pub fn reference_data_changes(
     let rows = read_current(current, &model, declared, hints.iter())?;
     let full = crate::inspect(desired)?;
     let wanted = read_wanted(desired, &full, declared, &Options::default())?;
-    self::changes(&wanted, rows, changes, &full)
+    let mut found = self::changes(&wanted, rows, changes, &full)?;
+    let out = std::mem::take(&mut found.changes);
+    found.check_held(changes)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrays_are_mapped_and_printed_as_the_server_does() {
+        let map = |text: &str, to: &str| map_array(text, |l| if l == "ok" { to.to_owned() } else { l.to_owned() });
+        for (text, to, want) in [
+            ("{ok,no,NULL}", "fine", "{fine,no,NULL}"),
+            ("{}", "fine", "{}"),
+            ("[0:1]={ok,ok}", "fine", "[0:1]={fine,fine}"),
+            ("{{ok,a},{b,ok}}", "c", "{{c,a},{b,c}}"),
+            (r#"{ok,"a b","q\"\\","NULL",""}"#, "so so", r#"{"so so","a b","q\"\\","NULL",""}"#),
+            ("{ok}", "null", r#"{"null"}"#),
+            (r#"{"ok, not","{ok}"}"#, "fine", r#"{"ok, not","{ok}"}"#),
+        ] {
+            assert_eq!(map(text, to), want, "{text}");
+        }
+    }
 }

@@ -99,14 +99,16 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
     let live_full = inspect(&mut target_conn)?;
     let live = opts.managed(&live_full);
     // The declared rows of desired-state SQL are part of what is expected; migrations declare none.
-    let mut row_changes = Vec::new();
+    let mut declared_rows = None;
     let (history, (model, mut conn)) = match expected {
         Expected::Source(source) => {
             let desired = Desired::read(source)?;
             let rows = desired.current_rows(&mut target_conn, &live_full)?;
             let Opened { model, mut loaded, declared, .. } = desired.open(shadow)?;
-            let wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, opts)?;
-            row_changes = reference_data::changes(&wanted, rows, &[], &model)?;
+            let mut wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, opts)?;
+            // A live table without the key is drift of its columns, reported as such.
+            wanted.retain_comparable(&rows);
+            declared_rows = Some((wanted, rows, model.clone()));
             (None, (model, loaded))
         }
         Expected::Applied(dir) => {
@@ -119,7 +121,11 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
     let model = same.to;
     let names = opts.qualified_plan_options();
     let mut changes = diff_with_casts(&live, &model, conn.conn());
-    changes.extend(row_changes);
+    if let Some((wanted, rows, full)) = declared_rows {
+        // Rows that hold a removed enum value are drift to report, not a plan to refuse.
+        let rows = reference_data::changes(&wanted, rows, &changes, &full)?;
+        changes.extend(rows.changes);
+    }
     let (changes, skipped) = opts.apply_policy(&changes, &names);
     drop(conn);
     let (plan, unsupported) = match plan_with(&changes, &names) {

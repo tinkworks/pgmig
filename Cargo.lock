@@ -686,6 +686,7 @@ name = "pgmig-config"
 version = "0.2.2"
 dependencies = [
  "pgmig-diff",
+ "pgmig-plan",
  "serde",
  "thiserror",
  "toml",
@@ -774,6 +775,7 @@ version = "0.2.2"
 dependencies = [
  "pgmig-diff",
  "pgmig-model",
+ "pgmig-sql",
  "serde",
  "serde_json",
  "thiserror",

@@ -547,3 +547,28 @@ fn covered_migrations_stay_as_they_are() {
     let sum = std::fs::read_to_string(m.path().join("pgmig.sum")).expect("sum");
     assert!(sum.contains("2_b.checkpoint.sql h1:"), "{sum}");
 }
+
+#[test]
+fn a_policy_judges_the_checkpoint_instead_of_what_it_covers() {
+    let m = Migrations::new(&[
+        ("1_a.sql", "CREATE TABLE a (x int);\nCREATE TABLE gone (x int);\n"),
+        ("2_b.sql", "DROP TABLE gone;\nCREATE TABLE b (x int);\n"),
+    ]);
+    m.checkpoint(None).expect("checkpoint");
+    m.write("3_c.sql", "CREATE TABLE c (x int);\n");
+    let with = |rule: pgmig::StatementRule, checkpoints: bool| {
+        let policy = pgmig::StatementPolicy { rules: [("r".to_owned(), rule)].into() };
+        ApplyOptions { policy, checkpoints, ..ApplyOptions::default() }
+    };
+    let no_drops = |checkpoints| with(pgmig::StatementRule { deny: Some(vec!["drop_*".into()]), ..Default::default() }, checkpoints);
+    let cap = |n| with(pgmig::StatementRule { max_statements: Some(n), ..Default::default() }, true);
+
+    let db = TestDb::new();
+    // The replay drops a table, the checkpoint does not.
+    assert!(matches!(apply(&db, &m, &no_drops(false)), Err(Error::PolicyDenied { .. })));
+    // Two tables from the checkpoint and one from the file after it.
+    let Err(Error::PolicyDenied { violations }) = apply(&db, &m, &cap(2)) else { panic!("expected a denied run") };
+    assert_eq!(violations[0].message, "3 statements to run, more than the 2 allowed");
+    assert_eq!(rows(&db), []);
+    assert!(apply(&db, &m, &no_drops(true)).expect("apply").checkpoint.is_some());
+}

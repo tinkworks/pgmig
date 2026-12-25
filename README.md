@@ -231,6 +231,52 @@ CREATE INDEX users_name_idx ON app.users (lower(name)) WHERE name <> '';
 
 Library: `pgmig::schema_fmt`, `api::schema_fmt`.
 
+### `schema stats`
+
+`pgmig schema stats postgres://localhost/app` prints statistics in OpenMetrics format, for a scrape target
+or a textfile collector. The database is only read.
+
+| Metric (gauge) | Labels | Value |
+| --- | --- | --- |
+| `pgmig_schema_objects` | `kind` | How many objects of the kind the schema has, 0 included: `schema`, `extension`, `table` (partitions too), `column` (of tables; a partition's are its parent's), `constraint`, `index` (those of constraints too), `view`, `materialized_view`, `sequence`, `enum`, `domain`, `composite`, `function`, `procedure`. |
+| `pgmig_table_size_bytes` | `schema`, `table` | `pg_table_size` of a table or materialized view: with its TOAST table, without its indexes. |
+| `pgmig_index_size_bytes` | `schema`, `table`, `index` | `pg_relation_size` of an index. |
+
+Partitioned tables and indexes hold nothing and have no size; their partitions do. SQL files and
+migrations have counts only. `--include`, `--exclude` and `--schema` choose the objects. With `--format json`
+the response has `objects`, `sizes` (`tables` and `indexes`, or null) and `openmetrics`, the text.
+
+Library: `pgmig::schema_stats`, `api::schema_stats`.
+
+### `schema diagram`
+
+`pgmig schema diagram schema/` prints an entity-relationship diagram of the tables: their columns, marked
+`PK`, `FK` and `UK` (unique on its own), and a line for each foreign key, labeled with its columns.
+`--syntax mermaid` (the default) or `--syntax graphviz`, for `dot -Tsvg`.
+
+```mermaid
+erDiagram
+    "app.posts" {
+        bigint id PK
+        bigint author_id FK
+    }
+    "app.users" {
+        bigint id PK
+        text email UK
+    }
+    "app.users" ||--o{ "app.posts" : "author_id"
+```
+
+- The end at the referenced table is "exactly one", or "zero or one" when a referencing column is nullable. The
+  other end is "zero or more", or "zero or one" when a key makes the referencing columns unique.
+- A partition is not drawn: its foreign keys are drawn at its partitioned table. A table that `--include`,
+  `--exclude` or `--schema` leaves out has no columns, and is there only when a foreign key references it.
+- Mermaid has no escapes: what it refuses in a type or name is written as `_` (`numeric(10_2)`), with
+  a column's real name after it.
+
+With `--format json` the response has `syntax` and `diagram`, the text. Library: `pgmig::schema_diagram`,
+`api::schema_diagram`.
+
 ### Rename hints: `-- pgmig:rename`
 
 pgmig never guesses a rename: a column that disappears while another of the same type appears is a
@@ -298,19 +344,30 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
 - Rows are matched by the primary key, or by the columns after `key`. A key must not be NULL or repeated.
 - All columns but generated ones are compared and written, or only the key and the columns listed. A column left out
   takes its default in a new row and is never compared. List the columns when a default changes from one load
-  to the next (`now()`, `gen_random_uuid()`): without a list that is an error.
+  to the next (`now()`, `gen_random_uuid()`): without a list that is an error. A key column with such a default is
+  always an error, even when the rows give its value: name other columns with `key`.
+- `upsert` and `sync` refuse a `GENERATED ALWAYS AS IDENTITY` column outside the key, which an `UPDATE` cannot
+  set: list the other columns.
 - The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
   are compared as the server prints them.
 - A table is synced after the declared tables its foreign keys reference. Rows of a table that foreign keys reference are
   deleted last, once the rows that referenced them have moved on. A row something else still
   references makes the delete fail or cascade, as the foreign key says.
+- Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
+  table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes
+  either, since deletes run last. Such a plan fails and is rolled back: make the change in two steps.
+- Renaming an enum value renames it in the rows. Removing one that a row of a declared table still holds is refused:
+  first apply a desired state that keeps the value and gives no row it, then remove the value.
+- Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
+  constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
 - A sequence is not moved: when rows are declared with values for a `serial` or identity column, the
   application's next insert may take the same value. Leave the column out and use another key.
 - `--skip insert_rows`, `--skip update_row` and `--skip delete_rows` leave those changes out.
 - The whole table is read from both sides, so keep this to small tables. The plan shows the declared values: a desired
   state with a `-- pgmig:sensitive` statement cannot declare rows.
 
-`drift check` against desired-state files reports declared rows that differ. A directive in a migration does
+`drift check` against desired-state files reports declared rows that differ; those of a table that lacks a
+key column are not compared, and the missing column is reported. A directive in a migration does
 nothing. `schema inspect`, fingerprints and `--verify` cover the schema only: a saved plan is not stale when only rows
 changed since, and `--verify` of `schema apply` does not run statements that change rows.
 
@@ -353,6 +410,54 @@ pgmig takes no lock: between the check (made again right before the first statem
 of the apply, another session can still change the schema. Use it to keep a reviewed plan from
 running against a database that has moved on, not as mutual exclusion. Library: `pgmig::SavedPlan`,
 `api::schema_plan`, `api::apply_saved`.
+
+### Policy rules: `[policy.rules]`
+
+Rules in `pgmig.toml` judge the statements about to run, before `schema apply` (saved plans
+included), `schema clean`, `migrate apply` or `migrate down` runs any of them:
+
+```toml
+[policy.rules.small-changes]
+max_statements = 50
+message = "split this change: at most 50 statements in one run"
+
+[policy.rules.no-index-builds-by-day]
+deny = ["build_index"]
+between = "08:00-18:00"                  # UTC; past midnight when the end is before the start
+days = ["mon", "tue", "wed", "thu", "fri"]
+message = "index builds wait for the evening"
+
+[env.prod.policy.rules.additive]
+allow = ["create_*", "add_column", "build_index"]
+
+[env.local.policy.rules]
+small-changes = "off"
+```
+
+A rule has one of `deny` (no statement does this), `allow` (every statement does only this) and
+`max_statements` (`0`: a freeze); `between` and `days` limit when it applies, by the clock of the
+machine running pgmig. A denied run changes nothing and exits `1` with the rule's `message` and the
+statements that broke it (error code `policy_denied`; `migrate down` lists it with its other
+blockers), a dry run too. No flag overrides a rule. An environment's rule replaces the top level's
+rule of the same name.
+
+What a statement does is named by kind: `create_`, `alter_` or `drop_` and the object
+(`create_table`, `drop_index`, `alter_type`); its word (`insert`, `update`, `delete`, `truncate`,
+`do`, `reindex`, `grant`, ...; `SELECT ... INTO` is `create_table`, `DROP OWNED` is `drop_owned`);
+for `ALTER TABLE` also what each subcommand does (`add_column`, `drop_column`, `alter_column_type`,
+`set_not_null`, `add_constraint`, `validate_constraint`, `rename_column`, `attach_partition`, ...);
+`build_index` for `CREATE INDEX`, `REINDEX`, and a primary key, unique or exclusion constraint added
+to an existing table without `USING INDEX`; and `other`.
+An `allow` rule must cover each thing a statement does, and an index built by `ALTER TABLE` is a thing
+of its own: `ADD COLUMN a int UNIQUE` needs `add_column` and `build_index`, `ADD PRIMARY KEY` needs
+`add_constraint` and `build_index` (`alter_table` covers the subcommand, not the index). `CREATE INDEX`
+and `REINDEX` do nothing else, so `create_index` (or `create_*`) and `reindex` cover them without
+`build_index`; to stop every index build, use `deny = ["build_index"]`.
+`*` matches any run of characters. A name that matches no kind is an error (`pgmig config validate`).
+Rules see statements, not their consequences: what `CASCADE` drops, what the code in a `DO` block or
+a function runs, and indexes rebuilt by a type change are not judged, nor are the `before_sql` and
+`after_sql` hooks. `migrate apply` judges the statements of every file the run would apply together; on a new database
+that starts from a checkpoint, the checkpoint's instead of those of the migrations it covers.
 
 ### `schema clean`
 

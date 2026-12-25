@@ -246,7 +246,9 @@
 //! tables they are in are ready: columns added, converted and dropped, constraints and unique
 //! indexes that go dropped, as well as the foreign keys and tables that reference them. What checks or reads the rows
 //! comes after them: `SET NOT NULL`, new constraints (a foreign key that references the table included),
-//! indexes and materialized views. The rows run in the plan's transaction. Values are written as quoted
+//! indexes and materialized views. Rows of a partitioned table also wait for a partition the plan
+//! attaches, unless the plan adds one of those to the partitioned table: the attach comes after it, so the
+//! rows go first and must fit the partitions there are. The rows run in the plan's transaction. Values are written as quoted
 //! literals, which the server converts to the column's type.
 //!
 //! # Locks
@@ -262,9 +264,11 @@
 pub mod graph;
 pub mod locks;
 pub mod policy;
+pub mod statement_rules;
 
 pub use locks::{Effects, StepKind, TableLock};
 pub use policy::{Cause, Skipped, skip};
+pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, Violation};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -712,6 +716,9 @@ pub(crate) struct Partitions<'a> {
     /// The detached partitions' indexes and constraints from their parents, by table (see
     /// [`Change::DetachPartition`]).
     copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
+    /// Partitioned tables with a change their partitions have too that waits for declared rows (a new
+    /// index, constraint or `SET NOT NULL`). An attach follows it, so the rows cannot wait for the attach.
+    rows_before_attach: BTreeSet<&'a QualName>,
 }
 
 impl<'a> Partitions<'a> {
@@ -744,7 +751,8 @@ impl<'a> Partitions<'a> {
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies }
+        let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -1223,7 +1231,9 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.requires.push(Object::Detached(t.clone()));
     }
     continued.deps(change, &mut d);
-    d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
+    if !matches!(change, Change::AttachPartition { partition_of, .. } if partitions.rows_before_attach.contains(&partition_of.parent)) {
+        d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
+    }
     d.after.extend(waits_for_rows(change).into_iter().cloned().map(Object::Rows));
     // Tables, sequences and indexes share the relation namespace (see [`Object::Relation`]).
     let relations = |objects: &[Object]| -> Vec<Object> {
@@ -2957,9 +2967,6 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
     }
 }
 
-/// `CONSTRAINT <name> <check>`, with `NOT VALID` when the constraint is not validated, as written
-/// in `CREATE DOMAIN` (which only carries validated ones) and `ADD`. Postgres prints `NOT VALID` in
-/// the definition; it is written from the flag either way (the body has it stripped).
 /// A value the server printed, as a literal it converts back to the column's type.
 fn value(v: &Option<String>) -> String {
     v.as_ref().map_or_else(|| "NULL".to_owned(), |v| quote_literal(v))
@@ -2989,6 +2996,9 @@ fn rows_condition(columns: &[String], keys: &[Vec<Option<String>>]) -> String {
     }
 }
 
+/// `CONSTRAINT <name> <check>`, with `NOT VALID` when the constraint is not validated, as written
+/// in `CREATE DOMAIN` (which only carries validated ones) and `ADD`. Postgres prints `NOT VALID` in
+/// the definition; it is written from the flag either way (the body has it stripped).
 fn domain_constraint_def(c: &DomainConstraint) -> String {
     let not_valid = if c.validated { "" } else { " NOT VALID" };
     format!("CONSTRAINT {} {}{not_valid}", quote_ident(&c.name), c.body())

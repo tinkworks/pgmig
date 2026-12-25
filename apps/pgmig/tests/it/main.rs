@@ -17,8 +17,10 @@ mod migrate;
 mod migrate_down;
 mod plan_options;
 mod policy;
+mod policy_rules;
 mod rename_hints;
 mod saved_plan;
+mod schema_views;
 #[cfg(unix)]
 mod sources;
 mod support;

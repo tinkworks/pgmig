@@ -192,6 +192,17 @@ fn a_directive_that_cannot_work_is_an_error_at_its_line() {
         ("-- pgmig:data sync public.t\nCREATE TABLE t (id int);", "table public.t has no primary key"),
         ("-- pgmig:data sync public.t (x)\nCREATE TABLE t (id int PRIMARY KEY);", "table public.t has no column x"),
         ("-- pgmig:data sync public.t\nCREATE TABLE t (id int PRIMARY KEY, at timestamptz DEFAULT now());", "list the columns to sync"),
+        // Listing columns does not leave out the key: each load would make new ids, and each apply new rows.
+        (
+            "-- pgmig:data sync public.t (code)\nCREATE TABLE t (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text);\n\
+             INSERT INTO t (code) VALUES ('a');",
+            "key column id's default `gen_random_uuid()` may give another value each time the desired state is loaded, so its rows would \
+             match no current row: name other columns that identify a row with `key (<column>, ...)`",
+        ),
+        (
+            "-- pgmig:data upsert public.t key (code)\nCREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text);",
+            "column id is GENERATED ALWAYS AS IDENTITY, so an UPDATE cannot set it",
+        ),
         (
             "-- pgmig:data sync public.t (g)\nCREATE TABLE t (id int PRIMARY KEY, g int GENERATED ALWAYS AS (id * 2) STORED);",
             "column g is generated from other columns",
@@ -221,5 +232,64 @@ fn a_directive_that_cannot_work_is_an_error_at_its_line() {
         "-- pgmig:data sync public.t\nCREATE TABLE t (id int PRIMARY KEY, v text);\n-- pgmig:sensitive\nINSERT INTO t VALUES (1, 'hunter2');",
     );
     assert!(secret.contains("marked `-- pgmig:sensitive`") && !secret.contains("hunter2"), "{secret}");
-    schema_validate(&tmp.sql("ok.sql", "-- pgmig:data sync public.t\nCREATE TABLE t (id int PRIMARY KEY);"), &shadow).expect("valid");
+    for ok in [
+        "-- pgmig:data sync public.t\nCREATE TABLE t (id int PRIMARY KEY);",
+        "-- pgmig:data sync public.t (code) key (code)\nCREATE TABLE t (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text);",
+        "-- pgmig:data sync public.t (code) key (code)\nCREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text);",
+        "-- pgmig:data insert public.t key (code)\nCREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text);",
+    ] {
+        schema_validate(&tmp.sql("ok.sql", ok), &shadow).expect(ok);
+    }
+}
+
+#[test]
+fn an_enum_value_a_declared_row_holds_is_removed_in_two_steps() {
+    let (shadow, _keep) = shadow();
+    let (tmp, db) = (Tmp::new(), TestDb::new());
+    let mut conn = db.connect();
+    let tables = "CREATE TABLE moods (m mood PRIMARY KEY, near mood[]);";
+    conn.batch(&format!(
+        "CREATE TYPE mood AS ENUM ('ok', 'gone', 'bad'); {tables} INSERT INTO moods VALUES ('ok', '{{ok,gone}}'), ('gone', NULL)"
+    ))
+    .expect("tables");
+    let to = |labels: &str| {
+        let rows = "INSERT INTO moods VALUES ('ok', '{ok}')";
+        tmp.sql("to.sql", &format!("-- pgmig:data sync public.moods\nCREATE TYPE mood AS ENUM ({labels});\n{tables}\n{rows};"))
+    };
+    let without = "'ok', 'bad'";
+    let plan = |labels: &str, opts: &Options| schema_plan_apply(&db.conninfo, &to(labels), &shadow, opts);
+    let e = plan(without, &Options::default()).expect_err("still held");
+    assert!(matches!(e, Error::Directive { .. }), "{e:?}");
+    assert!(e.to_string().contains("to.sql:1:1: pgmig:data: enum public.mood loses the value 'gone'"), "{e}");
+    // Nothing removes the value when the change to the type is skipped.
+    let skip = Options { skip: vec![ChangeKind::RecreateEnum], ..Options::default() };
+    let sql = plan(without, &skip).expect("skipped").to_sql();
+    assert!(sql.contains("DELETE FROM public.moods WHERE m = 'gone'") && !sql.contains("TYPE"), "{sql}");
+    let drift = drift_check(&db.conninfo, &Expected::Source(to(without)), &shadow, &Options::default()).expect("drift is reported");
+    assert!(drift.changes.iter().any(|c| c.kind() == ChangeKind::RecreateEnum), "{:?}", drift.changes);
+    for labels in ["'ok', 'gone', 'bad'", without] {
+        apply(&db.conninfo, &plan(labels, &Options::default()).expect(labels)).expect(labels);
+    }
+    assert!(plan(without, &Options::default()).expect("plan again").is_empty());
+}
+
+#[test]
+fn drift_check_reports_a_missing_key_column_and_renamed_enum_values() {
+    let (shadow, _keep) = shadow();
+    let (tmp, db, opts) = (Tmp::new(), TestDb::new(), Options::default());
+    let to = tmp.sql(
+        "to.sql",
+        "-- pgmig:data sync public.t\n-- pgmig:data sync public.moods\n-- pgmig:rename column public.t.old code\n\
+         CREATE TABLE t (code text PRIMARY KEY); INSERT INTO t VALUES ('a');\n\
+         CREATE TYPE mood AS ENUM ('fine'); CREATE TABLE moods (m mood PRIMARY KEY, n int); INSERT INTO moods VALUES ('fine', 2);",
+    );
+    let mut conn = db.connect();
+    conn.batch("CREATE TABLE t (old text PRIMARY KEY); INSERT INTO t VALUES ('a')").expect("t");
+    conn.batch("CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE moods (m mood PRIMARY KEY, n int); INSERT INTO moods VALUES ('ok', 1)")
+        .expect("moods");
+    let found = drift_check(&db.conninfo, &Expected::Source(to), &shadow, &opts).expect("drift check");
+    let rows: Vec<&pgmig::Change> = found.changes.iter().filter(|c| c.kind().as_str().contains("row")).collect();
+    assert!(found.drifted && found.changes.iter().any(|c| c.kind() == ChangeKind::AddColumn), "{:?}", found.changes);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(found.sql.contains("UPDATE public.moods SET n = '2' WHERE m = 'fine';"), "{}", found.sql);
 }
