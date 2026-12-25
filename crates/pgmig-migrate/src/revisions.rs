@@ -103,7 +103,7 @@ pub enum Kind {
     Normal,
     /// The state of an existing database, marked applied without running it.
     Baseline,
-    /// A file holding the full state at its version.
+    /// Covered by the checkpoint a new database started from: its changes are there, it was not run.
     Checkpoint,
 }
 

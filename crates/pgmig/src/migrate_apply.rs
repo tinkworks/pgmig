@@ -41,6 +41,16 @@
 //!   other database, new or already migrated, runs the files as usual.
 //! - [`ApplyOptions::allow_dirty`] (`--allow-dirty`): apply every file onto it anyway.
 //!
+//! # Checkpoints
+//!
+//! A new database (no history, and nothing in it) starts from the newest usable checkpoint of the
+//! directory ([`crate::migrate_checkpoint`]) and runs only the files after it. The checkpoint runs in
+//! one transaction whatever the mode (the run's own with `--tx-mode all`), with the hooks, and each
+//! migration it covers is recorded there as applied, kind `checkpoint` ([`FileStatus::Checkpointed`]).
+//! A failure leaves nothing behind, so the next run starts again. With a limit, the covered files count
+//! towards it: a checkpoint past it is not used. [`ApplyOptions::checkpoints`] (`--no-checkpoint`)
+//! turns this off.
+//!
 //! # Commit points
 //!
 //! `-- pgmig:commit` on a line of its own between two statements is a commit point. `migrate diff`
@@ -132,6 +142,7 @@ use pgmig_migrate::history::{self, Pending};
 use pgmig_migrate::revisions::{Kind, Revision, Table};
 use serde::{Deserialize, Serialize};
 
+use crate::checkpoint::Choice;
 use crate::schema_migrations::SchemaMigrations;
 use crate::{Conn, Error, MigrationDir, Result};
 
@@ -262,6 +273,8 @@ pub struct ApplyOptions {
     pub baseline: Option<String>,
     /// Apply onto a database without history that already holds objects, instead of refusing.
     pub allow_dirty: bool,
+    /// Start a new database from the newest checkpoint (default true) instead of running every file.
+    pub checkpoints: bool,
 }
 
 impl Default for ApplyOptions {
@@ -280,6 +293,7 @@ impl Default for ApplyOptions {
             revisions_schema: pgmig_migrate::revisions::DEFAULT_SCHEMA.to_owned(),
             baseline: None,
             allow_dirty: false,
+            checkpoints: true,
         }
     }
 }
@@ -305,6 +319,9 @@ pub enum FileStatus {
     Skipped,
     /// Recorded as applied by this run without running it (`--baseline`); with `dry_run`, would be.
     Baselined,
+    /// Recorded as applied by this run without running it: its changes came with the checkpoint
+    /// ([`MigrateApplyReport::checkpoint`]); with `dry_run`, would be.
+    Checkpointed,
     /// A statement of it (or its own bookkeeping) failed in this run. Only in the report of a
     /// failure.
     Failed,
@@ -367,6 +384,13 @@ pub struct MigrateApplyReport {
     /// `baseline` was given and ignored because the database has no history and holds no objects:
     /// every file runs (or with `dry_run`, would run) instead.
     pub baseline_skipped: bool,
+    /// The checkpoint this new database started from (or with `dry_run`, would): not one of `files`
+    /// and not counted in `applied`, its statements are in `statements`. After a failure, its status
+    /// says what became of it.
+    pub checkpoint: Option<FileReport>,
+    /// Why this new database did not start from the newest checkpoint; null when it did, or when
+    /// there was none to use.
+    pub checkpoint_skipped: Option<String>,
 }
 
 /// What became of the work when a migration failed, serialized in snake_case.
@@ -478,9 +502,16 @@ struct Job<'a, 'b> {
     mode: TxMode,
     /// The numeric version to record in a `schema_migrations` table, when one exists.
     numeric: Option<i64>,
+    /// For a checkpoint: the rows of the migrations it covers, inserted once it has run. It has no
+    /// row of its own.
+    covers: Vec<Revision>,
 }
 
 impl Job<'_, '_> {
+    fn is_checkpoint(&self) -> bool {
+        !self.covers.is_empty()
+    }
+
     fn start(&self) -> usize {
         self.resume.as_ref().map_or(0, |r| r.applied as usize)
     }
@@ -1028,6 +1059,7 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
     let mut baselined = schema_baselined;
     baselined.extend(explicit.into_iter().map(|f| baseline_revision(prepared_of(f))));
     let mut baseline_skipped = false;
+    let no_history = sm_version.is_none() && history.is_empty();
     // Without schema_migrations history: a baseline applies only to a database that holds objects;
     // an empty one runs every file. Without a baseline, one that holds objects is refused unless
     // allowed. A schema_migrations baseline is trusted even when no other objects exist: the table
@@ -1067,9 +1099,18 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         }
         None => Vec::new(),
     };
-    let status = history::pending(dir, &rows, opts.exec_order.into(), &table_name)?;
-    let limit = opts.limit.unwrap_or(usize::MAX);
+    let mut status = history::pending(dir, &rows, opts.exec_order.into(), &table_name)?;
+    let mut limit = opts.limit.unwrap_or(usize::MAX);
     let mut jobs = Vec::new();
+    let choice = choose_checkpoint(conn, dir, no_history && baselined.is_empty(), limit, opts)?;
+    let (checkpoint, covered) = choice.start.unzip();
+    let checkpoint = checkpoint.map(|c| prepare_checkpoint(dir, c)).transpose()?;
+    let covered: Vec<&Prepared> = covered.unwrap_or_default().iter().map(prepared_of).collect();
+    if let Some(p) = &checkpoint {
+        jobs.push(checkpoint_job(p, &covered, opts.tx_mode, sm_table.is_some())?);
+        status.pending.drain(..covered.len());
+        limit -= covered.len();
+    }
     let mut waiting = Vec::new();
     for (i, Pending { file, resume }) in status.pending.into_iter().enumerate() {
         let p = prepared_of(file);
@@ -1078,15 +1119,7 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
             continue;
         }
         let mode = if p.no_tx { TxMode::None } else { opts.tx_mode };
-        if opts.tx_mode == TxMode::All && p.no_tx {
-            return Err(Error::TxModeConflict { path: p.path.clone(), reason: "says -- pgmig:txmode none".to_owned() });
-        }
-        if let (TxMode::All, Some((_, pos))) = (opts.tx_mode, p.commits.first()) {
-            return Err(Error::TxModeConflict {
-                path: p.path.clone(),
-                reason: format!("has a commit point (-- pgmig:commit) at line {}", pos.line),
-            });
-        }
+        check_tx_mode(p, opts.tx_mode)?;
         if let Some(r) = &resume {
             check_resume(p, r)?;
         }
@@ -1094,20 +1127,10 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
             Some(_) => Some(crate::schema_migrations::numeric_version(&p.file.version, &p.path)?),
             None => None,
         };
-        jobs.push(Job { p, resume, mode, numeric });
+        jobs.push(Job { p, resume, mode, numeric, covers: Vec::new() });
     }
 
     let mut reports: Vec<FileReport> = Vec::new();
-    let report_of = |p: &Prepared, status, tx_mode, statements, resumed_after| FileReport {
-        file: p.file.name.clone(),
-        version: p.file.version.clone(),
-        status,
-        tx_mode,
-        statements,
-        resumed_after,
-        execution_ms: 0,
-        statement_timings: Vec::new(),
-    };
     for f in &status.applied {
         let now = baselined.iter().any(|r| r.version == f.version);
         reports.push(report_of(prepared_of(f), if now { FileStatus::Baselined } else { FileStatus::AlreadyApplied }, None, 0, 0));
@@ -1125,9 +1148,16 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         reports.push(report_of(j.p, job_status, Some(j.mode), j.p.sql.statements.len().saturating_sub(start), start));
     }
 
-    let pending = jobs.iter().map(|j| j.p.file.name.clone()).chain(waiting.iter().map(|p| p.file.name.clone())).collect();
-    let mut out =
-        MigrateApplyReport { dry_run: opts.dry_run, pending, files: reports, applied: 0, statements: 0, execution_ms: 0, baseline_skipped };
+    let to_run = jobs.iter().filter(|j| !j.is_checkpoint()).map(|j| j.p);
+    let pending = covered.iter().copied().chain(to_run).chain(waiting.iter().copied()).map(|p| p.file.name.clone()).collect();
+    let mut out = MigrateApplyReport {
+        dry_run: opts.dry_run,
+        pending,
+        files: reports,
+        baseline_skipped,
+        checkpoint_skipped: choice.skipped,
+        ..MigrateApplyReport::default()
+    };
     let mut failure = None;
     if !opts.dry_run && !jobs.is_empty() {
         let table = table.expect("ensured");
@@ -1135,15 +1165,94 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         let res = run(conn, &table, &jobs, opts, &mut out.files[first_job..], sm_table.as_ref());
         out.execution_ms = elapsed(started);
         let ran = &out.files[first_job..];
-        out.applied = ran.iter().filter(|r| r.status == FileStatus::Applied).count();
+        let files = &ran[usize::from(checkpoint.is_some())..];
+        out.applied = files.iter().filter(|r| r.status == FileStatus::Applied).count();
         out.statements = ran.iter().map(|r| r.statement_timings.len()).sum();
         failure = res.err();
+    }
+    if checkpoint.is_some() {
+        report_checkpoint(&mut out, first_job, &covered);
     }
     out.files.sort_by(|a, b| pgmig_migrate::compare_versions(&a.version, &b.version));
     match failure {
         Some(e) => Err(e.with_report(out)),
         None => Ok(out),
     }
+}
+
+/// The report of a file no statement of which has run.
+fn report_of(p: &Prepared, status: FileStatus, tx_mode: Option<TxMode>, statements: usize, resumed_after: usize) -> FileReport {
+    FileReport {
+        file: p.file.name.clone(),
+        version: p.file.version.clone(),
+        status,
+        tx_mode,
+        statements,
+        resumed_after,
+        execution_ms: 0,
+        statement_timings: Vec::new(),
+    }
+}
+
+/// `--tx-mode all` refuses a file that cannot run in one transaction with the others.
+fn check_tx_mode(p: &Prepared, tx_mode: TxMode) -> Result<()> {
+    if tx_mode != TxMode::All {
+        return Ok(());
+    }
+    let reason = match p.commits.first() {
+        _ if p.no_tx => "says -- pgmig:txmode none".to_owned(),
+        Some((_, pos)) => format!("has a commit point (-- pgmig:commit) at line {}", pos.line),
+        None => return Ok(()),
+    };
+    Err(Error::TxModeConflict { path: p.path.clone(), reason })
+}
+
+/// Take the checkpoint's report, the one at `index`, out of the files' and put in those of the
+/// migrations it covers: what became of it became of them.
+fn report_checkpoint(out: &mut MigrateApplyReport, index: usize, covered: &[&Prepared]) {
+    let checkpoint = out.files.remove(index);
+    let status = match checkpoint.status {
+        FileStatus::Applied => FileStatus::Checkpointed,
+        FileStatus::Pending if out.dry_run => FileStatus::Checkpointed,
+        FileStatus::Failed => FileStatus::Pending,
+        other => other,
+    };
+    out.files.extend(covered.iter().map(|p| report_of(p, status, None, 0, 0)));
+    out.checkpoint = Some(checkpoint);
+}
+
+/// The checkpoint a run starts from, if any: the database has no history (`no_history`), the options
+/// allow one and the database holds nothing.
+fn choose_checkpoint<'a>(
+    conn: &mut Conn,
+    dir: &'a MigrationDir,
+    no_history: bool,
+    limit: usize,
+    opts: &ApplyOptions,
+) -> Result<Choice<'a>> {
+    if !no_history || !opts.checkpoints || dir.checkpoints().is_empty() {
+        return Ok(Choice::default());
+    }
+    // With `allow_dirty` nothing has looked for objects yet.
+    if !existing_objects(conn, &opts.revisions_schema)?.is_empty() {
+        return Ok(Choice::default());
+    }
+    crate::checkpoint::choose(conn, dir, limit, &opts.revisions_schema)
+}
+
+/// A checkpoint ready to run, as a file of one transaction.
+fn prepare_checkpoint<'a>(dir: &MigrationDir, f: &'a pgmig_migrate::File) -> Result<Prepared<'a>> {
+    let path = dir.path.join(&f.name);
+    let sql = crate::checkpoint::split(&path, crate::checkpoint::text(&path, f)?)?;
+    Ok(Prepared { file: f, path, sql, no_tx: false, commits: Vec::new(), assertions: Vec::new() })
+}
+
+/// The job that runs the checkpoint `p` and records the migrations `covered`.
+fn checkpoint_job<'a, 'b>(p: &'b Prepared<'a>, covered: &[&Prepared], tx_mode: TxMode, numbered: bool) -> Result<Job<'a, 'b>> {
+    let mode = if tx_mode == TxMode::All { TxMode::All } else { TxMode::File };
+    let numeric = if numbered { Some(crate::schema_migrations::numeric_version(&p.file.version, &p.path)?) } else { None };
+    let covers = covered.iter().map(|p| unrun_revision(p, Kind::Checkpoint)).collect();
+    Ok(Job { p, resume: None, mode, numeric, covers })
 }
 
 /// The files `--baseline` would record: on a database without history, every file up to and
@@ -1169,9 +1278,14 @@ fn baseline_files<'a>(dir: &'a MigrationDir, history: &[Revision], opts: &ApplyO
 
 /// The row of a file recorded by `--baseline`: complete, kind baseline, never run.
 fn baseline_revision(p: &Prepared) -> Revision {
+    unrun_revision(p, Kind::Baseline)
+}
+
+/// The complete row of a file recorded without running it.
+fn unrun_revision(p: &Prepared, kind: Kind) -> Revision {
     let f = p.file;
     let total = u32::try_from(p.sql.statements.len()).unwrap_or(u32::MAX);
-    let mut rev = Revision::start(&f.version, &f.description, Kind::Baseline, total, &f.hash());
+    let mut rev = Revision::start(&f.version, &f.description, kind, total, &f.hash());
     rev.applied = total;
     rev
 }
@@ -1299,7 +1413,7 @@ fn run(
                 check_assertions(conn, j.p, true, 0).map_err(|e| Failure::Assertion(Box::new(e)))?;
                 let mut rev = j.revision();
                 let mut committed = rev.clone();
-                table.replace(conn, &rev, true)?;
+                start_row(conn, table, j, &rev)?;
                 // Files with commit points are refused in this mode, so this never commits.
                 let done = in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, &mut reports[i]);
                 reports[i].execution_ms = elapsed(t);
@@ -1358,7 +1472,7 @@ fn run(
             (|| -> std::result::Result<(), Failure> {
                 step(conn, "BEGIN")?;
                 hook(conn, "before_sql", opts.before_sql.as_deref())?;
-                table.replace(conn, &rev, true)?;
+                start_row(conn, table, j, &rev)?;
                 in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, rep)?;
                 hook(conn, "after_sql", opts.after_sql.as_deref())?;
                 record_layout_version(conn, sm, j, true)?;
@@ -1441,6 +1555,14 @@ fn hook(conn: &mut Conn, name: &str, sql: Option<&str>) -> std::result::Result<(
     }
 }
 
+/// Write the row of a file about to run in the transaction in progress; a checkpoint has none.
+fn start_row(conn: &mut Conn, table: &Table, j: &Job, rev: &Revision) -> std::result::Result<(), Failure> {
+    if !j.is_checkpoint() {
+        table.replace(conn, rev, true)?;
+    }
+    Ok(())
+}
+
 /// Run the file's statements after those already applied, in the transaction in progress. At each
 /// commit point the row records the progress, the transaction commits (with the hooks) and a new
 /// one begins; `committed` follows the row as last committed. The row is written at the end. Each
@@ -1473,7 +1595,11 @@ fn in_transaction(
         rev.progress(&history::statement_hash(&s.sql));
     }
     rev.execution_ms = elapsed(t);
-    table.update(conn, rev)?;
+    if j.is_checkpoint() {
+        j.covers.iter().try_for_each(|r| table.insert(conn, r))?;
+    } else {
+        table.update(conn, rev)?;
+    }
     Ok(())
 }
 
@@ -1515,7 +1641,8 @@ fn fail(
     done: usize,
     t: Instant,
 ) -> Error {
-    if outcome != MigrationOutcome::Unknown {
+    // Nothing of a checkpoint stays, and no migration of its version ran: there is no row to write.
+    if outcome != MigrationOutcome::Unknown && !j.is_checkpoint() {
         let (message, stmt) = match &f {
             Failure::Statement { index, source } => (source.to_string(), j.p.sql.statements[*index].shown().to_owned()),
             Failure::Step { step, source } => (source.to_string(), step.clone()),
