@@ -189,7 +189,8 @@
 //!
 //! One whose new version can replace it (`CREATE OR REPLACE`), and uses nothing that is there only after
 //! what it used is gone, is replaced before that goes instead. It keeps its grants, and what uses it (a
-//! column default, a check, a column of a view's row type) can stay.
+//! column default, a check, a column of a view's row type) can stay. This also decides for one that
+//! moves off a table, domain or composite type dropped for good, which may itself use what is in the way.
 //!
 //! A sequence that goes while another relation takes its name is in the way like a dropped table. A
 //! `serial` column that becomes an identity, or back, is not: the planner renames the old sequence

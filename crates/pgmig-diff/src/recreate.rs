@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_model::{Dependency, MaterializedView, Model, QualName, Routine, RoutineId, View};
+use pgmig_model::{Dependency, MaterializedView, Model, QualName, Routine, RoutineId, Table, View};
 
 use crate::{Change, ViewColumn, casts_to, matview_recreated, reach, routine_changed};
 
@@ -24,7 +24,8 @@ pub(crate) struct Recreated {
 /// What a plan cannot change, or drop and create again, while a view or routine uses it.
 #[derive(Default)]
 struct InTheWay {
-    /// Relations and types dropped (and, unless only a dependent of another one, created again).
+    /// Relations and types dropped: those created again, their dependents, and tables, domains and
+    /// composite types that go for good, since what they use may be among these and only goes after them.
     names: BTreeSet<QualName>,
     /// Columns and composite type attributes whose type changes, or that must be gone before a
     /// type is recreated.
@@ -41,8 +42,7 @@ struct Uses<'a> {
 }
 
 impl InTheWay {
-    /// What `changes` (all but the views' and routines' own) drop and create again, or change the
-    /// type of.
+    /// What `changes` (all but the views' and routines' own) drop, or change the type of.
     fn of(a: &Model, b: &Model, changes: &[Change]) -> InTheWay {
         let mut out = InTheWay::default();
         // Composite types with an attribute that changes type: Postgres refuses it while a
@@ -64,16 +64,16 @@ impl InTheWay {
                     out.columns.insert((composite.clone(), attribute.clone()));
                     altered.insert(composite);
                 }
-                Change::DropTable { table, .. } if exists(b, &table.name) || relation_exists(b, &table.name) => {
+                Change::DropTable { table, .. } => {
                     out.names.insert(table.name.clone());
                 }
                 Change::DropEnum(e) if exists(b, &e.name) => {
                     out.names.insert(e.name.clone());
                 }
-                Change::DropDomain(d) if exists(b, &d.name) => {
+                Change::DropDomain(d) => {
                     out.names.insert(d.name.clone());
                 }
-                Change::DropCompositeType(c) if exists(b, &c.name) => {
+                Change::DropCompositeType(c) => {
                     out.names.insert(c.name.clone());
                 }
                 _ => {}
@@ -102,6 +102,12 @@ impl InTheWay {
 
     fn len(&self) -> usize {
         self.names.len() + self.columns.len() + self.routines.len()
+    }
+
+    /// Takes in what of `way` is one of the types `held`, or an attribute of one.
+    fn hold_types(&mut self, way: &InTheWay, held: &BTreeSet<QualName>) {
+        self.names.extend(way.names.intersection(held).cloned());
+        self.columns.extend(way.columns.iter().filter(|(of, _)| held.contains(of)).cloned());
     }
 
     /// Whether a value of `ty` holds, in `m`, a type of these or an attribute of these.
@@ -209,7 +215,16 @@ impl Replacements<'_> {
                 later.gone.columns.insert(column.clone());
             }
         }
+        // A domain or composite type goes before the types it is made of.
+        let types = later.gone.names.iter().filter(|n| self.a.domains.contains_key(n) || self.a.composites.contains_key(n));
+        let held: BTreeSet<QualName> = types.flat_map(|ty| reach(self.a, ty)).collect();
+        later.gone.hold_types(way, &held);
         for t in self.a.tables.values() {
+            if later.gone.names.contains(&t.name) {
+                let sequences = table_sequences(self.a, t);
+                let parent = t.partition_of.as_ref().map(|p| p.parent.clone());
+                later.gone.names.extend(sequences.into_iter().chain(parent).filter(|n| way.names.contains(n)));
+            }
             for c in &t.columns {
                 let key = (t.name.clone(), c.name.clone());
                 if later.gone.names.contains(&t.name) {
@@ -219,7 +234,7 @@ impl Replacements<'_> {
                 let Some(ty) = &c.type_ref else { continue };
                 let goes = later.gone.columns.contains(&key) || later.gone.names.contains(&t.name);
                 if goes {
-                    later.gone.names.extend(reach(self.a, ty).into_iter().filter(|held| way.names.contains(held)));
+                    later.gone.hold_types(way, &reach(self.a, ty));
                 } else if way.columns.contains(&key) && later.gone.holds(self.a, Some(ty)) {
                     later.gone.columns.insert(key);
                 }
@@ -386,7 +401,15 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
     }
 
     // Then those that use what goes, until nothing more does.
-    let before = |dependencies: &[Dependency], stored: Option<&[ViewColumn]>| all_dependencies(a, dependencies, stored);
+    let before = |dependencies: &[Dependency], stored: Option<&[ViewColumn]>| {
+        let mut all = all_dependencies(a, dependencies, stored);
+        // A partition is detached from a parent that goes for good: what reads it can stay.
+        all.retain(|d| {
+            let outlived = a.tables.contains_key(&d.name) && !exists(b, &d.name) && !relation_exists(b, &d.name);
+            !outlived || dependencies.iter().any(|own| own.name == d.name)
+        });
+        all
+    };
     // A partition attached to another table is still its old parent's while that one changes.
     let after =
         |dependencies: &[Dependency], stored: Option<&[ViewColumn]>| all_dependencies(a, &all_dependencies(b, dependencies, stored), None);
@@ -419,6 +442,14 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
             return out;
         }
     }
+}
+
+/// The sequences that `t` of `m` owns, its identities' included, or that its defaults read: none goes
+/// before the table does.
+fn table_sequences(m: &Model, t: &Table) -> BTreeSet<QualName> {
+    let owned = m.sequences.values().filter(|s| s.owned_by.as_ref().is_some_and(|o| o.table == t.name)).map(|s| s.name.clone());
+    let identities = t.columns.iter().filter_map(|c| Some(c.identity.as_ref()?.sequence_name(&t.name, &c.name)));
+    owned.chain(identities).chain(t.columns.iter().flat_map(|c| c.default_sequences.iter().cloned())).collect()
 }
 
 /// The sequences `change` drops, an identity's and those a dropped table or column owns included.

@@ -138,6 +138,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
   dropped before the change and created again after it, in order, with its comment, options and indexes (#45).
   A view or function that changes so that it no longer uses what is in the way is replaced in place first.
+  One that moves off a table, domain or composite type that is dropped for good, to something made only after that
+  drop (a recreated enum's column, say), is dropped and created again.
   The same holds for a sequence that a table, view or other sequence replaces under its name. What uses a `serial`
   column's sequence when the column becomes an identity, or back, is replaced in place (a materialized view is
   created again).
