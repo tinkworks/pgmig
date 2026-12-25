@@ -75,8 +75,12 @@ fn table_and_column_cases() -> Vec<Case> {
         case(NoTable, DOMAIN, "ALTER DOMAIN d SET DEFAULT 1"),
         case(NoTable, DOMAIN, "ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0) NOT VALID"),
         case(NoTable, "CREATE INDEX i ON t (a)", "COMMENT ON INDEX i IS 'x'"),
-        case(CreateRoutine, "", "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM public.t'"),
-        case(CreateRoutine, "", "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.t; END"),
+        case(
+            CreateRoutine,
+            "",
+            "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'INSERT INTO public.t VALUES (2, 2, NULL, 2) RETURNING 1::bigint'",
+        ),
+        case(CreateRoutine, "", "CREATE PROCEDURE f() LANGUAGE sql BEGIN ATOMIC UPDATE public.t SET a = 2; END"),
         case(CreateTable, "", "CREATE TABLE x (id int PRIMARY KEY)"),
         case(
             CreatePartition,

@@ -127,7 +127,8 @@ kinds! {
     /// Touches no existing table: schemas, extensions, sequences, types, dropped functions, and
     /// comments on them.
     NoTable,
-    /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE`; the other tables are those its SQL body uses.
+    /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE`; the other tables are those its SQL body uses. The lock
+    /// is that of a body that writes: one that only reads takes `ACCESS SHARE`, and a change does not say.
     CreateRoutine,
     /// `CREATE TABLE`. It may take an `ACCESS SHARE` lock on a table whose row type a column has.
     CreateTable,
@@ -302,7 +303,8 @@ impl StepKind {
             StepKind::SetSequenceOwner | StepKind::CommentOnConstraint => Effects::on(AccessShare),
             StepKind::ReplaceView => Effects::on(AccessExclusive).and(AccessShare),
 
-            StepKind::CreateRoutine | StepKind::CreateView | StepKind::CreateMaterializedViewNoData => Effects::on_others(AccessShare),
+            StepKind::CreateRoutine => Effects::on_others(RowExclusive),
+            StepKind::CreateView | StepKind::CreateMaterializedViewNoData => Effects::on_others(AccessShare),
             StepKind::CreateMaterializedView => Effects::on_others(AccessShare).scan(),
             StepKind::CheckRows => Effects::on(AccessShare).scan(),
 
