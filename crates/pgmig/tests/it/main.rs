@@ -2,6 +2,7 @@
 mod api;
 mod apply;
 mod casts;
+mod checkpoint;
 mod clean;
 mod concurrent_indexes;
 mod corpus;

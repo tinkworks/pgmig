@@ -242,6 +242,13 @@ Rules have IDs like `lock/index-not-concurrent`, a default severity, and a confi
 (`error`/`warn`/`off`, `force`). Suppression: `-- pgmig:nolint [rule ...]` on a file or statement.
 Reporters: human text, JSON, GitHub annotations.
 
+Two kinds of rule look at text, because the catalog does not hold what they judge.
+`security/dynamic-sql` reads the tokens of a PL/pgSQL body the catalog returns, follows the variables
+an executed string is built from, and does not follow other functions. `statement/<name>` rules are
+defined in the configuration: `deny` or `allow` patterns over a whole statement, excused by
+`unless_before` or `unless_after` patterns over the file's earlier or later statements. They see the
+statement on one line without its comments, and ignore letter case.
+
 ## Versioned workflow
 
 ### Directory
@@ -333,6 +340,42 @@ A statement marked `-- pgmig:sensitive` (`SRC-11`) is shown as `<sensitive state
 revisions row included, and the server's message about it is withheld (it can quote the text). It runs
 through `Conn::run_sensitive`, the extended protocol without a named statement, because the driver logs
 the text of the others (`Conn::query_sensitive` for an assertion, whose rows matter). The splitter refuses a mark that marks nothing, so every reader of SQL files does.
+
+### Checkpoints
+
+`migrate checkpoint [version]` writes `<version>_<description>.checkpoint.sql`: `schema inspect` of the
+directory replayed up to that version. It is not a migration (`Dir::files` leaves it out), so replay,
+lint, drift and down never see it; only `migrate apply` on a new database does.
+
+- **Pinned.** The sum file lists it right after the migration of its version, chained like any file.
+  Its first line, `-- pgmig:checkpoint h1:<hash>`, is the chained hash of the migrations it covers
+  (checkpoints left out), so a change to one of them makes it stale. A stale checkpoint is never
+  used, and replaying is always correct, so `apply` warns and replays; `validate` fails.
+- **Checked.** Before it is written (and by `validate --shadow`) it runs in a fresh shadow database,
+  which must equal the replay: the model, the facts `migrate down` compares (owners, privileges, row
+  security, policies, triggers, rules), other catalogs the model leaves out (inheritance, storage,
+  column statistics, ...), a digest of each table's rows (extensions' too), each sequence's position, and
+  the session's settings, which later files would inherit from the covered ones in a replay. What is in
+  no schema (publications, event triggers, casts, database settings, ...) survives the wipe of a Postgres shadow, so it would be on both
+  sides: it is compared before and after the replay, and a shadow that has any to begin with is
+  refused. A statement of a kind that is not modelled refuses it as well, since a shadow need not show
+  its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
+  other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
+  migration (`now()`, a random key) would be frozen in a file and shared by every database.
+- **`NOT NULL` names.** The model doesn't hold the names Postgres 18 gives these constraints. A replay
+  can leave others than a new table gets (written ones, or a table renamed since), so the checkpoint
+  writes those out (`CONSTRAINT x NOT NULL`, which older versions accept and ignore).
+- **Sensitive.** When a covered migration has a statement marked `-- pgmig:sensitive`, which part of the
+  schema came from it is not known, so every statement of the checkpoint is marked, and a refusal
+  names what differs without its values.
+- **Used** when there is no history, no object, and the inspected model is that of an empty database
+  (a schema or extension already there may be what an `IF NOT EXISTS` allows for), and the current
+  schema is `public`, where the shadow put unqualified names, and no covered migration makes a schema
+  that comes earlier on the `search_path`. Nor when it makes the revisions schema, which is there
+  already. The newest one within the limit wins.
+- **Recorded** as a row per covered migration, kind 2, with the migration's own hash, inserted in the
+  checkpoint's transaction. The history then reads as after a replay, so status, drift, down, set and
+  the execution order need no special case, and a failure leaves no row and no object.
 
 ### Existing databases, status and set
 
@@ -551,6 +594,7 @@ cascade = false
 [lint.rules]
 "lock/*" = "error"
 "naming/table" = { level = "warn", pattern = "^[a-z_]+$" }
+"statement/lock-timeout" = { level = "error", deny = "ALTER TABLE *", unless_before = "SET lock_timeout*" }
 ```
 
 ## Errors

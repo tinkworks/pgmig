@@ -34,8 +34,8 @@ fn each_naming_rule_flags_its_kind_and_passes_matching_names() {
         "1_bad.sql",
         "CREATE SCHEMA \"Bad_Schema\";\n\
          CREATE TABLE t_good (\n\
-           id int PRIMARY KEY,\n\
-           \"BadCol\" int,\n\
+           id bigint PRIMARY KEY,\n\
+           \"BadCol\" bigint,\n\
            CONSTRAINT fk_bad FOREIGN KEY (\"BadCol\") REFERENCES t_good(id),\n\
            CONSTRAINT ck_bad CHECK (id > 0)\n\
          );\n\
@@ -61,7 +61,7 @@ fn each_naming_rule_flags_its_kind_and_passes_matching_names() {
         "1_good.sql",
         "CREATE SCHEMA app_x;\n\
          CREATE TABLE t_good (\n\
-           id int PRIMARY KEY,\n\
+           id bigint PRIMARY KEY,\n\
            CONSTRAINT fk_ok_user FOREIGN KEY (id) REFERENCES t_good(id),\n\
            CONSTRAINT ck_ok_id CHECK (id > 0)\n\
          );\n\
