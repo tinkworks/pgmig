@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
-use pgmig::{ChangeKind, ColumnOrderWarning, Filter, Options, ShadowSpec, Skipped, Source, Suggestion, UncomparedView, UnusedHint};
+use pgmig::{
+    ChangeKind, ColumnOrderWarning, Filter, Options, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
+};
 use serde::Serialize;
 
 const AFTER_HELP: &str = "\
@@ -29,7 +31,7 @@ argument parser as text on stderr (exit 2).
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
 --baseline, --allow-dirty, --no-checkpoint and --no-lock can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
-(also the SOURCE of `schema inspect`, `schema fingerprint`, `schema lint` and `schema validate`, and the desired state of `migrate
+(also the SOURCE of the `schema` commands that take one, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
 `format`, and the `migrate apply` flags under `[migrations]`: `dir`, `tx_mode`, `exec_order`,
 `lock_name`, `lock_mode` (`\"pgmig\"` or `\"golang-migrate\"`), `lock_timeout`, `before_sql`, `after_sql`.
@@ -43,7 +45,11 @@ lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its valu
 `naming/*` rule: `*`, `?` and `[...]` character classes). A table named `\"statement/NAME\"` defines a
 rule over statements: `deny` and `allow` (patterns, matched against the whole statement without
 regard to case, comments or layout), `unless_before` and `unless_after` (patterns: no finding when an
-earlier or later statement of the file matches) and `message`. `[env.NAME]` sections, selected with --env NAME,
+earlier or later statement of the file matches) and `message`. `[policy.rules.NAME]` is a rule the
+statements about to run must pass before `schema apply`, `schema clean`, `migrate apply` or `migrate
+down` runs any (a dry run fails too): one of `deny` or `allow` (kinds of statement: `\"drop_*\"`,
+`\"build_index\"`, ...) and `max_statements`, with `between` (`\"08:00-18:00\"`, UTC), `days`
+(`[\"mon\"]`) and `message`; `\"off\"` turns it off in an environment. `[env.NAME]` sections, selected with --env NAME,
 override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
@@ -560,6 +566,12 @@ enum TxModeArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum DiagramSyntaxArg {
+    Mermaid,
+    Graphviz,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ExecOrderArg {
     Linear,
     LinearSkip,
@@ -640,6 +652,37 @@ enum SchemaCommand {
         shadow: ShadowArg,
         #[command(flatten)]
         scope: ScopeArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Print statistics of a state's schema in OpenMetrics format: how many objects of each kind it has
+    /// and, for a database, the size of each table and index. The database is only read.
+    Stats {
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Print an entity-relationship diagram of a state's tables and foreign keys, as Mermaid or
+    /// Graphviz text.
+    Diagram {
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// The language of the diagram.
+        #[arg(long, value_enum, default_value = "mermaid")]
+        syntax: DiagramSyntaxArg,
         #[command(flatten)]
         format: FormatArg,
     },
@@ -1021,6 +1064,12 @@ fn revisions_schema(s: &Settings) -> String {
     s.migrations_revisions_schema.clone().unwrap_or_else(|| pgmig::revisions::DEFAULT_SCHEMA.to_owned())
 }
 
+/// The rules of `[policy.rules]` in force.
+fn statement_policy(s: &Settings) -> StatementPolicy {
+    let rules = s.policy_rules.iter().flatten().filter_map(|(name, rule)| Some((name.clone(), rule.clone()?)));
+    StatementPolicy { rules: rules.collect() }
+}
+
 /// The database a command connects to (--url, else `url` in the config file), and how to show it.
 fn target(url: Option<String>, loaded: &Loaded) -> anyhow::Result<(String, Target)> {
     let source = match &url {
@@ -1112,6 +1161,8 @@ impl Cli {
                 SchemaCommand::Diff { format, .. }
                 | SchemaCommand::Inspect { format, .. }
                 | SchemaCommand::Fingerprint { format, .. }
+                | SchemaCommand::Stats { format, .. }
+                | SchemaCommand::Diagram { format, .. }
                 | SchemaCommand::Plan { format, .. }
                 | SchemaCommand::Apply { format, .. }
                 | SchemaCommand::Clean { format, .. }
@@ -1224,6 +1275,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     baseline,
                     allow_dirty,
                     checkpoints: !no_checkpoint,
+                    policy: statement_policy(s),
                 },
             };
             return migrate_apply(&req, &shown, format);
@@ -1320,6 +1372,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     lock_timeout_ms: lock_timeout
                         .or_else(|| s.migrations_lock_timeout.as_deref().and_then(pgmig::config::parse_duration_ms))
                         .unwrap_or(pgmig::migrate_apply::DEFAULT_LOCK_TIMEOUT_MS),
+                    policy: statement_policy(s),
                 },
             };
             return migrate_down(&req, &shown, format);
@@ -1386,7 +1439,14 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             debug_assert!(to.is_empty());
             let (target, shown) = target(url, loaded)?;
             let saved = pgmig::SavedPlan::read(&file).map_err(ApiError::from)?;
-            return schema_apply_saved(api::ApplySavedRequest { target, plan: saved }, &shown, dry_run, auto_approve, exit_code, format);
+            return schema_apply_saved(
+                api::ApplySavedRequest { target, plan: saved, policy: statement_policy(s) },
+                &shown,
+                dry_run,
+                auto_approve,
+                exit_code,
+                format,
+            );
         }
         SchemaCommand::Apply { url, to, plan: None, shadow, scope, skip, dry_run, auto_approve, edit, verify, format: _, exit_code } => {
             if edit {
@@ -1405,13 +1465,13 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                 options: skip.add_to(scope.options(s)?, s)?,
                 verify: false,
             };
-            let flags = ApplyFlags { dry_run, auto_approve, edit, verify: verify.on(s), exit_code };
+            let flags = ApplyFlags { dry_run, auto_approve, edit, verify: verify.on(s), exit_code, policy: statement_policy(s) };
             return schema_apply(req, &shown, flags, format);
         }
         SchemaCommand::Clean { url, scope, dry_run, auto_approve, format: _ } => {
             let (target, shown) = target(url, loaded)?;
             let req = api::CleanPlanRequest { target, options: scope.options(s)? };
-            return schema_clean(req, &shown, dry_run, auto_approve, format);
+            return schema_clean(req, statement_policy(s), &shown, dry_run, auto_approve, format);
         }
         SchemaCommand::Diff { from, to, shadow, scope, skip, format: _, exit_code } => {
             let req = api::DiffRequest {
@@ -1483,6 +1543,26 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let res = api::schema_fingerprint(&req)?;
             match format {
                 Format::Text => println!("{}", res.fingerprint),
+                Format::Json => print_json(&res)?,
+            }
+        }
+        SchemaCommand::Stats { source, shadow, scope, format: _ } => {
+            let source = sources(source, &s.to, "SOURCE", "to")?;
+            let res = api::schema_stats(&api::StatsRequest { source, shadow: shadow.spec(s), options: scope.options(s)? })?;
+            match format {
+                Format::Text => print!("{}", res.openmetrics),
+                Format::Json => print_json(&res)?,
+            }
+        }
+        SchemaCommand::Diagram { source, shadow, scope, syntax, format: _ } => {
+            let syntax = match syntax {
+                DiagramSyntaxArg::Mermaid => pgmig::DiagramSyntax::Mermaid,
+                DiagramSyntaxArg::Graphviz => pgmig::DiagramSyntax::Graphviz,
+            };
+            let source = sources(source, &s.to, "SOURCE", "to")?;
+            let res = api::schema_diagram(&api::DiagramRequest { source, shadow: shadow.spec(s), options: scope.options(s)?, syntax })?;
+            match format {
+                Format::Text => print!("{}", res.diagram),
                 Format::Json => print_json(&res)?,
             }
         }
@@ -2141,6 +2221,8 @@ struct ApplyFlags {
     edit: bool,
     verify: bool,
     exit_code: bool,
+    /// Rules the plan must pass.
+    policy: StatementPolicy,
 }
 
 /// Asks before a plan of `n` statements is applied, unless `auto_approve`; an error when it cannot
@@ -2251,6 +2333,7 @@ fn schema_apply_saved(
         eprintln!("Target: {} (from {})", target.display, target.source);
         eprintln!("checked: the target still has the fingerprint the plan was made from ({})", saved.from);
     }
+    api::check_policy(&api::CheckPolicyRequest { plan: saved.plan.clone(), policy: req.policy.clone() })?;
     if dry_run {
         if json {
             print_json(&output(false, None))?;
@@ -2282,7 +2365,7 @@ fn schema_apply_saved(
 /// Shows the plan (with --edit, as edited), asks (unless told not to), then applies it. In JSON
 /// mode it never asks and prints one document at the end.
 fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, format: Format) -> anyhow::Result<ExitCode> {
-    let ApplyFlags { dry_run, auto_approve, edit, verify, exit_code } = flags;
+    let ApplyFlags { dry_run, auto_approve, edit, verify, exit_code, policy } = flags;
     let json = format == Format::Json;
     // An edited plan is checked once edited, below; otherwise as it is planned.
     let req = api::PlanApplyRequest { verify: verify && !edit, ..req };
@@ -2329,6 +2412,8 @@ fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, 
         // On stderr, like the prompt: stdout stays the plan.
         eprintln!("Target: {} (from {})", target.display, target.source);
     }
+    // Before asking, and again when it is applied: the answer may come in another time window.
+    api::check_policy(&api::CheckPolicyRequest { plan: res.plan.clone(), policy: policy.clone() })?;
     if dry_run {
         if json {
             print_json(&ApplyOutput { target, plan: res, applied: false, report: None })?;
@@ -2336,7 +2421,7 @@ fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, 
         return Ok(dry_code);
     }
     confirm_apply(res.plan.statements.len(), auto_approve, json)?;
-    let report = api::apply(&api::ApplyRequest { target: req.target, plan: res.plan.clone() })?;
+    let report = api::apply(&api::ApplyRequest { target: req.target, plan: res.plan.clone(), policy })?;
     if json {
         print_json(&ApplyOutput { target, plan: res, applied: true, report: Some(report) })?;
     } else {
@@ -2367,6 +2452,7 @@ struct CleanOutput<'a> {
 /// applies them. In JSON mode it never asks and prints one document at the end.
 fn schema_clean(
     req: api::CleanPlanRequest,
+    policy: StatementPolicy,
     target: &Target,
     dry_run: bool,
     auto_approve: bool,
@@ -2399,6 +2485,7 @@ fn schema_clean(
             res.server_address.as_deref().unwrap_or("unknown"),
         );
     }
+    api::check_policy(&api::CheckPolicyRequest { plan: res.plan.clone(), policy: policy.clone() })?;
     if dry_run {
         if json {
             print_json(&CleanOutput { target, plan: res, applied: false, report: None })?;
@@ -2426,7 +2513,7 @@ fn schema_clean(
             anyhow::bail!("not cleaned: the answer is not the database name {}", res.database);
         }
     }
-    let report = api::apply(&api::ApplyRequest { target: req.target.clone(), plan: res.plan.clone() })?;
+    let report = api::apply(&api::ApplyRequest { target: req.target.clone(), plan: res.plan.clone(), policy })?;
     if json {
         print_json(&CleanOutput { target, plan: res, applied: true, report: Some(report) })?;
     } else {
