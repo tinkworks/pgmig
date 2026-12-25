@@ -4,27 +4,15 @@ use pgmig_model::ConstraintKind;
 
 use crate::{FileContext, Level, Rule, StatementContext, pattern};
 
-/// `destructive/drop-table`: a table that was there before the statement is gone after it.
-pub struct DropTable;
+mod compat;
+mod constraint;
+mod data;
+mod destructive;
 
-impl Rule for DropTable {
-    fn name(&self) -> &str {
-        "destructive/drop-table"
-    }
-
-    fn default_level(&self) -> Level {
-        Level::Error
-    }
-
-    fn check(&self, ctx: &StatementContext<'_>) -> Vec<String> {
-        ctx.before
-            .tables
-            .keys()
-            .filter(|name| !ctx.after.tables.contains_key(*name))
-            .map(|name| format!("table {name} is dropped"))
-            .collect()
-    }
-}
+pub use compat::{NarrowedType, RenameColumn, RenameTable};
+pub use constraint::{DropCheck, DropForeignKey, DropPrimaryKey};
+pub use data::{MakeUnique, NotNullNoDefault, SetNotNull, UniqueOnExisting};
+pub use destructive::{DropColumn, DropSchema, DropTable};
 
 #[derive(Clone, Copy)]
 enum NamingKind {
@@ -173,7 +161,19 @@ impl Rule for HistoryNonLinear {
 /// The rules `migrate lint` runs when the caller names none of its own.
 pub fn default_rules() -> Vec<Box<dyn Rule>> {
     vec![
+        Box::new(DropSchema),
         Box::new(DropTable),
+        Box::new(DropColumn),
+        Box::new(RenameTable),
+        Box::new(RenameColumn),
+        Box::new(NarrowedType),
+        Box::new(DropForeignKey),
+        Box::new(DropCheck),
+        Box::new(DropPrimaryKey),
+        Box::new(UniqueOnExisting),
+        Box::new(MakeUnique),
+        Box::new(NotNullNoDefault),
+        Box::new(SetNotNull),
         Box::new(NamingRule { name: "naming/schema", kind: NamingKind::Schema }),
         Box::new(NamingRule { name: "naming/table", kind: NamingKind::Table }),
         Box::new(NamingRule { name: "naming/column", kind: NamingKind::Column }),

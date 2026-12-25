@@ -43,6 +43,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   the connection and TLS it already has (#215).
 - Library: `embedded_sum(files)` computes the `pgmig.sum` of in-memory migrations, so a service
   generates its embedded sum, or checks in a test that it is current, without a directory.
+- Lint rules for destructive, incompatible, constraint and data changes (#57), on by default in
+  `migrate lint`: `destructive/drop-schema` and `destructive/drop-column` (errors, like
+  `destructive/drop-table`), and as warnings `compat/rename-table`, `compat/rename-column`,
+  `compat/narrowed-type`, `constraint/drop-foreign-key`, `constraint/drop-check`,
+  `constraint/drop-primary-key`, `data/unique-on-existing`, `data/make-unique`,
+  `data/not-null-no-default` and `data/set-not-null`. Objects are followed by their catalog
+  identity, so a rename is not a drop; the `compat/*` and `data/*` rules leave alone what the
+  migration file made itself.
 
 ### Changed
 
@@ -57,6 +65,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its
   table, goes too.
