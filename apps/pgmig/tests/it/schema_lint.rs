@@ -242,11 +242,39 @@ fn a_migration_runs_in_its_transaction() {
     let p = Project::new(&[
         ("1_app.sql", "CREATE SCHEMA app;\n"),
         ("2_local.sql", "SET LOCAL search_path = app;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nCREATE TABLE a (id int);\n"),
-        ("3_lock.sql", "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE;\nCREATE TABLE b (id int);\n"),
+        (
+            "3_lock.sql",
+            "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nCREATE TABLE b (id int);\n",
+        ),
     ]);
     hash(&p);
     let found = |at: &str, table: &str| format!("{at}: warn [schema/missing-primary-key]: table {table} has no primary key");
-    assert_eq!(p.findings(0, "", &[]), [found("2_local.sql:3:1", "app.a"), found("3_lock.sql:2:1", "public.b")]);
+    assert_eq!(p.findings(0, "", &[]), [found("2_local.sql:3:1", "app.a"), found("3_lock.sql:3:1", "public.b")]);
+}
+
+#[test]
+fn a_sql_file_can_set_the_transaction_it_begins() {
+    for begin in ["BEGIN", "START TRANSACTION"] {
+        let sql = format!("{begin};\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nCREATE TABLE a (id int);\nCOMMIT;\n");
+        let p = Project::new(&[("a.sql", &sql)]);
+        assert_eq!(p.findings(0, "", &[]), ["a.sql:3:1: warn [schema/missing-primary-key]: table public.a has no primary key"], "{begin}");
+    }
+}
+
+/// A failure in the shadow database quotes neither the statement nor the server's message about it.
+#[test]
+fn a_failing_sensitive_statement_is_withheld() {
+    let sql = "-- pgmig:sensitive\nSELECT hunter2 hunter2 hunter2;\n";
+    for migration in [false, true] {
+        let p = Project::new(&[("1_a.sql", sql)]);
+        if migration {
+            hash(&p);
+        }
+        let out = p.lint("", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        let shown = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(shown.contains("42601") && shown.contains("1_a.sql:2:") && !shown.contains("hunter2"), "{shown}");
+    }
 }
 
 #[test]

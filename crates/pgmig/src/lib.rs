@@ -167,8 +167,10 @@ pub enum Error {
         pos: pgmig_sql::Pos,
         /// 0-based index of the statement in its file.
         statement_index: usize,
+        /// Its text, or a placeholder when it is marked `-- pgmig:sensitive`.
         statement: String,
-        /// The server's error, verbatim with its SQLSTATE (boxed: it keeps [`Error`] small).
+        /// The server's error, verbatim with its SQLSTATE (boxed: it keeps [`Error`] small). The
+        /// message of a sensitive statement is withheld.
         source: Box<pgmig_conn::Error>,
         outcome: MigrationOutcome,
         /// Files of this run committed before the failing one.
@@ -719,7 +721,7 @@ fn exec_file_stepwise(
     after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
 ) -> Result<()> {
     for (index, stmt) in file.statements.iter().enumerate() {
-        conn.batch(&stmt.sql).map_err(|source| Error::Load {
+        migrate_apply::run_statement(conn, stmt).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,
@@ -1432,9 +1434,10 @@ pub fn schema_steps(source: &Source, shadow: &ShadowSpec, step: &mut dyn FnMut(S
     let mut objects = Vec::new();
     for (path, file) in &files {
         run(sh.conn(), path, file, &mut |conn, index| {
-            // A `SET` creates nothing, and a query after it would make Postgres refuse a
+            // These create nothing, and a query after them would make Postgres refuse a
             // `SET TRANSACTION` that follows in the same transaction.
-            if pgmig_sql::tokens(&file.statements[index].sql).first().is_none_or(|t| t != "SET") {
+            let tokens = pgmig_sql::tokens(&file.statements[index].sql);
+            if !tokens.first().is_some_and(|t| ["BEGIN", "START", "SET", "LOCK"].iter().any(|w| t == w)) {
                 objects = pgmig_inspect::object_names(conn)?;
             }
             step(SchemaStep { path, file, index, objects: objects.clone() });

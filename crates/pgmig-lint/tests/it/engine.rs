@@ -231,3 +231,12 @@ fn a_failing_replayed_file_aborts_before_the_linted_one() {
     assert!(err.to_string().starts_with(&format!("{}:1:22: ", d.file("1_bad.sql").display())), "{err}");
     assert!(err.to_string().contains("42704"), "{err}");
 }
+
+/// A failure in the shadow database quotes neither the statement nor the server's message about it.
+#[test]
+fn a_failing_sensitive_statement_is_withheld() {
+    let d = Dir::new(&[("1_a.sql", "-- pgmig:sensitive\nSELECT hunter2 hunter2 hunter2;\n")]);
+    let e = lint_dir(d.path(), &LintConfig::default(), &[], "pgmem", &Options::default()).expect_err("syntax error");
+    let shown = format!("{e} {e:?}");
+    assert!(shown.contains("42601") && shown.contains("1_a.sql:2:") && !shown.contains("hunter2"), "{shown}");
+}
