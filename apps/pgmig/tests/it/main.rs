@@ -6,6 +6,7 @@ mod clean;
 mod concurrent_indexes;
 mod config;
 mod drift;
+mod drift_webhook;
 #[cfg(unix)]
 mod edit;
 mod filters;

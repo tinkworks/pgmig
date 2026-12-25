@@ -871,6 +871,8 @@ pub enum ErrorCode {
     Command,
     /// A remote migration directory could not be fetched, or holds no migrations.
     Remote,
+    /// A drift report could not be posted to its webhook.
+    Webhook,
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
@@ -957,6 +959,7 @@ impl ErrorCode {
             ErrorCode::Editor => "editor",
             ErrorCode::Command => "command",
             ErrorCode::Remote => "remote",
+            ErrorCode::Webhook => "webhook",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
             ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
@@ -1147,6 +1150,7 @@ impl From<&Error> for ApiError {
             Error::Editor { .. } => err(ErrorCode::Editor),
             Error::Command { .. } => err(ErrorCode::Command),
             Error::Remote { .. } => err(ErrorCode::Remote),
+            Error::Webhook { .. } => err(ErrorCode::Webhook),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
             Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
@@ -1376,6 +1380,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationDescription { .. }
         | Error::MigrationDirChanged { .. }
         | Error::Options(_)
+        | Error::Webhook { .. }
         | Error::Conn(_)
         | Error::Shadow(_)
         | Error::Inspect(_)

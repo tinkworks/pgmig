@@ -645,10 +645,32 @@ JSON `unsupported`) and the plan is then empty. `--format json` prints `target`,
 `current`, `replayed`, `partial`, `pending` (not the partial ones), `warnings`, `issues` with `kind`, `version`, `message` and `hint`;
 null with `--to`). It exits `3` on drift and `0` without; it only reads the database.
 
+For cron or CI, `--webhook <url>` posts the report to a URL when the database drifted (never without
+drift): one `POST` whose body is the document `--format json` prints. In `pgmig.toml` a secret in the URL
+stays out of the file and the command line:
+
+```toml
+[drift]
+webhook = "https://hooks.example.com/pgmig/${DRIFT_TOKEN}"
+```
+
+- The report holds the target (password redacted) and the SQL of the difference, so the receiver learns
+  that much of the schema.
+- `user:password@` in the URL (percent-encoded) is sent as basic authentication. Only the URL's scheme and
+  host are ever printed.
+- Plain `http` is refused except to this machine, and a URL that cannot be used is a usage error before the
+  check starts. `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE` work as for remote migration directories.
+- Any answer but 2xx is a failure (redirects are not followed), and so is none within a minute; there is no
+  retry. The report is then still printed, with the error, and the exit code is `1` instead of `3`.
+- With `--format json`, the printed document has one more field when a post was tried: `webhook` (`host`,
+  `delivered`, `error`).
+
+Library: `pgmig::DriftWebhook` (crate feature `remote`).
+
 Exit codes: `0` success; `1` error (including `validate` finding errors); `2` usage (bad flags, or `apply` with no way to approve);
 `3` with `--exit-code` (`diff`, or `apply --dry-run`) when the plan is not empty (skipped changes
 do not count: a diff with only skipped changes exits `0`), and from `drift check` (always) when the
-database drifted.
+database drifted (`1` when its `--webhook` could not be reached).
 
 ## Library for services
 

@@ -12,6 +12,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig drift check --webhook <url>` (DRF-4, #88; config: `[drift] webhook`) posts the JSON report to a URL
+  when the database drifted. A report that cannot be delivered is still printed, and the exit code is then
+  `1`. Library: `DriftWebhook` (crate feature `remote`); the new error code is `webhook`.
 - Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
   (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
   artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
