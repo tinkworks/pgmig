@@ -20,6 +20,7 @@ mod import;
 mod inspect;
 mod library;
 mod load;
+mod locks;
 mod migrate;
 mod migrate_apply;
 mod migrate_diff;

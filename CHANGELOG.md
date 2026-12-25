@@ -37,6 +37,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- Library: `pgmig::locks`, a table of the locks each kind of planned step takes and whether it rewrites or
+  scans a table, per Postgres major version, checked against Postgres 15 to 18 (#52). `plan_with_kinds`
+  plans like `plan_with` and also gives the kind of each statement; `locks::keeps_values` says whether a
+  column type change needs no rewrite.
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
   step back to an earlier version) on the caller's connection, under the same advisory lock as
   `apply`, so a service that embeds its migrations can apply, read status and fix its history over
