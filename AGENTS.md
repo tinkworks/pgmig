@@ -19,6 +19,9 @@ Milestones: [docs/ROADMAP.md](docs/ROADMAP.md).
 - When pgmem disagrees with Postgres, file an issue on tinkworks/pgmem and reference it
   (`tinkworks/pgmem#N`) wherever pgmig works around it or skips a check. Don't write around a pgmem gap
   silently.
+- After a pgmem bump, remove what cites an issue it fixes: `scripts/check-pgmem-issues.sh` (CI job `policy`)
+  fails while `corpus/` or `docs/` cites one closed before the pinned release. The gaps pgmig waits on are
+  listed in docs/ROADMAP.md, "pgmem dependencies".
 - Never parse desired-state SQL into the model in pgmig: execute it in the shadow database and
   inspect the catalog. Model fields hold what the server prints (`format_type`, `pg_get_expr`, ...).
 - The diff corpus (`corpus/<area>/<case>/{from.sql,to.sql,plan.sql}`) is the planner's spec. Every
