@@ -137,7 +137,7 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
-          # `rust` and `postgres` build the same thing, so they share one entry.
+          # `rust` and `postgres` need the same dependencies, so they share one entry.
           deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
@@ -242,44 +242,29 @@ jobs:
       matrix:
         version: ["15", "16", "17", "18"]
         part: ["1/4", "2/4", "3/4", "4/4"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.version }}
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          PGDATA: /pgdata/data
-        ports:
-          - 5432:5432
-        # The data lives in memory: every test creates and drops databases, a few hundred files each.
-        options: >-
-          --tmpfs /pgdata
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     steps:
       - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
         with:
           sha: ${{ inputs.ref }}
-          # The entry of `rust`: the same build.
+          # The entry of `rust`: the same dependencies.
           deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
+      # The server starts while the tests compile. It is thrown away with the job, so it need not survive a crash:
+      # every test creates and drops databases, and each of those otherwise waits for the disk.
+      # Most of what is left is planning the inspector's joins of nearly empty catalogs, in sessions that each run
+      # them once: there, looking for a better plan costs more than it saves.
+      - name: Start Postgres without durability and most of the planner's search
+        if: ${{ !inputs.test || matrix.part == '1/4' }}
+        run: >-
+          scripts/test-postgres.sh start "$VERSION"
+          -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+          -c enable_mergejoin=off -c enable_memoize=off -c enable_material=off
+          -c join_collapse_limit=1 -c from_collapse_limit=1
+        env:
+          VERSION: ${{ matrix.version }}
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
-      # The server is thrown away with the job, so it need not survive a crash: every test creates and drops
-      # databases, and each of those otherwise waits for the disk. A service container takes no server arguments.
-      # Most of what is left is planning the inspector's joins of nearly empty catalogs, in sessions that each run
-      # them once: there, looking for a better plan costs more than it saves.
-      - name: Turn off durability and most of the planner's search
-        run: |
-          for setting in fsync synchronous_commit full_page_writes enable_mergejoin enable_memoize enable_material; do
-            psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET $setting = off"
-          done
-          for setting in join_collapse_limit from_collapse_limit; do
-            psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET $setting = 1"
-          done
-          psql -h 127.0.0.1 -U postgres -c "SELECT pg_reload_conf()"
       - if: ${{ !inputs.test || matrix.part == '1/4' }}
         run: |
           # Without a filter, only the integration tests are built; a filter may name any test.
@@ -290,6 +275,8 @@ jobs:
           fi
           # Many generated pairs: nextest's `generated` profile has no time limit per test.
           if [ -n "$PGMIG_GEN_COUNT" ]; then set -- "$@" --profile generated; else set -- "$@" --profile ci; fi
+          cargo nextest run --locked --workspace --cargo-profile ci "$@" --no-run
+          scripts/test-postgres.sh wait
           cargo nextest run --locked --workspace --cargo-profile ci "$@"
         env:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
@@ -371,7 +358,7 @@ jobs:
   # shadow (migrate apply/status/set, database sources) still builds and its tests pass. The CLI
   # turns the features on; this job proves a consumer need not. The workspace
   # test/postgres jobs unify `shadow` on via pgmig-cli, so only this job proves the feature-off build
-  # actually runs: against the Postgres service below (support.rs then uses a real Postgres as both
+  # actually runs: against the Postgres it starts (support.rs then uses a real Postgres as both
   # target and shadow). The full it suite is not repeated here (the postgres job runs it, with the
   # feature on, on four versions); the apply-path modules are, which is the issue's done-when.
   no-shadow:
@@ -379,18 +366,6 @@ jobs:
     if: ${{ !cancelled() && needs.scope.outputs.only != 'true' && (inputs.job == '' || inputs.job == 'all') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     steps:
       - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
@@ -399,6 +374,8 @@ jobs:
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
+      # With the server's own settings, so `fsync` is on: the harness then creates its databases the other way.
+      - run: scripts/test-postgres.sh start 17
       - run: cargo check --locked -p pgmig --no-default-features --all-targets --profile ci
         env:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
@@ -415,10 +392,11 @@ jobs:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
           CARGO_BUILD_WARNINGS: deny
       - name: Apply-path integration tests on real Postgres, without the shadow feature
-        run: >-
-          cargo nextest run --locked -p pgmig --no-default-features --test it
-          --cargo-profile ci --profile ci
-          -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::) or test(library::)'
+        run: |
+          scripts/test-postgres.sh wait
+          cargo nextest run --locked -p pgmig --no-default-features --test it \
+            --cargo-profile ci --profile ci \
+            -E 'test(migrate_apply::) or test(migrate_status::) or test(apply::) or test(api::) or test(library::)'
         env:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
           CARGO_BUILD_WARNINGS: deny
