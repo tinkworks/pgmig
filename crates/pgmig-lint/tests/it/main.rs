@@ -3,4 +3,5 @@ mod engine;
 mod history;
 mod naming;
 mod report;
+mod rules;
 mod support;

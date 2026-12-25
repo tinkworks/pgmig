@@ -14,6 +14,9 @@ use pgmig_model::{
     quote_ident, quote_literal,
 };
 
+mod identity;
+pub use identity::{ColumnIdentity, Identities, Oid, identities};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("inspecting {what}: {source}")]

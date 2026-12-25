@@ -855,6 +855,17 @@ pub(crate) fn segments(no_tx: bool, commits: &[(usize, pgmig_sql::Pos)], len: us
 /// `-- pgmig:txmode none` file runs one statement at a time with none. An error names the file and
 /// the statement.
 pub(crate) fn run_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> Result<()> {
+    run_file_stepwise(conn, path, file, &mut |_, _| Ok(()))
+}
+
+/// [`run_file`], calling `after` with the index of each statement that ran, inside the statement's
+/// transaction when it has one.
+pub(crate) fn run_file_stepwise(
+    conn: &mut Conn,
+    path: &Path,
+    file: &pgmig_sql::File,
+    after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
+) -> Result<()> {
     let (no_tx, commits) = check_directives(path, file)?;
     for seg in segments(no_tx, &commits, file.statements.len()) {
         if seg.transaction {
@@ -864,12 +875,18 @@ pub(crate) fn run_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> 
                 source,
             })?;
         }
-        for stmt in &file.statements[seg.range.clone()] {
-            if let Err(source) = conn.batch(&stmt.sql) {
+        for index in seg.range.clone() {
+            let stmt = &file.statements[index];
+            let ran = conn.batch(&stmt.sql).map_err(|source| Error::Load {
+                path: path.to_owned(),
+                pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
+                source,
+            });
+            if let Err(e) = ran.and_then(|()| after(conn, index)) {
                 if seg.transaction {
                     let _ = conn.batch("ROLLBACK");
                 }
-                return Err(Error::Load { path: path.to_owned(), pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)), source });
+                return Err(e);
             }
         }
         if seg.transaction {

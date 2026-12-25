@@ -21,10 +21,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use pgmig_shadow::Shadow;
 
 pub mod config;
+mod fits;
 mod history;
 mod pattern;
 pub mod report;
@@ -71,6 +73,18 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The schema at one point of the replay, by name and by identity.
+struct Snapshot {
+    model: pgmig_model::Model,
+    ids: pgmig_inspect::Identities,
+}
+
+impl Snapshot {
+    fn read(conn: &mut pgmig_conn::Conn) -> Result<Rc<Snapshot>> {
+        Ok(Rc::new(Snapshot { model: pgmig_inspect::inspect(conn)?, ids: pgmig_inspect::identities(conn)? }))
+    }
+}
+
 /// What one statement did to the schema, as a rule sees it.
 pub struct StatementContext<'a> {
     /// The migration file the statement is in.
@@ -83,6 +97,16 @@ pub struct StatementContext<'a> {
     pub before: &'a pgmig_model::Model,
     /// The schema after the statement ran.
     pub after: &'a pgmig_model::Model,
+    /// The catalog identities behind the names of [`StatementContext::before`]: what tells a
+    /// rename from a drop and a create.
+    pub before_ids: &'a pgmig_inspect::Identities,
+    /// The catalog identities behind the names of [`StatementContext::after`].
+    pub after_ids: &'a pgmig_inspect::Identities,
+    /// The schema before the file's first statement. What the file itself made is not in it: no
+    /// running code uses that, and it holds only the rows the file put there.
+    pub start: &'a pgmig_model::Model,
+    /// The catalog identities behind the names of [`StatementContext::start`].
+    pub start_ids: &'a pgmig_inspect::Identities,
     /// The rule's configured `pattern` option, when the config set one (the `naming/*` rules'
     /// name glob).
     pub pattern: Option<&'a str>,
@@ -156,7 +180,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         return Ok(Report::new(history_findings));
     }
     let mut sh = open_shadow(shadow)?;
-    let mut before = pgmig_inspect::inspect(sh.conn())?;
+    let mut before = Snapshot::read(sh.conn())?;
     let mut findings = history_findings;
     for (file_index, file) in dir.files().iter().enumerate() {
         let path = dir.path.join(&file.name);
@@ -164,6 +188,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         let split = pgmig_sql::split(&text).map_err(|source| Error::Split { path: path.clone(), source })?;
         let file_nolint = nolint_patterns(&split.directives);
         let is_linted = linted[file_index];
+        let start = Rc::clone(&before);
         for (index, statement) in split.statements.iter().enumerate() {
             sh.conn().batch(&statement.sql).map_err(|source| Error::Load {
                 path: path.clone(),
@@ -173,14 +198,25 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
             if !is_linted {
                 continue;
             }
-            let after = pgmig_inspect::inspect(sh.conn())?;
+            let after = Snapshot::read(sh.conn())?;
             let stmt_nolint = nolint_patterns(&statement.directives);
             for rule in rules {
                 let effective = config.effective(rule.name(), rule.default_level());
                 if effective.level == Level::Off {
                     continue;
                 }
-                let ctx = StatementContext { file: &path, statement, index, before: &before, after: &after, pattern: effective.pattern };
+                let ctx = StatementContext {
+                    file: &path,
+                    statement,
+                    index,
+                    before: &before.model,
+                    after: &after.model,
+                    before_ids: &before.ids,
+                    after_ids: &after.ids,
+                    start: &start.model,
+                    start_ids: &start.ids,
+                    pattern: effective.pattern,
+                };
                 for message in rule.check(&ctx) {
                     if !effective.force && (file_nolint.iter().chain(&stmt_nolint).any(|p| config::rule_matches(p, rule.name()))) {
                         continue;
@@ -200,7 +236,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         if !is_linted && linted.iter().skip(file_index + 1).any(|&l| l) {
             // The replayed prefix is in place; the next linted file's first statement is
             // judged against it.
-            before = pgmig_inspect::inspect(sh.conn())?;
+            before = Snapshot::read(sh.conn())?;
         }
     }
     Ok(Report::new(findings))

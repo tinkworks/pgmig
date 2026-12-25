@@ -227,9 +227,35 @@ fn a_migration_directory_is_judged_by_the_schema_it_ends_with() {
         ("1_a.sql", "CREATE TABLE a (id int);\nCREATE TABLE b (id int);\n"),
         ("2_key.sql", "ALTER TABLE a ADD PRIMARY KEY (id);\n"),
     ]);
+    hash(&p);
+    assert_eq!(p.findings(0, "", &[]), ["1_a.sql:2:1: warn [schema/missing-primary-key]: table public.b has no primary key"]);
+}
+
+/// Write the sum file of a migration directory.
+fn hash(p: &Project) {
     let out = pgmig(&["migrate", "hash", "--dir", &p.schema()]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert_eq!(p.findings(0, "", &[]), ["1_a.sql:2:1: warn [schema/missing-primary-key]: table public.b has no primary key"]);
+}
+
+#[test]
+fn a_migration_runs_in_its_transaction() {
+    let p = Project::new(&[
+        ("1_app.sql", "CREATE SCHEMA app;\n"),
+        ("2_local.sql", "SET LOCAL search_path = app;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nCREATE TABLE a (id int);\n"),
+        ("3_lock.sql", "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE;\nCREATE TABLE b (id int);\n"),
+    ]);
+    hash(&p);
+    let found = |at: &str, table: &str| format!("{at}: warn [schema/missing-primary-key]: table {table} has no primary key");
+    assert_eq!(p.findings(0, "", &[]), [found("2_local.sql:3:1", "app.a"), found("3_lock.sql:2:1", "public.b")]);
+}
+
+#[test]
+fn a_migration_with_a_misplaced_directive_is_refused() {
+    let p = Project::new(&[("1_a.sql", "CREATE TABLE a (id int);\n-- pgmig:txmode none\nCREATE TABLE b (id int);\n")]);
+    hash(&p);
+    let out = p.lint("", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("pgmig:txmode applies to the whole file"), "{}", text(&out.stderr));
 }
 
 #[test]

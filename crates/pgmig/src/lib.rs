@@ -1412,7 +1412,8 @@ pub struct SchemaStep<'a> {
 
 /// Load a source into the shadow database, calling `step` after each statement with the objects
 /// there are, and return the model it ends with: what `schema lint` reads to judge a schema and say
-/// which statement created an object. A database source has no statements and is rejected.
+/// which statement created an object. Migrations run as `migrate apply` runs them, in their
+/// transactions. A database source has no statements and is rejected.
 pub fn schema_steps(source: &Source, shadow: &ShadowSpec, step: &mut dyn FnMut(SchemaStep<'_>)) -> Result<Model> {
     let files: Vec<(PathBuf, pgmig_sql::File)> = match source {
         Source::Database(_) => return Err(Error::NotSql),
@@ -1426,10 +1427,17 @@ pub fn schema_steps(source: &Source, shadow: &ShadowSpec, step: &mut dyn FnMut(S
             dir.files().iter().map(|f| Ok((dir.path.join(&f.name), split_migration(&dir, f)?))).collect::<Result<_>>()?
         }
     };
+    let run = if matches!(source, Source::Migrations(_)) { migrate_apply::run_file_stepwise } else { exec_file_stepwise };
     let mut sh = shadow.open()?;
+    let mut objects = Vec::new();
     for (path, file) in &files {
-        exec_file_stepwise(sh.conn(), path, file, &mut |conn, index| {
-            step(SchemaStep { path, file, index, objects: pgmig_inspect::object_names(conn)? });
+        run(sh.conn(), path, file, &mut |conn, index| {
+            // A `SET` creates nothing, and a query after it would make Postgres refuse a
+            // `SET TRANSACTION` that follows in the same transaction.
+            if pgmig_sql::tokens(&file.statements[index].sql).first().is_none_or(|t| t != "SET") {
+                objects = pgmig_inspect::object_names(conn)?;
+            }
+            step(SchemaStep { path, file, index, objects: objects.clone() });
             Ok(())
         })?;
     }

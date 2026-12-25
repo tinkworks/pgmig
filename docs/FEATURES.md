@@ -127,7 +127,8 @@ The engine is implemented (`migrate lint`, crate `pgmig-lint`): for migration fi
 each file's predecessors in the shadow database, then runs the file one statement at a time and
 judges the model before and after (`--last <n>` replays without linting all but the last `n`
 files). Levels and `force` are configured under `[lint.rules]` in `pgmig.toml`. The rule
-catalogue below lands rule by rule on top of it; `destructive/drop-table` is built in.
+catalogue below lands rule by rule on top of it; the M4 rules of `destructive/*`, `compat/*`,
+`constraint/*`, `data/*`, `naming/*` and `history/*` are built in.
 
 `schema lint` runs the `schema/*` and `naming/*` rules over the schema a desired state describes,
 whatever statements describe it. A finding points at the statement that created the object, and
