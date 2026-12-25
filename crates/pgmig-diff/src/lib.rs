@@ -186,6 +186,8 @@
 //! ([`Change::RecomputeGenerated`]). The last is an `UPDATE` of every row, which fires the table's
 //! triggers. A unique index or constraint over such a column is dropped before it and made again after it, as is any
 //! foreign key that references one: Postgres checks uniqueness row by row, and a new value may be the old one of a row not yet updated.
+//! So is an `INITIALLY DEFERRED` foreign key on such a column: Postgres refuses to alter or index a table with checks
+//! waiting for the commit.
 //!
 //! Which functions an expression calls is what the catalog says (`pg_depend`). A function calling a changed one counts as changed when it has a
 //! SQL-standard body; Postgres records nothing of a body in a string, so an index calling such a function
@@ -910,6 +912,10 @@ pub enum Change {
         through: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         always_identities: Vec<String>,
+        /// The tables `table` is a partition of, and its partitions, at any depth: what is dropped and
+        /// made again around the `UPDATE` may be on them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_tree: Vec<QualName>,
         functions: Vec<RoutineId>,
     },
     /// `DELETE` of the rows with these values in `columns`, which no declared row has.
@@ -1845,7 +1851,8 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table, stale: &Stale) -> Vec<Step<'
             Some(o)
                 if o.kind == ConstraintKind::ForeignKey
                     && c.kind == ConstraintKind::ForeignKey
-                    && o.definition_without_deferrability() == c.definition_without_deferrability() =>
+                    && o.definition_without_deferrability() == c.definition_without_deferrability()
+                    && !stale.constraint(&b.name, o, c) =>
             {
                 steps.push(Step::Alter(o, c))
             }
@@ -4092,6 +4099,7 @@ mod tests {
                 columns: vec!["g".into()],
                 through: vec!["id".into()],
                 always_identities: vec!["id".into()],
+                partition_tree: vec![QualName::new("public", "p")],
                 functions: vec![RoutineId { name: QualName::new("public", "f"), args: vec!["integer".into()] }],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },

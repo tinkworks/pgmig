@@ -520,6 +520,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     inspect_indexes(conn, &mut model, &attnames)?;
     inspect_routines(conn, &mut model)?;
     inspect_generated_from(conn, &mut model)?;
+    inspect_exclusion_columns(conn, &mut model)?;
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
@@ -951,6 +952,36 @@ fn inspect_index_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap
     model.materialized_views.values_mut().flat_map(|m| &mut m.indexes).for_each(|i| i.functions.sort());
     let constraints = model.tables.values_mut().flat_map(|t| t.constraints.iter_mut().chain(&mut t.inherited.constraints));
     constraints.for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// Adds to each exclusion constraint's columns those the expressions and predicate of its index use, which
+/// `conkey` leaves out. pgmem records none (tinkworks/pgmem#527).
+fn inspect_exclusion_columns(conn: &mut Conn, model: &mut Model) -> Result<()> {
+    let constraints = |t: &Table| t.constraints.iter().chain(&t.inherited.constraints).any(|c| c.kind == ConstraintKind::Exclusion);
+    if !model.tables.values().any(constraints) {
+        return Ok(());
+    }
+    let what = "exclusion constraint columns";
+    let used = format!(
+        "SELECT DISTINCT n.nspname, t.relname, co.conname, a.attname, a.attnum \
+         FROM pg_constraint co \
+         JOIN pg_class t ON t.oid = co.conrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = co.conindid \
+         JOIN pg_attribute a ON d.refclassid = 'pg_class'::regclass AND a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+         WHERE co.contype = 'x' AND d.refobjid = t.oid AND a.attnum > 0 AND {USER_SCHEMA} \
+         ORDER BY 1, 2, 3, 5"
+    );
+    for row in run(conn, what, &used)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let (name, column) = (text(&row, 2, what)?, text(&row, 3, what)?);
+        let Some(t) = model.tables.get_mut(&table) else { continue };
+        let constraints = t.constraints.iter_mut().chain(&mut t.inherited.constraints);
+        for c in constraints.filter(|c| c.name == name && !c.columns.contains(&column)) {
+            c.columns.push(column.clone());
+        }
+    }
     Ok(())
 }
 

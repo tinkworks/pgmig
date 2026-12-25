@@ -15,11 +15,14 @@ pub(crate) struct Stale {
     /// The stored generated columns to compute again, by table: those in both models whose unchanged
     /// expression calls one.
     columns: BTreeMap<QualName, BTreeSet<String>>,
+    /// `columns`, for every table of the partition trees they are in: an `UPDATE` of a partitioned table
+    /// changes its partitions' rows, and a partition's rows are in its ancestors' indexes.
+    changing: BTreeMap<QualName, BTreeSet<String>>,
 }
 
 impl Stale {
     pub(crate) fn of(a: &Model, b: &Model) -> Stale {
-        let mut stale = Stale { reached: reached(a, b), columns: BTreeMap::new() };
+        let mut stale = Stale { reached: reached(a, b), ..Stale::default() };
         if stale.reached.is_empty() {
             return stale;
         }
@@ -29,6 +32,11 @@ impl Stale {
             let columns: BTreeSet<String> = columns.map(|c| c.name.clone()).collect();
             if !columns.is_empty() {
                 stale.columns.insert(table.name.clone(), columns);
+            }
+        }
+        for (table, columns) in &stale.columns {
+            for of in partition_tree(a, b, table).into_iter().chain([table.clone()]) {
+                stale.changing.entry(of).or_default().extend(columns.iter().cloned());
             }
         }
         stale
@@ -46,10 +54,10 @@ impl Stale {
         old.iter().chain(new).any(|f| self.reached.contains_key(f))
     }
 
-    /// Whether `table` has a column of `columns` to compute again. Its unique indexes go first: Postgres
-    /// checks them row by row, and a new value may be one another row is about to lose.
+    /// Whether computing stale columns again changes one of `columns` in rows of `table`. Its unique indexes
+    /// go first: Postgres checks them row by row, and a new value may be one another row is about to lose.
     fn recomputes(&self, table: &QualName, columns: &[String]) -> bool {
-        self.columns.get(table).is_some_and(|stale| columns.iter().any(|c| stale.contains(c)))
+        self.changing.get(table).is_some_and(|stale| columns.iter().any(|c| stale.contains(c)))
     }
 
     /// Whether an index of `table` must be built again though its definition stays.
@@ -57,12 +65,15 @@ impl Stale {
         self.calls(&old.functions, &new.functions) || new.unique && self.recomputes(table, &new.columns)
     }
 
-    /// Whether a constraint of `table` must be added again, for its index, though its definition stays.
+    /// Whether a constraint of `table` must be added again though its definition stays: for its index, or as
+    /// a deferred foreign key on a column computed again. The checks that key would queue until the commit
+    /// make Postgres refuse to alter or index the table in the same transaction.
     pub(crate) fn constraint(&self, table: &QualName, old: &Constraint, new: &Constraint) -> bool {
         match new.kind {
             ConstraintKind::Exclusion => self.calls(&old.functions, &new.functions) || self.recomputes(table, &new.columns),
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => self.recomputes(table, &new.columns),
-            ConstraintKind::Check | ConstraintKind::ForeignKey => false,
+            ConstraintKind::ForeignKey => (old.deferred || new.deferred) && self.recomputes(table, &new.columns),
+            ConstraintKind::Check => false,
         }
     }
 
@@ -110,6 +121,7 @@ impl Stale {
         let all = b.table_columns(table).unwrap_or_default();
         let find = |name: &str| all.iter().find(|c| c.name == name);
         let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always);
+        let partition_tree = partition_tree(a, b, table);
         let mut out = Vec::new();
         let (mut computed, mut through) = (Vec::new(), BTreeSet::new());
         let mut functions: BTreeSet<RoutineId> = BTreeSet::new();
@@ -129,6 +141,7 @@ impl Stale {
                     columns: vec![name.clone()],
                     through: Vec::new(),
                     always_identities: Vec::new(),
+                    partition_tree: partition_tree.clone(),
                     functions: changed.into_iter().collect(),
                 }),
             }
@@ -139,11 +152,23 @@ impl Stale {
                 columns: computed,
                 always_identities: through.iter().filter(|(_, always)| *always).map(|(c, _)| c.clone()).collect(),
                 through: through.into_iter().map(|(c, _)| c).collect(),
+                partition_tree,
                 functions: functions.into_iter().collect(),
             });
         }
         out
     }
+}
+
+/// The tables `table` is a partition of and those that are partitions of it, directly or through others, in
+/// both models. One the plan attaches or detaches stands alone in between and is not among them.
+fn partition_tree(a: &Model, b: &Model, table: &QualName) -> Vec<QualName> {
+    let ancestors = |name: &QualName| -> Vec<QualName> {
+        let old = a.partition_ancestors(name);
+        b.partition_ancestors(name).into_iter().filter(|t| old.iter().any(|o| o.name == t.name)).map(|t| t.name.clone()).collect()
+    };
+    let partitions = b.tables.keys().filter(|name| ancestors(name).contains(table)).cloned();
+    ancestors(table).into_iter().chain(partitions).collect()
 }
 
 /// For each function of `b` whose results may differ from those of its version in `a`, and each that

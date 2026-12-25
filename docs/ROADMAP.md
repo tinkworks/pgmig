@@ -108,7 +108,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#505](https://github.com/tinkworks/pgmem/issues/505) `CREATE SCHEMA` in a `DO` block | M5: checkpoints (test in `checkpoint.rs`) |
 | [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6: event triggers, [#80](https://github.com/tinkworks/pgmig/issues/80); M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) |
 | [tinkworks/pgmem#117](https://github.com/tinkworks/pgmem/issues/117) `CREATE AGGREGATE` | M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) (test in `functions.rs`) |
-| [tinkworks/pgmem#527](https://github.com/tinkworks/pgmem/issues/527) Dependencies on functions of an exclusion constraint's index and of a SQL-standard body | M3: functions (known failures `functions/body_change_used_by_exclusion` and `functions/body_change_behind_sql_body`) |
+| [tinkworks/pgmem#527](https://github.com/tinkworks/pgmem/issues/527) Dependencies on functions of an exclusion constraint's index and of a SQL-standard body | M3: functions (known failures `functions/body_change_used_by_exclusion`, `functions/generated_column_in_exclusion_expression` and `functions/body_change_behind_sql_body`) |
 | [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,

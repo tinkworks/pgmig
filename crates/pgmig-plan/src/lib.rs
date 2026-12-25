@@ -1947,10 +1947,12 @@ fn object_deps(change: &Change) -> Deps {
             d
         }
         Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
-        Change::RecomputeGenerated { table, columns, through, .. } => {
+        Change::RecomputeGenerated { table, columns, through, partition_tree, .. } => {
             let mut d = rows_deps(table, columns.iter().chain(through).map(String::as_str));
             // An identity it goes through has settled.
             d.alters.extend(through.iter().map(|c| column(table, c)));
+            d.after.extend(partition_tree.iter().cloned().map(Object::ReadyForRows));
+            d.settles.extend(partition_tree.iter().cloned().map(Object::Rows));
             d
         }
         Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),

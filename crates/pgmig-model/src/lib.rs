@@ -778,7 +778,8 @@ pub struct Constraint {
     pub deferred: bool,
     /// `convalidated`: false for `NOT VALID` (and `NOT ENFORCED`) constraints.
     pub validated: bool,
-    /// The constrained columns (`conkey`); for a check, the columns its expression uses.
+    /// The constrained columns (`conkey`); for a check, the columns its expression uses, and for an
+    /// exclusion constraint also those its index's expressions and predicate use (`pg_depend`).
     pub columns: Vec<String>,
     /// What a foreign key references.
     pub references: Option<References>,
