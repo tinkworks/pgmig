@@ -1,5 +1,8 @@
 # Corpus cases whose to.sql, loaded into a pgmem shadow and into Postgres, is not the same schema: with the
 # default shadow each `schema apply` to Postgres changes it again. One per line: `<area>/<case>  # <pgmem issue>`.
 # CI fails when this list is out of date in either direction.
+enums/remove_value_used_by_view_as_array  # tinkworks/pgmem#482
 extensions/create_and_use  # tinkworks/pgmem#344
 extensions/into_new_schema  # tinkworks/pgmem#341
+views/recreated_with_function  # tinkworks/pgmem#286
+views/replaced_away_from_recreated  # tinkworks/pgmem#286

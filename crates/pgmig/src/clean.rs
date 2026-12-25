@@ -284,6 +284,9 @@ fn push_routine_needs(full: &Model, r: &pgmig_model::Routine, kind: &str, out: &
         }
     }
     push_dependency_needs(full, &r.dependencies, &what, out);
+    for called in &r.routine_dependencies {
+        out.push((Need::Routine(called.clone()), format!("{what} calls it")));
+    }
 }
 
 /// The needs of a kept view's or materialized view's model dependencies, including the table
@@ -644,6 +647,7 @@ mod tests {
             sql_body: false,
             comment: None,
             dependencies: vec![Dependency { name: app.clone(), columns: vec![] }],
+            routine_dependencies: Vec::new(),
         };
         full.functions.insert(id.clone(), f);
         // A table default that calls a routine keeps it.
