@@ -35,6 +35,8 @@ anyhow = { version = "1", default-features = false, features = ["std"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 postgres = { version = "0.19", default-features = false }
+# The driver's logging facade, for the notices it would log.
+log = { version = "0.4", default-features = false }
 # TLS: rustls on the `ring` provider only (no aws-lc).
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 tokio = { version = "1", default-features = false }

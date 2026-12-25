@@ -169,8 +169,10 @@ pub enum Error {
         pos: pgmig_sql::Pos,
         /// 0-based index of the statement in its file.
         statement_index: usize,
+        /// Its text, or a placeholder when it is marked `-- pgmig:sensitive`.
         statement: String,
-        /// The server's error, verbatim with its SQLSTATE (boxed: it keeps [`Error`] small).
+        /// The server's error, verbatim with its SQLSTATE (boxed: it keeps [`Error`] small). The
+        /// message of a sensitive statement is withheld.
         source: Box<pgmig_conn::Error>,
         outcome: MigrationOutcome,
         /// Files of this run committed before the failing one.
@@ -711,7 +713,7 @@ fn load_sql(path: &Path, shadow: &ShadowSpec) -> Result<(Shadow, Vec<hints::Hint
 /// Execute a split file's statements one at a time, so an error points at its statement in `path`.
 fn exec_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> Result<()> {
     for stmt in &file.statements {
-        conn.batch(&stmt.sql).map_err(|source| Error::Load {
+        migrate_apply::run_statement(conn, stmt).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,
