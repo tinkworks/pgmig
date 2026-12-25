@@ -1,0 +1,1 @@
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM t WHERE g <> n + 2) OR EXISTS (SELECT 1 FROM u WHERE g <> n + 2) THEN RAISE 'old values'; END IF; END $$;

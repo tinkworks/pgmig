@@ -129,8 +129,11 @@ Postgres keeps what a function returned in an index on an expression and in a st
 neither when the function changes. When a plan changes what a function does, it therefore also drops and creates again the indexes
 (and exclusion constraints) that call it, and computes stored generated columns again with an
 `UPDATE` of every row that sets a column to itself (`UPDATE t SET n = n`), which takes time on a large table and fires its `UPDATE` triggers.
-`--skip recompute_generated` leaves the old values, and `--skip replace_function` leaves out the function's change
-with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
+Unique indexes and keys over such a column are dropped before that and made again after it, and `SET CONSTRAINTS ALL IMMEDIATE`
+makes deferred checks and triggers run at once for the rest of the transaction.
+`--skip recompute_generated` leaves the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
+That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
+change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
 A function called by another one is only seen when the caller has a SQL-standard body (`RETURN ...` or `BEGIN ATOMIC`):
 Postgres does not record what a body in a string calls, so run `REINDEX` yourself then.
 

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, Routine, RoutineId};
 
-use crate::Change;
+use crate::{Change, Rebuild, Step, promoted_steps};
 
 /// The changed functions, and what holds values computed with their old versions.
 #[derive(Debug, Default)]
@@ -65,15 +65,12 @@ impl Stale {
         self.calls(&old.functions, &new.functions) || new.unique && self.recomputes(table, &new.columns)
     }
 
-    /// Whether a constraint of `table` must be added again though its definition stays: for its index, or as
-    /// a deferred foreign key on a column computed again. The checks that key would queue until the commit
-    /// make Postgres refuse to alter or index the table in the same transaction.
+    /// Whether a constraint of `table` must be added again, for its index, though its definition stays.
     pub(crate) fn constraint(&self, table: &QualName, old: &Constraint, new: &Constraint) -> bool {
         match new.kind {
             ConstraintKind::Exclusion => self.calls(&old.functions, &new.functions) || self.recomputes(table, &new.columns),
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => self.recomputes(table, &new.columns),
-            ConstraintKind::ForeignKey => (old.deferred || new.deferred) && self.recomputes(table, &new.columns),
-            ConstraintKind::Check => false,
+            ConstraintKind::Check | ConstraintKind::ForeignKey => false,
         }
     }
 
@@ -113,6 +110,35 @@ impl Stale {
             let own = |c: &&String| !ancestors.iter().any(|t| self.columns.get(&t.name).is_some_and(|stale| stale.contains(*c)));
             changes.extend(self.recompute(a, b, table, columns.iter().filter(own)));
         }
+        let without = self.rebuilds(a, b, BTreeMap::new());
+        for change in changes {
+            let Change::RecomputeGenerated { table, columns, partition_tree, rebuilds, .. } = change else { continue };
+            let columns: BTreeSet<String> = columns.iter().cloned().collect();
+            let changing = partition_tree.iter().chain([&*table]).map(|t| (t.clone(), columns.clone())).collect();
+            *rebuilds = self.rebuilds(a, b, changing).difference(&without).cloned().collect();
+        }
+    }
+
+    /// The indexes and constraints that stay as they are defined and are made again when an `UPDATE` changes
+    /// the columns `changing`, foreign keys that use one of them among them.
+    fn rebuilds(&self, a: &Model, b: &Model, changing: BTreeMap<QualName, BTreeSet<String>>) -> BTreeSet<Rebuild> {
+        let stale = Stale { reached: self.reached.clone(), columns: BTreeMap::new(), changing };
+        let mut out = BTreeSet::new();
+        for t in b.tables.values() {
+            let Some(old) = a.tables.get(&t.name) else { continue };
+            let same = t.indexes.iter().filter_map(|i| Some((old.index(&i.name)?, i))).filter(|(o, i)| o.definition == i.definition);
+            out.extend(
+                same.filter(|(o, i)| stale.index(&t.name, o, i))
+                    .map(|(_, i)| Rebuild::Index { table: t.name.clone(), name: i.name.clone() }),
+            );
+        }
+        for (table, steps) in promoted_steps(a, b, &stale) {
+            out.extend(steps.into_iter().filter_map(|step| match step {
+                Step::Replace(_, c) => Some(Rebuild::Constraint { table: table.clone(), name: c.name.clone() }),
+                _ => None,
+            }));
+        }
+        out
     }
 
     /// The changes computing `columns` of `table` again: one for all that an `UPDATE` can, and one for each it
@@ -120,7 +146,10 @@ impl Stale {
     fn recompute<'a>(&self, a: &Model, b: &Model, table: &QualName, columns: impl Iterator<Item = &'a String>) -> Vec<Change> {
         let all = b.table_columns(table).unwrap_or_default();
         let find = |name: &str| all.iter().find(|c| c.name == name);
-        let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always);
+        // One that only becomes an identity does so after it.
+        let was_identity =
+            |c: &Column| a.table_columns(table).is_some_and(|cs| cs.iter().any(|o| o.name == c.name && o.identity.is_some()));
+        let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always) && was_identity(c);
         let partition_tree = partition_tree(a, b, table);
         let mut out = Vec::new();
         let (mut computed, mut through) = (Vec::new(), BTreeSet::new());
@@ -142,6 +171,7 @@ impl Stale {
                     through: Vec::new(),
                     always_identities: Vec::new(),
                     partition_tree: partition_tree.clone(),
+                    rebuilds: Vec::new(),
                     functions: changed.into_iter().collect(),
                 }),
             }
@@ -153,6 +183,7 @@ impl Stale {
                 always_identities: through.iter().filter(|(_, always)| *always).map(|(c, _)| c.clone()).collect(),
                 through: through.into_iter().map(|(c, _)| c).collect(),
                 partition_tree,
+                rebuilds: Vec::new(),
                 functions: functions.into_iter().collect(),
             });
         }

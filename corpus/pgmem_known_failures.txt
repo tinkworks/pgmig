@@ -16,3 +16,4 @@ functions/body_change_used_by_index_concurrently  # tinkworks/pgmem#282
 functions/body_change_used_by_partitions  # tinkworks/pgmem#282
 functions/generated_column_in_exclusion_expression  # tinkworks/pgmem#527
 functions/generated_column_with_deferred_foreign_key  # tinkworks/pgmem#282
+functions/generated_column_with_deferred_trigger  # tinkworks/pgmem#282

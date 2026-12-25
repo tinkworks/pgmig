@@ -262,8 +262,9 @@
 //! the diff makes or computes again because the function changed (see `pgmig_diff`), and new ones,
 //! come after the function's `CREATE [OR REPLACE]` ([`graph::Object::Replaced`]). A stored generated column is
 //! computed again by `UPDATE <table> SET <column> = <column>` with a column its expression uses (one setting only the generated
-//! column computes nothing), in order with the declared rows: after the unique indexes over
-//! it are dropped, before indexes and constraints are made. A `GENERATED ALWAYS` identity is `BY
+//! column computes nothing), after the declared rows and the drop of the unique indexes over
+//! it, before indexes and constraints are made. `SET CONSTRAINTS ALL IMMEDIATE` goes first: Postgres
+//! refuses to alter or index a table while checks or triggers the `UPDATE` deferred wait for the commit. A `GENERATED ALWAYS` identity is `BY
 //! DEFAULT` around it. An expression that uses no column cannot be computed again:
 //! [`Error::Unsupported`].
 //!
@@ -739,6 +740,9 @@ struct Defaulted<'a> {
     columns: BTreeSet<(&'a QualName, &'a str)>,
     /// Those that become an identity.
     identities: BTreeSet<(&'a QualName, &'a str)>,
+    /// The changed functions of the generated columns a plan computes again, by table: declared rows of it
+    /// are written once these are replaced, so that they are checked with the new values.
+    computed: BTreeMap<&'a QualName, Vec<&'a RoutineId>>,
 }
 
 impl<'a> Defaulted<'a> {
@@ -759,7 +763,12 @@ impl<'a> Defaulted<'a> {
                 }
             }
         }
-        Defaulted { columns, identities }
+        let mut computed: BTreeMap<&QualName, Vec<&RoutineId>> = BTreeMap::new();
+        for c in changes {
+            let Change::RecomputeGenerated { table, partition_tree, functions, .. } = c else { continue };
+            partition_tree.iter().chain([table]).for_each(|t| computed.entry(t).or_default().extend(functions));
+        }
+        Defaulted { columns, identities, computed }
     }
 
     fn deps(&self, change: &Change, d: &mut Deps) {
@@ -768,6 +777,10 @@ impl<'a> Defaulted<'a> {
                 if self.columns.contains(&(table, column.as_str())) =>
             {
                 d.settles.push(Object::Defaults(table.clone()));
+            }
+            Change::InsertRows { table, .. } | Change::UpdateRow { table, .. } => {
+                let functions = self.computed.get(table).into_iter().flatten();
+                d.after.extend(functions.map(|f| Object::Replaced((*f).clone())));
             }
             // An identity needs its column to be NOT NULL first, and the rows need the identity.
             Change::SetNotNull { table, column, .. } if self.identities.contains(&(table, column.as_str())) => {
@@ -908,7 +921,8 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
             let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(table), quote_ident(c));
             always_identities.iter().map(|c| Step::new(StepKind::AlterIdentity, sql(c))).collect::<Vec<_>>()
         };
-        return set("BY DEFAULT").into_iter().chain([Step::of(change, opts)]).chain(set("ALWAYS")).collect();
+        let checks = Step::new(StepKind::NoTable, "SET CONSTRAINTS ALL IMMEDIATE".to_owned());
+        return [checks].into_iter().chain(set("BY DEFAULT")).chain([Step::of(change, opts)]).chain(set("ALWAYS")).collect();
     }
     let whole = &tables.whole;
     if opts.not_valid_constraints
@@ -1315,7 +1329,9 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::SetTablePersistence { .. }
         | Change::AlterTableOptions { .. } => 9,
         // After the columns they set have settled, before the constraints that check them.
-        Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } | Change::RecomputeGenerated { .. } => 9,
+        Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } => 9,
+        // After every declared row, which may need the checks it makes immediate to wait.
+        Change::RecomputeGenerated { .. } => 10,
         // Resetting the replica identity releases its old index, so it runs before a new one is
         // set (and before the index is dropped or replaced).
         Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
@@ -1599,6 +1615,7 @@ fn object_deps(change: &Change) -> Deps {
             creates: vec![identity_sequence(table, c, identity)],
             alters: vec![column(table, c)],
             requires: vec![in_table(table)],
+            after: vec![Object::OldColumn(table.clone(), c.clone())],
             ..Deps::default()
         },
         Change::DropIdentity { table, column: c, sequence, .. } => Deps {
@@ -1607,9 +1624,12 @@ fn object_deps(change: &Change) -> Deps {
             requires: vec![in_table(table)],
             ..Deps::default()
         },
-        Change::AlterIdentity { table, column: c, .. } => {
-            Deps { alters: vec![column(table, c)], requires: vec![in_table(table)], ..Deps::default() }
-        }
+        Change::AlterIdentity { table, column: c, .. } => Deps {
+            alters: vec![column(table, c)],
+            requires: vec![in_table(table)],
+            settles: vec![Object::NewColumn(table.clone(), c.clone())],
+            ..Deps::default()
+        },
         Change::CreateEnum(e) => {
             Deps { creates: vec![Object::Type(e.name.clone())], requires: vec![Object::Schema(e.name.schema.clone())], ..Deps::default() }
         }
@@ -1949,8 +1969,9 @@ fn object_deps(change: &Change) -> Deps {
         Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
         Change::RecomputeGenerated { table, columns, through, partition_tree, .. } => {
             let mut d = rows_deps(table, columns.iter().chain(through).map(String::as_str));
-            // An identity it goes through has settled.
-            d.alters.extend(through.iter().map(|c| column(table, c)));
+            // An identity it goes through has changed, and a column that becomes one has not.
+            d.after.extend(through.iter().map(|c| Object::NewColumn(table.clone(), c.clone())));
+            d.settles.extend(through.iter().map(|c| Object::OldColumn(table.clone(), c.clone())));
             d.after.extend(partition_tree.iter().cloned().map(Object::ReadyForRows));
             d.settles.extend(partition_tree.iter().cloned().map(Object::Rows));
             d
