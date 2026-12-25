@@ -307,6 +307,18 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             &["rename_enum_value public.mood (policy)", "set_default public.t.m (because rename_enum_value public.mood is skipped)"],
         ),
         (
+            "kept table keeps the default dropped before it, and its function",
+            "CREATE TABLE t (id int, n int); CREATE FUNCTION f(r t) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+             ALTER TABLE t ALTER n SET DEFAULT f(NULL::t); CREATE TABLE u (id int);",
+            "CREATE TABLE u (id int, n int);",
+            &[ChangeKind::DropTable],
+            &[
+                "drop_table public.t (policy)",
+                "drop_default public.t.n (because drop_table public.t is skipped)",
+                "drop_function public.f(public.t) (because drop_default public.t.n is skipped)",
+            ],
+        ),
+        (
             "replaced index under a kept foreign key",
             "CREATE TABLE p (id int); CREATE UNIQUE INDEX p_id_idx ON p (id); CREATE TABLE c (pid int REFERENCES p (id));",
             "CREATE TABLE p (id int); CREATE UNIQUE INDEX p_id_idx ON p (id) NULLS NOT DISTINCT; CREATE TABLE c (pid int REFERENCES p (id));",

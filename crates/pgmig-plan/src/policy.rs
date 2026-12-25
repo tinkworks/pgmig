@@ -20,9 +20,9 @@
 //!
 //! and, for what the graph does not record:
 //!
-//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition` and the
-//!   `drop_constraint` of its foreign keys that only cleared the way for the drop are skipped, so
-//!   a partition stays attached and the table keeps its foreign keys;
+//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition`, the
+//!   `drop_constraint` of its foreign keys and the `drop_default` that only cleared the way for the
+//!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -189,7 +189,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
     }
     match s {
         // A table not dropped: what only cleared the way for its drop waits with it.
-        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } if *table == kept.name) =>
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
         {
             return true;
         }
@@ -661,7 +661,7 @@ mod tests {
     fn a_type_change_using_a_cast_goes_with_its_default() {
         let t = QualName::new("public", "t");
         let changes = vec![
-            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
             Change::AlterColumnType {
                 table: t.clone(),
                 column: "c".into(),
@@ -734,7 +734,13 @@ mod tests {
             set_default("m", "'a'::public.mood"),
             set_default("other", "'a'::public.mood"),
             Change::AddConstraint { table: t.clone(), constraint: check },
-            Change::DropDefault { table: QualName::new("public", "u"), column: "m".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault {
+                table: QualName::new("public", "u"),
+                column: "m".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::RecreateEnum]), &PlanOptions::default());
         // The other table's and column's changes stay; the converted column's go with the recreate.

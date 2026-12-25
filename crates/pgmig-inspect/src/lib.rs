@@ -604,13 +604,14 @@ fn inspect_views(
         add_dependency(model, &view, dep, column);
     }
     let types = format!(
-        "SELECT n.nspname, c.relname, tn.nspname, t.typname \
+        "SELECT n.nspname, c.relname, tn.nspname, COALESCE(te.typname, t.typname) \
          FROM pg_rewrite r \
          JOIN pg_class c ON c.oid = r.ev_class \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
          JOIN pg_type t ON d.refclassid = 'pg_type'::regclass AND t.oid = d.refobjid \
-         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+         LEFT JOIN pg_type te ON te.typarray = t.oid \
+         JOIN pg_namespace tn ON tn.oid = COALESCE(te.typnamespace, t.typnamespace) \
          WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {owned} \
            AND tn.nspname NOT IN ('pg_catalog', 'information_schema') AND left(tn.nspname, 3) <> 'pg_' \
          ORDER BY 1, 2, 4"

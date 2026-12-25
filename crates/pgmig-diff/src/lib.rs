@@ -193,6 +193,10 @@
 //! checks, generated columns and indexes call, so Postgres refuses to drop such a function, and one a
 //! column default keeps calling.
 //!
+//! A dropped table's defaults go with it, except one that calls a dropped function which uses the
+//! table (in a SQL-standard body, or as an argument's type; directly or through others). It is
+//! dropped first ([`Change::DropDefault`]) so the two drops don't depend on each other in a cycle.
+//!
 //! # Extensions
 //!
 //! Extensions are compared by name and schema only — never by version
@@ -259,6 +263,7 @@ use pgmig_model::{
     Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
 };
 
+mod dropped_defaults;
 mod partitions;
 mod recreate;
 pub mod rename;
@@ -369,7 +374,8 @@ pub enum Change {
     /// The table with the constraints created with it (see the module doc).
     CreateTable(Table),
     /// `table` is the table as it was, so the planner sees what its columns referenced, with the
-    /// constraints dropped with it (not those dropped first by a [`Change::DropConstraint`]).
+    /// constraints and defaults dropped with it (not those dropped first by a
+    /// [`Change::DropConstraint`] or [`Change::DropDefault`]).
     /// `owned_sequences` are the sequences Postgres drops with it: those `OWNED BY` its columns
     /// that are not kept, and its identity columns' sequences. `ancestors` are the partitioned
     /// tables it is a partition of, directly or through others: a foreign key that references one
@@ -488,11 +494,15 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
-    /// `sequences` are the dropped default's.
+    /// `sequences` are the dropped default's. `functions` are those it calls, given when the table is
+    /// dropped too and they use it (see the module doc, "Dependent objects"); absent from older JSON,
+    /// and left out of it when empty.
     DropDefault {
         table: QualName,
         column: String,
         sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
@@ -1106,6 +1116,7 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
                 table: table.clone(),
                 column: new.name.clone(),
                 sequences: old_sequences.clone(),
+                functions: vec![],
                 ancestors: vec![],
             });
         }
@@ -1159,7 +1170,13 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
                 functions: own.default_functions,
                 ancestors,
             },
-            None => Change::DropDefault { table: t.name.clone(), column: column.to_owned(), sequences: Vec::new(), ancestors },
+            None => Change::DropDefault {
+                table: t.name.clone(),
+                column: column.to_owned(),
+                sequences: Vec::new(),
+                functions: vec![],
+                ancestors,
+            },
         });
     }
 }
@@ -1391,6 +1408,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     diff_materialized_views(a, b, &recreated.views, &mut changes);
     diff_routines(a, b, &recreated.routines, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
+    dropped_defaults::drop_defaults_first(&mut changes);
     diff_constraints(a, b, &mut changes);
     continue_sequences(a, b, &mut changes);
     changes
@@ -2373,6 +2391,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 table: table.clone(),
                 column: column(),
                 sequences: old.default_sequences.clone(),
+                functions: vec![],
                 ancestors: vec![],
             }),
             _ => {}
@@ -2608,7 +2627,13 @@ mod tests {
             ancestors: vec![],
             functions: Vec::new(),
         };
-        let drop = |column: &str| Change::DropDefault { table: t.clone(), column: column.into(), sequences: vec![], ancestors: vec![] };
+        let drop = |column: &str| Change::DropDefault {
+            table: t.clone(),
+            column: column.into(),
+            sequences: vec![],
+            functions: vec![],
+            ancestors: vec![],
+        };
         assert_eq!(
             changes,
             [
@@ -3352,7 +3377,13 @@ mod tests {
         let serial = Column { default: Some("nextval('s'::regclass)".into()), default_sequences: vec![s.clone()], ..col("id", "integer") };
         assert_eq!(
             diff(&model(vec![serial.clone()]), &model(vec![col("id", "integer")])),
-            vec![Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![s.clone()], ancestors: vec![] }]
+            vec![Change::DropDefault {
+                table: t.clone(),
+                column: "id".into(),
+                sequences: vec![s.clone()],
+                functions: vec![],
+                ancestors: vec![]
+            }]
         );
         assert_eq!(
             diff(&model(vec![col("id", "integer")]), &model(vec![serial])),
@@ -3780,7 +3811,7 @@ mod tests {
                 ancestors: vec![],
                 functions: Vec::new(),
             },
-            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], functions: vec![], ancestors: vec![] },
             Change::AddIdentity {
                 table: t.clone(),
                 column: id(),
@@ -4742,7 +4773,13 @@ mod tests {
         assert_eq!(diff(&with(None, None), &with(None, Some(default(Some("'own'::text"))))), [set("'own'::text")]);
         assert_eq!(
             diff(&with(Some("'p'::text"), None), &with(Some("'p'::text"), Some(default(None)))),
-            [Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p.clone()] }]
+            [Change::DropDefault {
+                table: c.clone(),
+                column: "v".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![p.clone()]
+            }]
         );
         // The parent's new default reaches the partition: one that keeps its own sets it again
         // after, one that takes the parent's has nothing to do.

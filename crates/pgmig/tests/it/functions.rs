@@ -421,3 +421,95 @@ fn views_and_matviews_using_functions_are_ordered_around_them() {
     assert!(sql.find("DROP MATERIALIZED VIEW public.mv").expect("matview drop") < function, "{sql}");
     apply(&db.conninfo, &drops).expect("drop apply");
 }
+
+/// A dropped table and the dropped function its default calls, which uses the table: the default goes
+/// first. Real Postgres only: pgmem records nothing of a `BEGIN ATOMIC` body (tinkworks/pgmem#387).
+#[test]
+fn a_table_is_dropped_with_the_function_its_default_calls_which_reads_the_table() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let pos = "CREATE TABLE public.pos (id integer, n integer); ";
+    let cases = [
+        (
+            "directly",
+            format!(
+                "{pos}CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql \
+                   BEGIN ATOMIC SELECT coalesce(max(n), 0) + 1 FROM public.pos; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through a view and another function",
+            format!(
+                "{pos}CREATE VIEW public.v AS SELECT n FROM public.pos; \
+                 CREATE FUNCTION public.g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT public.g(); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through a sequence the table owns",
+            format!(
+                "{pos}CREATE SEQUENCE public.s OWNED BY public.pos.id; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.s'); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through another table's default",
+            format!(
+                "{pos}CREATE TABLE public.other (id integer, n integer); \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.other; END; \
+                 CREATE FUNCTION public.g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f(); \
+                 ALTER TABLE public.other ALTER n SET DEFAULT public.g();"
+            ),
+        ),
+        (
+            "through a partition",
+            "CREATE TABLE public.pos (id integer, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.pos_1 PARTITION OF public.pos FOR VALUES FROM (0) TO (10); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos_1; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+        ),
+    ];
+    let desired = SqlFile::new("");
+    for (name, from) in &cases {
+        for all in [false, true] {
+            let db = target(from);
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            assert!(plan.to_sql().contains("ALTER COLUMN n DROP DEFAULT"), "{name}: {}", plan.to_sql());
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+        }
+    }
+}
+
+/// A generated column's expression cannot be dropped as a default, so only `CASCADE` can drop such a
+/// table and function. Real Postgres only (tinkworks/pgmem#387).
+#[test]
+fn a_table_is_dropped_by_cascade_with_the_function_its_generated_column_calls_which_reads_the_table() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let db = target(
+        "CREATE TABLE public.pos (id integer); \
+         CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
+         ALTER TABLE public.pos ADD n bigint GENERATED ALWAYS AS (public.f()) STORED;",
+    );
+    let desired = SqlFile::new("");
+    let (shadow, _shadow_db) = shadow_spec();
+    let options = Options { if_exists: true, cascade: true, ..Options::default() };
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan");
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}

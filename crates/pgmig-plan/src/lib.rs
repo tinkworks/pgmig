@@ -1654,10 +1654,10 @@ fn object_deps(change: &Change) -> Deps {
             releases: sequences(old_sequences.iter().filter(|s| !used.contains(s))),
             ..Deps::default()
         },
-        Change::DropDefault { table, column: c, sequences: used, ancestors } => Deps {
+        Change::DropDefault { table, column: c, sequences: used, functions, ancestors } => Deps {
             alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
-            releases: sequences(used),
+            releases: [sequences(used), routine_objects(functions)].concat(),
             ..Deps::default()
         },
         Change::SetNotNull { table, column: c, ancestors } | Change::DropNotNull { table, column: c, ancestors } => Deps {
@@ -2448,7 +2448,13 @@ fn recreate_statements(change: &Change, opts: &PlanOptions) -> Vec<String> {
         let column = quote_ident(&col.column);
         if col.default.is_some() {
             out.push(statement(
-                &Change::DropDefault { table: col.table.clone(), column: col.column.clone(), sequences: vec![], ancestors: vec![] },
+                &Change::DropDefault {
+                    table: col.table.clone(),
+                    column: col.column.clone(),
+                    sequences: vec![],
+                    functions: vec![],
+                    ancestors: vec![],
+                },
                 opts,
             ));
         }
@@ -3103,7 +3109,7 @@ mod tests {
 
                 collation: None,
             },
-            Change::DropDefault { table: t, column: "n".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t, column: "n".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -3122,7 +3128,7 @@ mod tests {
             Change::DropSchema("old".into()),
             Change::SetNotNull { table: t.clone(), column: "a".into(), ancestors: vec![] },
             Change::CreateTable(table("public", "b", vec![])),
-            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
             Change::CreateTable(table("public", "a", vec![])),
             Change::CreateSchema("new".into()),
         ];
@@ -3570,7 +3576,7 @@ mod tests {
         let changes = [
             Change::AddIdentity { table: t.clone(), column: "id".into(), type_name: "integer".into(), identity, continues: None },
             Change::DropSequence(sequence("t_id_seq", "integer", opts("integer", 1))),
-            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], functions: vec![], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -5216,7 +5222,13 @@ mod tests {
                 ancestors: vec![p.clone()],
                 functions: Vec::new(),
             },
-            Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p1.clone(), p.clone()] },
+            Change::DropDefault {
+                table: c.clone(),
+                column: "v".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![p1.clone(), p.clone()],
+            },
             Change::SetNotNull { table: c.clone(), column: "w".into(), ancestors: vec![p1.clone(), p.clone()] },
             Change::CreateSequence(sequence("s", "bigint", SequenceOptions::defaults("bigint", 1).expect("options"))),
         ];

@@ -352,6 +352,7 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                 table: table.clone(),
                 column: column.clone(),
                 sequences: start.default_sequences.clone(),
+                functions: vec![],
                 ancestors: ancestors.clone(),
             }),
             _ => {}

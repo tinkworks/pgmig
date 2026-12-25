@@ -4,3 +4,4 @@ extensions/into_new_schema  # tinkworks/pgmem#341
 extensions/create_and_use  # tinkworks/pgmem#344
 views/view_with_join  # tinkworks/pgmem#413
 views/recreated_with_function  # tinkworks/pgmem#286
+enums/remove_value_used_by_view_as_array  # tinkworks/pgmem#482
