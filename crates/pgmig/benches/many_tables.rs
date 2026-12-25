@@ -80,12 +80,14 @@ fn measure(run: &str, dir: &Path) -> (Duration, Option<u64>) {
         times.push(Duration::from_nanos(nanos.parse().expect("nanoseconds")));
         peaks.push(peak.parse().ok());
     }
-    (median(times), median(peaks))
+    (median(times, |a, b| (a + b) / 2), median(peaks, |a, b| Some((a? + b?) / 2)))
 }
 
-fn median<T: Ord + Copy>(mut values: Vec<T>) -> T {
+/// The middle value, or `mean` of the middle two.
+fn median<T: Ord + Copy>(mut values: Vec<T>, mean: impl Fn(T, T) -> T) -> T {
     values.sort_unstable();
-    values[values.len() / 2]
+    let middle = values.len() / 2;
+    if values.len().is_multiple_of(2) { mean(values[middle - 1], values[middle]) } else { values[middle] }
 }
 
 /// One measurement, in the directory of the two SQL files: prints its nanoseconds and the
@@ -97,7 +99,7 @@ fn child(run: &str) {
         "start" => shadow_start(),
         "restart" => {
             shadow_start();
-            median((0..STARTS).map(|_| shadow_start()).collect())
+            median((0..STARTS).map(|_| shadow_start()).collect(), |a, b| (a + b) / 2)
         }
         "inspect" => {
             let plan = schema_inspect(&source("from.sql"), &ShadowSpec::Pgmem, &Options::default()).expect("inspect");
