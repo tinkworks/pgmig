@@ -35,7 +35,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 
 | ID | Feature | Milestone |
 |---|---|---|
-| SHD-1 | Embedded in-memory Postgres (pgmem) as the default shadow database: no Docker, no server binary, starts in milliseconds. | M1 |
+| SHD-1 | Embedded in-memory Postgres (pgmem) as the default shadow database: no Docker, no server binary, starts in milliseconds (1.4 ms for the first in a process, measured 2026-12-25 on a 4-vCPU cloud VM with `make bench`: [BENCHMARKS.md](BENCHMARKS.md)). | M1 |
 | SHD-2 | A real Postgres DSN as the shadow database, for extensions or features pgmem does not support. | M1 |
 | SHD-3 | The shadow database is wiped before each use; pgmig refuses to use a non-empty real database as a shadow. | M1 |
 | SHD-4 | Fast fork of a loaded schema to try several candidate plans without replaying DDL. | M3 |

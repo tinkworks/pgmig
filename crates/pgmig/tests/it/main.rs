@@ -23,6 +23,7 @@ mod inspect;
 mod library;
 mod load;
 mod locks;
+mod many_tables;
 mod migrate;
 mod migrate_apply;
 mod migrate_diff;
@@ -39,6 +40,7 @@ mod revisions;
 #[cfg(feature = "shadow")]
 mod same_views;
 mod saved_plan;
+mod scaling;
 mod schema_diagram;
 mod schema_migrations;
 mod schema_stats;

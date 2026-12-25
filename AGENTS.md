@@ -48,6 +48,7 @@ cargo lint                          # clippy --all-targets -D warnings
 cargo fmt --all --check
 cargo deny check
 make bless                          # rewrite corpus plan.sql files
+make bench                          # inspect and diff at 25 to 1,000 tables (docs/BENCHMARKS.md)
 PGMIG_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo t   # against real Postgres
 ```
 
