@@ -1999,7 +1999,7 @@ mod tests {
         let err = ApiError::from(&Error::NotSql);
         assert_eq!(
             serde_json::to_string(&err).expect("serialize"),
-            r#"{"code":"not_sql","message":"validate takes SQL files or a directory, not a database","sqlstate":null,"file":null,"line":null,"col":null,"apply":null}"#
+            r#"{"code":"not_sql","message":"this command takes SQL files or a directory, not a database","sqlstate":null,"file":null,"line":null,"col":null,"apply":null}"#
         );
     }
 

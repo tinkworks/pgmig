@@ -88,7 +88,7 @@ pub use pgmig_plan::locks;
 pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with, plan_with_kinds};
 pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as PolicyViolation, statement_rules};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
-pub use remote::open_migrations;
+pub use remote::{is_remote, open_migrations};
 pub use rollout::{DatabaseReport, MigrateRollout, RolloutDatabase, RolloutEvent, RolloutStage, StageReport, StageStatus, migrate_rollout};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
@@ -103,7 +103,7 @@ pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verif
 pub enum Error {
     #[error("reading {path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
-    #[error("validate takes SQL files or a directory, not a database")]
+    #[error("this command takes SQL files or a directory, not a database")]
     NotSql,
     #[error("{path}: no .sql files")]
     NoSql { path: PathBuf },
@@ -786,14 +786,21 @@ fn open_model_hinted(source: &Source, shadow: &ShadowSpec) -> Result<Opened> {
     Ok(Opened { model, loaded, hints, prepared })
 }
 
-/// Execute a split file's statements one at a time, so an error points at its statement in `path`.
-fn exec_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> Result<()> {
-    for stmt in &file.statements {
+/// Execute a split file's statements one at a time, so an error points at its statement in `path`,
+/// calling `after` with the index of each one that ran.
+fn exec_file_stepwise(
+    conn: &mut Conn,
+    path: &Path,
+    file: &pgmig_sql::File,
+    after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
+) -> Result<()> {
+    for (index, stmt) in file.statements.iter().enumerate() {
         migrate_apply::run_statement(conn, stmt).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,
         })?;
+        after(conn, index)?;
     }
     Ok(())
 }
@@ -1445,8 +1452,14 @@ fn replay(dir: &MigrationDir, shadow: &ShadowSpec) -> Result<Shadow> {
 
 /// [`replay`] in a shadow database that is already open.
 fn replay_into(conn: &mut Conn, dir: &MigrationDir) -> Result<()> {
+    replay_stepwise(conn, dir, &mut |_, _, _, _| Ok(()))
+}
+
+/// [`replay_into`], calling `after` after each statement ([`migrate_apply::run_file_stepwise`]).
+fn replay_stepwise(conn: &mut Conn, dir: &MigrationDir, after: &mut source::AfterStatement<'_>) -> Result<()> {
     for f in dir.files() {
-        migrate_apply::run_file(conn, &dir.path.join(&f.name), &split_migration(dir, f)?)?;
+        let (path, file) = (dir.path.join(&f.name), split_migration(dir, f)?);
+        migrate_apply::run_file_stepwise(conn, &path, &file, &mut |conn, index| after(conn, &path, &file, index))?;
     }
     Ok(())
 }
@@ -1478,6 +1491,42 @@ pub fn schema_validate(source: &Source, shadow: &ShadowSpec) -> Result<()> {
     let prepared = Prepared::new(source)?;
     prepared.hints()?;
     prepared.load(shadow).map(drop)
+}
+
+/// One statement of a source that ran in the shadow database (see [`schema_steps`]).
+pub struct SchemaStep<'a> {
+    /// The SQL or migration file the statement is in.
+    pub path: &'a Path,
+    /// The file, split into statements.
+    pub file: &'a pgmig_sql::File,
+    /// Which of the file's statements ran.
+    pub index: usize,
+    /// The objects there are after it (see `pgmig_inspect::object_names`).
+    pub objects: Vec<pgmig_model::Object>,
+}
+
+/// Load a source into the shadow database, calling `step` after each statement with the objects
+/// there are, and return the model it ends with: what `schema lint` reads to judge a schema and say
+/// which statement created an object. Migrations run as `migrate apply` runs them, in their
+/// transactions. A database source has no statements and is rejected.
+pub fn schema_steps(source: &Source, shadow: &ShadowSpec, step: &mut dyn FnMut(SchemaStep<'_>)) -> Result<Model> {
+    if let Source::Database(_) = source {
+        return Err(Error::NotSql);
+    }
+    let prepared = Prepared::new(source)?;
+    prepared.hints()?;
+    let mut objects = Vec::new();
+    let mut loaded = prepared.load_stepwise(shadow, &mut |conn, path, file, index| {
+        // These create nothing, and a query after them would make Postgres refuse a
+        // `SET TRANSACTION` that follows in the same transaction.
+        let tokens = pgmig_sql::tokens(&file.statements[index].sql);
+        if !tokens.first().is_some_and(|t| ["BEGIN", "START", "SET", "LOCK"].iter().any(|w| t == w)) {
+            objects = pgmig_inspect::object_names(conn)?;
+        }
+        step(SchemaStep { path, file, index, objects: objects.clone() });
+        Ok(())
+    })?;
+    Ok(inspect(loaded.conn())?)
 }
 
 /// `schema diff`: the plan that turns `from` into `to`, for the objects `opts` manages, without the

@@ -8,7 +8,7 @@
 //! | `url` | `--url` (the target database) | string |
 //! | `shadow` | `--shadow` | string |
 //! | `from` | `--from` | string, or array of strings (sources to merge, in order) |
-//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string, or array of strings (sources to merge, in order) |
+//! | `to` | `--to`; also the `SOURCE` of the `schema` commands that take one | string, or array of strings (sources to merge, in order) |
 //! | `include` | `--include` | array of strings |
 //! | `exclude` | `--exclude` | array of strings |
 //! | `schema` | `--schema` (manage only this schema's objects) | string |

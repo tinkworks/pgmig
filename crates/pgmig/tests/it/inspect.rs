@@ -123,3 +123,45 @@ fn table_and_column_attributes_inspect() {
     let id = t.column("id").expect("id");
     assert_eq!((id.storage, id.compression, &id.collation), (None, None, &None));
 }
+
+#[test]
+fn object_names_has_every_object_of_the_model() {
+    use pgmig_model::{Object, QualName};
+
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch(
+        "CREATE SCHEMA app; \
+         CREATE DOMAIN app.positive AS int CONSTRAINT positive_check CHECK (VALUE > 0); \
+         CREATE TABLE app.items (id int CONSTRAINT items_pkey PRIMARY KEY, \"Code\" text CONSTRAINT items_code_key UNIQUE, gone int); \
+         ALTER TABLE app.items DROP COLUMN gone; \
+         CREATE TABLE lines (item int CONSTRAINT lines_item_fkey REFERENCES app.items, qty int NOT NULL CONSTRAINT lines_qty_check CHECK (qty > 0)) \
+             PARTITION BY RANGE (qty); \
+         CREATE INDEX lines_item_idx ON lines (item); \
+         CREATE TABLE lines_1 PARTITION OF lines FOR VALUES FROM (1) TO (10); \
+         CREATE INDEX lines_1_own ON lines_1 (qty);",
+    )
+    .expect("load");
+    let names = pgmig_inspect::object_names(&mut conn).expect("names");
+    let objects = pgmig::inspect(&mut conn).expect("inspect").objects();
+    let missing: Vec<&Object> = objects.iter().filter(|o| !names.contains(o)).collect();
+    assert!(missing.is_empty(), "{missing:?} not in {names:?}");
+
+    let (items, lines) = (QualName::new("app", "items"), QualName::new("public", "lines"));
+    let some = [
+        Object::Schema("app".into()),
+        Object::Table(lines.clone()),
+        Object::Column(items.clone(), "Code".into()),
+        Object::Key(items.clone(), "items_pkey".into()),
+        Object::Key(items.clone(), "items_code_key".into()),
+        Object::ForeignKey(lines.clone(), "lines_item_fkey".into()),
+        Object::Check(lines.clone(), "lines_qty_check".into()),
+        Object::Check(QualName::new("app", "positive"), "positive_check".into()),
+        Object::Index(lines, "lines_item_idx".into()),
+        Object::Index(QualName::new("public", "lines_1"), "lines_1_own".into()),
+    ];
+    for object in &some {
+        assert!(objects.contains(object), "{object:?} not in {objects:?}");
+    }
+    assert!(!names.iter().any(|o| matches!(o, Object::Column(t, c) if *t == items && c != "id" && c != "Code")), "{names:?}");
+}
