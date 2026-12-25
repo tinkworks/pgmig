@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, SUM_FILE, Source, files};
+use crate::{Error, Result, SUM_FILE, Source, files, remote};
 
 /// What [`schema_fmt`] did, or with `check` would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +89,6 @@ fn sql_paths<'a>(source: &'a Source, out: &mut Vec<&'a Path>) -> Result<()> {
 fn migration(path: &Path) -> Error {
     Error::Options(format!(
         "{}: schema fmt does not rewrite migrations: {SUM_FILE} and the databases they ran on hold hashes of their text",
-        path.display()
+        path.to_str().filter(|p| remote::is_remote(p)).map_or_else(|| path.display().to_string(), remote::label)
     ))
 }
