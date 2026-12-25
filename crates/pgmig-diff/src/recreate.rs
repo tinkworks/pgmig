@@ -235,11 +235,18 @@ impl Replacements<'_> {
                 let goes = later.gone.columns.contains(&key) || later.gone.names.contains(&t.name);
                 if goes {
                     later.gone.hold_types(way, &reach(self.a, ty));
-                } else if way.columns.contains(&key) && later.gone.holds(self.a, Some(ty)) {
+                } else if way.columns.contains(&key) && self.keeps_type(&key) && later.gone.holds(self.a, Some(ty)) {
                     later.gone.columns.insert(key);
                 }
             }
         }
+    }
+
+    /// Whether the column is of the same named type in both states, so that it changes with the type.
+    /// One that stops using its type does so before the type goes, and waits for nothing that does.
+    fn keeps_type(&self, (table, column): &(QualName, String)) -> bool {
+        let type_of = |m: &Model| m.tables.get(table)?.column(column)?.type_ref.clone();
+        type_of(self.a).is_some_and(|old| type_of(self.b) == Some(old))
     }
 
     /// New domains and composite types, and new attributes, of a type made later.

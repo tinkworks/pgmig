@@ -703,6 +703,8 @@ fn moves_off_dropped_objects(all: bool) {
     let f = |body: &str| format!("CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC {body}; END; ");
     let g = |ty: &str| format!("CREATE FUNCTION public.g() RETURNS {ty} LANGUAGE sql AS 'SELECT 1'; ");
     let parent = "CREATE TABLE public.p (id integer, k public.e) PARTITION BY LIST (id); ";
+    let (domain, composite) = ("CREATE DOMAIN public.d AS integer; ", "CREATE TYPE public.c AS (n integer); ");
+    let y_of = |ty: &str| format!("CREATE TABLE public.y (id integer, k {ty}); ");
     let at = "CREATE TABLE public.y (id integer, at timestamp); \
               CREATE MATERIALIZED VIEW public.vm AS SELECT id, at::pg_catalog.date AS d FROM public.y; ";
     let by_day = of("SELECT id, at::pg_catalog.date AS d FROM public.y");
@@ -757,6 +759,49 @@ fn moves_off_dropped_objects(all: bool) {
             [&old[..], "CREATE TYPE public.c AS (n public.e); ", &of("SELECT 1 AS id WHERE NULL::public.c IS NULL")].concat(),
             [&new[..], &of_y].concat(),
             true,
+        ),
+        (
+            "a table, to a column that stops using a dropped domain",
+            [&domain[..], "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &of_x].concat(),
+            [&y_of("integer")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a dropped composite type",
+            [&composite[..], "CREATE TABLE public.x (id integer, k public.c); ", &y_of("public.c[]"), &of_x].concat(),
+            [&y_of("text")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a recreated enum",
+            [&old[..], x, &of_x].concat(),
+            ["CREATE TYPE public.e AS ENUM ('a'); ", &y_of("text"), &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a dropped domain over a recreated enum",
+            [
+                "CREATE TYPE public.e AS ENUM ('a', 'b'); CREATE DOMAIN public.d AS public.e; \
+                 CREATE TABLE public.x (id integer, k public.d); ",
+                &y_of("public.d"),
+                &of_x,
+            ]
+            .concat(),
+            ["CREATE TYPE public.e AS ENUM ('a'); ", &y_of("text"), &of_y].concat(),
+            false,
+        ),
+        (
+            "a domain, to a column that stops using it",
+            [&domain[..], &y_of("public.d"), &of("SELECT 1 AS id WHERE 1::public.d IS NOT NULL")].concat(),
+            [&y_of("integer")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, by a function, to a column that stops using a dropped domain",
+            [&domain[..], "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &f("SELECT count(id) FROM public.x")]
+                .concat(),
+            [&y_of("integer")[..], &f("SELECT count(k) FROM public.y")].concat(),
+            false,
         ),
         (
             "a table named like a built-in type, which others cast to",
