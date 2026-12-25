@@ -658,7 +658,7 @@ mod tests {
         let bad = |rule: StatementRule| rule.problems().into_iter().map(|(k, _)| k).collect::<Vec<_>>();
         assert_eq!(bad(StatementRule::default()), [""]);
         assert_eq!(bad(StatementRule { deny: names(&["do"]), max_statements: Some(1), ..StatementRule::default() }), [""]);
-        assert_eq!(bad(StatementRule { deny: names(&["drop_*", "create_indx"]), ..StatementRule::default() }), ["deny[1]"]);
+        assert_eq!(bad(StatementRule { deny: names(&["drop_*", "create_indexes"]), ..StatementRule::default() }), ["deny[1]"]);
         assert_eq!(bad(StatementRule { allow: names(&[]), ..StatementRule::default() }), ["allow"]);
         let when = |between: &str, day: &str| {
             bad(StatementRule { max_statements: Some(1), between: Some(between.into()), days: names(&[day]), ..StatementRule::default() })
