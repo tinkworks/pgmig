@@ -69,7 +69,7 @@ one integration-test binary per crate, injected clock, doctests off).
 | Crate | Responsibility |
 |---|---|
 | `pgmig-model` | The schema model: object kinds, identities, references; canonical serialization and the schema fingerprint (`INS-4`). No I/O. |
-| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), SQL quoting and printing helpers, source positions for diagnostics. |
+| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), the layout of `schema fmt`, SQL quoting and printing helpers, source positions for diagnostics. |
 | `pgmig-conn` | A synchronous `Conn` (`batch`, `query` returning text values, SQLSTATE errors) over the `postgres` crate, used for real servers and for pgmem alike. TLS on rustls (`ring`), chosen by the conninfo's `sslmode` (`disable` to `verify-full`) and `sslrootcert`. |
 | `pgmig-shadow` | The shadow database: create, wipe, load SQL files with errors mapped back to file and line, and fork (`SHD-1..4`). |
 | `pgmig-inspect` | Catalog queries → `Model`, per Postgres major version, scoped by include/exclude filters. |
@@ -534,6 +534,15 @@ open.
 with the same advisory lock and hooks as the versioned engine). `schema plan` saves the plan with its
 from- and to-fingerprints; `schema apply --plan <file>` re-inspects the target and refuses unless the
 fingerprint matches (`DEC-4`).
+
+### Formatting
+
+`schema fmt` (`INS-6`) works on tokens, not on parsed SQL, so there is no grammar that could disagree
+with the server's. It changes whitespace and the case of unquoted keywords, which the server folds, and
+nothing else. Each statement's result is compared with the original token by token, and the file's
+statements and directives with those it had; what differs is left as written. A statement is laid out
+until the result no longer changes, so formatting twice is formatting once. Tests check both over the
+corpus, and that each case's desired state inspects as the same model once formatted.
 
 ## Drift
 

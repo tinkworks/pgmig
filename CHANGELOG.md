@@ -12,6 +12,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
+  format: a line for each column of a table, other statements on one line or with a line for each clause,
+  keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays
+  the same, and formatting again changes nothing. `--check` writes nothing and exits with status 3 when
+  a file is not formatted. Migrations are refused. Library: `schema_fmt`, `api::schema_fmt`,
+  `pgmig_sql::format_sql` and the `schema_fmt` method of the C ABI.
 - `pgmig migrate checkpoint [VERSION]` (MIG-16, #71) writes the full schema the migrations make up to a
   version as `<version>_<description>.checkpoint.sql`, and `migrate apply` starts a new database from the
   newest one, recording the migrations it covers as applied (kind `checkpoint`) in the same

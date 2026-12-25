@@ -9,6 +9,7 @@ mod drift;
 #[cfg(unix)]
 mod edit;
 mod filters;
+mod fmt;
 mod json;
 mod lint;
 mod lock_safe_constraints;
