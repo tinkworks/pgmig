@@ -73,7 +73,7 @@ plans are verified against real Postgres with the lock table test.
 - Schema and migration tests. (TST-1..3)
 - Remaining lint rules (restrictive changes, integer key overflow, column alignment, dynamic SQL,
   custom statement rules). Pre-apply policy checks. (DEC-5)
-- `schema fmt`, other directory layouts and import, event triggers, GitHub Action. (INS-6, MIG-19, OUT-2)
+- `schema fmt` (done, INS-6), other directory layouts and import, event triggers, GitHub Action. (INS-6, MIG-19, OUT-2)
 
 ## M7: More languages and fleet operations
 

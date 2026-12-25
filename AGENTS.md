@@ -89,10 +89,10 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   SQLSTATE errors). Used for targets and for pgmem.
 - `crates/pgmig-shadow` — `Shadow`: embedded pgmem or an empty real Postgres, wiped after use.
 - `crates/pgmig-config` — `pgmig.toml`: environments, `${VAR}` interpolation, `config validate`.
-- `crates/pgmig-sql` — `split`: SQL text → statements with positions and `-- pgmig:` directives.
+- `crates/pgmig-sql` — `split`: SQL text → statements with positions and `-- pgmig:` directives; `format_sql`: the layout of `schema fmt`.
 - `crates/pgmig-inspect` — catalog queries → `Model`.
 - `crates/pgmig-diff` — `diff(a, b) -> Vec<Change>`; `rename`: `-- pgmig:rename` hints (parse, which apply, suggestions).
-- `crates/pgmig-plan` — `plan(changes) -> Plan` (ordered SQL).
+- `crates/pgmig-plan` — `plan(changes) -> Plan` (ordered SQL); `locks`: what each kind of step locks, rewrites and scans.
 - `crates/pgmig` — library surface (`schema_diff`, `schema_inspect`, `Source`, `ShadowSpec`) and the
   integration tests, including the corpus runner (`tests/it/corpus.rs`).
 - `apps/pgmig` — the `pgmig` CLI (package `pgmig-cli`).
