@@ -37,6 +37,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- The remaining lint rules (#76). `compat/restrictive` (off by default) reports a write of the previous
+  app version that is now refused: a new `NOT NULL` or a new check. `ops/int-key-overflow` reports a new
+  `integer` primary key or foreign key, `ops/column-alignment` a new table whose column order wastes
+  space, with a better one, and `security/dynamic-sql` a PL/pgSQL body that executes a string
+  concatenated from unquoted parts; these three warn by default, so `migrate lint` can report more than
+  before. `"statement/<name>"` tables under `[lint.rules]` define rules over statements with `deny`,
+  `allow`, `unless_before`, `unless_after` and `message`. Library: `StatementContext::statements`,
+  `StatementRule`, `LintConfig::define`, `pgmig_sql::one_line` and `pgmig_inspect::ColumnLayout`.
 - External schema commands and merged sources (SRC-6, SRC-7, #74). `exec:<program> [argument ...]`
   is a source wherever one is accepted: its standard output is the SQL, for an ORM's schema dump. It
   runs without a shell; failing or printing no SQL statement is an error (code `command`). `--to`,

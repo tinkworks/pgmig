@@ -4,4 +4,5 @@ mod history;
 mod naming;
 mod report;
 mod rules;
+mod statement;
 mod support;

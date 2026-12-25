@@ -27,6 +27,11 @@ pub(crate) fn column_domains<'a>(model: &'a Model, column: &'a Column) -> Vec<&'
     Type::of(column).base(model).0
 }
 
+/// The type under a column's domains, as the server prints it.
+pub(crate) fn column_base_type<'a>(model: &'a Model, column: &'a Column) -> &'a str {
+    Type::of(column).base(model).1.name
+}
+
 /// A type by its printed name and the user-defined type it uses, if any.
 #[derive(Clone, Copy)]
 struct Type<'a> {

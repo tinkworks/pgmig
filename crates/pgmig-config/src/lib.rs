@@ -27,13 +27,15 @@
 //! | `diff.concurrent_indexes` | `--concurrent-indexes` | boolean |
 //! | `diff.if_exists` | `--if-exists` | boolean |
 //! | `diff.cascade` | `--cascade` | boolean |
-//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }` |
+//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }`, or a `statement/*` rule (below) |
 //!
 //! Lint rules are configured under `[lint.rules]`, one key per rule name or pattern
 //! (`"destructive/drop-table"`, `"lock/*"`, a bare `"destructive"`, `"*"`): a string is the
 //! rule's level, and a table may give `level` (the same three strings; absent keeps the rule's
 //! own level), `force` (a boolean: the rule cannot be suppressed with `-- pgmig:nolint`) and
-//! `pattern` (a string: the name glob for `naming/*` rules, consumed by `pgmig-lint`). An environment's
+//! `pattern` (a string: the name glob for `naming/*` rules, consumed by `pgmig-lint`). A table named
+//! `"statement/<name>"` defines a rule over statements, with `deny`, `allow`, `unless_before` and
+//! `unless_after` (each a pattern or an array of them) and `message`. An environment's
 //! `[lint.rules]` overrides the top level rule by rule; rules it does not name keep the top
 //! level's setting. Whether a configured name matches a rule is checked when linting runs
 //! (the catalogue lives in `pgmig-lint`), not here.
@@ -112,6 +114,51 @@ pub struct LintRuleSetting {
     pub level: Option<String>,
     pub force: Option<bool>,
     pub pattern: Option<String>,
+    /// What a `statement/*` rule refuses (opaque to this crate).
+    pub statement: LintStatementSetting,
+}
+
+/// The options that define a `statement/*` lint rule, consumed by `pgmig-lint`: patterns over
+/// statements, and the message of a finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LintStatementSetting {
+    pub deny: Option<Vec<String>>,
+    pub allow: Option<Vec<String>>,
+    pub unless_before: Option<Vec<String>>,
+    pub unless_after: Option<Vec<String>>,
+    pub message: Option<String>,
+}
+
+impl LintStatementSetting {
+    fn patterns_mut(&mut self) -> [(&'static str, &mut Option<Vec<String>>); 4] {
+        [
+            ("deny", &mut self.deny),
+            ("allow", &mut self.allow),
+            ("unless_before", &mut self.unless_before),
+            ("unless_after", &mut self.unless_after),
+        ]
+    }
+
+    /// The setting with its placeholders replaced.
+    fn interpolated(&self, path: &str, lookup: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<Problem>) -> LintStatementSetting {
+        let mut setting = self.clone();
+        for (key, patterns) in setting.patterns_mut() {
+            for v in patterns.iter_mut().flatten() {
+                interpolate_in_place(v, &format!("{path}.{key}"), lookup, problems);
+            }
+        }
+        if let Some(v) = &mut setting.message {
+            interpolate_in_place(v, &format!("{path}.message"), lookup, problems);
+        }
+        setting
+    }
+}
+
+fn interpolate_in_place(v: &mut String, path: &str, lookup: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<Problem>) {
+    match interpolate(v, path, lookup) {
+        Ok(replaced) => *v = replaced,
+        Err(p) => problems.push(p),
+    }
 }
 
 impl fmt::Debug for Settings {
@@ -541,7 +588,7 @@ fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) 
                 problems.push(Problem::key(path, "expected \"error\", \"warn\" or \"off\""));
                 return None;
             }
-            Some(LintRuleSetting { level: Some(v.clone()), force: None, pattern: None })
+            Some(LintRuleSetting { level: Some(v.clone()), ..LintRuleSetting::default() })
         }
         toml::Value::Table(t) => {
             let mut setting = LintRuleSetting::default();
@@ -568,15 +615,44 @@ fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) 
                         setting.pattern = Some(v.clone());
                     }
                     ("pattern", _) => problems.push(Problem::key(&tpath, "expected a string")),
-                    _ => problems.push(Problem::key(&tpath, "unknown key (expected `level`, `force` or `pattern`)")),
+                    _ => lint_statement_setting(tk, tv, &tpath, &mut setting.statement, problems),
                 }
             }
+            // Only the syntax of its placeholders is checked here.
+            setting.statement.interpolated(path, &|_| Some(String::new()), problems);
             Some(setting)
         }
         _ => {
             problems.push(Problem::key(path, "expected a string or a table"));
             None
         }
+    }
+}
+
+/// Parses one key of a `[lint.rules]` table that defines a `statement/*` rule: `message`, or patterns
+/// (one string, or an array of them).
+fn lint_statement_setting(key: &str, value: &toml::Value, path: &str, setting: &mut LintStatementSetting, problems: &mut Vec<Problem>) {
+    if key == "message" {
+        match value {
+            toml::Value::String(v) => setting.message = Some(v.clone()),
+            _ => problems.push(Problem::key(path, "expected a string")),
+        }
+    } else if let Some((_, slot)) = setting.patterns_mut().into_iter().find(|(name, _)| *name == key) {
+        let patterns: Option<Vec<String>> = match value {
+            toml::Value::String(v) => Some(vec![v.clone()]),
+            toml::Value::Array(vs) => vs.iter().map(|v| v.as_str().map(ToOwned::to_owned)).collect(),
+            _ => None,
+        };
+        if patterns.is_none() {
+            problems.push(Problem::key(path, "expected a string or an array of strings"));
+        }
+        *slot = patterns;
+    } else {
+        problems.push(Problem::key(
+            path,
+            "unknown key (expected `level`, `force` or `pattern`, or for a `statement/*` rule `deny`, `allow`, `unless_before`, \
+             `unless_after` or `message`)",
+        ));
     }
 }
 
@@ -840,7 +916,8 @@ impl Config {
                     }
                 }
             });
-            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern });
+            let statement = entry.statement.interpolated(&path, &lookup, &mut problems);
+            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern, statement });
         }
         let lint_rules = lint_present.then_some(lint_rules);
         if !problems.is_empty() {
@@ -1109,9 +1186,9 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
             diff_cascade: Some(true),
             lint_rules: Some(
                 [
-                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), force: None, pattern: None }),
-                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None }),
-                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true), pattern: None }),
+                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), ..Default::default() }),
+                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true), ..Default::default() }),
+                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true), ..Default::default() }),
                 ]
                 .into(),
             ),
@@ -1258,7 +1335,7 @@ skip = true
         assert!(
             got.iter()
                 .any(|p| p
-                    .starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level`, `force` or `pattern`)")),
+                    .starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level`, `force` or `pattern`, or")),
             "{got:?}"
         );
         assert!(got.iter().any(|p| p.starts_with("lint.rules.\"Not A Rule\": invalid lint rule name")), "{got:?}");
@@ -1278,7 +1355,7 @@ skip = true
         assert_eq!(rules["destructive/drop-table"].level.as_deref(), Some("off"));
         assert_eq!(rules["scan/set-not-null"].level.as_deref(), Some("warn"));
         // Untouched by the environment.
-        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None });
+        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true), ..Default::default() });
         let got = resolve_err(&c, Some("dev"), &vars(&[("LEVEL", "warning")]));
         assert_eq!(got, ["env.dev.lint.rules.\"scan/set-not-null\".level: expected \"error\", \"warn\" or \"off\""], "{got:?}");
         assert_eq!(parse("").resolve(None, &vars(&[])).expect("empty").lint_rules, None);
@@ -1324,6 +1401,37 @@ skip = true
             resolve_err(&c, None, &vars(&[])),
             ["lint.rules.\"naming/table\".pattern: undefined variable `PREFIX` (set it in the environment or pass --var PREFIX=...)"]
         );
+    }
+
+    #[test]
+    fn a_lint_statement_rule_takes_patterns_and_a_message() {
+        let c = parse(
+            "[lint.rules]\n\"statement/timeout\" = { level = \"error\", deny = [\"ALTER *\", \"${KIND} *\"], unless_before = \"SET lock_timeout*\", message = \"see ${DOC}\" }\n",
+        );
+        let rules = c.resolve(None, &vars(&[("KIND", "DROP"), ("DOC", "the wiki")])).expect("resolve").lint_rules.expect("rules");
+        let want = LintStatementSetting {
+            deny: Some(vec!["ALTER *".into(), "DROP *".into()]),
+            unless_before: Some(vec!["SET lock_timeout*".into()]),
+            message: Some("see the wiki".into()),
+            ..LintStatementSetting::default()
+        };
+        assert_eq!(rules["statement/timeout"].statement, want);
+        let unset = "undefined variable `KIND` (set it in the environment or pass --var KIND=...)";
+        assert_eq!(resolve_err(&c, None, &vars(&[("DOC", "x")])), [format!("lint.rules.\"statement/timeout\".deny: {unset}")]);
+
+        let expected = "expected a string or an array of strings";
+        for (options, want) in [
+            ("deny = 1", format!("deny: {expected}")),
+            ("allow = [1]", format!("allow: {expected}")),
+            ("unless_after = {}", format!("unless_after: {expected}")),
+            ("message = [\"x\"]", "message: expected a string".to_owned()),
+        ] {
+            let got = problems(&format!("[lint.rules]\n\"statement/x\" = {{ {options} }}\n"));
+            assert_eq!(got, [format!("lint.rules.\"statement/x\".{want}")]);
+        }
+        let got = problems("[lint.rules]\n\"statement/x\" = { message = \"m\", deny = \"${\" }\n");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("lint.rules.\"statement/x\".deny: "), "{got:?}");
     }
 
     #[test]
