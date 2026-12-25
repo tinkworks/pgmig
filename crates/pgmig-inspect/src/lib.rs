@@ -15,7 +15,7 @@ use pgmig_model::{
 };
 
 mod identity;
-pub use identity::{ColumnIdentity, Identities, Oid, identities};
+pub use identity::{ColumnIdentity, ColumnLayout, Identities, Oid, identities};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

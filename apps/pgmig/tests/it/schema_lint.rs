@@ -332,6 +332,38 @@ fn migrate_lint_and_schema_lint_share_one_configuration() {
 }
 
 #[test]
+fn schema_lint_accepts_the_statement_rules_of_migrate_lint() {
+    let p = Project::new(&[("a.sql", "CREATE TABLE a (id int PRIMARY KEY);\n")]);
+    let defined = "[lint.rules.\"statement/no-truncate\"]\nlevel = \"error\"\ndeny = [\"TRUNCATE*\"]\n";
+    assert_eq!(p.findings(0, defined, &[]), Vec::<String>::new());
+    let out = p.lint("[lint.rules]\n\"statement/no-truncate\" = \"error\"\n", &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("a statement rule needs `deny` or `allow` patterns"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn merged_sources_are_judged_as_one_schema() {
+    let p = Project::new(&[
+        ("a.sql", "SET search_path = pg_catalog;\nCREATE TABLE public.parent (id int PRIMARY KEY);\nCREATE TABLE public.bare (id int);\n"),
+        ("b.sql", "CREATE TABLE child (p int REFERENCES parent);\nALTER TABLE bare ADD PRIMARY KEY (id);\n"),
+    ]);
+    let (shadow, _keep) = shadow_arg();
+    let file = |name: &str| p.0.join("schema").join(name).to_string_lossy().into_owned();
+    let (a, b) = (file("a.sql"), file("b.sql"));
+    let out = pgmig(&["schema", "lint", &a, &b, "--shadow", &shadow]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout).lines().collect::<Vec<_>>(),
+        [
+            format!("{b}:1:1: warn [schema/missing-primary-key]: table public.child has no primary key"),
+            format!(
+                "{b}:1:1: warn [schema/unindexed-foreign-key]: foreign key public.child.child_p_fkey has no index on public.child that starts with (p)"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn an_object_made_again_is_the_later_statements() {
     let p = Project::new(&[("a.sql", "CREATE TABLE a (id int);\nDROP TABLE a;\nCREATE TABLE a (id int);\n")]);
     assert_eq!(p.findings(0, "", &[]), ["a.sql:3:1: warn [schema/missing-primary-key]: table public.a has no primary key"]);

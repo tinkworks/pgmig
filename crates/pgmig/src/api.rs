@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
-    ImportedMigration, Kept, MigrateApplyReport, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase, MigrateRm, MigrateSet,
-    MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions, ShadowSpec, Skipped, Source,
-    Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase,
+    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SchemaFmt,
+    SetOptions, ShadowSpec, Skipped, Source, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -121,6 +121,19 @@ impl ValidateResponse {
         self.diagnostics.is_empty()
     }
 }
+
+/// `schema fmt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FmtRequest {
+    /// SQL files, or several of them merged; other sources are a `usage` error.
+    pub source: Source,
+    /// Write nothing: only report the files that are not in the canonical format.
+    #[serde(default)]
+    pub check: bool,
+}
+
+pub type FmtResponse = SchemaFmt;
 
 /// `schema apply`, first half: what would change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,8 +330,8 @@ impl MigrateHashResponse {
 pub struct MigrateValidateRequest {
     /// The migration directory.
     pub dir: PathBuf,
-    /// Also replay every migration in order into this shadow database. `None` checks only the sum
-    /// file.
+    /// Also replay every migration in order into this shadow database, and compare each checkpoint
+    /// with the replay. `None` checks only the sum file and that no checkpoint is stale.
     #[serde(default)]
     pub shadow: Option<ShadowSpec>,
 }
@@ -546,6 +559,22 @@ pub struct MigrateRebaseRequest {
 }
 
 pub type MigrateRebaseResponse = MigrateRebase;
+
+/// `migrate checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateCheckpointRequest {
+    /// The migration directory.
+    pub dir: PathBuf,
+    /// The last migration to cover: its version or file name, exactly. `None` is the newest.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Where the migrations are replayed and the checkpoint is compared with them.
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+}
+
+pub type MigrateCheckpointResponse = MigrateCheckpoint;
 
 /// `migrate baseline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,8 +805,16 @@ pub enum ErrorCode {
     MigrationAmbiguous,
     /// `migrate rm` or `rebase` of a file the target's revisions table records, without `force`.
     MigrationApplied,
+    /// `migrate validate`: a migration a checkpoint covers was edited, added or removed since.
+    CheckpointStale,
+    /// A checkpoint would not make, or does not make, what replaying its migrations makes.
+    CheckpointMismatch,
+    /// `migrate edit`, `rm` or `rebase` of a migration a checkpoint covers.
+    CheckpointCovers,
     /// The editor of `migrate edit` could not be run or failed.
     Editor,
+    /// A command source could not be run, failed, or printed no SQL.
+    Command,
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
@@ -855,7 +892,11 @@ impl ErrorCode {
             ErrorCode::MigrationNotFound => "migration_not_found",
             ErrorCode::MigrationAmbiguous => "migration_ambiguous",
             ErrorCode::MigrationApplied => "migration_applied",
+            ErrorCode::CheckpointStale => "checkpoint_stale",
+            ErrorCode::CheckpointMismatch => "checkpoint_mismatch",
+            ErrorCode::CheckpointCovers => "checkpoint_covers",
             ErrorCode::Editor => "editor",
+            ErrorCode::Command => "command",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
             ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
@@ -1038,7 +1079,12 @@ impl From<&Error> for ApiError {
                 pgmig_migrate::Error::InMemory { .. } => err(ErrorCode::Usage),
             },
             Error::MigrationApplied { path, .. } => err(ErrorCode::MigrationApplied).at(path, None),
+            Error::CheckpointStale { path, .. } => err(ErrorCode::CheckpointStale).at(path, None),
+            Error::CheckpointMismatch { path, .. } => err(ErrorCode::CheckpointMismatch).at(path, None),
+            Error::CheckpointUnreadable(_) => err(ErrorCode::Shadow),
+            Error::CheckpointCovers { path, .. } => err(ErrorCode::CheckpointCovers).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
+            Error::Command { .. } => err(ErrorCode::Command),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
             Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
@@ -1257,8 +1303,11 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::ImportCycle { .. }
         | Error::MigrationImport { .. }
         | Error::Directive { .. }
+        | Error::Command { .. }
         | Error::Migrate(_)
-        | Error::Checksum(_) => true,
+        | Error::Checksum(_)
+        | Error::CheckpointStale { .. }
+        | Error::CheckpointMismatch { .. } => true,
         Error::NotSql
         | Error::MigrationDescription { .. }
         | Error::MigrationDirChanged { .. }
@@ -1278,6 +1327,8 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationStep { .. }
         | Error::MigrationRecord { .. }
         | Error::MigrationApplied { .. }
+        | Error::CheckpointUnreadable(_)
+        | Error::CheckpointCovers { .. }
         | Error::Editor { .. }
         | Error::DirtyDatabase { .. }
         | Error::SchemaMigrationsDirty { .. }
@@ -1331,6 +1382,11 @@ pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiErr
         Err(e) if is_diagnostic(&e) => Ok(ValidateResponse { diagnostics: vec![ApiError::from(&e)] }),
         Err(e) => Err(e.into()),
     }
+}
+
+/// [`crate::schema_fmt`].
+pub fn schema_fmt(req: &FmtRequest) -> Result<FmtResponse, ApiError> {
+    Ok(crate::schema_fmt(&req.source, req.check)?)
 }
 
 /// [`crate::migrate_hash`].
@@ -1408,6 +1464,11 @@ pub fn migrate_rm(req: &MigrateRmRequest) -> Result<MigrateRmResponse, ApiError>
 /// [`crate::migrate_rebase`].
 pub fn migrate_rebase(req: &MigrateRebaseRequest) -> Result<MigrateRebaseResponse, ApiError> {
     Ok(crate::migrate_rebase(&req.dir, &req.migrations, &req.guard)?)
+}
+
+/// [`crate::migrate_checkpoint`].
+pub fn migrate_checkpoint(req: &MigrateCheckpointRequest) -> Result<MigrateCheckpointResponse, ApiError> {
+    Ok(crate::migrate_checkpoint(&req.dir, req.version.as_deref(), &req.shadow)?)
 }
 
 /// [`crate::migrate_baseline`].
@@ -1533,12 +1594,21 @@ mod tests {
         let sql = Source::Sql("schema/".into());
         let db = Source::Database("postgres://localhost/db".into());
         let pg = ShadowSpec::Postgres("host=localhost dbname=shadow".into());
+        let merged = Source::Merged(vec![Source::Command(vec!["dump".into(), "--all".into()]), sql.clone()]);
+        let json = round_trip(&ValidateRequest { source: merged, shadow: ShadowSpec::Pgmem });
+        assert!(
+            json.contains(r#"{"kind":"merged","data":[{"kind":"command","data":["dump","--all"]},{"kind":"sql","data":"schema/"}]}"#),
+            "{json}"
+        );
         round_trip(&DiffRequest { from: db.clone(), to: sql.clone(), shadow: pg.clone(), options: options() });
         round_trip(&InspectRequest { source: db.clone(), shadow: ShadowSpec::Pgmem, options: Options::default() });
         round_trip(&FingerprintRequest { source: db, shadow: pg.clone(), options: options() });
         let req: FingerprintRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
         assert_eq!((req.shadow, req.options), (ShadowSpec::Pgmem, Options::default()));
         round_trip(&ValidateRequest { source: sql.clone(), shadow: pg.clone() });
+        round_trip(&FmtRequest { source: sql.clone(), check: true });
+        let req: FmtRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
+        assert!(!req.check);
         round_trip(&PlanApplyRequest { target: "host=localhost".into(), desired: sql, shadow: pg, options: options(), verify: false });
         round_trip(&PlanApplyRequest {
             target: "t".into(),
@@ -1795,6 +1865,9 @@ mod tests {
             MigrationNotFound,
             MigrationAmbiguous,
             MigrationApplied,
+            CheckpointStale,
+            CheckpointMismatch,
+            CheckpointCovers,
             Editor,
             DirtyDatabase,
             SchemaMigrationsDirty,
@@ -1920,6 +1993,10 @@ mod tests {
         assert_eq!(req.options, SetOptions { force: true, ..SetOptions::default() });
         round_trip(&req);
         assert!(serde_json::from_str::<MigrateSetRequest>(r#"{"target":"h","dir":"m","version":"2","force":true}"#).is_err());
+        let req: MigrateCheckpointRequest = serde_json::from_str(r#"{"dir":"m"}"#).expect("request");
+        assert_eq!((req.version.as_deref(), &req.shadow), (None, &ShadowSpec::Pgmem));
+        round_trip(&req);
+        assert!(ApplyOptions::default().checkpoints);
         let req: MigrateBaselineRequest = serde_json::from_str(r#"{"dir":"m","name":"base","target":"host=a"}"#).expect("request");
         assert_eq!(req.options, Options::default());
         round_trip(&req);

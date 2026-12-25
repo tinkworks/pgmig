@@ -53,6 +53,13 @@ milestones refer to [docs/ROADMAP.md](docs/ROADMAP.md).
 6. **Apply / write.** The declarative workflow executes the plan; the versioned workflow writes it as
    the next migration file and updates the sum file.
 
+Several sources (`Source::Merged`, `SRC-7`) are one desired state: each is executed in the order given
+in the same shadow database, and the result is inspected once, so merging needs no rules of its own
+and a conflict is the server's error. The session's settings and role are reset between them, since
+schema dumps change `search_path`. A database cannot be one of them: it has no SQL to execute. A
+command (`Source::Command`, `SRC-6`) is a program and its arguments, run without a shell; sources are
+read, and commands run, once per state, before the shadow database is opened.
+
 ## Crates
 
 Cargo workspace, `crates/pgmig-*` libraries plus the CLI in `apps/pgmig`, following the layout and
@@ -62,7 +69,7 @@ one integration-test binary per crate, injected clock, doctests off).
 | Crate | Responsibility |
 |---|---|
 | `pgmig-model` | The schema model: object kinds, identities, references; canonical serialization and the schema fingerprint (`INS-4`). No I/O. |
-| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), SQL quoting and printing helpers, source positions for diagnostics. |
+| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), the layout of `schema fmt`, SQL quoting and printing helpers, source positions for diagnostics. |
 | `pgmig-conn` | A synchronous `Conn` (`batch`, `query` returning text values, SQLSTATE errors) over the `postgres` crate, used for real servers and for pgmem alike. TLS on rustls (`ring`), chosen by the conninfo's `sslmode` (`disable` to `verify-full`) and `sslrootcert`. |
 | `pgmig-shadow` | The shadow database: create, wipe, load SQL files with errors mapped back to file and line, and fork (`SHD-1..4`). |
 | `pgmig-inspect` | Catalog queries → `Model`, per Postgres major version, scoped by include/exclude filters. |
@@ -212,12 +219,16 @@ are two databases, which are compared by their text.
 
 ### Lock knowledge
 
-pgmem doesn't take or report locks, so lock and rewrite analysis is static: a table in `pgmig-plan`
-maps each kind of step to the lock it takes and whether it rewrites or scans the table, per Postgres
-major version (for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
+Lock and rewrite analysis is static, so that it needs no server: a table in `pgmig-plan`
+(`locks::StepKind::effects`) maps each kind of step to the locks it takes and whether it rewrites or scans the
+table, per Postgres major version, and `plan_with_kinds` gives the kind of each planned statement
+(for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
 `text` is binary-coercible; `SET NOT NULL` skips the scan when a validated check exists). The table
 is tested against real Postgres in CI by running each step in a transaction and reading `pg_locks`
-and the relation's `relfilenode` before and after.
+and the relation's `relfilenode` and scan count before and after (a `CONCURRENTLY` step, which has no
+transaction, is read while it waits for its lock). The statements of the diff corpus are run the same
+way, to see that none does more than its kind says. A change does not always say which kind it is
+(whether a default is volatile, say); then the plan gives the kind that does more.
 
 ## Lint
 
@@ -237,6 +248,13 @@ database for the names of its objects after each statement (one query, not an in
 is the statement's after which it first appears, and that statement's or its file's `nolint`
 suppresses the finding. `--include`, `--exclude` and `--schema` choose what is reported; the rules
 still see the rest.
+
+Two kinds of rule look at text, because the catalog does not hold what they judge.
+`security/dynamic-sql` reads the tokens of a PL/pgSQL body the catalog returns, follows the variables
+an executed string is built from, and does not follow other functions. `statement/<name>` rules are
+defined in the configuration: `deny` or `allow` patterns over a whole statement, excused by
+`unless_before` or `unless_after` patterns over the file's earlier or later statements. They see the
+statement on one line without its comments, and ignore letter case.
 
 ## Versioned workflow
 
@@ -329,6 +347,42 @@ A statement marked `-- pgmig:sensitive` (`SRC-11`) is shown as `<sensitive state
 revisions row included, and the server's message about it is withheld (it can quote the text). It runs
 through `Conn::run_sensitive`, the extended protocol without a named statement, because the driver logs
 the text of the others (`Conn::query_sensitive` for an assertion, whose rows matter). The splitter refuses a mark that marks nothing, so every reader of SQL files does.
+
+### Checkpoints
+
+`migrate checkpoint [version]` writes `<version>_<description>.checkpoint.sql`: `schema inspect` of the
+directory replayed up to that version. It is not a migration (`Dir::files` leaves it out), so replay,
+lint, drift and down never see it; only `migrate apply` on a new database does.
+
+- **Pinned.** The sum file lists it right after the migration of its version, chained like any file.
+  Its first line, `-- pgmig:checkpoint h1:<hash>`, is the chained hash of the migrations it covers
+  (checkpoints left out), so a change to one of them makes it stale. A stale checkpoint is never
+  used, and replaying is always correct, so `apply` warns and replays; `validate` fails.
+- **Checked.** Before it is written (and by `validate --shadow`) it runs in a fresh shadow database,
+  which must equal the replay: the model, the facts `migrate down` compares (owners, privileges, row
+  security, policies, triggers, rules), other catalogs the model leaves out (inheritance, storage,
+  column statistics, ...), a digest of each table's rows (extensions' too), each sequence's position, and
+  the session's settings, which later files would inherit from the covered ones in a replay. What is in
+  no schema (publications, event triggers, casts, database settings, ...) survives the wipe of a Postgres shadow, so it would be on both
+  sides: it is compared before and after the replay, and a shadow that has any to begin with is
+  refused. A statement of a kind that is not modelled refuses it as well, since a shadow need not show
+  its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
+  other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
+  migration (`now()`, a random key) would be frozen in a file and shared by every database.
+- **`NOT NULL` names.** The model doesn't hold the names Postgres 18 gives these constraints. A replay
+  can leave others than a new table gets (written ones, or a table renamed since), so the checkpoint
+  writes those out (`CONSTRAINT x NOT NULL`, which older versions accept and ignore).
+- **Sensitive.** When a covered migration has a statement marked `-- pgmig:sensitive`, which part of the
+  schema came from it is not known, so every statement of the checkpoint is marked, and a refusal
+  names what differs without its values.
+- **Used** when there is no history, no object, and the inspected model is that of an empty database
+  (a schema or extension already there may be what an `IF NOT EXISTS` allows for), and the current
+  schema is `public`, where the shadow put unqualified names, and no covered migration makes a schema
+  that comes earlier on the `search_path`. Nor when it makes the revisions schema, which is there
+  already. The newest one within the limit wins.
+- **Recorded** as a row per covered migration, kind 2, with the migration's own hash, inserted in the
+  checkpoint's transaction. The history then reads as after a replay, so status, drift, down, set and
+  the execution order need no special case, and a failure leaves no row and no object.
 
 ### Existing databases, status and set
 
@@ -492,6 +546,15 @@ with the same advisory lock and hooks as the versioned engine). `schema plan` sa
 from- and to-fingerprints; `schema apply --plan <file>` re-inspects the target and refuses unless the
 fingerprint matches (`DEC-4`).
 
+### Formatting
+
+`schema fmt` (`INS-6`) works on tokens, not on parsed SQL, so there is no grammar that could disagree
+with the server's. It changes whitespace and the case of unquoted keywords, which the server folds, and
+nothing else. Each statement's result is compared with the original token by token, and the file's
+statements and directives with those it had; what differs is left as written. A statement is laid out
+until the result no longer changes, so formatting twice is formatting once. Tests check both over the
+corpus, and that each case's desired state inspects as the same model once formatted.
+
 ## Drift
 
 `drift check` computes the expected state (the migration directory replayed to the version recorded
@@ -504,7 +567,7 @@ the plan that would bring the live database back to the expected state, plus a n
 
 ```toml
 shadow = "pgmem"                       # or a DSN
-to = "schema/"                         # the desired state
+to = "schema/"                         # the desired state; an array merges several sources
 exclude = ["public.tmp_*"]
 
 [migrations]
@@ -547,6 +610,7 @@ cascade = false
 [lint.rules]
 "lock/*" = "error"
 "naming/table" = { level = "warn", pattern = "^[a-z_]+$" }
+"statement/lock-timeout" = { level = "error", deny = "ALTER TABLE *", unless_before = "SET lock_timeout*" }
 ```
 
 ## Errors

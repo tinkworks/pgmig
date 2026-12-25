@@ -7,8 +7,8 @@
 //! |---|---|---|
 //! | `url` | `--url` (the target database) | string |
 //! | `shadow` | `--shadow` | string |
-//! | `from` | `--from` | string |
-//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string |
+//! | `from` | `--from` | string, or array of strings (sources to merge, in order) |
+//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string, or array of strings (sources to merge, in order) |
 //! | `include` | `--include` | array of strings |
 //! | `exclude` | `--exclude` | array of strings |
 //! | `schema` | `--schema` (manage only this schema's objects) | string |
@@ -27,13 +27,15 @@
 //! | `diff.concurrent_indexes` | `--concurrent-indexes` | boolean |
 //! | `diff.if_exists` | `--if-exists` | boolean |
 //! | `diff.cascade` | `--cascade` | boolean |
-//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }` |
+//! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }`, or a `statement/*` rule (below) |
 //!
 //! Lint rules are configured under `[lint.rules]`, one key per rule name or pattern
 //! (`"destructive/drop-table"`, `"lock/*"`, a bare `"destructive"`, `"*"`): a string is the
 //! rule's level, and a table may give `level` (the same three strings; absent keeps the rule's
 //! own level), `force` (a boolean: the rule cannot be suppressed with `-- pgmig:nolint`) and
-//! `pattern` (a string: the name glob for `naming/*` rules, consumed by `pgmig-lint`). An environment's
+//! `pattern` (a string: the name glob for `naming/*` rules, consumed by `pgmig-lint`). A table named
+//! `"statement/<name>"` defines a rule over statements, with `deny`, `allow`, `unless_before` and
+//! `unless_after` (each a pattern or an array of them) and `message`. An environment's
 //! `[lint.rules]` overrides the top level rule by rule; rules it does not name keep the top
 //! level's setting. Whether a configured name matches a rule is checked when linting runs
 //! (the catalogue lives in `pgmig-lint`), not here.
@@ -66,8 +68,10 @@ pub const FILE_NAME: &str = "pgmig.toml";
 pub struct Settings {
     pub url: Option<String>,
     pub shadow: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
+    /// The sources of `from`: one for a string, those of an array (never empty) in order.
+    pub from: Option<Vec<String>>,
+    /// The sources of `to`, like `from`.
+    pub to: Option<Vec<String>>,
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
     pub schema: Option<String>,
@@ -110,16 +114,62 @@ pub struct LintRuleSetting {
     pub level: Option<String>,
     pub force: Option<bool>,
     pub pattern: Option<String>,
+    /// What a `statement/*` rule refuses (opaque to this crate).
+    pub statement: LintStatementSetting,
+}
+
+/// The options that define a `statement/*` lint rule, consumed by `pgmig-lint`: patterns over
+/// statements, and the message of a finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LintStatementSetting {
+    pub deny: Option<Vec<String>>,
+    pub allow: Option<Vec<String>>,
+    pub unless_before: Option<Vec<String>>,
+    pub unless_after: Option<Vec<String>>,
+    pub message: Option<String>,
+}
+
+impl LintStatementSetting {
+    fn patterns_mut(&mut self) -> [(&'static str, &mut Option<Vec<String>>); 4] {
+        [
+            ("deny", &mut self.deny),
+            ("allow", &mut self.allow),
+            ("unless_before", &mut self.unless_before),
+            ("unless_after", &mut self.unless_after),
+        ]
+    }
+
+    /// The setting with its placeholders replaced.
+    fn interpolated(&self, path: &str, lookup: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<Problem>) -> LintStatementSetting {
+        let mut setting = self.clone();
+        for (key, patterns) in setting.patterns_mut() {
+            for v in patterns.iter_mut().flatten() {
+                interpolate_in_place(v, &format!("{path}.{key}"), lookup, problems);
+            }
+        }
+        if let Some(v) = &mut setting.message {
+            interpolate_in_place(v, &format!("{path}.message"), lookup, problems);
+        }
+        setting
+    }
+}
+
+fn interpolate_in_place(v: &mut String, path: &str, lookup: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<Problem>) {
+    match interpolate(v, path, lookup) {
+        Ok(replaced) => *v = replaced,
+        Err(p) => problems.push(p),
+    }
 }
 
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = |v: &Option<String>| v.as_deref().map(redact);
+        let sources = |v: &Option<Vec<String>>| v.as_ref().map(|v| v.iter().map(|s| redact_source(s)).collect::<Vec<_>>());
         f.debug_struct("Settings")
             .field("url", &r(&self.url))
             .field("shadow", &r(&self.shadow))
-            .field("from", &r(&self.from))
-            .field("to", &r(&self.to))
+            .field("from", &sources(&self.from))
+            .field("to", &sources(&self.to))
             .field("include", &self.include)
             .field("exclude", &self.exclude)
             .field("schema", &self.schema)
@@ -367,8 +417,8 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
         match key.as_str() {
             "url" => s.url = string(problems),
             "shadow" => s.shadow = string(problems),
-            "from" => s.from = string(problems),
-            "to" => s.to = string(problems),
+            "from" => s.from = sources_setting(value, &path, problems),
+            "to" => s.to = sources_setting(value, &path, problems),
             "schema" => s.schema = string(problems),
             "include" => s.include = strings(problems),
             "exclude" => s.exclude = strings(problems),
@@ -459,6 +509,41 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
     s
 }
 
+/// Parses `from` or `to`: a source, or an array of sources to merge.
+fn sources_setting(value: &toml::Value, path: &str, problems: &mut Vec<Problem>) -> Option<Vec<String>> {
+    let items = match value {
+        toml::Value::String(_) => std::slice::from_ref(value),
+        toml::Value::Array(items) if !items.is_empty() => items,
+        toml::Value::Array(_) => {
+            problems.push(Problem::key(path, "expected at least one source"));
+            return None;
+        }
+        _ => {
+            problems.push(Problem::key(path, "expected a string or an array of strings"));
+            return None;
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let path = source_path(path, i, items.len());
+        match item {
+            toml::Value::String(v) => {
+                if let Err(p) = interpolate(v, &path, &|_| Some(String::new())) {
+                    problems.push(p);
+                }
+                out.push(v.clone());
+            }
+            _ => problems.push(Problem::key(&path, "expected a string")),
+        }
+    }
+    Some(out)
+}
+
+/// The key of source `i` of `n` in `path`: a single one is the key itself, as when written as a string.
+fn source_path(path: &str, i: usize, n: usize) -> String {
+    if n == 1 { path.to_owned() } else { format!("{path}[{i}]") }
+}
+
 /// Parses `[lint]`: only `rules` is known, a table of rule name/pattern entries.
 fn lint_settings(value: &toml::Value, base: &str, problems: &mut Vec<Problem>) -> Option<BTreeMap<String, LintRuleSetting>> {
     let toml::Value::Table(l) = value else {
@@ -503,7 +588,7 @@ fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) 
                 problems.push(Problem::key(path, "expected \"error\", \"warn\" or \"off\""));
                 return None;
             }
-            Some(LintRuleSetting { level: Some(v.clone()), force: None, pattern: None })
+            Some(LintRuleSetting { level: Some(v.clone()), ..LintRuleSetting::default() })
         }
         toml::Value::Table(t) => {
             let mut setting = LintRuleSetting::default();
@@ -530,15 +615,44 @@ fn lint_rule_setting(rv: &toml::Value, path: &str, problems: &mut Vec<Problem>) 
                         setting.pattern = Some(v.clone());
                     }
                     ("pattern", _) => problems.push(Problem::key(&tpath, "expected a string")),
-                    _ => problems.push(Problem::key(&tpath, "unknown key (expected `level`, `force` or `pattern`)")),
+                    _ => lint_statement_setting(tk, tv, &tpath, &mut setting.statement, problems),
                 }
             }
+            // Only the syntax of its placeholders is checked here.
+            setting.statement.interpolated(path, &|_| Some(String::new()), problems);
             Some(setting)
         }
         _ => {
             problems.push(Problem::key(path, "expected a string or a table"));
             None
         }
+    }
+}
+
+/// Parses one key of a `[lint.rules]` table that defines a `statement/*` rule: `message`, or patterns
+/// (one string, or an array of them).
+fn lint_statement_setting(key: &str, value: &toml::Value, path: &str, setting: &mut LintStatementSetting, problems: &mut Vec<Problem>) {
+    if key == "message" {
+        match value {
+            toml::Value::String(v) => setting.message = Some(v.clone()),
+            _ => problems.push(Problem::key(path, "expected a string")),
+        }
+    } else if let Some((_, slot)) = setting.patterns_mut().into_iter().find(|(name, _)| *name == key) {
+        let patterns: Option<Vec<String>> = match value {
+            toml::Value::String(v) => Some(vec![v.clone()]),
+            toml::Value::Array(vs) => vs.iter().map(|v| v.as_str().map(ToOwned::to_owned)).collect(),
+            _ => None,
+        };
+        if patterns.is_none() {
+            problems.push(Problem::key(path, "expected a string or an array of strings"));
+        }
+        *slot = patterns;
+    } else {
+        problems.push(Problem::key(
+            path,
+            "unknown key (expected `level`, `force` or `pattern`, or for a `statement/*` rule `deny`, `allow`, `unless_before`, \
+             `unless_after` or `message`)",
+        ));
     }
 }
 
@@ -731,8 +845,6 @@ impl Config {
         };
         let url = one(&section.url, &self.top.url, "url");
         let shadow = one(&section.shadow, &self.top.shadow, "shadow");
-        let from = one(&section.from, &self.top.from, "from");
-        let to = one(&section.to, &self.top.to, "to");
         let schema = one(&section.schema, &self.top.schema, "schema");
         let format = one(&section.format, &self.top.format, "format");
         let migrations_dir = one(&section.migrations_dir, &self.top.migrations_dir, "migrations.dir");
@@ -753,13 +865,16 @@ impl Config {
             };
             let mut out = Vec::with_capacity(values.len());
             for (i, v) in values.iter().enumerate() {
-                match interpolate(v, &format!("{path}[{i}]"), &lookup) {
+                let path = if matches!(key, "from" | "to") { source_path(&path, i, values.len()) } else { format!("{path}[{i}]") };
+                match interpolate(v, &path, &lookup) {
                     Ok(v) => out.push(v),
                     Err(p) => problems.push(p),
                 }
             }
             Some(out)
         };
+        let from = many(&section.from, &self.top.from, "from");
+        let to = many(&section.to, &self.top.to, "to");
         let include = many(&section.include, &self.top.include, "include");
         let exclude = many(&section.exclude, &self.top.exclude, "exclude");
         let diff_skip = many(&section.diff_skip, &self.top.diff_skip, "diff.skip");
@@ -801,7 +916,8 @@ impl Config {
                     }
                 }
             });
-            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern });
+            let statement = entry.statement.interpolated(&path, &lookup, &mut problems);
+            lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern, statement });
         }
         let lint_rules = lint_present.then_some(lint_rules);
         if !problems.is_empty() {
@@ -890,6 +1006,11 @@ pub fn redact(target: &str) -> String {
         return target.to_owned();
     }
     redact_kv(target).unwrap_or_else(|| "***".to_owned())
+}
+
+/// [`redact`] for a value of `from` or `to`: a command's arguments may be anything, so none is shown.
+fn redact_source(source: &str) -> String {
+    if source.starts_with("exec:") { "exec:***".to_owned() } else { redact(source) }
 }
 
 fn redact_url(s: &str, start: usize) -> String {
@@ -1043,8 +1164,8 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
         let want = Settings {
             url: Some("u".into()),
             shadow: Some("s".into()),
-            from: Some("f".into()),
-            to: Some("t".into()),
+            from: Some(vec!["f".into()]),
+            to: Some(vec!["t".into()]),
             include: Some(vec!["i".into()]),
             exclude: Some(vec!["e".into()]),
             schema: Some("app".into()),
@@ -1065,9 +1186,9 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
             diff_cascade: Some(true),
             lint_rules: Some(
                 [
-                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), force: None, pattern: None }),
-                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None }),
-                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true), pattern: None }),
+                    ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), ..Default::default() }),
+                    ("lock/*".to_owned(), LintRuleSetting { level: Some("warn".into()), force: Some(true), ..Default::default() }),
+                    ("ops/*".to_owned(), LintRuleSetting { level: None, force: Some(true), ..Default::default() }),
                 ]
                 .into(),
             ),
@@ -1089,7 +1210,10 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
         // Arrays replace, they do not extend.
         assert_eq!(local.include, Some(vec!["app".to_owned(), "audit".to_owned()]));
         // Inherited from the top level.
-        assert_eq!((local.shadow.as_deref(), local.to.as_deref(), local.format.as_deref()), (Some("pgmem"), Some("schema/"), Some("json")));
+        assert_eq!(
+            (local.shadow.as_deref(), local.to.as_deref(), local.format.as_deref()),
+            (Some("pgmem"), Some(&["schema/".to_owned()][..]), Some("json"))
+        );
         assert_eq!(local.migrations_dir.as_deref(), Some("migrations"));
 
         assert_eq!((top.migrations_revisions_schema.as_deref(), local.migrations_revisions_schema.as_deref()), (None, None));
@@ -1211,7 +1335,7 @@ skip = true
         assert!(
             got.iter()
                 .any(|p| p
-                    .starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level`, `force` or `pattern`)")),
+                    .starts_with("lint.rules.\"lock/index-not-concurrent\".forc: unknown key (expected `level`, `force` or `pattern`, or")),
             "{got:?}"
         );
         assert!(got.iter().any(|p| p.starts_with("lint.rules.\"Not A Rule\": invalid lint rule name")), "{got:?}");
@@ -1231,7 +1355,7 @@ skip = true
         assert_eq!(rules["destructive/drop-table"].level.as_deref(), Some("off"));
         assert_eq!(rules["scan/set-not-null"].level.as_deref(), Some("warn"));
         // Untouched by the environment.
-        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true), pattern: None });
+        assert_eq!(rules["lock/*"], LintRuleSetting { level: Some("warn".into()), force: Some(true), ..Default::default() });
         let got = resolve_err(&c, Some("dev"), &vars(&[("LEVEL", "warning")]));
         assert_eq!(got, ["env.dev.lint.rules.\"scan/set-not-null\".level: expected \"error\", \"warn\" or \"off\""], "{got:?}");
         assert_eq!(parse("").resolve(None, &vars(&[])).expect("empty").lint_rules, None);
@@ -1277,6 +1401,37 @@ skip = true
             resolve_err(&c, None, &vars(&[])),
             ["lint.rules.\"naming/table\".pattern: undefined variable `PREFIX` (set it in the environment or pass --var PREFIX=...)"]
         );
+    }
+
+    #[test]
+    fn a_lint_statement_rule_takes_patterns_and_a_message() {
+        let c = parse(
+            "[lint.rules]\n\"statement/timeout\" = { level = \"error\", deny = [\"ALTER *\", \"${KIND} *\"], unless_before = \"SET lock_timeout*\", message = \"see ${DOC}\" }\n",
+        );
+        let rules = c.resolve(None, &vars(&[("KIND", "DROP"), ("DOC", "the wiki")])).expect("resolve").lint_rules.expect("rules");
+        let want = LintStatementSetting {
+            deny: Some(vec!["ALTER *".into(), "DROP *".into()]),
+            unless_before: Some(vec!["SET lock_timeout*".into()]),
+            message: Some("see the wiki".into()),
+            ..LintStatementSetting::default()
+        };
+        assert_eq!(rules["statement/timeout"].statement, want);
+        let unset = "undefined variable `KIND` (set it in the environment or pass --var KIND=...)";
+        assert_eq!(resolve_err(&c, None, &vars(&[("DOC", "x")])), [format!("lint.rules.\"statement/timeout\".deny: {unset}")]);
+
+        let expected = "expected a string or an array of strings";
+        for (options, want) in [
+            ("deny = 1", format!("deny: {expected}")),
+            ("allow = [1]", format!("allow: {expected}")),
+            ("unless_after = {}", format!("unless_after: {expected}")),
+            ("message = [\"x\"]", "message: expected a string".to_owned()),
+        ] {
+            let got = problems(&format!("[lint.rules]\n\"statement/x\" = {{ {options} }}\n"));
+            assert_eq!(got, [format!("lint.rules.\"statement/x\".{want}")]);
+        }
+        let got = problems("[lint.rules]\n\"statement/x\" = { message = \"m\", deny = \"${\" }\n");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("lint.rules.\"statement/x\".deny: "), "{got:?}");
     }
 
     #[test]
@@ -1368,9 +1523,9 @@ skip = true
         // PATH comes from the environment; --var wins over it.
         let path = std::env::var("PATH").expect("PATH is set");
         let env = Vars::from_args(&["HOST=db", "USER_NAME=app"]).expect("vars");
-        assert_eq!(c.resolve(None, &env).expect("resolve").to, Some(format!("{path}/schema")));
+        assert_eq!(c.resolve(None, &env).expect("resolve").to, Some(vec![format!("{path}/schema")]));
         let over = Vars::from_args(&["HOST=db", "USER_NAME=app", "PATH=mine"]).expect("vars");
-        assert_eq!(c.resolve(None, &over).expect("resolve").to.as_deref(), Some("mine/schema"));
+        assert_eq!(c.resolve(None, &over).expect("resolve").to, Some(vec!["mine/schema".to_owned()]));
         // A value may contain `=`.
         assert_eq!(Vars::from_args(&["A=b=c"]).expect("vars").get("A").as_deref(), Some("b=c"));
     }
@@ -1445,8 +1600,11 @@ skip = true
         // Not a connection string, and one that does not parse.
         assert_eq!(redact("pgmem"), "pgmem");
         assert_eq!(redact("host=db password='hunter2"), "***");
-        let s =
-            Settings { url: Some("host=h password=hunter2".into()), to: Some("postgres://u:hunter2@h/d".into()), ..Settings::default() };
+        let s = Settings {
+            url: Some("host=h password=hunter2".into()),
+            to: Some(vec!["postgres://u:hunter2@h/d".into(), "exec:dump --password hunter2".into()]),
+            ..Settings::default()
+        };
         assert!(!format!("{s:?} {:?}", Vars::only([("PW".to_owned(), "hunter2".to_owned())].into())).contains("hunter2"));
     }
 
@@ -1475,5 +1633,22 @@ skip = true
         assert!(matches!(Config::discover(Some(&dir.join("missing.toml")), &dir), Err(ConfigError::Io { .. })));
         std::fs::remove_file(&path).expect("rm");
         std::fs::remove_dir(&dir).expect("rmdir");
+    }
+
+    #[test]
+    fn sources_are_a_string_or_an_array_to_merge() {
+        let text = "from = \"a.sql\"\nto = [\"exec:dump\", \"${DIR}/b.sql\"]\n[env.one]\nto = \"c.sql\"\n";
+        let c = Config::parse(text, "pgmig.toml").expect("parse");
+        let strings = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let top = c.resolve(None, &vars(&[("DIR", "schema")])).expect("top");
+        assert_eq!((top.from, top.to), (strings(&["a.sql"]), strings(&["exec:dump", "schema/b.sql"])));
+        // An environment's value replaces the array; the shadowed one is not interpolated.
+        assert_eq!(c.resolve(Some("one"), &vars(&[])).expect("one").to, strings(&["c.sql"]));
+        let e = c.resolve(None, &vars(&[])).expect_err("undefined").to_string();
+        assert!(e.starts_with("pgmig.toml: to[1]: undefined variable `DIR`"), "{e}");
+        let problems = |text: &str| Config::parse(text, "pgmig.toml").expect_err("invalid").to_string();
+        assert_eq!(problems("to = []"), "pgmig.toml: to: expected at least one source");
+        assert_eq!(problems("to = 1"), "pgmig.toml: to: expected a string or an array of strings");
+        assert_eq!(problems("from = [\"a\", 1]"), "pgmig.toml: from[1]: expected a string");
     }
 }

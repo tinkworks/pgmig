@@ -10,11 +10,17 @@ mod compat;
 mod constraint;
 mod data;
 mod destructive;
+mod ops;
+mod restrictive;
+mod security;
 
 pub use compat::{NarrowedType, RenameColumn, RenameTable};
 pub use constraint::{DropCheck, DropForeignKey, DropPrimaryKey};
 pub use data::{MakeUnique, NotNullNoDefault, SetNotNull, UniqueOnExisting};
 pub use destructive::{DropColumn, DropSchema, DropTable};
+pub use ops::{ColumnAlignment, IntKeyOverflow};
+pub use restrictive::Restrictive;
+pub use security::DynamicSql;
 
 /// A `naming/*` rule: schema, table, column, index, foreign key or check names must match the rule's
 /// configured `pattern` (a glob; see [`pattern`]). With no pattern configured the rule does
@@ -117,6 +123,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
         Box::new(RenameTable),
         Box::new(RenameColumn),
         Box::new(NarrowedType),
+        Box::new(Restrictive),
         Box::new(DropForeignKey),
         Box::new(DropCheck),
         Box::new(DropPrimaryKey),
@@ -124,8 +131,11 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
         Box::new(MakeUnique),
         Box::new(NotNullNoDefault),
         Box::new(SetNotNull),
+        Box::new(IntKeyOverflow),
+        Box::new(ColumnAlignment),
     ];
     rules.extend(naming_rules().map(|r| Box::new(r) as Box<dyn Rule>));
+    rules.push(Box::new(DynamicSql));
     rules.push(Box::new(HistoryNonLinear));
     rules
 }

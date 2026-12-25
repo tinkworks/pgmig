@@ -12,14 +12,32 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
-- `pgmig schema lint [SOURCE]` (DEC-7, #61) judges the desired state itself: SQL files or a
-  migration directory are loaded into the shadow database and the rules run over the schema they
-  describe. `schema/missing-primary-key` reports a table without a primary key,
+- `pgmig schema lint [SOURCE ...]` (DEC-7, #61) judges the desired state itself: SQL files, migration
+  directories or the output of commands are loaded into the shadow database and the rules run over the
+  schema they describe. `schema/missing-primary-key` reports a table without a primary key,
   `schema/unindexed-foreign-key` a foreign key whose columns no index starts with (both `warn`), and
   the `naming/*` rules every name that does not match its pattern. A finding points at the statement
   that created the object. `[lint.rules]`, `-- pgmig:nolint`, the output formats and the exit code are
   those of `migrate lint`; `--include`, `--exclude` and `--schema` choose what is reported. Library:
   `schema_steps`, `Model::objects`, `pgmig_inspect::object_names` and `pgmig_lint::SchemaLint`.
+- `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
+  format: a line for each column of a table, other statements on one line or with a line for each clause,
+  keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays
+  the same, and formatting again changes nothing. `--check` writes nothing and exits with status 3 when
+  a file is not formatted. Migrations are refused. Library: `schema_fmt`, `api::schema_fmt`,
+  `pgmig_sql::format_sql` and the `schema_fmt` method of the C ABI.
+- `pgmig migrate checkpoint [VERSION]` (MIG-16, #71) writes the full schema the migrations make up to a
+  version as `<version>_<description>.checkpoint.sql`, and `migrate apply` starts a new database from the
+  newest one, recording the migrations it covers as applied (kind `checkpoint`) in the same
+  transaction and running only the files after it. The checkpoint is compared with a replay in the
+  shadow database before it is written, and refused when a database made from it would differ (rows,
+  a moved sequence, objects pgmig does not model); `migrate validate --shadow` compares it again. A
+  checkpoint whose migrations changed is stale: not used, and an error in `migrate validate`.
+  `migrate apply --no-checkpoint` runs every file. The apply report has `checkpoint` and
+  `checkpoint_skipped`, `migrate ls` has `checkpoints`. Library: `migrate_checkpoint`,
+  `ApplyOptions::checkpoints`, `api::migrate_checkpoint` and the C ABI method; the new error codes are
+  `checkpoint_mismatch`, `checkpoint_stale` and `checkpoint_covers`. A file named `*.checkpoint.sql`
+  was an ordinary migration before.
 - `pgmig migrate down [N] [--to <version>]` (MIG-15, #70) undoes the newest migrations with SQL
   computed from the database: the directory is replayed in the shadow database to what the history
   says is applied and to the target version, and the plan goes from the live database to the
@@ -45,6 +63,24 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- Library: `pgmig::locks`, a table of the locks each kind of planned step takes and whether it rewrites or
+  scans a table, per Postgres major version, checked against Postgres 15 to 18 (#52). `plan_with_kinds`
+  plans like `plan_with` and also gives the kind of each statement; `locks::keeps_values` says whether a
+  column type change needs no rewrite.
+- The remaining lint rules (#76). `compat/restrictive` (off by default) reports a write of the previous
+  app version that is now refused: a new `NOT NULL` or a new check. `ops/int-key-overflow` reports a new
+  `integer` primary key or foreign key, `ops/column-alignment` a new table whose column order wastes
+  space, with a better one, and `security/dynamic-sql` a PL/pgSQL body that executes a string
+  concatenated from unquoted parts; these three warn by default, so `migrate lint` can report more than
+  before. `"statement/<name>"` tables under `[lint.rules]` define rules over statements with `deny`,
+  `allow`, `unless_before`, `unless_after` and `message`. Library: `StatementContext::statements`,
+  `StatementRule`, `LintConfig::define`, `pgmig_sql::one_line` and `pgmig_inspect::ColumnLayout`.
+- External schema commands and merged sources (SRC-6, SRC-7, #74). `exec:<program> [argument ...]`
+  is a source wherever one is accepted: its standard output is the SQL, for an ORM's schema dump. It
+  runs without a shell; failing or printing no SQL statement is an error (code `command`). `--to`,
+  `--from` and the `SOURCE` argument can be repeated, and `to` and `from` in `pgmig.toml` can be
+  arrays, to merge SQL files, migration directories and commands, in order, into one state. Library:
+  `Source::Command`, `Source::Merged`, `Source::parse_all`, `Error::Command`.
 - `-- pgmig:sensitive` above or inside a statement of a migration or desired-state file (SRC-11, #64)
   keeps its text out of errors, JSON reports, `migrate show`, `migrate down`, the driver's log and the
   revisions table: `<sensitive statement>` stands for it, and when it fails the SQLSTATE and position
@@ -67,6 +103,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
   `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.
   With `default-features = false` neither pulls rustls, `ring`, tokio-rustls or webpki-roots:

@@ -27,7 +27,7 @@ failure prints the error object ({\"code\", \"message\", \"sqlstate\", \"file\",
 argument parser as text on stderr (exit 2).
 
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
---baseline, --allow-dirty and --no-lock can be set in
+--baseline, --allow-dirty, --no-checkpoint and --no-lock can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
 (also the SOURCE of `schema inspect`, `schema fingerprint`, `schema lint` and `schema validate`, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
@@ -40,7 +40,10 @@ is --skip, `[diff] verify = true` is --verify, `[diff] concurrent_indexes = true
 lint rule name or pattern (`\"destructive/drop-table\"`, `\"lock/*\"`), its value a level
 (`\"error\"`, `\"warn\"` or `\"off\"`) or a table `{ level = ..., force = true, pattern = ... }`
 (`force` means `-- pgmig:nolint` cannot suppress the rule; `pattern` is the name glob for a
-`naming/*` rule: `*`, `?` and `[...]` character classes). `[env.NAME]` sections, selected with --env NAME,
+`naming/*` rule: `*`, `?` and `[...]` character classes). A table named `\"statement/NAME\"` defines a
+rule over statements: `deny` and `allow` (patterns, matched against the whole statement without
+regard to case, comments or layout), `unless_before` and `unless_after` (patterns: no finding when an
+earlier or later statement of the file matches) and `message`. `[env.NAME]` sections, selected with --env NAME,
 override the top level. A flag wins over both. `${KEY}` in a value is replaced by --var KEY=VALUE,
 or else by the environment variable KEY; `$${` is a literal `${`.";
 
@@ -94,10 +97,11 @@ enum DriftCommand {
         /// The migration directory, at the version the database records (config: `[migrations] dir`).
         #[arg(long, conflicts_with = "to")]
         dir: Option<PathBuf>,
-        /// SQL file, directory of SQL files, migration directory, or database URL to compare with
-        /// (config: `to`, when there is no `[migrations] dir`).
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL, to compare with (config: `to`, when there is no
+        /// `[migrations] dir`). Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -137,10 +141,11 @@ enum MigrateCommand {
         name: String,
         #[command(flatten)]
         dir: DirArg,
-        /// The desired state: SQL file, directory of SQL files, migration directory or database
-        /// URL (config: `to`).
-        #[arg(long)]
-        to: Option<String>,
+        /// The desired state: SQL file, directory of SQL files, migration directory, database URL,
+        /// or `exec:<command>` whose output is SQL (config: `to`). Repeat it to merge several, in
+        /// order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -171,6 +176,24 @@ enum MigrateCommand {
         dir: DirArg,
         #[command(flatten)]
         scope: ScopeArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Write a checkpoint: the full schema the migrations make up to VERSION (default: the newest), as
+    /// `<version>_<description>.checkpoint.sql`, then update pgmig.sum. `migrate apply` starts a new
+    /// database from the newest checkpoint and runs only the files after it; other databases and
+    /// the migrations themselves are not affected.
+    ///
+    /// Refused, with the reasons, when a database made from it would not equal a replay: the
+    /// migrations leave rows in a table or move a sequence, or use what pgmig does not model (a
+    /// trigger, a policy, a grant, ...).
+    Checkpoint {
+        /// The last migration to cover: its version or file name.
+        version: Option<String>,
+        #[command(flatten)]
+        dir: DirArg,
+        #[command(flatten)]
+        shadow: ShadowArg,
         #[command(flatten)]
         format: FormatArg,
     },
@@ -256,6 +279,9 @@ enum MigrateCommand {
         /// Apply every file onto a database without history even though it already holds objects.
         #[arg(long)]
         allow_dirty: bool,
+        /// Run every file on a new database too, instead of starting it from the newest checkpoint.
+        #[arg(long)]
+        no_checkpoint: bool,
         /// List the pending files and change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -447,8 +473,8 @@ enum MigrateCommand {
         #[command(flatten)]
         format: FormatArg,
     },
-    /// Check the files against the sum file, and with --shadow replay them in order; prints
-    /// nothing on success.
+    /// Check the files against the sum file and that no checkpoint is stale, and with --shadow
+    /// replay them in order and compare each checkpoint with the replay; prints nothing on success.
     Validate {
         #[command(flatten)]
         dir: DirArg,
@@ -570,12 +596,14 @@ struct DirArg {
 enum SchemaCommand {
     /// Print the SQL that turns one state into another.
     Diff {
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        from: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        from: Vec<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -590,8 +618,10 @@ enum SchemaCommand {
     },
     /// Print SQL that recreates a state's schema in a new database.
     Inspect {
-        /// SQL file, directory of SQL files, migration directory, or database URL (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -602,8 +632,10 @@ enum SchemaCommand {
     /// Print the fingerprint of a state's schema: `h1:<base64 SHA-256>` of its managed objects, the
     /// same for a database and for SQL or migrations describing the same schema.
     Fingerprint {
-        /// SQL file, directory of SQL files, migration directory, or database URL (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -619,9 +651,10 @@ enum SchemaCommand {
         /// The database to plan for.
         #[arg(long)]
         url: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -641,9 +674,10 @@ enum SchemaCommand {
         /// The database to change.
         #[arg(long)]
         url: Option<String>,
-        /// SQL file, directory of SQL files, migration directory, or database URL.
-        #[arg(long)]
-        to: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL. Repeat it to merge several, in order (no database).
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
         /// Run a plan file written by `schema plan` instead of planning: refused, with nothing
         /// applied, when the database's managed schema is no longer the one the file was planned
         /// for. The file carries its own filters, schema mode and policy, so none of those flags,
@@ -706,8 +740,9 @@ enum SchemaCommand {
     /// `-- pgmig:nolint [rule...]` on that file or statement suppresses a rule there unless it is
     /// forced. Exits 1 when an error-level finding is reported.
     Lint {
-        /// SQL file, directory of SQL files, or migration directory (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, or `exec:<command>` whose output
+        /// is SQL (config: `to`). Several are merged, in order.
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
         #[command(flatten)]
@@ -717,10 +752,23 @@ enum SchemaCommand {
     },
     /// Load SQL files into the shadow database and report errors; prints nothing on success.
     Validate {
-        /// SQL file, directory of SQL files, or migration directory (config: `to`).
-        source: Option<String>,
+        /// SQL file, directory of SQL files, migration directory, or `exec:<command>` whose output
+        /// is SQL (config: `to`). Several are merged, in order.
+        source: Vec<String>,
         #[command(flatten)]
         shadow: ShadowArg,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Rewrite SQL files in a canonical format, and print the files that changed. Only whitespace and
+    /// the case of keywords change, so the schema stays the same; no database is used.
+    Fmt {
+        /// SQL file or directory of SQL files, with the files they import (config: `to`).
+        source: Vec<String>,
+        /// Write nothing: print the files that are not formatted, and exit with status 3 when there
+        /// are any.
+        #[arg(long)]
+        check: bool,
         #[command(flatten)]
         format: FormatArg,
     },
@@ -992,6 +1040,13 @@ fn need<T>(flag: Option<T>, config: Option<T>, name: &str, key: &str) -> anyhow:
     }
 }
 
+/// The state a command reads: the sources given on the command line, else the config file's; several
+/// are merged.
+fn sources(given: Vec<String>, config: &Option<Vec<String>>, name: &str, key: &str) -> anyhow::Result<Source> {
+    let given = Some(given).filter(|g| !g.is_empty());
+    Ok(Source::parse_all(&need(given, config.clone(), name, key)?))
+}
+
 /// The settings in use, and where their `url` came from (`env.prod.url in pgmig.toml`).
 #[derive(Default)]
 struct Loaded {
@@ -1060,7 +1115,8 @@ impl Cli {
                 | SchemaCommand::Plan { format, .. }
                 | SchemaCommand::Apply { format, .. }
                 | SchemaCommand::Clean { format, .. }
-                | SchemaCommand::Validate { format, .. },
+                | SchemaCommand::Validate { format, .. }
+                | SchemaCommand::Fmt { format, .. },
             )
             | Command::Migrate(
                 MigrateCommand::Hash { format, .. }
@@ -1068,6 +1124,7 @@ impl Cli {
                 | MigrateCommand::New { format, .. }
                 | MigrateCommand::Import { format, .. }
                 | MigrateCommand::Baseline { format, .. }
+                | MigrateCommand::Checkpoint { format, .. }
                 | MigrateCommand::Apply { format, .. }
                 | MigrateCommand::Status { format, .. }
                 | MigrateCommand::Set { format, .. }
@@ -1099,7 +1156,7 @@ fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Status 3: `--exit-code` and a plan with statements.
+/// Status 3: `--exit-code` and a plan with statements, or `schema fmt --check` and a file to format.
 const CHANGES: u8 = 3;
 
 /// Builds each command's request from the flags and the config file's settings, calls the library
@@ -1122,6 +1179,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             after_sql,
             baseline,
             allow_dirty,
+            no_checkpoint,
             dry_run,
             format: _,
         }) => {
@@ -1165,6 +1223,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     revisions_schema: revisions_schema(s),
                     baseline,
                     allow_dirty,
+                    checkpoints: !no_checkpoint,
                 },
             };
             return migrate_apply(&req, &shown, format);
@@ -1270,7 +1329,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let s = settings;
             let (target, shown) = target(url, loaded)?;
             // A flag wins; then `[migrations] dir`, then `to`.
-            let (dir, to) = match (dir, to) {
+            let (dir, to) = match (dir, Some(to).filter(|to| !to.is_empty())) {
                 (None, None) => match (&s.migrations_dir, &s.to) {
                     (Some(d), _) => (Some(PathBuf::from(d)), None),
                     (None, Some(t)) => (None, Some(t.clone())),
@@ -1286,7 +1345,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let req = api::DriftCheckRequest {
                 target,
                 dir,
-                to: to.as_deref().map(Source::parse),
+                to: to.as_deref().map(Source::parse_all),
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
             };
@@ -1316,7 +1375,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let (target, shown) = target(url, loaded)?;
             let req = api::SchemaPlanRequest {
                 target,
-                desired: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                desired: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 verify: verify.on(s),
@@ -1324,7 +1383,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             return schema_plan(&req, &shown, out.as_deref(), format);
         }
         SchemaCommand::Apply { url, to, plan: Some(file), dry_run, auto_approve, format: _, exit_code, .. } => {
-            debug_assert!(to.is_none());
+            debug_assert!(to.is_empty());
             let (target, shown) = target(url, loaded)?;
             let saved = pgmig::SavedPlan::read(&file).map_err(ApiError::from)?;
             return schema_apply_saved(api::ApplySavedRequest { target, plan: saved }, &shown, dry_run, auto_approve, exit_code, format);
@@ -1341,7 +1400,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let shown = Target { display: pgmig::config::redact(&target), source };
             let req = api::PlanApplyRequest {
                 target,
-                desired: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                desired: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 verify: false,
@@ -1356,8 +1415,8 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
         }
         SchemaCommand::Diff { from, to, shadow, scope, skip, format: _, exit_code } => {
             let req = api::DiffRequest {
-                from: Source::parse(&need(from, s.from.clone(), "--from", "from")?),
-                to: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                from: sources(from, &s.from, "--from", "from")?,
+                to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
             };
@@ -1377,7 +1436,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
         }
         SchemaCommand::Validate { source, shadow, format: _ } => {
-            let req = api::ValidateRequest { source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?), shadow: shadow.spec(s) };
+            let req = api::ValidateRequest { source: sources(source, &s.to, "SOURCE", "to")?, shadow: shadow.spec(s) };
             let res = api::schema_validate(&req)?;
             match format {
                 Format::Text => {
@@ -1392,16 +1451,23 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
         }
         SchemaCommand::Lint { source, shadow, scope, format: lf } => {
-            let source = Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?);
+            let source = sources(source, &s.to, "SOURCE", "to")?;
             let report = schema_lint(&source, &shadow.spec(s), &scope.options(s)?, s)?;
             return print_report(&report, lf, format);
         }
+        SchemaCommand::Fmt { source, check, format: _ } => {
+            let res = api::schema_fmt(&api::FmtRequest { source: sources(source, &s.to, "SOURCE", "to")?, check })?;
+            match format {
+                Format::Text => res.changed().for_each(|path| println!("{}", path.display())),
+                Format::Json => print_json(&res)?,
+            }
+            if check && res.changed().next().is_some() {
+                return Ok(ExitCode::from(CHANGES));
+            }
+        }
         SchemaCommand::Inspect { source, shadow, scope, format: _ } => {
-            let req = api::InspectRequest {
-                source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?),
-                shadow: shadow.spec(s),
-                options: scope.options(s)?,
-            };
+            let req =
+                api::InspectRequest { source: sources(source, &s.to, "SOURCE", "to")?, shadow: shadow.spec(s), options: scope.options(s)? };
             let res = api::schema_inspect(&req)?;
             match format {
                 Format::Text => print!("{}", res.plan.to_sql()),
@@ -1410,7 +1476,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
         }
         SchemaCommand::Fingerprint { source, shadow, scope, format: _ } => {
             let req = api::FingerprintRequest {
-                source: Source::parse(&need(source, s.to.clone(), "SOURCE", "to")?),
+                source: sources(source, &s.to, "SOURCE", "to")?,
                 shadow: shadow.spec(s),
                 options: scope.options(s)?,
             };
@@ -1445,7 +1511,7 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             let req = api::MigrateDiffRequest {
                 dir: dir(d)?,
                 name,
-                to: Source::parse(&need(to, s.to.clone(), "--to", "to")?),
+                to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
                 options: skip.add_to(scope.options(s)?, s)?,
                 editor: edit.then(editor),
@@ -1466,6 +1532,18 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                     "wrote {}; on that database, record it as applied with `pgmig migrate apply --baseline {}`",
                     res.file.display(),
                     res.version
+                ),
+                Format::Json => print_json(&res)?,
+            }
+        }
+        MigrateCommand::Checkpoint { version, dir: d, shadow, format: _ } => {
+            let res = api::migrate_checkpoint(&api::MigrateCheckpointRequest { dir: dir(d)?, version, shadow: shadow.spec(s) })?;
+            match format {
+                Format::Text => eprintln!(
+                    "wrote {}; a new database starts from it instead of running {} migration{}",
+                    res.file.display(),
+                    res.covers.len(),
+                    if res.covers.len() == 1 { "" } else { "s" }
                 ),
                 Format::Json => print_json(&res)?,
             }
@@ -1493,6 +1571,12 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                     }
                     for m in &res.missing {
                         println!("{:<8} {}  {}", "missing", m.version, m.description);
+                    }
+                    for c in &res.checkpoints {
+                        match &c.stale {
+                            Some(why) => eprintln!("warning: {}: stale checkpoint, not used: {why}", c.file),
+                            None => eprintln!("checkpoint: {}", c.file),
+                        }
                     }
                     if !res.missing.is_empty() {
                         let n = res.missing.len();
@@ -1654,6 +1738,18 @@ fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
             .transpose()
             .map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
         config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false), pattern: entry.pattern.clone() });
+        let statement = &entry.statement;
+        if *statement != pgmig::config::LintStatementSetting::default() {
+            let patterns = |v: &Option<Vec<String>>| v.clone().unwrap_or_default();
+            let rule = pgmig_lint::StatementRule {
+                deny: patterns(&statement.deny),
+                allow: patterns(&statement.allow),
+                unless_before: patterns(&statement.unless_before),
+                unless_after: patterns(&statement.unless_after),
+                message: statement.message.clone(),
+            };
+            config.define(name.clone(), rule);
+        }
     }
     Ok(config)
 }
@@ -1719,6 +1815,7 @@ fn lint_error(e: pgmig_lint::Error) -> ApiError {
         pgmig_lint::Error::Json(_)
         | pgmig_lint::Error::UnknownRule { .. }
         | pgmig_lint::Error::DuplicateRule { .. }
+        | pgmig_lint::Error::StatementRule { .. }
         | pgmig_lint::Error::Git { .. } => {
             err.code = ErrorCode::Usage;
         }
@@ -1783,6 +1880,14 @@ fn migrate_apply(req: &api::MigrateApplyRequest, target: &Target, format: Format
     if report.baseline_skipped {
         eprintln!("--baseline skipped: the database is empty (no history, no objects), so every file runs");
     }
+    if let Some(why) = &report.checkpoint_skipped {
+        eprintln!("warning: newest checkpoint not used: {why}");
+    }
+    let covered = report.files.iter().filter(|f| f.status == FileStatus::Checkpointed).count();
+    if let Some(c) = &report.checkpoint {
+        let would = if report.dry_run { "would start from it, " } else { "" };
+        println!("{} (checkpoint: {would}{covered} migration{} recorded as applied, not run)", c.file, plural(covered));
+    }
     for f in &report.files {
         match f.status {
             FileStatus::Skipped => {
@@ -1795,16 +1900,21 @@ fn migrate_apply(req: &api::MigrateApplyRequest, target: &Target, format: Format
             FileStatus::Baselined if report.dry_run => println!("{} (baseline: would be recorded as applied, not run)", f.file),
             FileStatus::Baselined => println!("{} (baseline: recorded as applied, not run)", f.file),
             FileStatus::Pending if report.dry_run => println!("{}", f.file),
-            FileStatus::Pending | FileStatus::AlreadyApplied | FileStatus::Failed | FileStatus::RolledBack | FileStatus::Unknown => {}
+            FileStatus::Checkpointed
+            | FileStatus::Pending
+            | FileStatus::AlreadyApplied
+            | FileStatus::Failed
+            | FileStatus::RolledBack
+            | FileStatus::Unknown => {}
         }
     }
     let pending = report.files.iter().filter(|f| f.status == FileStatus::Pending).count();
     if report.dry_run {
         match pending {
-            0 => eprintln!("nothing to apply"),
+            0 if covered == 0 => eprintln!("nothing to apply"),
             n => eprintln!("{n} migration{} pending (dry run: nothing applied)", plural(n)),
         }
-    } else if report.applied == 0 {
+    } else if report.applied == 0 && covered == 0 {
         eprintln!("nothing to apply");
     } else {
         let left = if pending > 0 { format!("; {pending} left pending") } else { String::new() };

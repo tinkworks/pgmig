@@ -49,7 +49,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | INS-3 | Print a schema as JSON. | M1 |
 | INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay, unless the two servers print a view differently. | M2 |
 | INS-5 | `schema validate`: load the desired state into the shadow database and report errors with file and line. | M1 |
-| INS-6 | `schema fmt`: rewrite schema files in a canonical SQL format. | M6 |
+| INS-6 | `schema fmt`: rewrite schema files in a canonical SQL format; `--check` reports the files that are not in it. | M6 |
 | INS-7 | Schema statistics (object counts, table and index sizes) in OpenMetrics format. | M7 |
 | INS-8 | Entity-relationship diagram as Mermaid or Graphviz. | M7 |
 | INS-9 | Exclude objects owned by extensions from inspection and diff. | M1 |
@@ -107,7 +107,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | MIG-13 | Baseline an existing database: write a baseline file from it, and mark it applied without running it. Allow applying onto a non-empty database when asked. | M2 |
 | MIG-14 | `migrate status` (current version, pending files, last error) and `migrate set <version>` (fix up the revisions table by hand). | M2 |
 | MIG-15 | Computed down migrations: `migrate down [n] / --to <version>` inspects the database as it is now (even after a partial failure), computes the plan back to the target version's state, and adds safety checks (for example a table must be empty before it is dropped). Done: a down fails closed: it runs without a flag only when every statement of the undone files and every step of its plan can run no user code at all and adopts nothing that existed before the up (DESIGN.md says why each covered statement does not); what the undone migrations destroyed or may have, or may run code of a user (a dropped table, column or sequence, `USING`, a rename, an identity restart, a data statement, `DO`, `CREATE TABLE AS`, a materialized view, an expression index, a non-literal default, a check, a type change, `REINDEX`, `IF NOT EXISTS`, `OR REPLACE`) is marked irreversible and needs `--allow-irreversible`; what pgmig does not model (triggers, policies, row security, grants, a statement not on the list, privileges, column privileges, triggers or owners lost when an object is made again, objects left out by the options) needs `--allow-unmodelled`; data the plan would destroy is checked first and again under a lock (`--no-checks`); a database that is not as the history says is refused (`--allow-drift`). | M5 |
-| MIG-16 | Checkpoints: a file holding the full state at a version, so a fresh database starts from the latest checkpoint instead of replaying everything. | M5 |
+| MIG-16 | Checkpoints: a file holding the full state at a version, so a fresh database starts from the latest checkpoint instead of replaying everything. Done: `migrate checkpoint`, refused when a database made from it would not equal a replay (rows, sequence positions and unmodelled objects included). | M5 |
 | MIG-17 | Pre-migration assertions in a file (`-- pgmig:assert` followed by a boolean `SELECT`), all or one-of, evaluated before the migration runs. | M5 |
 | MIG-18 | Session hooks: SQL run after `BEGIN` and before `COMMIT` (for example `SET lock_timeout`). | M2 |
 | MIG-19 | Read other directory layouts (up/down pairs, prefixed versions) and `migrate import` to convert them. | M6 |
@@ -119,7 +119,8 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 
 Lint runs on migration files (the last *n*, or everything new since a git base ref) and on declarative
 plans. It works on the semantic change each statement makes, using the shadow database, not on text
-patterns. Rules can be suppressed per file or per statement with `-- pgmig:nolint [rule...]`; a rule
+patterns; the exceptions are `statement/*`, whose rules are patterns over statements, and
+`security/dynamic-sql`, which reads function bodies. Rules can be suppressed per file or per statement with `-- pgmig:nolint [rule...]`; a rule
 can be configured as error, warning or off, and can be forced so that it can't be suppressed.
 Output: text, JSON, and GitHub annotations.
 
@@ -128,7 +129,7 @@ each file's predecessors in the shadow database, then runs the file one statemen
 judges the model before and after (`--last <n>` replays without linting all but the last `n`
 files). Levels and `force` are configured under `[lint.rules]` in `pgmig.toml`. The rule
 catalogue below lands rule by rule on top of it; the M4 rules of `destructive/*`, `compat/*`,
-`constraint/*`, `data/*`, `naming/*` and `history/*` are built in.
+`constraint/*`, `data/*`, `naming/*` and `history/*` are built in, and so are the M6 rules.
 
 `schema lint` runs the `schema/*` and `naming/*` rules over the schema a desired state describes,
 whatever statements describe it. A finding points at the statement that created the object, and
@@ -182,7 +183,7 @@ Rules (ID = `category/name`):
 | `naming/*` | Schema, table, column, index, foreign key and check names that don't match configured patterns. | M4 |
 | `security/dynamic-sql` | Dynamic SQL built by string concatenation in a function body (injection risk). | M6 |
 | `history/non-linear` | A new migration not at the end relative to the base branch, or an edit to an already-merged file. | M4 |
-| `statement/*` | User-defined allow/deny rules over statements, with conditions on neighbouring statements (for example require `SET lock_timeout` before DDL). | M6 |
+| `statement/*` | User-defined allow/deny rules over statements, with conditions on neighboring statements (for example require `SET lock_timeout` before DDL). | M6 |
 
 ## 8. Drift
 

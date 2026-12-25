@@ -9,6 +9,7 @@ mod drift;
 #[cfg(unix)]
 mod edit;
 mod filters;
+mod fmt;
 mod json;
 mod lint;
 mod lock_safe_constraints;
@@ -19,4 +20,6 @@ mod policy;
 mod rename_hints;
 mod saved_plan;
 mod schema_lint;
+#[cfg(unix)]
+mod sources;
 mod support;

@@ -15,13 +15,36 @@ use crate::{Result, USER_SCHEMA, run, text};
 /// An object's oid, as the server prints it.
 pub type Oid = String;
 
-/// What identifies a column, and its type, in the catalog.
+/// What identifies a column, and its type, in the catalog, and how its values are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnIdentity {
     /// `attnum`: kept by a rename, never used again after a drop.
     pub number: String,
     /// `atttypid` and `atttypmod`: the same while the column's type is, whatever it is called.
     pub type_id: (Oid, String),
+    pub layout: ColumnLayout,
+}
+
+/// How a column's values are laid out in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnLayout {
+    /// `attlen`: the bytes every value takes, or `None` for a type of variable length.
+    pub length: Option<u32>,
+    /// `attalign`: a value starts at a multiple of this many bytes.
+    pub align: u32,
+}
+
+impl ColumnLayout {
+    fn read(attlen: &str, attalign: &str) -> ColumnLayout {
+        let align = match attalign {
+            "d" => 8,
+            "i" => 4,
+            "s" => 2,
+            _ => 1,
+        };
+        // -1 and -2 mark a variable length.
+        ColumnLayout { length: attlen.parse().ok(), align }
+    }
 }
 
 /// The identities of a database's objects, by the names a model has them under. Objects an
@@ -115,12 +138,16 @@ pub fn identities(conn: &mut Conn) -> Result<Identities> {
 
     let what = "column identities";
     let columns = format!(
-        "SELECT a.attrelid, a.attname, a.attnum, a.atttypid, a.atttypmod \
+        "SELECT a.attrelid, a.attname, a.attnum, a.atttypid, a.atttypmod, a.attlen, a.attalign \
          FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'p', 'm') AND a.attnum > 0 AND NOT a.attisdropped AND {USER_SCHEMA}"
     );
     for row in run(conn, what, &columns)? {
-        let column = ColumnIdentity { number: text(&row, 2, what)?, type_id: (text(&row, 3, what)?, text(&row, 4, what)?) };
+        let column = ColumnIdentity {
+            number: text(&row, 2, what)?,
+            type_id: (text(&row, 3, what)?, text(&row, 4, what)?),
+            layout: ColumnLayout::read(&text(&row, 5, what)?, &text(&row, 6, what)?),
+        };
         ids.columns.entry(text(&row, 0, what)?).or_default().insert(text(&row, 1, what)?, column);
     }
 
