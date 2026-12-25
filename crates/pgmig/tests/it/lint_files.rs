@@ -93,9 +93,9 @@ fn rules(report: &Report) -> Vec<&str> {
 }
 
 #[test]
-fn files_in_memory_get_the_directorys_report() {
+fn files_in_memory_get_the_report_of_the_directory() {
     let all = files(&[
-        // Not in version order, with what a directory's reader ignores.
+        // Not in version order, with what reading a directory ignores.
         ("010_drop_table.sql", "DROP TABLE users;\n"),
         INIT,
         ("002_drop_name.sql", "SELECT 1;\n\nALTER TABLE users\n  DROP COLUMN name;\n"),
