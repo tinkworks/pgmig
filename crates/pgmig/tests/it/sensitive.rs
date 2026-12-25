@@ -218,14 +218,28 @@ impl log::Log for Capture {
 
 static LOG: Capture = Capture(Mutex::new(String::new()));
 
-/// Its secret is its own: other tests of the binary may log theirs.
-#[test]
-fn the_driver_does_not_log_the_statement() {
+/// Capture what the driver logs from here on, other tests' statements too.
+fn start_log() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         log::set_logger(&LOG).expect("the only logger");
         log::set_max_level(log::LevelFilter::Trace);
     });
+}
+
+/// What the driver logged while `f` ran, and `f`'s result.
+pub fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    start_log();
+    let before = LOG.0.lock().expect("log").len();
+    let out = f();
+    let log = LOG.0.lock().expect("log")[before..].to_owned();
+    (out, log)
+}
+
+/// Its secret is its own: other tests of the binary may log theirs.
+#[test]
+fn the_driver_does_not_log_the_statement() {
+    start_log();
     let db = TestDb::new();
     let d = Dir::new(
         "SELECT 'logged_plain';\n-- pgmig:sensitive\nDO $$ BEGIN RAISE NOTICE 'logged_secret'; END $$;\n\

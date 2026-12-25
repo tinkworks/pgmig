@@ -1568,19 +1568,46 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
-    // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
-    let from_model = load_model(from, shadow)?;
-    diff_from_model(from_model, to, shadow, opts, names)
+    let (from_model, opened) = open_both(from, to, shadow)?;
+    diff_opened(from_model, opened, shadow, opts, names)
+}
+
+/// `from`'s model, and `to` opened. Two embedded shadows are two databases, so they are loaded at
+/// the same time. When both sources fail, the error is `from`'s.
+fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Model, Opened)> {
+    let embedded = matches!(shadow, ShadowSpec::Pgmem);
+    if !embedded || matches!(from, Source::Database(_)) || matches!(to, Source::Database(_)) {
+        // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
+        let from_model = load_model(from, shadow)?;
+        return Ok((from_model, open_model_hinted(to, shadow)?));
+    }
+    // Read one after the other: a source can be a command.
+    let from = Prepared::new(from)?;
+    let to = Prepared::new(to).and_then(|to| Ok((to.hints()?, to)));
+    std::thread::scope(|s| {
+        let from = s.spawn(|| from.open(shadow).map(|(model, _)| model));
+        let to = to.and_then(|(hints, prepared)| {
+            let (model, loaded) = prepared.open(shadow)?;
+            Ok(Opened { model, loaded, hints, prepared })
+        });
+        let from = from.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        Ok((from, to?))
+    })
 }
 
 /// [`diff_sources`] with `from`'s model already loaded (from a database on the caller's
 /// connection, say), so no source is opened for it.
 fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
+    diff_opened(from_model, open_model_hinted(to, shadow)?, shadow, opts, names)
+}
+
+/// [`diff_from_model`] with `to` open already.
+fn diff_opened(from_model: Model, to: Opened, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
-    let Opened { model: full, loaded, hints, prepared } = open_model_hinted(to, shadow)?;
+    let Opened { model: full, loaded, hints, prepared } = to;
     let b = opts.managed(&full);
     let from_fingerprint = pgmig_model::fingerprint(&a);
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
