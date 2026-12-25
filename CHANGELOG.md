@@ -14,8 +14,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - `pgmig lsp` (OUT-3, #90) is a language server on stdin and stdout: editors show the errors of `schema
   validate`, the findings of `migrate lint` and the problems of `pgmig.toml` as diagnostics, checked at
-  the start and after each save. Shadow servers, and commands and remote directories in `to`, that only the
-  config file names need `--trust-workspace`. Library: `is_remote`.
+  the start and after each save. A schema, a migration directory or a shadow server that only the config
+  file names needs `--trust-workspace`, because checking runs its SQL. Library: `is_remote`.
 - `pgmig schema lint [SOURCE ...]` (DEC-7, #61) judges the desired state itself: SQL files, migration
   directories or the output of commands are loaded into the shadow database and the rules run over the
   schema they describe. `schema/missing-primary-key` reports a table without a primary key,

@@ -199,7 +199,7 @@ fn schema_errors_come_and_go_with_saves() {
     // The emoji is one character for Postgres and two UTF-16 units for the editor.
     let bad = "CREATE TABLE a (id integer);\nCREATE TABLE \"😀\" (id nope);\n";
     let ws = Workspace::new(&[("pgmig.toml", "to = \"schema\"\n"), ("schema/a.sql", bad)]);
-    let mut editor = Editor::open(&ws, &["--stdio"]);
+    let mut editor = Editor::open(&ws, &["--stdio", "--trust-workspace"]);
     let a = ws.uri("schema/a.sql");
     editor.wait(|e| !e.diagnostics.is_empty());
     assert_eq!(editor.diagnostics.keys().collect::<Vec<_>>(), [&a]);
@@ -237,7 +237,7 @@ fn lint_findings_have_their_rule_and_level() {
         ("migrations/1_a.sql", "CREATE TABLE a (id integer);\n"),
         ("migrations/2_b.sql", "-- gone\nDROP TABLE a;\n"),
     ]);
-    let mut editor = Editor::open(&ws, &[]);
+    let mut editor = Editor::open(&ws, &["--trust-workspace"]);
     let file = ws.uri("migrations/2_b.sql");
     editor.wait(|e| !e.diagnostics.is_empty());
     let found = |e: &Editor| e.diagnostics[&file].iter().find(|d| d["code"] == "destructive/drop-table").cloned().expect("the finding");
@@ -259,7 +259,7 @@ fn lint_findings_have_their_rule_and_level() {
 #[test]
 fn problems_outside_the_sql_files() {
     let ws = Workspace::new(&[("pgmig.toml", "to = \"schema\"\nshadwo = \"pgmem\"\n")]);
-    let mut editor = Editor::open(&ws, &[]);
+    let mut editor = Editor::open(&ws, &["--trust-workspace"]);
     editor.wait(|e| !e.diagnostics.is_empty());
     let config = &editor.diagnostics[&ws.uri("pgmig.toml")][0];
     assert!(config["message"].as_str().expect("message").contains("shadwo"), "{config}");
@@ -278,9 +278,11 @@ fn a_config_file_alone_connects_to_no_server() {
         ("pgmig.toml", "to = \"a.sql\"\nshadow = \"host=127.0.0.1 port=1 user=nobody\"\n"),
         ("a.sql", "CREATE TABLE a (id nope);\n"),
     ]);
-    let mut editor = Editor::spawn(&[]);
+    // The schema is an argument, so only the server is in question.
+    let mut editor = Editor::spawn(&["a.sql"]);
     editor.initialize(&ws);
     editor.wait(|e| !e.messages.is_empty());
+    assert!(editor.messages[0].contains("names a server"), "{:?}", editor.messages);
     assert!(editor.messages[0].contains("--trust-workspace"), "{:?}", editor.messages);
     assert_eq!(editor.quit(), Some(0));
 
@@ -337,7 +339,7 @@ fn a_config_file_alone_fetches_nothing() {
 #[test]
 fn a_migration_directory_that_is_not_linted_is_named() {
     let ws = Workspace::new(&[("pgmig.toml", "[migrations]\ndir = \"migratoins\"\n")]);
-    let mut editor = Editor::open(&ws, &[]);
+    let mut editor = Editor::open(&ws, &["--trust-workspace"]);
     editor.wait(|e| !e.messages.is_empty());
     assert!(editor.messages[0].contains("migratoins"), "{:?}", editor.messages);
 
@@ -360,4 +362,39 @@ fn the_protocol_is_kept() {
     // The client is gone without `shutdown`.
     drop(editor.stdin.take());
     assert_eq!(editor.server.wait().expect("wait").code(), Some(1));
+}
+
+/// A `COPY` in the workspace's SQL writes files with the user's rights (tinkworks/pgmem#512).
+#[test]
+fn a_config_file_alone_runs_no_sql() {
+    let ws = Workspace::new(&[]);
+    let written = |name: &str| ws.0.join(name);
+    let copy = |name: &str| {
+        let path = written(name).to_str().expect("UTF-8").replace('\'', "''");
+        format!("COPY (SELECT 1) TO '{path}';\nCREATE TABLE a (id nope);\n")
+    };
+    ws.write("schema/a.sql", &copy("by_schema"));
+    ws.write("migrations/1_a.sql", &copy("by_lint"));
+    ws.write("pgmig.toml", "to = \"schema\"\n[migrations]\ndir = \"migrations\"\n");
+
+    // The embedded shadow: a server of the test backend writes on its own host.
+    let mut editor = Editor::spawn(&[]);
+    editor.initialize(&ws);
+    editor.wait(|e| e.messages.len() == 2);
+    assert!(editor.messages.iter().all(|m| m.contains("--trust-workspace")), "{:?}", editor.messages);
+    assert!(editor.diagnostics.is_empty(), "{:?}", editor.diagnostics);
+    assert_eq!(editor.quit(), Some(0));
+    assert!(!written("by_schema").exists() && !written("by_lint").exists());
+
+    // With the flag, or named as arguments, both run: the error after the `COPY` is found.
+    for args in [&["--trust-workspace"][..], &["schema", "--dir", "migrations"]] {
+        let mut editor = Editor::spawn(args);
+        editor.initialize(&ws);
+        editor.wait(|e| e.diagnostics.len() == 2);
+        assert!(editor.messages.is_empty(), "{:?}", editor.messages);
+        assert_eq!(editor.quit(), Some(0));
+        for name in ["by_schema", "by_lint"] {
+            std::fs::remove_file(written(name)).expect("the file the COPY wrote");
+        }
+    }
 }

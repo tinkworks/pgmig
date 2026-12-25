@@ -2,9 +2,11 @@
 //! the findings of `migrate lint` as diagnostics, for the files as they are on disk: when the client is
 //! ready, and after each save.
 //!
-//! An editor starts the server by opening a directory, before anyone read its config file. So a command,
-//! a shadow server or a remote directory in `to` that only the config file names is not used without
-//! `--trust-workspace`. A remote `[migrations] dir` is never linted here.
+//! An editor starts the server by opening a directory, before anyone read its files. So without
+//! `--trust-workspace` nothing that only the config file names is used: no command, remote directory or
+//! shadow server, and no SQL file either, because a `COPY` in one reads and writes the user's files, and
+//! pgmem has no option to refuse that (tinkworks/pgmem#512). A remote `[migrations] dir` is never
+//! linted here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Write};
@@ -251,8 +253,8 @@ impl Found {
         if sources.is_empty() || (configured && sources.iter().any(|s| matches!(Source::parse(s), Source::Database(_)))) {
             return;
         }
-        if configured && !args.trust_workspace && sources.iter().any(|s| runs_or_fetches(s)) {
-            return self.untrusted("the schema is not checked: `to` in the config file names a command or a remote directory");
+        if configured && !args.trust_workspace {
+            return self.untrusted("the schema is not checked: only the config file names it (`to`), and checking runs its SQL");
         }
         let Some(shadow) = self.shadow(args, settings) else { return };
         match api::schema_validate(&api::ValidateRequest { source: Source::parse_all(&sources), shadow: ShadowSpec::parse(&shadow) }) {
@@ -266,6 +268,9 @@ impl Found {
         let Some(dir) = args.dir.dir.clone().or_else(|| settings.migrations_dir.clone().map(PathBuf::from)) else { return };
         if dir.to_str().is_some_and(pgmig::is_remote) {
             return self.message(SEVERITY_WARNING, "the migrations are not linted: the migration directory is a remote one".to_owned());
+        }
+        if args.dir.dir.is_none() && !args.trust_workspace {
+            return self.untrusted("the migrations are not linted: only the config file names them (`dir`), and linting runs their SQL");
         }
         let Some(shadow) = self.shadow(args, settings) else { return };
         let report = crate::lint_config(settings).and_then(|config| {
@@ -358,12 +363,6 @@ impl Found {
             list.push(diagnostic);
         }
     }
-}
-
-/// Whether using this source runs a command or fetches something.
-fn runs_or_fetches(source: &str) -> bool {
-    // By the text, as the library decides: a path spelled like the URL can exist in the workspace.
-    pgmig::is_remote(source) || matches!(Source::parse(source), Source::Command(_))
 }
 
 /// Makes the client's first workspace folder the current directory, where the config file and the paths

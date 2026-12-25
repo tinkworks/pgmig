@@ -107,9 +107,10 @@ struct LspArgs {
     dir: DirArg,
     #[command(flatten)]
     shadow: ShadowArg,
-    /// Also run the commands and fetch the remote directories that `to` in the config file names, and
-    /// connect to its shadow server. Without it only those given as arguments are used, because an
-    /// editor starts the server in any directory you open.
+    /// Also check the schema (`to`) and the migrations (`[migrations] dir`) that the config file names,
+    /// and use its shadow server. Checking runs their SQL, which can read and write your files, and the
+    /// commands in `to`. Without it only what is given as arguments is used, and the config file itself is
+    /// checked, because an editor starts the server in any directory you open.
     #[arg(long)]
     trust_workspace: bool,
     /// Accepted because some editors add it: stdin and stdout are the only transport.
