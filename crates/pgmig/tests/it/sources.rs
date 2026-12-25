@@ -129,6 +129,32 @@ fn session_settings_do_not_reach_the_next_source() {
 }
 
 #[test]
+fn a_shared_file_of_settings_is_refused() {
+    let dir = Dir::new(&[
+        ("settings.sql", "CREATE SCHEMA IF NOT EXISTS app;\nSET search_path = app;\n"),
+        ("m1/t.sql", "-- pgmig:import ../settings.sql\n\nCREATE TABLE t1 (id int);\n"),
+        ("m2/t.sql", "-- pgmig:import ../settings.sql\n\nCREATE TABLE t2 (id int);\n"),
+    ]);
+    assert_eq!(tables(&dir.sql("m2")), ["app.t2"]);
+    // t2 would be made in public, without an error.
+    let err = error(&Source::Merged(vec![dir.sql("m1"), dir.sql("m2")]));
+    assert!(matches!(err, Error::Options(_)), "{err:?}");
+    assert!(err.to_string().contains("settings.sql:2:1: ") && err.to_string().contains("t.sql would run without it"), "{err}");
+    // Nothing of the second source runs after the file: nothing is lost.
+    assert_eq!(tables(&Source::Merged(vec![dir.sql("m1"), dir.sql("settings.sql")])), ["app.t1"]);
+}
+
+/// The server's message would quote the statement.
+#[test]
+fn a_sensitive_statement_of_a_command_is_withheld() {
+    let dir = Dir::new(&[("orm.txt", "-- pgmig:sensitive\nSELECT hunter2 hunter2 hunter2;\n"), ("users.sql", USERS)]);
+    let err = error(&Source::Merged(vec![dir.sql("users.sql"), dir.cat("orm.txt")]));
+    let Error::Load { source, .. } = &err else { panic!("{err}") };
+    assert_eq!(source.code.as_deref(), Some("42601"));
+    assert!(err.to_string().starts_with("exec:cat (source 2):2:") && !format!("{err} {err:?}").contains("hunter2"), "{err:?}");
+}
+
+#[test]
 fn a_migration_directory_merges() {
     let dir = Dir::new(&[("m/1_users.sql", USERS), ("posts.sql", POSTS)]);
     pgmig::migrate_hash(&dir.0.join("m")).expect("hash");

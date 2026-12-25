@@ -471,7 +471,8 @@ pub enum Source {
     /// Several sources executed in this order in one shadow database: SQL files, migration
     /// directories and commands, but no database. A file more than one of them names or imports is
     /// executed once, where it is first needed, and each source starts with the session's own
-    /// settings (`search_path`, role), whatever the one before it set.
+    /// settings (`search_path`, role), whatever the one before it set. A shared file that changes a
+    /// setting is refused when a later source has files to run after it.
     Merged(Vec<Source>),
 }
 

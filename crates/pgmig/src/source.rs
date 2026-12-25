@@ -14,7 +14,8 @@
 //! The parts of a merged source run in the order given in one shadow database, so a later part can
 //! use what an earlier one made, and an object two parts make is the server's error at its line.
 //! Schema dumps often set `search_path` for their own session: between parts the session's
-//! settings and role go back to what they were at the start.
+//! settings and role go back to what they were at the start. A file two parts share runs for the first
+//! only, so one whose settings a later part needs is refused.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -129,16 +130,43 @@ fn flatten<'a>(sources: &'a [Source], out: &mut Vec<&'a Source>) -> Result<()> {
     Ok(())
 }
 
-/// The files no earlier source loaded: a file two sources name or import is executed once.
+/// The files no earlier source loaded: a file two sources name or import is executed once. One that
+/// changes a session setting is refused when files of this source run after it: the setting was reset
+/// with the source that ran it, so they would make their objects somewhere else without an error.
 fn new_files(files: Vec<files::Loaded>, seen: &mut HashSet<PathBuf>) -> Result<Vec<files::Loaded>> {
     let mut out = Vec::with_capacity(files.len());
+    let mut lost: Option<String> = None;
     for f in files {
         let canon = std::fs::canonicalize(&f.path).map_err(|source| Error::Io { path: f.path.clone(), source })?;
-        if seen.insert(canon) {
-            out.push(f);
+        if !seen.insert(canon) {
+            let setting = f.file.statements.iter().find(|s| sets_session(&s.sql));
+            lost = lost.or_else(|| setting.map(|s| format!("{}:{}", f.path.display(), s.pos)));
+            continue;
         }
+        if let Some(at) = lost {
+            return Err(Error::Options(format!(
+                "{at}: this changes a session setting, but its file already ran for an earlier source and runs once, and settings \
+                 do not carry over to the next source, so {} would run without it: put the setting in a file of each source",
+                f.path.display()
+            )));
+        }
+        out.push(f);
     }
     Ok(out)
+}
+
+/// Whether a statement changes a setting or the role for the rest of the session: `SET`, `RESET` or a
+/// `SELECT` that calls `set_config`. What a function or a `DO` block sets is not seen.
+fn sets_session(sql: &str) -> bool {
+    let tokens = pgmig_sql::tokens(sql);
+    let second = tokens.get(1).map(String::as_str);
+    match tokens.first().map(String::as_str) {
+        // These last for a transaction, and a file's statements each run in their own.
+        Some("SET") => !matches!(second, Some("LOCAL" | "TRANSACTION" | "CONSTRAINTS")),
+        Some("RESET") => true,
+        Some("SELECT") => tokens.iter().any(|t| t == "SET_CONFIG" || t == "\"set_config"),
+        _ => false,
+    }
 }
 
 /// The words of a command line: split on whitespace, except inside single or double quotes, which
@@ -231,6 +259,23 @@ mod tests {
         assert_eq!(split_words(r"C:\tools\dump.exe 'C:\My Files'"), [r"C:\tools\dump.exe", r"C:\My Files"]);
         assert_eq!(split_words("echo don't stop é"), ["echo", "don't", "stop", "é"]);
         assert!(split_words("  ").is_empty());
+    }
+
+    #[test]
+    fn statements_that_change_the_session() {
+        for sql in ["SET search_path = app", "/* c */ set role app", "RESET ALL", "SELECT pg_catalog.set_config('search_path', '', false)"]
+        {
+            assert!(sets_session(sql), "{sql}");
+        }
+        for sql in [
+            "SET LOCAL search_path = app",
+            "SET CONSTRAINTS ALL DEFERRED",
+            "SELECT 'set_config'",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = app AS 'SELECT 1'",
+            "ALTER ROLE app SET search_path = app",
+        ] {
+            assert!(!sets_session(sql), "{sql}");
+        }
     }
 
     #[test]

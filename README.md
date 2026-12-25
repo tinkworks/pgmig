@@ -64,7 +64,8 @@ to = ["exec:python manage.py dump_schema", "extra.sql"]
 - Merged sources (SQL files, migration directories and commands, not databases) run in the order given
   in one shadow database, so a later one can refer to what an earlier one made; an object two of them
   make is an error. A file that several of them name or import runs once. `SET search_path` and other
-  session settings do not carry over to the next source.
+  session settings do not carry over to the next source. So a file that has a `SET` (or `RESET`, or
+  `SELECT set_config(...)`) is refused when a later source needs it too: give each source its own.
 
 `--shadow <url>` runs SQL files in an empty real Postgres database instead of pgmem (for
 extensions pgmem doesn't have).
