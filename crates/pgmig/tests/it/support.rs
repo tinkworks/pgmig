@@ -118,12 +118,12 @@ fn a_test_database_has_no_sessions_left_when_it_is_dropped() {
         return;
     };
     let db = TestDb::new();
-    let Keep::Postgres { name, .. } = &db.keep else { panic!("not a Postgres database") };
-    let _open = [db.connect(), db.connect()];
+    let mut open = [db.connect(), db.connect()];
+    let name = open[0].query("SELECT current_database()").expect("name").remove(0).remove(0).expect("a database name");
     let mut admin = Conn::connect(&admin).expect("connect");
     let sessions =
         |admin: &mut Conn| admin.query(&format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}'")).expect("count");
     assert_eq!(sessions(&mut admin), [[Some("2".to_owned())]]);
-    end_sessions(&mut admin, name);
+    end_sessions(&mut admin, &name);
     assert_eq!(sessions(&mut admin), [[Some("0".to_owned())]]);
 }
