@@ -23,6 +23,7 @@ mod remote;
 mod rename_hints;
 mod rollout;
 mod saved_plan;
+mod schema_lint;
 mod schema_views;
 #[cfg(unix)]
 mod sources;

@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{
-    Conn, Error, Loaded, MigrationDir, Model, Result, ShadowSpec, Source, exec_file, files, hints, inspect, open_checked, replay_into,
+    Conn, Error, Loaded, MigrationDir, Model, Result, ShadowSpec, Source, exec_file_stepwise, files, hints, inspect, open_checked,
+    replay_stepwise,
 };
 
 /// What [`Source::parse`] takes for a command: `exec:python manage.py dump_schema`.
@@ -30,6 +31,9 @@ pub(crate) const EXEC_PREFIX: &str = "exec:";
 
 /// Undoes what a part of a merged source set for its session (`SET search_path`, `SET ROLE`).
 const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL";
+
+/// Called after each statement of a source with its file and its index there.
+pub(crate) type AfterStatement<'a> = dyn FnMut(&mut Conn, &Path, &pgmig_sql::File, usize) -> Result<()> + 'a;
 
 /// A source read from disk (or a command's output), not yet executed.
 pub(crate) enum Prepared {
@@ -80,6 +84,12 @@ impl Prepared {
 
     /// Connect to the database, or execute the parts in a fresh shadow database.
     pub(crate) fn load(&self, shadow: &ShadowSpec) -> Result<Loaded> {
+        self.load_stepwise(shadow, &mut |_, _, _, _| Ok(()))
+    }
+
+    /// [`Prepared::load`], calling `after` with the file and the index of each statement of the parts
+    /// that ran, inside the statement's transaction when it has one.
+    pub(crate) fn load_stepwise(&self, shadow: &ShadowSpec, after: &mut AfterStatement<'_>) -> Result<Loaded> {
         let parts = match self {
             Prepared::Database(dsn) => return Ok(Loaded::Database(Conn::connect(dsn)?)),
             Prepared::Shadow(parts) => parts,
@@ -92,10 +102,10 @@ impl Prepared {
             match part {
                 Part::Files(files) => {
                     for f in files {
-                        exec_file(sh.conn(), &f.path, &f.file)?;
+                        exec_file_stepwise(sh.conn(), &f.path, &f.file, &mut |conn, index| after(conn, &f.path, &f.file, index))?;
                     }
                 }
-                Part::Migrations(dir) => replay_into(sh.conn(), dir)?,
+                Part::Migrations(dir) => replay_stepwise(sh.conn(), dir, after)?,
             }
         }
         Ok(Loaded::Shadow(sh))
