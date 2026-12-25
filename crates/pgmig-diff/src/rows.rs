@@ -1,0 +1,467 @@
+//! Reference data: the rows of small lookup tables, declared in the desired state.
+//!
+//! `-- pgmig:data <mode> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]` says that the
+//! rows the desired-state SQL inserts into a table are part of the desired state. The SQL is only
+//! executed, never parsed: the rows are read back from the shadow database and compared, as text the
+//! server printed, with the rows of the current state.
+//!
+//! # Modes
+//!
+//! - `insert`: rows whose key the table lacks are inserted ([`Change::InsertRows`]); nothing else changes;
+//! - `upsert`: also, rows that differ are updated ([`Change::UpdateRow`]);
+//! - `sync`: also, rows whose key is not declared are deleted ([`Change::DeleteRows`]).
+//!
+//! Rows are matched by the key: the primary key, or the columns after `key`. The columns compared and
+//! written are all but the generated ones, or the key and the listed ones; a column left out takes
+//! its default in a new row and is never compared.
+//!
+//! # Order
+//!
+//! Tables go after the declared tables their foreign keys reference. In a table no foreign key
+//! references, rows are deleted, then updated, then inserted, so a unique value can move from one
+//! row to another. Deleting from a referenced table first could fail, or cascade to rows that are about
+//! to reference another row: there, rows are inserted, then updated, and deleted once every table has
+//! its new rows, referencing tables first. The planner keeps this order (see `pgmig_plan`).
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use pgmig_model::{Column, ConstraintKind, Generated, Model, QualName, Table, quote_ident};
+use serde::{Deserialize, Serialize};
+
+use crate::Change;
+use crate::rename::identifier;
+
+/// What syncing a table may do to its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataMode {
+    /// Insert missing rows.
+    Insert,
+    /// Insert missing rows and update those that differ.
+    Upsert,
+    /// Insert, update, and delete rows that are not declared.
+    Sync,
+}
+
+/// A parsed `-- pgmig:data` directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataSync {
+    pub mode: DataMode,
+    pub table: QualName,
+    /// The columns to sync besides the key; empty for all of them.
+    pub columns: Vec<String>,
+    /// The columns that identify a row; empty for the primary key.
+    pub key: Vec<String>,
+}
+
+/// A column and its value in the server's text form; `None` is NULL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnValue {
+    pub column: String,
+    pub value: Option<String>,
+}
+
+/// A row in the server's text form; `None` is NULL.
+pub type Row = Vec<Option<String>>;
+
+/// Rows read from a table, with the names of their columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Row>,
+}
+
+/// The rows a table is to have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantedRows {
+    pub mode: DataMode,
+    pub table: QualName,
+    /// The key columns, among the columns of `rows`.
+    pub key: Vec<String>,
+    /// A column of `rows` is `GENERATED ALWAYS AS IDENTITY`: inserting a value needs `OVERRIDING
+    /// SYSTEM VALUE`.
+    pub overriding: bool,
+    pub rows: Rows,
+}
+
+const USAGE: &str = "expected `data <insert|upsert|sync> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]`";
+
+/// Parse the arguments of a `-- pgmig:data` directive. The error says what is wrong with them.
+pub fn parse(args: &str) -> Result<DataSync, String> {
+    let args = args.trim();
+    let (mode, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let mode = match mode.to_ascii_lowercase().as_str() {
+        "insert" => DataMode::Insert,
+        "upsert" => DataMode::Upsert,
+        "sync" => DataMode::Sync,
+        "" => return Err(USAGE.to_owned()),
+        other => return Err(format!("unknown mode `{other}`; {USAGE}")),
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    let (schema, rest) = identifier(rest)?;
+    let Some(rest) = rest.strip_prefix('.') else {
+        return Err(format!("the table must be <schema>.<table>, not `{schema}`"));
+    };
+    let (name, rest) = identifier(rest)?;
+    let (columns, rest) = column_list(rest)?.unwrap_or((Vec::new(), rest));
+    let mut rest = rest.trim_start();
+    let mut key = Vec::new();
+    if let Some(after) = rest.get(..3).filter(|k| k.eq_ignore_ascii_case("key")).map(|_| &rest[3..]) {
+        (key, rest) = column_list(after)?.ok_or("expected `key (<column>, ...)`")?;
+    }
+    if let Some(extra) = rest.split_whitespace().next() {
+        return Err(format!("unexpected `{extra}`; {USAGE}"));
+    }
+    Ok(DataSync { mode, table: QualName::new(schema, name), columns, key })
+}
+
+/// `(a, b)` at the start of `s`, and the rest; `None` when `s` does not start with a parenthesis.
+fn column_list(s: &str) -> Result<Option<(Vec<String>, &str)>, String> {
+    let Some(mut rest) = s.trim_start().strip_prefix('(') else { return Ok(None) };
+    let mut out = Vec::new();
+    loop {
+        let (column, after) = identifier(rest.trim_start())?;
+        if out.contains(&column) {
+            return Err(format!("column {} is listed twice", quote_ident(&column)));
+        }
+        out.push(column);
+        let after = after.trim_start();
+        if let Some(next) = after.strip_prefix(',') {
+            rest = next;
+        } else if let Some(end) = after.strip_prefix(')') {
+            return Ok(Some((out, end)));
+        } else {
+            return Err("expected `,` or `)` in the list of columns".to_owned());
+        }
+    }
+}
+
+impl DataSync {
+    /// The columns to read from `table`, the declared table in the desired state, and which of them
+    /// are the key: [`WantedRows`] without its rows' values. The error says why it cannot be synced.
+    pub fn resolve(&self, table: &Table) -> Result<WantedRows, String> {
+        if let Some(p) = &table.partition_of {
+            return Err(format!("{} is a partition: name the partitioned table {}", table.name, p.parent));
+        }
+        let key = if self.key.is_empty() {
+            let primary = table.constraints.iter().find(|c| c.kind == ConstraintKind::PrimaryKey);
+            primary.map(|c| c.columns.clone()).ok_or_else(|| {
+                format!("table {} has no primary key: name the columns that identify a row with `key (<column>, ...)`", table.name)
+            })?
+        } else {
+            self.key.clone()
+        };
+        for c in self.columns.iter().chain(&key) {
+            match table.columns.iter().find(|t| t.name == *c) {
+                None => return Err(format!("table {} has no column {}", table.name, quote_ident(c))),
+                Some(t) if t.generated.is_some() => {
+                    return Err(format!("column {} is generated from other columns, so it cannot be synced", quote_ident(c)));
+                }
+                Some(_) => {}
+            }
+        }
+        let synced =
+            |c: &&Column| c.generated.is_none() && (self.columns.is_empty() || self.columns.contains(&c.name) || key.contains(&c.name));
+        let columns: Vec<&Column> = table.columns.iter().filter(synced).collect();
+        if self.columns.is_empty()
+            && let Some((c, default)) = columns.iter().find_map(|c| Some((c, c.default.as_ref().filter(|d| varies(d))?)))
+        {
+            return Err(format!(
+                "column {}'s default `{default}` may give another value each time the desired state is loaded, so its rows would never \
+                 be in sync: list the columns to sync after the table",
+                quote_ident(&c.name)
+            ));
+        }
+        Ok(WantedRows {
+            mode: self.mode,
+            table: table.name.clone(),
+            key,
+            overriding: columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always)),
+            rows: Rows { columns: columns.into_iter().map(|c| c.name.clone()).collect(), rows: Vec::new() },
+        })
+    }
+}
+
+/// Whether a column default may not be a constant: it calls a function other than `nextval` (which
+/// counts alike in every fresh shadow database), or is one of the keywords that act as a call.
+fn varies(default: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "CURRENT_CATALOG",
+        "CURRENT_DATE",
+        "CURRENT_ROLE",
+        "CURRENT_SCHEMA",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_USER",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        "SESSION_USER",
+        "USER",
+    ];
+    // A type's modifier, as in `(0)::numeric(10,2)`, is not a call.
+    const TYPES: &[&str] = &["BIT", "BPCHAR", "CHARACTER", "INTERVAL", "NUMERIC", "TIME", "TIMESTAMP", "VARCHAR", "VARYING"];
+    let tokens = pgmig_sql::tokens(default);
+    tokens.iter().enumerate().any(|(i, t)| {
+        let name = t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '"');
+        let called = tokens.get(i + 1).is_some_and(|n| n == "(");
+        KEYWORDS.contains(&t.as_str()) || (name && called && t != "NEXTVAL" && !TYPES.contains(&t.as_str()))
+    })
+}
+
+/// The changes that give each table its wanted rows. `current` holds the current rows by the name
+/// the desired state has for the table and its columns (a table it lacks has none), and `model` is the
+/// desired state, whose foreign keys order the tables. The error names the table's index in `wanted`.
+pub fn diff_rows(wanted: &[WantedRows], current: &BTreeMap<QualName, Rows>, model: &Model) -> Result<Vec<Change>, (usize, String)> {
+    let mut out = Vec::new();
+    let mut late = Vec::new();
+    for i in referenced_first(wanted, model) {
+        let w = &wanted[i];
+        let none = Rows::default();
+        let TableRows { insert, update, delete } = table_rows(w, current.get(&w.table).unwrap_or(&none)).map_err(|message| (i, message))?;
+        if is_referenced(model, &w.table) {
+            out.extend(insert);
+            out.extend(update);
+            late.extend(delete);
+        } else {
+            out.extend(delete);
+            out.extend(update);
+            out.extend(insert);
+        }
+    }
+    out.extend(late.into_iter().rev());
+    Ok(out)
+}
+
+fn is_referenced(model: &Model, table: &QualName) -> bool {
+    model.tables.values().flat_map(|t| &t.constraints).any(|c| c.references.as_ref().is_some_and(|r| r.table == *table))
+}
+
+/// The indexes of `wanted`, each after those its table's foreign keys reference; the order they were
+/// declared in otherwise, and among tables that reference each other.
+fn referenced_first(wanted: &[WantedRows], model: &Model) -> Vec<usize> {
+    let references = |i: usize, j: usize| {
+        let table = model.tables.get(&wanted[i].table);
+        i != j && table.is_some_and(|t| t.constraints.iter().any(|c| c.references.as_ref().is_some_and(|r| r.table == wanted[j].table)))
+    };
+    let mut left: Vec<usize> = (0..wanted.len()).collect();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let next = left.iter().position(|&i| !left.iter().any(|&j| references(i, j))).unwrap_or(0);
+        out.push(left.remove(next));
+    }
+    out
+}
+
+/// The changes of one table.
+struct TableRows {
+    insert: Option<Change>,
+    update: Vec<Change>,
+    delete: Option<Change>,
+}
+
+fn table_rows(w: &WantedRows, current: &Rows) -> Result<TableRows, String> {
+    let at = |rows: &Rows, column: &String| rows.columns.iter().position(|c| c == column);
+    let missing_key = |c: &String| format!("the current table {} has rows but no key column {}", w.table, quote_ident(c));
+    let wanted_key: Vec<usize> = w.key.iter().map(|c| at(&w.rows, c).ok_or_else(|| missing_key(c))).collect::<Result<_, _>>()?;
+    let current_key: Vec<usize> = if current.rows.is_empty() {
+        Vec::new()
+    } else {
+        w.key.iter().map(|c| at(current, c).ok_or_else(|| missing_key(c))).collect::<Result<_, _>>()?
+    };
+    let key_of = |row: &Row, columns: &[usize]| -> Row { columns.iter().map(|&i| row[i].clone()).collect() };
+    let names = w.key.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+
+    let mut have: BTreeMap<Row, &Row> = BTreeMap::new();
+    // Rows with a NULL in their key match no declared row, and NULLs do not make two of them equal.
+    let mut unmatched: BTreeSet<Row> = BTreeSet::new();
+    for row in &current.rows {
+        let key = key_of(row, &current_key);
+        if key.contains(&None) {
+            unmatched.insert(key);
+        } else if have.insert(key, row).is_some() {
+            return Err(format!("the current table {} has two rows with the same key ({names})", w.table));
+        }
+    }
+
+    let mut rows: Vec<(Row, &Row)> = w.rows.rows.iter().map(|r| (key_of(r, &wanted_key), r)).collect();
+    if rows.iter().any(|(key, _)| key.contains(&None)) {
+        return Err(format!("a declared row of {} has a NULL in its key ({names})", w.table));
+    }
+    rows.sort_by(|(a, _), (b, _)| compare_keys(a, b));
+    if rows.windows(2).any(|p| p[0].0 == p[1].0) {
+        return Err(format!("two declared rows of {} have the same key ({names})", w.table));
+    }
+
+    // Where each column is in the current rows; a column the plan adds is nowhere, so it is set.
+    let places: Vec<Option<usize>> = w.rows.columns.iter().map(|c| at(current, c)).collect();
+    let mut insert = Vec::new();
+    let mut update = Vec::new();
+    for (key, row) in rows {
+        let Some(old) = have.remove(&key) else {
+            insert.push(row.clone());
+            continue;
+        };
+        let differs = |i: &usize| places[*i].is_none_or(|p| old[p] != row[*i]);
+        let set: Vec<ColumnValue> =
+            (0..row.len()).filter(differs).map(|i| ColumnValue { column: w.rows.columns[i].clone(), value: row[i].clone() }).collect();
+        if w.mode != DataMode::Insert && !set.is_empty() {
+            let key = w.key.iter().cloned().zip(key).map(|(column, value)| ColumnValue { column, value }).collect();
+            update.push(Change::UpdateRow { table: w.table.clone(), key, set });
+        }
+    }
+    let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
+    delete.sort_by(compare_keys);
+    Ok(TableRows {
+        insert: (!insert.is_empty()).then(|| Change::InsertRows {
+            table: w.table.clone(),
+            columns: w.rows.columns.clone(),
+            rows: insert,
+            overriding: w.overriding,
+        }),
+        update,
+        delete: (!delete.is_empty()).then(|| Change::DeleteRows { table: w.table.clone(), columns: w.key.clone(), keys: delete }),
+    })
+}
+
+/// An order for a plan's rows that does not depend on the server's collations: integers by value,
+/// before other text by its bytes.
+#[allow(clippy::ptr_arg)]
+fn compare_keys(a: &Row, b: &Row) -> Ordering {
+    let value = |v: &Option<String>| (v.as_ref().and_then(|v| v.parse::<i128>().ok()).map_or((1, 0), |n| (0, n)), v.clone());
+    a.iter().map(value).cmp(b.iter().map(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(name: &str) -> QualName {
+        QualName::new("public", name)
+    }
+
+    fn row(values: &[&str]) -> Row {
+        values.iter().map(|v| (*v != "NULL").then(|| (*v).to_owned())).collect()
+    }
+
+    fn rows(columns: &[&str], values: &[&[&str]]) -> Rows {
+        Rows { columns: columns.iter().map(|c| (*c).to_owned()).collect(), rows: values.iter().map(|r| row(r)).collect() }
+    }
+
+    fn wanted(mode: DataMode, values: &[&[&str]]) -> WantedRows {
+        WantedRows { mode, table: q("t"), key: vec!["id".into()], overriding: false, rows: rows(&["id", "name"], values) }
+    }
+
+    fn changes(w: &WantedRows, current: Rows) -> Result<Vec<Change>, String> {
+        diff_rows(std::slice::from_ref(w), &BTreeMap::from([(q("t"), current)]), &Model::default()).map_err(|(i, m)| {
+            assert_eq!(i, 0);
+            m
+        })
+    }
+
+    #[test]
+    fn parses_the_directive() {
+        let full = parse("Sync App.\"Odd t\" (name, \"Sort\") KEY (code, region)").expect("parse");
+        assert_eq!(full.mode, DataMode::Sync);
+        assert_eq!(full.table, QualName::new("app", "Odd t"));
+        assert_eq!(full.columns, ["name", "Sort"]);
+        assert_eq!(full.key, ["code", "region"]);
+        let bare = parse("insert public.t").expect("parse");
+        assert!(bare.columns.is_empty() && bare.key.is_empty() && bare.mode == DataMode::Insert);
+        assert_eq!(parse("upsert public.t(a)key(b)").expect("no spaces").key, ["b"]);
+    }
+
+    #[test]
+    fn malformed_directives_say_what_is_wrong() {
+        for (args, want) in [
+            ("", "expected `data <insert|upsert|sync>"),
+            ("replace public.t", "unknown mode `replace`"),
+            ("sync", "expected `data <insert|upsert|sync>"),
+            ("sync t", "must be <schema>.<table>, not `t`"),
+            ("sync public.t (a, a)", "column a is listed twice"),
+            ("sync public.t (a b)", "expected `,` or `)`"),
+            ("sync public.t ()", "expected a name, found `)`"),
+            ("sync public.t key", "expected `key (<column>, ...)`"),
+            ("sync public.t é", "unexpected `é`"),
+            ("sync public.t (a) keys (b)", "expected `key"),
+        ] {
+            let e = parse(args).expect_err(args);
+            assert!(e.contains(want), "{args}: {e}");
+        }
+    }
+
+    #[test]
+    fn modes_differ_in_what_they_change() {
+        let current = || rows(&["id", "name"], &[&["1", "old"], &["3", "gone"]]);
+        let kinds = |mode| -> Vec<&str> {
+            let w = wanted(mode, &[&["1", "new"], &["2", "two"]]);
+            changes(&w, current()).expect("diff").iter().map(|c| c.kind().as_str()).collect()
+        };
+        assert_eq!(kinds(DataMode::Insert), ["insert_rows"]);
+        assert_eq!(kinds(DataMode::Upsert), ["update_row", "insert_rows"]);
+        assert_eq!(kinds(DataMode::Sync), ["delete_rows", "update_row", "insert_rows"]);
+    }
+
+    #[test]
+    fn equal_rows_are_no_change_whatever_the_column_order() {
+        let w = wanted(DataMode::Sync, &[&["1", "NULL"], &["2", ""]]);
+        assert_eq!(changes(&w, rows(&["name", "extra", "id"], &[&["", "x", "2"], &["NULL", "y", "1"]])), Ok(vec![]));
+        // NULL and the empty string differ.
+        assert_eq!(changes(&w, rows(&["id", "name"], &[&["1", ""], &["2", "NULL"]])).expect("diff").len(), 2);
+    }
+
+    #[test]
+    fn a_column_the_table_lacks_is_set() {
+        let w = wanted(DataMode::Upsert, &[&["1", "one"]]);
+        let set = vec![ColumnValue { column: "name".into(), value: Some("one".into()) }];
+        let key = vec![ColumnValue { column: "id".into(), value: Some("1".into()) }];
+        assert_eq!(changes(&w, rows(&["id"], &[&["1"]])), Ok(vec![Change::UpdateRow { table: q("t"), key, set }]));
+        let e = changes(&w, rows(&["name"], &[&["one"]])).expect_err("no key");
+        assert!(e.contains("has rows but no key column id"), "{e}");
+        assert_eq!(changes(&w, rows(&["name"], &[])).expect("empty table").len(), 1);
+    }
+
+    #[test]
+    fn keys_must_identify_a_row() {
+        let twice = wanted(DataMode::Sync, &[&["1", "a"], &["1", "b"]]);
+        assert!(changes(&twice, Rows::default()).expect_err("declared").contains("two declared rows of public.t have the same key (id)"));
+        let null = wanted(DataMode::Sync, &[&["NULL", "a"]]);
+        assert!(changes(&null, Rows::default()).expect_err("null").contains("has a NULL in its key"));
+        let one = wanted(DataMode::Sync, &[&["1", "a"]]);
+        let e = changes(&one, rows(&["id", "name"], &[&["1", "a"], &["1", "b"]])).expect_err("current");
+        assert!(e.contains("the current table public.t has two rows with the same key"), "{e}");
+        // Undeclared rows without a key are deleted once, by IS NULL.
+        let got = changes(&one, rows(&["id", "name"], &[&["1", "a"], &["NULL", "b"], &["NULL", "c"]])).expect("diff");
+        assert_eq!(got, [Change::DeleteRows { table: q("t"), columns: vec!["id".into()], keys: vec![vec![None]] }]);
+    }
+
+    #[test]
+    fn rows_are_ordered_by_key_with_integers_by_value() {
+        let w = wanted(DataMode::Insert, &[&["b", ""], &["10", ""], &["B", ""], &["9", ""], &["-1", ""]]);
+        let got = changes(&w, Rows::default()).expect("diff");
+        let [Change::InsertRows { rows, .. }] = got.as_slice() else { panic!("{got:?}") };
+        let keys: Vec<&str> = rows.iter().map(|r| r[0].as_deref().unwrap_or("")).collect();
+        assert_eq!(keys, ["-1", "9", "10", "B", "b"]);
+    }
+
+    #[test]
+    fn defaults_that_vary() {
+        for d in ["now()", "CURRENT_TIMESTAMP", "gen_random_uuid()", "(random() * (10)::double precision)", "app.\"F\"()"] {
+            assert!(varies(d), "{d}");
+        }
+        for d in [
+            "0",
+            "'now()'::text",
+            "(0)::numeric(10,2)",
+            "'a'::character varying(3)",
+            "nextval('t_id_seq'::regclass)",
+            "true",
+            "'{}'::jsonb",
+        ] {
+            assert!(!varies(d), "{d}");
+        }
+    }
+}

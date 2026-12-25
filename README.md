@@ -271,6 +271,49 @@ pgmig does not model that a copied statement needs (a default calling a function
 extension) fails with error code `rename_hint` and the statement that failed. Remove the hint then,
 or rename the object by hand.
 
+### Reference data: `-- pgmig:data`
+
+Rows are data, and pgmig leaves them alone. For a small lookup table whose rows belong to the schema, say so
+in a desired-state SQL file and insert them there:
+
+```sql
+-- pgmig:data sync public.statuses
+CREATE TABLE statuses (code text PRIMARY KEY, label text NOT NULL);
+INSERT INTO statuses VALUES ('open', 'Open'), ('closed', 'Closed');
+```
+
+`schema diff`, `schema apply`, `schema plan` and `migrate diff` then plan the `INSERT`, `UPDATE` and `DELETE`
+statements that bring the table to those rows, with the rest of the plan and in its transaction. The mode says
+how far that goes:
+
+| Mode | Missing rows | Rows that differ | Rows not declared |
+| --- | --- | --- | --- |
+| `insert` | inserted | left alone | left alone |
+| `upsert` | inserted | updated | left alone |
+| `sync` | inserted | updated | deleted |
+
+The full form is `-- pgmig:data <mode> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]`. It may stand
+anywhere in the file, once per table; names follow SQL, as in a rename hint.
+
+- Rows are matched by the primary key, or by the columns after `key`. A key must not be NULL or repeated.
+- All columns but generated ones are compared and written, or only the key and the columns listed. A column left out
+  takes its default in a new row and is never compared. List the columns when a default changes from one load
+  to the next (`now()`, `gen_random_uuid()`): without a list that is an error.
+- The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
+  are compared as the server prints them.
+- A table is synced after the declared tables its foreign keys reference. Rows of a table that foreign keys reference are
+  deleted last, once the rows that referenced them have moved on. A row something else still
+  references makes the delete fail or cascade, as the foreign key says.
+- A sequence is not moved: when rows are declared with values for a `serial` or identity column, the
+  application's next insert may take the same value. Leave the column out and use another key.
+- `--skip insert_rows`, `--skip update_row` and `--skip delete_rows` leave those changes out.
+- The whole table is read from both sides, so keep this to small tables. The plan shows the declared values: a desired
+  state with a `-- pgmig:sensitive` statement cannot declare rows.
+
+`drift check` against desired-state files reports declared rows that differ. A directive in a migration does
+nothing. `schema inspect`, fingerprints and `--verify` cover the schema only: a saved plan is not stale when only rows
+changed since, and `--verify` of `schema apply` does not run statements that change rows.
+
 ### Saved plans: `schema plan` and `schema apply --plan`
 
 `pgmig schema plan --url <db> --to <desired> --out plan.json` plans what `schema apply` would do

@@ -641,6 +641,12 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::SetComment { .. }
             | Change::CreateExtension(..)
             | Change::AlterExtension { .. } => {}
+            // A down compares two replays' schemas, which hold no rows.
+            Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } => out.push(Irreversible {
+                kind: "unknown_effect".into(),
+                object: c.object(),
+                detail: "the plan changes rows of the table".into(),
+            }),
             // The plan makes it again by running its query, which may call a function that changes rows.
             Change::DropMaterializedView(v) => out.push(Irreversible {
                 kind: "unknown_effect".into(),
@@ -1130,6 +1136,9 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::AddIdentity { .. }
             | Change::AlterIdentity { .. }
             | Change::DropIdentity { .. }
+            | Change::InsertRows { .. }
+            | Change::UpdateRow { .. }
+            | Change::DeleteRows { .. }
             | Change::CreateSequence(..)
             | Change::DropSequence(..)
             | Change::AlterSequence { .. }

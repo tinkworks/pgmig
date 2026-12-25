@@ -213,7 +213,7 @@ fn path(s: &str) -> Result<Option<(Vec<String>, &str)>, String> {
 }
 
 /// One identifier at the start of `s`, and what follows it.
-fn identifier(s: &str) -> Result<(String, &str), String> {
+pub(crate) fn identifier(s: &str) -> Result<(String, &str), String> {
     if let Some(quoted) = s.strip_prefix('"') {
         let mut out = String::new();
         let mut chars = quoted.char_indices();

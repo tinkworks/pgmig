@@ -709,6 +709,7 @@ name = "pgmig-diff"
 version = "0.2.2"
 dependencies = [
  "pgmig-model",
+ "pgmig-sql",
  "serde",
  "serde_json",
 ]

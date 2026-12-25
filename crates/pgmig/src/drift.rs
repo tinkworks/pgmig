@@ -16,7 +16,8 @@
 //!
 //! The live database and the expected state are compared as `schema diff` compares them, for the
 //! objects the options manage, under the diff policy (skipped changes are reported and are not
-//! drift). The plan turns the live database into the expected state; it will be executed, so it is
+//! drift), the rows of tables declared with `-- pgmig:data` included when the expected state is
+//! desired-state SQL. The plan turns the live database into the expected state; it will be executed, so it is
 //! always schema-qualified. Changes the planner cannot plan are listed in
 //! [`DriftCheck::unsupported`] instead of failing the command; the plan is then empty.
 
@@ -27,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::migrate_status::{StatusIssue, read_status};
 use crate::same_views::same_views_in;
 use crate::{
-    Change, Conn, MigrationDir, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView, check_no_imports,
-    diff_with_casts, inspect, migrate_apply, open_model, plan_with, split_migration,
+    Change, Conn, Desired, MigrationDir, Opened, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView,
+    check_no_imports, diff_with_casts, inspect, migrate_apply, plan_with, reference_data, split_migration,
 };
 
 /// What a live database is compared with.
@@ -94,10 +95,20 @@ pub struct DriftHistory {
 /// Only reads the target.
 pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts: &Options) -> Result<DriftCheck> {
     opts.validate()?;
-    let live_full = inspect(&mut Conn::connect(target)?)?;
+    let mut target_conn = Conn::connect(target)?;
+    let live_full = inspect(&mut target_conn)?;
     let live = opts.managed(&live_full);
+    // The declared rows of desired-state SQL are part of what is expected; migrations declare none.
+    let mut row_changes = Vec::new();
     let (history, (model, mut conn)) = match expected {
-        Expected::Source(source) => (None, open_model(source, shadow)?),
+        Expected::Source(source) => {
+            let desired = Desired::read(source)?;
+            let rows = desired.current_rows(&mut target_conn, &live_full)?;
+            let Opened { model, mut loaded, declared, .. } = desired.open(shadow)?;
+            let wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, opts)?;
+            row_changes = reference_data::changes(&wanted, rows, &[], &model)?;
+            (None, (model, loaded))
+        }
         Expected::Applied(dir) => {
             let (history, mut sh) = replay_applied(target, dir, shadow, &opts.revisions_schema)?;
             let model = inspect(sh.conn())?;
@@ -107,7 +118,9 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
     let same = same_views_in(conn.read_from(), &live_full, &model, &opts.managed(&model), shadow)?;
     let model = same.to;
     let names = opts.qualified_plan_options();
-    let (changes, skipped) = opts.apply_policy(&diff_with_casts(&live, &model, conn.conn()), &names);
+    let mut changes = diff_with_casts(&live, &model, conn.conn());
+    changes.extend(row_changes);
+    let (changes, skipped) = opts.apply_policy(&changes, &names);
     drop(conn);
     let (plan, unsupported) = match plan_with(&changes, &names) {
         Ok(plan) => (plan, Vec::new()),

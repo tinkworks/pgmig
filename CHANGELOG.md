@@ -12,6 +12,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Reference data (SRC-12, #84): `-- pgmig:data <insert|upsert|sync> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]`
+  in a desired-state SQL file makes the rows the file inserts into the table part of the desired state.
+  `schema diff`, `schema apply`, `schema plan` and `migrate diff` plan the rows to insert, with `upsert` also
+  to update, and with `sync` also to delete; `drift check` against files reports them. The new change kinds
+  are `insert_rows`, `update_row` and `delete_rows`. Tables without a directive are not read. `--verify` of
+  `schema apply` no longer runs `INSERT`, `UPDATE` and `DELETE` statements of the plan, since its copy has no
+  rows. Library: `declared_data`, `reference_data_changes`, `pgmig_diff::rows`.
 - `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
   format: a line for each column of a table, other statements on one line or with a line for each clause,
   keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays

@@ -25,6 +25,7 @@ pub mod migrate_apply;
 pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
+mod reference_data;
 pub mod same_views;
 pub mod saved_plan;
 mod schema_fmt;
@@ -64,7 +65,8 @@ pub use pgmig_conn::postgres;
 #[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
-    Change, ChangeKind, ColumnOrderWarning, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff, resolve, suggest,
+    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
+    resolve, suggest,
 };
 pub use pgmig_inspect::inspect;
 /// What a database's history leaves to apply, lock keys and statement hashes.
@@ -75,6 +77,8 @@ pub use pgmig_migrate::{Dir as MigrationDir, SUM_FILE, SumFile, SumLine, Validat
 pub use pgmig_model::{Model, fingerprint};
 pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
+use reference_data::CurrentRows;
+pub use reference_data::{DeclaredData, declared_data, reference_data_changes};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
 pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
@@ -731,25 +735,46 @@ impl Loaded {
 
 /// [`load_model`], keeping the connection open.
 fn open_model(source: &Source, shadow: &ShadowSpec) -> Result<(Model, Loaded)> {
-    open_model_hinted(source, shadow).map(|o| (o.model, o.loaded))
+    Prepared::new(source)?.open(shadow)
 }
 
-/// What [`open_model_hinted`] opened.
+/// A desired state read from disk, its directives checked, with nothing executed yet.
+struct Desired {
+    prepared: Prepared,
+    /// The rename hints of its files (none for a source that is not SQL files).
+    hints: Vec<hints::Hint>,
+    /// The tables whose rows its files declare (none for a source that is not SQL files).
+    declared: Vec<DeclaredData>,
+}
+
+impl Desired {
+    fn read(source: &Source) -> Result<Desired> {
+        let prepared = Prepared::new(source)?;
+        Ok(Desired { hints: prepared.hints()?, declared: prepared.declared_data()?, prepared })
+    }
+
+    /// Execute it in a fresh shadow database (or connect to the database it is).
+    fn open(self, shadow: &ShadowSpec) -> Result<Opened> {
+        let Desired { prepared, hints, declared } = self;
+        let (model, loaded) = prepared.open(shadow)?;
+        Ok(Opened { model, loaded, hints, declared, prepared })
+    }
+
+    /// The current rows of the declared tables, from the database `conn` with model `current`.
+    fn current_rows(&self, conn: &mut Conn, current: &Model) -> Result<CurrentRows> {
+        reference_data::read_current(conn, current, &self.declared, self.hints.iter().map(|h| &h.rename))
+    }
+}
+
+/// What [`Desired::open`] opened.
 struct Opened {
     model: Model,
     loaded: Loaded,
     /// The rename hints of its files, checked before anything ran.
     hints: Vec<hints::Hint>,
+    declared: Vec<DeclaredData>,
     /// The source as read, to execute again without reading it (or running its commands) again.
     prepared: Prepared,
-}
-
-/// [`open_model`], and the rename hints of the files (none for a source that is not SQL files).
-fn open_model_hinted(source: &Source, shadow: &ShadowSpec) -> Result<Opened> {
-    let prepared = Prepared::new(source)?;
-    let hints = prepared.hints()?;
-    let (model, loaded) = prepared.open(shadow)?;
-    Ok(Opened { model, loaded, hints, prepared })
 }
 
 /// Execute a split file's statements one at a time, so an error points at its statement in `path`.
@@ -1136,20 +1161,24 @@ fn migrate_diff_at(
     }
     // A directory that does not exist yet is an empty one; it is created when a file is written.
     let (lock, existing) = open_locked(dir)?;
+    let to = Desired::read(to)?;
     // The replay's shadow is wiped (dropped) before `to`'s opens: a real Postgres shadow must start
     // empty. Verification starts from a fork of the replayed state so it does not replay it again.
-    let (current, a, verify_shadow) = {
+    let (current, a, rows, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
         let full = inspect(sh.conn())?;
         let a = opts.managed(&full);
+        let rows = to.current_rows(sh.conn(), &full)?;
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
-        (clean::with_needs(&full, &a), a, verify_shadow)
+        (clean::with_needs(&full, &a), a, rows, verify_shadow)
     };
-    let Opened { model: full, loaded, hints, prepared } = open_model_hinted(to, shadow)?;
+    let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
+    let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);
     let names = opts.qualified_plan_options();
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
-    let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
+    let mut found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
+    found.changes.extend(reference_data::changes(&wanted, rows, &found.changes, &full)?);
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
     let plan = plan_with(&changes, &names)?;
@@ -1436,9 +1465,14 @@ pub fn schema_validate(source: &Source, shadow: &ShadowSpec) -> Result<()> {
     if let Source::Database(_) = source {
         return Err(Error::NotSql);
     }
-    let prepared = Prepared::new(source)?;
-    prepared.hints()?;
-    prepared.load(shadow).map(drop)
+    let desired = Desired::read(source)?;
+    if desired.declared.is_empty() {
+        return desired.prepared.load(shadow).map(drop);
+    }
+    // Declared rows are checked as a diff with an empty database would.
+    let Opened { model, mut loaded, declared, .. } = desired.open(shadow)?;
+    let wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, &Options::default())?;
+    reference_data::changes(&wanted, CurrentRows::default(), &[], &model).map(drop)
 }
 
 /// `schema diff`: the plan that turns `from` into `to`, for the objects `opts` manages, without the
@@ -1480,23 +1514,45 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
+    let from = Prepared::new(from)?;
+    let to = Desired::read(to)?;
     // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
-    let from_model = load_model(from, shadow)?;
-    diff_from_model(from_model, to, shadow, opts, names)
+    let (from_model, rows) = {
+        let (model, mut loaded) = from.open(shadow)?;
+        let rows = to.current_rows(loaded.conn(), &model)?;
+        (model, rows)
+    };
+    diff_from_model(from_model, rows, to, shadow, opts, names)
 }
 
-/// [`diff_sources`] with `from`'s model already loaded (from a database on the caller's
-/// connection, say), so no source is opened for it.
-fn diff_from_model(from_model: Model, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
+/// [`diff_sources`] from the database on the caller's connection, which is only read.
+fn diff_from_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
+    let to = Desired::read(to)?;
+    let from_model = inspect(conn)?;
+    let rows = to.current_rows(conn, &from_model)?;
+    diff_from_model(from_model, rows, to, shadow, opts, names)
+}
+
+/// [`diff_sources`] with `from`'s model, and its rows of the tables `to` declares, already read.
+fn diff_from_model(
+    from_model: Model,
+    rows: CurrentRows,
+    to: Desired,
+    shadow: &ShadowSpec,
+    opts: &Options,
+    names: &PlanOptions,
+) -> Result<Diffed> {
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
-    let Opened { model: full, loaded, hints, prepared } = open_model_hinted(to, shadow)?;
+    let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
+    let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);
     let from_fingerprint = pgmig_model::fingerprint(&a);
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
-    let found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
+    let mut found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
+    found.changes.extend(reference_data::changes(&wanted, rows, &found.changes, &full)?);
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     let plan = plan_with(&changes, names)?;
     let renames = hints.into_iter().map(|h| h.rename).collect();
@@ -1592,9 +1648,7 @@ pub fn schema_plan_apply_conn(conn: &mut Conn, desired: &Source, shadow: &Shadow
 
 /// [`schema_plan_apply_conn`], with the changes the plan makes and those it skips.
 fn plan_apply_changes_conn(conn: &mut Conn, desired: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<Diffed> {
-    opts.validate()?;
-    let from_model = inspect(conn)?;
-    diff_from_model(from_model, desired, shadow, opts, &opts.qualified_plan_options())
+    diff_from_conn(conn, desired, shadow, opts, &opts.qualified_plan_options())
 }
 
 /// [`schema_diff`] with `from` held by a connection the caller built ([`Conn::from_client`]): it
@@ -1604,9 +1658,7 @@ fn plan_apply_changes_conn(conn: &mut Conn, desired: &Source, shadow: &ShadowSpe
 /// direct URL) can move between backends: inspection sets the session's `search_path`, and queries
 /// landing elsewhere would silently yield an unqualified model.
 pub fn schema_diff_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<Plan> {
-    opts.validate()?;
-    let from_model = inspect(conn)?;
-    diff_from_model(from_model, to, shadow, opts, &opts.plan_options()).map(|d| d.plan)
+    diff_from_conn(conn, to, shadow, opts, &opts.plan_options()).map(|d| d.plan)
 }
 
 /// `schema apply --verify`: check that `plan` (as planned or edited), applied in a fresh shadow
@@ -1619,7 +1671,7 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let full = without_schema(&inspect(&mut conn)?, &opts.revisions_schema);
     drop(conn);
     let current = clean::with_needs(&full, &opts.managed(&full));
-    let Opened { model: to, hints, .. } = open_model_hinted(desired, shadow)?;
+    let Opened { model: to, hints, .. } = Desired::read(desired)?.open(shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
 }

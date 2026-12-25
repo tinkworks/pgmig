@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 pgmig-model = { workspace = true }
+pgmig-sql = { workspace = true }
 serde = { workspace = true }
 
 [lints]
