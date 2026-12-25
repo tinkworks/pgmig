@@ -1588,6 +1588,10 @@ pub fn migrate_validate(req: &MigrateValidateRequest) -> Result<MigrateValidateR
 /// `migrate lint` over files in memory: the report the command gives for a directory holding them.
 /// Like it, this does not check the sum file, and a statement that fails in the shadow database is an
 /// error.
+///
+/// Linting runs the migrations' SQL, and in pgmem that is this process: `COPY` reads and writes its
+/// files, and nothing limits a statement's time or memory. Lint files you don't trust, such as a
+/// stranger's pull request, only where they can do no harm.
 pub fn migrate_lint_files(req: &MigrateLintFilesRequest) -> Result<MigrateLintFilesResponse, ApiError> {
     let base = req.base.iter().flat_map(|b| &b.files);
     if let Some((name, _)) = req.files.iter().chain(base).find(|(name, _)| name.contains('/')) {
