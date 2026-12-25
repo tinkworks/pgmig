@@ -27,8 +27,10 @@ pub mod migrate_maintain;
 pub mod migrate_status;
 pub mod same_views;
 pub mod saved_plan;
+mod schema_diagram;
 mod schema_fmt;
 mod schema_migrations;
+mod schema_stats;
 mod source;
 pub mod verify;
 
@@ -76,10 +78,13 @@ pub use pgmig_model::{Model, fingerprint};
 /// What each kind of planned step locks, rewrites and scans.
 pub use pgmig_plan::locks;
 pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with, plan_with_kinds};
+pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as PolicyViolation, statement_rules};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+pub use schema_diagram::{DiagramSyntax, schema_diagram};
 pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
+pub use schema_stats::{IndexSize, ObjectCount, SchemaStats, Sizes, TableSize, schema_stats};
 use source::Prepared;
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
@@ -289,6 +294,9 @@ pub enum Error {
     /// [`migrate_down`]); nothing was changed.
     #[error("migrate down was not run: {}", migrate_down::blocker_messages(.blockers))]
     DownBlocked { blockers: Vec<Blocker> },
+    /// A rule of the [`StatementPolicy`] denies the statements about to run; nothing was run.
+    #[error("{}\nnothing was run", .violations.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    PolicyDenied { violations: Vec<PolicyViolation> },
     /// `--verify`: the plan, applied in a shadow database to a copy of the current state, leaves
     /// changes to make (other than those the policy skips).
     #[error("{}", verify::remaining_message(.remaining))]
@@ -1624,6 +1632,25 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let Opened { model: to, hints, .. } = open_model_hinted(desired, shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
+}
+
+/// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of
+/// this machine. Runs nothing. A rule that cannot be used is an [`Error::Options`].
+pub fn check_policy(policy: &StatementPolicy, statements: &[Judged]) -> Result<()> {
+    check_policy_at(policy, statements, SystemTime::now())
+}
+
+/// [`check_policy`] as of `now`.
+fn check_policy_at(policy: &StatementPolicy, statements: &[Judged], now: SystemTime) -> Result<()> {
+    let violations = policy.check_at(statements, now).map_err(|e| Error::Options(e.to_string()))?;
+    if violations.is_empty() { Ok(()) } else { Err(Error::PolicyDenied { violations }) }
+}
+
+/// [`check_policy`] on the statements of `plan`.
+pub fn check_plan_policy(policy: &StatementPolicy, plan: &Plan) -> Result<()> {
+    let places: Vec<String> = (1..=plan.statements.len()).map(|n| format!("statement {n}")).collect();
+    let judged: Vec<Judged> = plan.statements.iter().zip(&places).map(|(sql, place)| Judged { sql, place, sensitive: false }).collect();
+    check_policy(policy, &judged)
 }
 
 /// What [`apply`] did.

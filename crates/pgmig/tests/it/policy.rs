@@ -391,7 +391,7 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             "{name}: skipped statement planned: {:?}",
             res.plan.statements
         );
-        api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone() })
+        api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone(), policy: Default::default() })
             .unwrap_or_else(|e| panic!("{name}: apply {:?}: {e}", res.plan.statements));
         let again = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{name}: plan again: {e}"));
         assert!(again.plan.is_empty(), "{name}: left to change: {:?}", again.plan.statements);
@@ -434,7 +434,7 @@ fn a_kept_replacement_keeps_the_foreign_key_using_it() {
             "{kind}: the foreign key is dropped or added: {:?}",
             res.plan.statements
         );
-        api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone() }).expect("apply");
+        api::apply(&api::ApplyRequest { target: db.conninfo.clone(), plan: res.plan.clone(), policy: Default::default() }).expect("apply");
         let rows = db.connect().query("SELECT count(*) FROM pg_constraint WHERE conname = 'c_pid_fkey' AND contype = 'f'").expect("query");
         assert_eq!(rows[0][0].as_deref(), Some("1"), "{kind}: the foreign key is gone");
     }

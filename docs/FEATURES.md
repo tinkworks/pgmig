@@ -50,8 +50,8 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | INS-4 | Canonical schema fingerprint: a hash of the model that is identical whether computed from a live database or a shadow replay, unless the two servers print a view differently. | M2 |
 | INS-5 | `schema validate`: load the desired state into the shadow database and report errors with file and line. | M1 |
 | INS-6 | `schema fmt`: rewrite schema files in a canonical SQL format; `--check` reports the files that are not in it. | M6 |
-| INS-7 | Schema statistics (object counts, table and index sizes) in OpenMetrics format. | M7 |
-| INS-8 | Entity-relationship diagram as Mermaid or Graphviz. | M7 |
+| INS-7 | `schema stats`: schema statistics (object counts, table and index sizes) in OpenMetrics format. | M7 |
+| INS-8 | `schema diagram`: entity-relationship diagram as Mermaid or Graphviz. | M7 |
 | INS-9 | Exclude objects owned by extensions from inspection and diff. | M1 |
 
 ## 4. Diff and plan
@@ -84,7 +84,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | DEC-2 | `--dry-run`: print the plan and run pre-checks without changing anything. | M1 |
 | DEC-3 | `--auto-approve`, and a review policy that auto-approves only when lint finds nothing at or above a chosen severity. In a non-interactive shell, anything not approved by policy fails. | M2 |
 | DEC-4 | Saved plans: `schema plan` writes a plan file containing SQL plus the from- and to-fingerprints. `schema apply --plan` runs it only if the target's fingerprint still matches, so the reviewed SQL is exactly the executed SQL. | M5 |
-| DEC-5 | Pre-apply policy checks: deny or allow rules over the planned statements (for example a cap on statements, or no index builds in a time window). | M6 |
+| DEC-5 | Pre-apply policy checks: deny or allow rules over the planned statements (for example a cap on statements, or no index builds in a time window). Done: `[policy.rules.<name>]` with `deny`, `allow` or `max_statements`, limited by `between` and `days`; checked before `schema apply`, `schema clean`, `migrate apply` and `migrate down` run anything. | M6 |
 | DEC-6 | `schema clean`: drop every object in a database, with confirmation. For local use. | M2 |
 | DEC-7 | Schema lint: rules that judge the desired state itself (naming, missing primary keys, unindexed foreign keys). | M4 |
 

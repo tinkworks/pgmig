@@ -12,6 +12,20 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
+  database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
+  `api::schema_stats` and the `schema_stats` method of the C ABI.
+- `pgmig schema diagram [SOURCE ...] [--syntax mermaid|graphviz]` (INS-8, #85) prints an entity-relationship
+  diagram: tables, columns with their keys, and foreign keys with their cardinality. Library:
+  `schema_diagram`, `api::schema_diagram` and the `schema_diagram` method of the C ABI.
+- Policy rules (DEC-5, #77): `[policy.rules.<name>]` in `pgmig.toml` denies a run by its number of
+  statements (`max_statements`) or their kinds (`deny`, `allow`: `drop_*`, `build_index`, ...), always
+  or in a time window (`between`, `days`, in UTC). `schema apply`, `schema apply --plan`, `schema
+  clean`, `migrate apply` and `migrate down` check the rules before anything runs, dry runs included,
+  and refuse with the rule's `message`. Library: `StatementPolicy`, `StatementRule`, `check_policy`,
+  `check_plan_policy`, a `policy` field on `ApplyOptions`, `DownOptions`, `api::ApplyRequest` and
+  `api::ApplySavedRequest`, and `api::check_policy` (also a method of the C ABI); the new error code
+  is `policy_denied`.
 - `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
   format: a line for each column of a table, other statements on one line or with a line for each clause,
   keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays

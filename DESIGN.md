@@ -539,6 +539,12 @@ with the same advisory lock and hooks as the versioned engine). `schema plan` sa
 from- and to-fingerprints; `schema apply --plan <file>` re-inspects the target and refuses unless the
 fingerprint matches (`DEC-4`).
 
+Policy rules (`DEC-5`, `pgmig-plan`'s `statement_rules`) judge the statements about to run, not the
+changes: a plan may be edited or saved, and a migration file has no changes. A statement's kinds are
+read from its tokens, as `migrate down` does, and what is not recognized is `other`, so an `allow` rule
+fails closed. The CLI checks before it asks for approval, and `api::apply` checks again with the time
+at which it runs. `migrate apply` checks under the advisory lock, before the revisions table is made.
+
 ### Formatting
 
 `schema fmt` (`INS-6`) works on tokens, not on parsed SQL, so there is no grammar that could disagree
@@ -604,6 +610,10 @@ cascade = false
 "lock/*" = "error"
 "naming/table" = { level = "warn", pattern = "^[a-z_]+$" }
 "statement/lock-timeout" = { level = "error", deny = "ALTER TABLE *", unless_before = "SET lock_timeout*" }
+
+[policy.rules.no-index-builds-by-day]
+deny = ["build_index"]
+between = "08:00-18:00"
 ```
 
 ## Errors

@@ -81,12 +81,15 @@ fn dispatch(method: &str, params: Value) -> Result<Value, ApiError> {
         "schema_fingerprint" => call(params, api::schema_fingerprint),
         "schema_validate" => call(params, api::schema_validate),
         "schema_fmt" => call(params, api::schema_fmt),
+        "schema_stats" => call(params, api::schema_stats),
+        "schema_diagram" => call(params, api::schema_diagram),
         "schema_plan_apply" => call(params, api::schema_plan_apply),
         "schema_plan_clean" => call(params, api::schema_plan_clean),
         "edit_plan" => call(params, api::edit_plan),
         "schema_plan" => call(params, api::schema_plan),
         "schema_check_saved" => call(params, api::schema_check_saved),
         "schema_verify" => call(params, api::schema_verify),
+        "check_policy" => call(params, api::check_policy),
         "apply" => call(params, api::apply),
         "apply_saved" => call(params, api::apply_saved),
         "migrate_hash" => call(params, api::migrate_hash),
@@ -319,6 +322,8 @@ mod tests {
             "schema_fingerprint",
             "schema_validate",
             "schema_fmt",
+            "schema_stats",
+            "schema_diagram",
             "schema_plan_apply",
             "schema_plan_clean",
             "edit_plan",
@@ -344,6 +349,7 @@ mod tests {
             "migrate_down",
             "drift_check",
             "config_validate",
+            "check_policy",
         ] {
             let out = envelope(&handle_request(&format!(r#"{{"method":"{method}","params":{{}}}}"#)));
             let message = out["error"]["message"].as_str().unwrap_or_default().to_owned();

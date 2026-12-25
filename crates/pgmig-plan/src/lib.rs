@@ -258,9 +258,11 @@
 pub mod graph;
 pub mod locks;
 pub mod policy;
+pub mod statement_rules;
 
 pub use locks::{Effects, StepKind, TableLock};
 pub use policy::{Cause, Skipped, skip};
+pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, Violation};
 
 use std::collections::{BTreeMap, BTreeSet};
 
