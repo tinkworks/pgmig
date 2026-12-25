@@ -83,7 +83,7 @@ plans are verified against real Postgres with the lock table test.
 
 ## M8: Long tail
 
-- Plan profiling on real Postgres, language server. (TST-4, OUT-3)
+- Plan profiling on real Postgres, language server (done, OUT-3). (TST-4, OUT-3)
 - Range types, collations, statistics objects, casts, aggregates, foreign data wrappers, publications.
 
 ## pgmem dependencies

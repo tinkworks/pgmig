@@ -12,6 +12,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig lsp` (OUT-3, #90) is a language server on stdin and stdout: editors show the errors of `schema
+  validate`, the findings of `migrate lint` and the problems of `pgmig.toml` as diagnostics, checked at
+  the start and after each save. Commands, shadow servers and remote directories that only the config
+  file names need `--trust-workspace`.
 - `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
   `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
   tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is

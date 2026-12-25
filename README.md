@@ -695,6 +695,26 @@ Exit codes: `0` success; `1` error (including `validate` finding errors); `2` us
 do not count: a diff with only skipped changes exits `0`), and from `drift check` (always) when the
 database drifted.
 
+### `lsp`: diagnostics in an editor
+
+`pgmig lsp` is a language server on stdin and stdout, for an editor to start for SQL files. It shows the errors
+of `schema validate` (of `to`) and the findings of `migrate lint` (of `[migrations] dir`, with the levels
+of `[lint.rules]`) at their place, and what is wrong with `pgmig.toml`. In Neovim, for example:
+
+```lua
+vim.lsp.config("pgmig", { cmd = { "pgmig", "lsp" }, filetypes = { "sql", "toml" }, root_markers = { "pgmig.toml" } })
+vim.lsp.enable("pgmig")
+```
+
+- `pgmig.toml` and relative paths are looked up in the workspace folder the editor opened (its first one).
+  `pgmig lsp [SOURCE ...] --dir migrations/ --shadow <url>` works without a config file; `--config`, `--env`
+  and `--var` work as for every command.
+- The files are checked as they are on disk: at the start and after each save, not while you type. The
+  schema check stops at the first error, and so does lint at a statement that fails.
+- An editor starts the server in any directory you open. So a command (`exec:`), a shadow server or a remote
+  directory that only `pgmig.toml` names is not used, and a message says so; `--trust-workspace` allows it.
+- An error that is in no file, such as an import cycle, is shown as a message.
+
 ## Library for services
 
 `pgmig` is synchronous, and a service that already has its Postgres connection and TLS setup runs
