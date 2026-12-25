@@ -55,6 +55,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- Library: `pgmig::locks`, a table of the locks each kind of planned step takes and whether it rewrites or
+  scans a table, per Postgres major version, checked against Postgres 15 to 18 (#52). `plan_with_kinds`
+  plans like `plan_with` and also gives the kind of each statement; `locks::keeps_values` says whether a
+  column type change needs no rewrite.
 - The remaining lint rules (#76). `compat/restrictive` (off by default) reports a write of the previous
   app version that is now refused: a new `NOT NULL` or a new check. `ops/int-key-overflow` reports a new
   `integer` primary key or foreign key, `ops/column-alignment` a new table whose column order wastes
