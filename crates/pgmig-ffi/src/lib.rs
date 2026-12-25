@@ -343,6 +343,7 @@ mod tests {
             "migrate_down",
             "drift_check",
             "config_validate",
+            "check_policy",
         ] {
             let out = envelope(&handle_request(&format!(r#"{{"method":"{method}","params":{{}}}}"#)));
             let message = out["error"]["message"].as_str().unwrap_or_default().to_owned();

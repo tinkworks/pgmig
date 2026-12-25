@@ -18,9 +18,13 @@
 //! statement's word (`insert`, `do`, `reindex`), what a subcommand of `ALTER TABLE` does
 //! (`drop_column`, `add_constraint`), and `build_index` for every statement that builds an index on a
 //! table that may hold rows: `CREATE INDEX`, `REINDEX`, and a primary key, unique or exclusion
-//! constraint added to a table without `USING INDEX`. An `ALTER TABLE` with several subcommands does
-//! several things, and `allow` must cover each. What is not recognized is `other`. `*` in a rule's kind
-//! matches any run of characters (`drop_*`).
+//! constraint added to a table without `USING INDEX`. What is not recognized is `other`. `*` in a
+//! rule's kind matches any run of characters (`drop_*`).
+//!
+//! `allow` must cover each thing a statement does, by any of its names. The subcommands of an `ALTER
+//! TABLE` are a thing each, and so is the index one of them builds: `ADD COLUMN a int UNIQUE` needs
+//! `add_column` (or `alter_table`) and `build_index`. `CREATE INDEX` and `REINDEX` only build an index,
+//! so `create_index` or `reindex` covers them without `build_index`.
 //!
 //! A rule sees the statement, not its consequences: what `CASCADE` drops, what the code of a `DO`
 //! block or a function runs, or the indexes a type change rebuilds are not judged.
@@ -92,6 +96,7 @@ const OTHER_KINDS: &[&str] = &[
     "do",
     "drop_column",
     "drop_constraint",
+    "drop_owned",
     "grant",
     "insert",
     "lock",
@@ -393,9 +398,12 @@ fn classify(sql: &str) -> Vec<Vec<String>> {
         "MERGE" => one("merge"),
         "WITH" => {
             let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().filter(|w| t.iter().any(|x| x == w));
-            let writes: Vec<_> = writes.map(|w| vec![w.to_ascii_lowercase()]).collect();
+            let into = selects_into(t).then(|| vec!["create_table".to_owned()]);
+            let writes: Vec<_> = writes.map(|w| vec![w.to_ascii_lowercase()]).chain(into).collect();
             if writes.is_empty() { one("select") } else { writes }
         }
+        // `SELECT ... INTO t` is another way to write `CREATE TABLE t AS`.
+        "SELECT" if selects_into(t) => one("create_table"),
         "SELECT" | "VALUES" | "TABLE" => one("select"),
         "SET" | "RESET" => one("set"),
         "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" => one("transaction"),
@@ -406,6 +414,12 @@ fn classify(sql: &str) -> Vec<Vec<String>> {
         }
         _ => one("other"),
     }
+}
+
+/// Whether a query has the `INTO` that makes a table: not `INSERT INTO` or `MERGE INTO`, nor a name
+/// (`t.into`, `AS into`).
+fn selects_into(t: &[String]) -> bool {
+    top_level(t, |w| w == "INTO").into_iter().any(|i| i > 0 && !matches!(t[i - 1].as_str(), "INSERT" | "MERGE" | "." | "AS"))
 }
 
 /// `CREATE`, `ALTER` or `DROP`.
@@ -419,6 +433,7 @@ fn definition(verb: &str, t: &[String]) -> Vec<Vec<String>> {
         (_, None) => match rest.first().map(String::as_str) {
             Some("USER" | "GROUP") => vec![vec![kind("role")]],
             Some("ROUTINE") => vec![vec![kind("function")], vec![kind("procedure")]],
+            Some("OWNED") if verb == "DROP" => vec![vec![kind("owned")]],
             _ => vec![vec!["other".to_owned()]],
         },
         ("CREATE", Some("index")) => vec![vec![kind("index"), "build_index".to_owned()]],
@@ -460,9 +475,11 @@ fn alter_table(general: &str, t: &[String]) -> Vec<Vec<String>> {
     let ends = commas.iter().copied().chain(std::iter::once(rest.len()));
     starts
         .zip(ends)
-        .map(|(start, end)| {
-            let specific = subcommand(&rest[start..end]).into_iter().map(str::to_owned);
-            std::iter::once(general.to_owned()).chain(specific).collect()
+        .flat_map(|(start, end)| {
+            let (index, specific): (Vec<_>, Vec<_>) = subcommand(&rest[start..end]).into_iter().partition(|k| *k == "build_index");
+            let does = std::iter::once(general).chain(specific).map(str::to_owned).collect();
+            // Building an index is a second thing done, not another name for the subcommand.
+            std::iter::once(does).chain(index.into_iter().map(|k| vec![k.to_owned()]))
         })
         .collect()
 }
@@ -569,11 +586,12 @@ mod tests {
             ("ALTER TABLE t ADD a int, DROP COLUMN b", "alter_table add_column|alter_table drop_column"),
             ("ALTER TABLE IF EXISTS ONLY s.\"T\" ADD COLUMN IF NOT EXISTS a numeric(4,2)", "alter_table add_column"),
             ("ALTER TABLE U&\"t\" DROP b", "alter_table drop_column"),
-            ("ALTER TABLE t ADD a int UNIQUE", "alter_table add_column build_index"),
-            ("ALTER TABLE t ADD CONSTRAINT k PRIMARY KEY (a)", "alter_table add_constraint build_index"),
+            ("ALTER TABLE t ADD a int UNIQUE", "alter_table add_column|build_index"),
+            ("ALTER TABLE t ADD a int PRIMARY KEY, DROP b", "alter_table add_column|build_index|alter_table drop_column"),
+            ("ALTER TABLE t ADD CONSTRAINT k PRIMARY KEY (a)", "alter_table add_constraint|build_index"),
             ("ALTER TABLE t ADD CONSTRAINT k UNIQUE USING INDEX i", "alter_table add_constraint"),
-            ("ALTER TABLE t ADD UNIQUE (a) USING INDEX TABLESPACE x", "alter_table add_constraint build_index"),
-            ("ALTER TABLE t ADD EXCLUDE USING gist (a WITH =)", "alter_table add_constraint build_index"),
+            ("ALTER TABLE t ADD UNIQUE (a) USING INDEX TABLESPACE x", "alter_table add_constraint|build_index"),
+            ("ALTER TABLE t ADD EXCLUDE USING gist (a WITH =)", "alter_table add_constraint|build_index"),
             ("ALTER TABLE t ADD exclude int", "alter_table add_column"),
             ("ALTER TABLE t ADD CHECK (a > 0) NOT VALID", "alter_table add_constraint"),
             ("ALTER TABLE t ALTER COLUMN a SET DATA TYPE bigint", "alter_table alter_column alter_column_type"),
@@ -584,7 +602,12 @@ mod tests {
             ("ALTER FOREIGN TABLE t DROP COLUMN a", "alter_foreign_table drop_column"),
             ("CREATE SCHEMA s CREATE TABLE t (a int) CREATE INDEX i ON t (a)", "create_schema|create_table|create_index build_index"),
             ("WITH d AS (DELETE FROM t RETURNING *) INSERT INTO u SELECT * FROM d", "insert|delete"),
+            ("WITH d AS (SELECT 1) SELECT * INTO t FROM d", "create_table"),
             ("(SELECT 1)", "select"),
+            ("SELECT a INTO TEMP t FROM u", "create_table"),
+            ("(SELECT 1 INTO t)", "create_table"),
+            ("SELECT u.into, 1 AS into, \"INTO\" FROM u", "select"),
+            ("DROP OWNED BY r CASCADE", "drop_owned"),
             ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO r", "other"),
             ("ALTER TABLE", "alter_table"),
             ("CREATE", "other"),
@@ -612,6 +635,35 @@ mod tests {
         let v = allow("ALTER TABLE t ADD a int, DROP COLUMN b");
         assert_eq!(v[0].statements, ["statement: drop_column: ALTER TABLE t ADD a int, DROP COLUMN b"]);
         assert_eq!(v[0].message, "only these kinds of statement are allowed: create_*, add_column");
+    }
+
+    #[test]
+    fn allow_covers_an_index_build_and_what_it_is_part_of() {
+        let refused = |kinds: &[&str], sql: &str| {
+            let v = violations(StatementRule { allow: names(kinds), ..StatementRule::default() }, &[sql], at(1, 0, 0));
+            v.first().map(|v| v.statements[0].split(": ").nth(1).expect("a kind").to_owned())
+        };
+        let (column, key) = ("ALTER TABLE t ADD COLUMN a int UNIQUE", "ALTER TABLE t ADD PRIMARY KEY (a)");
+        let (index, reindex) = ("CREATE INDEX i ON t (a)", "REINDEX TABLE t");
+        for (kinds, sql, want) in [
+            (&["create_*", "add_column"][..], column, Some("build_index")),
+            (&["alter_table"], column, Some("build_index")),
+            (&["build_index"], column, Some("add_column")),
+            (&["add_column", "build_index"], column, None),
+            (&["add_constraint"], key, Some("build_index")),
+            (&["build_index"], key, Some("add_constraint")),
+            (&["alter_table", "build_index"], key, None),
+            (&["add_constraint"], "ALTER TABLE t ADD UNIQUE USING INDEX i", None),
+            // Only an index build: either name covers it.
+            (&["create_index"], index, None),
+            (&["build_index"], index, None),
+            (&["reindex"], reindex, None),
+            (&["build_index"], reindex, None),
+            (&["create_table"], index, Some("build_index")),
+        ] {
+            assert_eq!(refused(kinds, sql).as_deref(), want, "{kinds:?}: {sql}");
+        }
+        assert!(denies("build_index", column) && denies("add_column", column));
     }
 
     #[test]

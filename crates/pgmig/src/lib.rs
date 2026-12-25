@@ -1629,7 +1629,12 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
 /// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of
 /// this machine. Runs nothing. A rule that cannot be used is an [`Error::Options`].
 pub fn check_policy(policy: &StatementPolicy, statements: &[Judged]) -> Result<()> {
-    let violations = policy.check_at(statements, SystemTime::now()).map_err(|e| Error::Options(e.to_string()))?;
+    check_policy_at(policy, statements, SystemTime::now())
+}
+
+/// [`check_policy`] as of `now`.
+fn check_policy_at(policy: &StatementPolicy, statements: &[Judged], now: SystemTime) -> Result<()> {
+    let violations = policy.check_at(statements, now).map_err(|e| Error::Options(e.to_string()))?;
     if violations.is_empty() { Ok(()) } else { Err(Error::PolicyDenied { violations }) }
 }
 

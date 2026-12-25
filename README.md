@@ -317,10 +317,16 @@ rule of the same name.
 
 What a statement does is named by kind: `create_`, `alter_` or `drop_` and the object
 (`create_table`, `drop_index`, `alter_type`); its word (`insert`, `update`, `delete`, `truncate`,
-`do`, `reindex`, `grant`, ...); for `ALTER TABLE` also what each subcommand does (`add_column`,
-`drop_column`, `alter_column_type`, `set_not_null`, `add_constraint`, `validate_constraint`,
-`rename_column`, `attach_partition`, ...); `build_index` for `CREATE INDEX`, `REINDEX`, and a primary
-key, unique or exclusion constraint added to an existing table without `USING INDEX`; and `other`.
+`do`, `reindex`, `grant`, ...; `SELECT ... INTO` is `create_table`, `DROP OWNED` is `drop_owned`);
+for `ALTER TABLE` also what each subcommand does (`add_column`, `drop_column`, `alter_column_type`,
+`set_not_null`, `add_constraint`, `validate_constraint`, `rename_column`, `attach_partition`, ...);
+`build_index` for `CREATE INDEX`, `REINDEX`, and a primary key, unique or exclusion constraint added
+to an existing table without `USING INDEX`; and `other`.
+An `allow` rule must cover each thing a statement does, and an index built by `ALTER TABLE` is a thing
+of its own: `ADD COLUMN a int UNIQUE` needs `add_column` and `build_index`, `ADD PRIMARY KEY` needs
+`add_constraint` and `build_index` (`alter_table` covers the subcommand, not the index). `CREATE INDEX`
+and `REINDEX` do nothing else, so `create_index` (or `create_*`) and `reindex` cover them without
+`build_index`; to stop every index build, use `deny = ["build_index"]`.
 `*` matches any run of characters. A name that matches no kind is an error (`pgmig config validate`).
 Rules see statements, not their consequences: what `CASCADE` drops, what the code in a `DO` block or
 a function runs, and indexes rebuilt by a type change are not judged, nor are the `before_sql` and

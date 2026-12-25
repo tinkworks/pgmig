@@ -146,7 +146,7 @@
 //! set`; see [`crate::migrate_status`]). Each of these writes is a single transaction, so the row is never missing.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use pgmig_migrate::history::{self, Pending};
 use pgmig_migrate::revisions::{Kind, Revision, Table};
@@ -1089,7 +1089,8 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         }
     }
     let new = no_history && baselined.is_empty();
-    check_policy(conn, dir, prepared, &effective_rows(&history, &baselined), &table_name, new, opts)?;
+    let now = SystemTime::now();
+    check_policy(conn, dir, prepared, &effective_rows(&history, &baselined), &table_name, new, opts, now)?;
     let table = if opts.dry_run { before } else { Some(Table::ensure(conn, &opts.revisions_schema)?) };
     let rows = match &table {
         _ if opts.dry_run => effective_rows(&history, &baselined),
@@ -1146,8 +1147,8 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         };
         jobs.push(Job { p, resume, mode, numeric, covers: Vec::new() });
     }
-    // Judged above as it was going to be; this is what it is.
-    judge(&opts.policy, jobs.iter().map(|j| (j.p, j.start())))?;
+    // Judged above as it was going to be; this is what it is, as of the same time.
+    judge(&opts.policy, jobs.iter().map(|j| (j.p, j.start())), now)?;
 
     let mut reports: Vec<FileReport> = Vec::new();
     for f in &status.applied {
@@ -1283,6 +1284,7 @@ fn effective_rows(history: &[Revision], baselined: &[Revision]) -> Vec<Revision>
 /// the checkpoint a new database starts from (`new`: it has no history), and of every pending file
 /// within the limit after the ones an interrupted run applied. Before anything is written, the
 /// revisions table included.
+#[allow(clippy::too_many_arguments)]
 fn check_policy(
     conn: &mut Conn,
     dir: &MigrationDir,
@@ -1291,6 +1293,7 @@ fn check_policy(
     table_name: &str,
     new: bool,
     opts: &ApplyOptions,
+    now: SystemTime,
 ) -> Result<()> {
     if opts.policy.is_empty() {
         return Ok(());
@@ -1303,11 +1306,11 @@ fn check_policy(
         let p = prepared.iter().find(|p| std::ptr::eq(p.file, *file)).expect("every file is prepared");
         (p, resume.as_ref().map_or(0, |r| r.applied as usize))
     });
-    judge(&opts.policy, checkpoint.iter().map(|p| (p, 0)).chain(files))
+    judge(&opts.policy, checkpoint.iter().map(|p| (p, 0)).chain(files), now)
 }
 
 /// Judge the statements of `files`, each after the first ones that were applied before.
-fn judge<'a, 'b: 'a>(policy: &StatementPolicy, files: impl Iterator<Item = (&'a Prepared<'b>, usize)>) -> Result<()> {
+fn judge<'a, 'b: 'a>(policy: &StatementPolicy, files: impl Iterator<Item = (&'a Prepared<'b>, usize)>, now: SystemTime) -> Result<()> {
     if policy.is_empty() {
         return Ok(());
     }
@@ -1316,7 +1319,7 @@ fn judge<'a, 'b: 'a>(policy: &StatementPolicy, files: impl Iterator<Item = (&'a 
         statements.extend(p.sql.statements.iter().skip(applied).map(|s| (s, format!("{}:{}", p.path.display(), s.pos))));
     }
     let judged: Vec<Judged> = statements.iter().map(|(s, place)| Judged { sql: &s.sql, place, sensitive: s.is_sensitive() }).collect();
-    crate::check_policy(policy, &judged)
+    crate::check_policy_at(policy, &judged, now)
 }
 
 /// The files `--baseline` would record: on a database without history, every file up to and
