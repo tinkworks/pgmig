@@ -1,0 +1,3 @@
+CREATE OR REPLACE VIEW public.w AS SELECT 2 AS id;
+DROP VIEW public.v;
+CREATE VIEW public.v AS SELECT 1 AS other;

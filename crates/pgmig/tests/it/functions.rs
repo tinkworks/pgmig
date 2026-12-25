@@ -309,6 +309,42 @@ fn aggregates_are_not_modeled_as_functions() {
     assert!(sql.contains("DROP FUNCTION public.agg_sfunc(integer, integer)"), "{sql}");
 }
 
+/// Real Postgres only: pgmem keeps a `BEGIN ATOMIC` body as a string, with no record of what it uses
+/// (tinkworks/pgmem#387).
+#[test]
+fn a_function_whose_sql_body_uses_a_changed_column_is_recreated_with_what_calls_it() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let schema = |ty: &str| {
+        format!(
+            "CREATE TYPE public.pair AS (a {ty}, b text); \
+             CREATE TABLE public.t (id {ty}, name text); \
+             CREATE FUNCTION public.make() RETURNS public.pair LANGUAGE sql AS 'SELECT NULL::public.pair'; \
+             CREATE VIEW public.part AS SELECT (public.make()).a IS NULL AS missing; \
+             CREATE FUNCTION public.named(n text) RETURNS bigint LANGUAGE sql \
+               BEGIN ATOMIC SELECT count(*) FROM public.t WHERE id > 0 AND name = n; END; \
+             CREATE FUNCTION public.calls() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT public.named('x'); END; \
+             CREATE FUNCTION public.beside() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(name) FROM public.t; END; \
+             CREATE VIEW public.v AS SELECT public.calls() AS n;"
+        )
+    };
+    let db = target(&schema("integer"));
+    let to = schema("bigint");
+    let desired = SqlFile::new(&to);
+    let (shadow, _shadow_db) = shadow_spec();
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    let sql = plan.to_sql();
+    for name in ["FUNCTION public.named(", "FUNCTION public.calls(", "VIEW public.v", "VIEW public.part"] {
+        assert!(sql.contains(&format!("DROP {name}")) && sql.contains(&format!("CREATE {name}")), "{name}: {sql}");
+    }
+    assert!(!sql.contains("public.beside") && !sql.contains("public.make() RETURNS"), "{sql}");
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}
+
 #[test]
 fn sql_body_functions_and_procedures_round_trip() {
     let db = target(
@@ -384,4 +420,443 @@ fn views_and_matviews_using_functions_are_ordered_around_them() {
     assert!(sql.find("DROP VIEW public.v").expect("view drop") < function, "{sql}");
     assert!(sql.find("DROP MATERIALIZED VIEW public.mv").expect("matview drop") < function, "{sql}");
     apply(&db.conninfo, &drops).expect("drop apply");
+}
+
+/// A dropped table and the dropped function its default calls, which uses the table: the default goes
+/// first. Real Postgres only: pgmem records nothing of a `BEGIN ATOMIC` body (tinkworks/pgmem#387).
+#[test]
+fn a_table_is_dropped_with_the_function_its_default_calls_which_reads_the_table() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let pos = "CREATE TABLE public.pos (id integer, n integer); ";
+    let cases = [
+        (
+            "directly",
+            format!(
+                "{pos}CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql \
+                   BEGIN ATOMIC SELECT coalesce(max(n), 0) + 1 FROM public.pos; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through a view and another function",
+            format!(
+                "{pos}CREATE VIEW public.v AS SELECT n FROM public.pos; \
+                 CREATE FUNCTION public.g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT public.g(); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through a sequence the table owns",
+            format!(
+                "{pos}CREATE SEQUENCE public.s OWNED BY public.pos.id; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.s'); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+        ),
+        (
+            "through another table's default",
+            format!(
+                "{pos}CREATE TABLE public.other (id integer, n integer); \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.other; END; \
+                 CREATE FUNCTION public.g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f(); \
+                 ALTER TABLE public.other ALTER n SET DEFAULT public.g();"
+            ),
+        ),
+        (
+            "through a partition",
+            "CREATE TABLE public.pos (id integer, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.pos_1 PARTITION OF public.pos FOR VALUES FROM (0) TO (10); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.pos_1; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+        ),
+    ];
+    let desired = SqlFile::new("");
+    for (name, from) in &cases {
+        for all in [false, true] {
+            let db = target(from);
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            assert!(plan.to_sql().contains("ALTER COLUMN n DROP DEFAULT"), "{name}: {}", plan.to_sql());
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+        }
+    }
+}
+
+/// As above, where what the function reads is tied to the table by another table's sequence, by a
+/// column of a table that stays, by the partitioned table the table is detached from, or by a view
+/// that is created again. Real Postgres only (tinkworks/pgmem#387).
+#[test]
+fn a_default_is_dropped_first_when_its_function_reaches_the_table_through_other_changes() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let pos = "CREATE TABLE public.pos (id integer, n integer); ";
+    let reads_c = "CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(c) FROM public.t; END; \
+                   ALTER TABLE public.pos ALTER n SET DEFAULT public.f();";
+    let cases = [
+        (
+            "a dropped table's default reads a sequence the table owns",
+            "CREATE TABLE public.pos (id serial, n integer); \
+             CREATE TABLE public.a (id integer DEFAULT nextval('public.pos_id_seq')); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.a; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+            "",
+        ),
+        (
+            "a dropped column has the table's row type",
+            format!("{pos}CREATE TABLE public.t (id integer, c public.pos); {reads_c}"),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a dropped column's default reads a sequence the table owns",
+            format!(
+                "{pos}CREATE SEQUENCE public.s OWNED BY public.pos.id; \
+                 CREATE TABLE public.t (id integer, c bigint DEFAULT nextval('public.s')); {reads_c}"
+            ),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a dropped column owns a sequence the function reads",
+            format!(
+                "{pos}CREATE TABLE public.t (id integer, c public.pos); \
+                 CREATE SEQUENCE public.s OWNED BY public.t.c; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.s'); END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+            "CREATE TABLE public.t (id integer);",
+        ),
+        (
+            "a column changes from the table's row type",
+            format!("{pos}CREATE TABLE public.t (id integer, c public.pos); {reads_c}"),
+            "CREATE TABLE public.t (id integer, c text);",
+        ),
+        (
+            "a dropped column of the parent a dropped partition is detached from",
+            "CREATE TABLE public.t (id integer PRIMARY KEY, c integer, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.pos PARTITION OF public.t FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE public.r (id integer REFERENCES public.t (id)); \
+             CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(c) FROM public.t; END; \
+             ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+                .to_owned(),
+            "CREATE TABLE public.t (id integer PRIMARY KEY, n integer) PARTITION BY RANGE (id); \
+             CREATE TABLE public.r (id integer REFERENCES public.t (id));",
+        ),
+        (
+            "a view moves from the table to a recreated view the function reads",
+            format!(
+                "{pos}CREATE VIEW public.v AS SELECT 1 AS id, 2 AS x; \
+                 CREATE VIEW public.w AS SELECT id FROM public.pos; \
+                 CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 ALTER TABLE public.pos ALTER n SET DEFAULT public.f();"
+            ),
+            "CREATE VIEW public.v AS SELECT 1 AS id; CREATE VIEW public.w AS SELECT id FROM public.v;",
+        ),
+    ];
+    for (name, from, to) in &cases {
+        let desired = SqlFile::new(to);
+        for all in [false, true] {
+            let db = target(from);
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            assert!(plan.to_sql().contains("ALTER COLUMN n DROP DEFAULT"), "{name}: {}", plan.to_sql());
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+        }
+    }
+}
+
+/// A generated column's expression cannot be dropped as a default, so only `CASCADE` can drop such a
+/// table and function. Real Postgres only (tinkworks/pgmem#387).
+#[test]
+fn a_table_is_dropped_by_cascade_with_the_function_its_generated_column_calls_which_reads_the_table() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let generated = "ALTER TABLE public.pos ADD n bigint GENERATED ALWAYS AS (public.f()) STORED;";
+    let cases = [
+        (
+            "directly",
+            format!(
+                "CREATE TABLE public.pos (id integer); \
+                 CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql \
+                   BEGIN ATOMIC SELECT count(*) FROM public.pos; END; \
+                 {generated}"
+            ),
+            "",
+        ),
+        (
+            "through a recreated view",
+            format!(
+                "CREATE TABLE public.pos (id integer); \
+                 CREATE VIEW public.v AS SELECT 1 AS id, 2 AS x; \
+                 CREATE VIEW public.w AS SELECT id FROM public.pos; \
+                 CREATE FUNCTION public.f() RETURNS bigint IMMUTABLE LANGUAGE sql \
+                   BEGIN ATOMIC SELECT count(*) FROM public.v; END; \
+                 {generated}"
+            ),
+            "CREATE VIEW public.v AS SELECT 1 AS id; CREATE VIEW public.w AS SELECT id FROM public.v;",
+        ),
+    ];
+    for (name, from, to) in &cases {
+        let db = target(from);
+        let desired = SqlFile::new(to);
+        let (shadow, _shadow_db) = shadow_spec();
+        let options = Options { if_exists: true, cascade: true, ..Options::default() };
+        let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+        apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+        let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+        assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+    }
+}
+
+/// A generated column and the dropped function it calls, which uses something else: the table goes
+/// first, as it must without `CASCADE`.
+#[test]
+fn a_table_is_dropped_before_the_function_its_generated_column_calls() {
+    let db = target(
+        "CREATE TYPE public.e AS ENUM ('a', 'b'); \
+         CREATE FUNCTION public.f(x public.e) RETURNS integer IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+         CREATE TABLE public.pos (id integer, n integer GENERATED ALWAYS AS (public.f('a'::public.e)) STORED);",
+    );
+    let desired = SqlFile::new("");
+    let (shadow, _shadow_db) = shadow_spec();
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("apply: {e}\n{}", plan.to_sql()));
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}
+
+/// A sequence replaced by another under its name, or under a new one, and the functions that use it.
+/// Real Postgres only: pgmem records nothing of a `BEGIN ATOMIC` body (tinkworks/pgmem#387).
+#[test]
+fn functions_that_use_a_replaced_sequence_use_the_new_one() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let serial = "CREATE TABLE public.t (id serial); ";
+    let identity = "CREATE TABLE public.t (id integer GENERATED BY DEFAULT AS IDENTITY); ";
+    // `calls` is the default of a table that stays, so `f` can be replaced but not dropped.
+    let function = |seq: &str, plus: &str| {
+        format!(
+            "CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.{seq}'){plus}; END; \
+             CREATE TABLE public.calls (id bigint DEFAULT public.f()); "
+        )
+    };
+    let procedure =
+        |plus: &str| format!("CREATE PROCEDURE public.p() LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.t_id_seq'){plus}; END; ");
+    let own = "CREATE SEQUENCE public.own; CREATE TABLE public.t (id integer NOT NULL DEFAULT nextval('public.own')); \
+               ALTER SEQUENCE public.own OWNED BY public.t.id; ";
+    let down = "CREATE TABLE public.t (id integer GENERATED BY DEFAULT AS IDENTITY (INCREMENT BY -1)); ";
+    let plain = "CREATE FUNCTION public.g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('public.t_id_seq'); END; ";
+    let cases = [
+        ("serial to identity, changed", [serial, &function("t_id_seq", "")].concat(), [identity, &function("t_id_seq", " + 1")].concat()),
+        ("serial to identity, unchanged", [serial, &function("t_id_seq", "")].concat(), [identity, &function("t_id_seq", "")].concat()),
+        ("identity to serial, changed", [identity, &function("t_id_seq", "")].concat(), [serial, &function("t_id_seq", " + 1")].concat()),
+        ("identity to serial, unchanged", [identity, &function("t_id_seq", "")].concat(), [serial, &function("t_id_seq", "")].concat()),
+        ("a procedure, changed", [serial, &procedure("")].concat(), [identity, &procedure(" + 1")].concat()),
+        ("a procedure, unchanged", [serial, &procedure("")].concat(), [identity, &procedure("")].concat()),
+        ("a sequence of another name", [own, &function("own", "")].concat(), [identity, &function("t_id_seq", "")].concat()),
+        ("an identity that does not go on from it", [serial, plain].concat(), [down, plain].concat()),
+    ];
+    for (name, from, to) in &cases {
+        let desired = SqlFile::new(to);
+        for all in [false, true] {
+            let db = target(from);
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+        }
+    }
+}
+
+/// A function that stops using what is dropped and created again is replaced before the drop, so what
+/// uses the function stays, and so do its grants. One that starts using something the plan makes only
+/// after that drop is still dropped and created again. Real Postgres only: pgmem records nothing of a
+/// `BEGIN ATOMIC` body (tinkworks/pgmem#387).
+#[test]
+fn a_function_that_stops_using_a_recreated_object_is_replaced() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let f = |body: &str| format!("CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC {body}; END; ");
+    let one = f("SELECT 1::bigint");
+    let default = "CREATE TABLE public.calls (a bigint DEFAULT public.f()); ";
+    let check = "CREATE TABLE public.calls (a bigint, CONSTRAINT calls_check CHECK (a > public.f())); ";
+    let (v, v2) = ("CREATE VIEW public.v AS SELECT 1 AS id; ", "CREATE VIEW public.v AS SELECT 1 AS other; ");
+    let of_v = f("SELECT count(id) FROM public.v");
+    let g = |ty: &str| format!("CREATE FUNCTION public.g() RETURNS {ty} LANGUAGE sql AS 'SELECT 1'; ");
+    let t = |ty: &str| format!("CREATE TABLE public.t (id {ty}, n integer); ");
+    let of_t = f("SELECT count(id) FROM public.t");
+    let p = |body: &str| format!("CREATE PROCEDURE public.p() LANGUAGE sql BEGIN ATOMIC {body}; END; ");
+    let e = |values: &str| format!("CREATE TYPE public.e AS ENUM ({values}); CREATE TABLE public.t (m public.e); ");
+    let made = "CREATE VIEW public.made AS SELECT other FROM public.v; ";
+    let serial = "CREATE TABLE public.t (id serial); ";
+    let identity = "CREATE TABLE public.t (id integer GENERATED BY DEFAULT AS IDENTITY); ";
+    // A name, both states, and whether `f` (or `p`) stays, with its grants.
+    let cases = [
+        ("a view", [v, &of_v, default].concat(), [v2, &one, default].concat(), true),
+        (
+            "a materialized view",
+            ["CREATE MATERIALIZED VIEW public.v AS SELECT 1 AS id; ", &of_v, default].concat(),
+            ["CREATE MATERIALIZED VIEW public.v AS SELECT 1 AS other; ", &one, default].concat(),
+            true,
+        ),
+        ("a function", [&g("integer"), &f("SELECT public.g()::bigint"), default].concat(), [&g("bigint"), &one, default].concat(), true),
+        (
+            "to another view",
+            [v, "CREATE VIEW public.w AS SELECT 1 AS id; ", &of_v, default].concat(),
+            [v2, "CREATE VIEW public.w AS SELECT 1 AS id; ", &f("SELECT count(id) FROM public.w"), default].concat(),
+            true,
+        ),
+        (
+            "to a new view",
+            [v, &of_v, default].concat(),
+            [v2, "CREATE VIEW public.w AS SELECT 1 AS id; ", &f("SELECT count(id) FROM public.w"), default].concat(),
+            true,
+        ),
+        ("called by a check", [v, &of_v, check].concat(), [v2, &one, check].concat(), true),
+        (
+            "a column whose type changes",
+            [&t("integer"), &of_t, default].concat(),
+            [&t("bigint"), &f("SELECT count(n) FROM public.t"), default].concat(),
+            true,
+        ),
+        (
+            "an enum that is recreated",
+            [&e("'a', 'b'"), &f("SELECT count(m) FROM public.t"), default].concat(),
+            [&e("'b'"), &one, default].concat(),
+            true,
+        ),
+        (
+            "from a recreated view to a column whose type changes",
+            [v, &t("integer"), &of_v, default].concat(),
+            [v2, &t("bigint"), &of_t, default].concat(),
+            true,
+        ),
+        (
+            "to the column of the identity whose sequence it used, which changes type",
+            [identity, &f("SELECT nextval('public.t_id_seq')")].concat(),
+            t("bigint") + &of_t,
+            false,
+        ),
+        (
+            "to each other's recreated view",
+            [v, "CREATE VIEW public.w AS SELECT 1 AS id; ", &of_v, &p("SELECT id FROM public.w")].concat(),
+            [v2, "CREATE VIEW public.w AS SELECT 1 AS other; ", &f("SELECT count(other) FROM public.w"), &p("SELECT other FROM public.v")]
+                .concat(),
+            false,
+        ),
+        ("a procedure", [v, &p("SELECT count(id) FROM public.v")].concat(), [v2, &p("SELECT 1")].concat(), true),
+        (
+            "through a function that is replaced too",
+            [
+                v,
+                "CREATE FUNCTION public.h() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(id) FROM public.v; END; ",
+                &f("SELECT public.h()"),
+                default,
+            ]
+            .concat(),
+            [
+                v2,
+                "CREATE FUNCTION public.h() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT 2::bigint; END; ",
+                &f("SELECT public.h()"),
+                default,
+            ]
+            .concat(),
+            true,
+        ),
+        ("still using it", [v, &of_v].concat(), [v2, &f("SELECT count(other) FROM public.v")].concat(), false),
+        ("to a new view of it", [v, &of_v].concat(), [v2, made, &f("SELECT count(other) FROM public.made")].concat(), false),
+        (
+            "to a new function of it",
+            [v, &of_v].concat(),
+            [
+                v2,
+                "CREATE FUNCTION public.h() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(other) FROM public.v; END; ",
+                &f("SELECT public.h()"),
+            ]
+            .concat(),
+            false,
+        ),
+        (
+            "to a new table of a recreated enum",
+            [e("'a', 'b'"), f("SELECT count(m) FROM public.t")].concat(),
+            [&e("'b'"), "CREATE TABLE public.made (x public.e); ", &f("SELECT count(x) FROM public.made")].concat(),
+            false,
+        ),
+        (
+            "to a new column of a recreated enum",
+            [&e("'a', 'b'"), "CREATE TABLE public.made (id integer); ", &f("SELECT count(m) FROM public.t")].concat(),
+            [&e("'b'"), "CREATE TABLE public.made (id integer, x public.e); ", &f("SELECT count(x) FROM public.made")].concat(),
+            false,
+        ),
+        (
+            "to a column a replaced view appends from it",
+            [v, "CREATE VIEW public.made AS SELECT 1 AS a; ", &of_v].concat(),
+            [v2, "CREATE VIEW public.made AS SELECT 1 AS a, other FROM public.v; ", &f("SELECT count(other) FROM public.made")].concat(),
+            false,
+        ),
+        (
+            "to the new sequence of a serial column, from a view of the old one",
+            [serial, "CREATE VIEW public.v AS SELECT last_value AS id FROM public.t_id_seq; ", &of_v].concat(),
+            [identity, v2, &f("SELECT nextval('public.t_id_seq')")].concat(),
+            false,
+        ),
+        (
+            "to the new sequence of a serial column, from a view of the old one that goes",
+            [serial, "CREATE VIEW public.v AS SELECT last_value AS id FROM public.t_id_seq; ", &of_v].concat(),
+            [identity, &f("SELECT nextval('public.t_id_seq')")].concat(),
+            false,
+        ),
+        (
+            "to the sequence of an identity added with a new type",
+            ["CREATE TABLE public.t (id integer NOT NULL); ", &of_t].concat(),
+            ["CREATE TABLE public.t (id bigint GENERATED BY DEFAULT AS IDENTITY); ", &f("SELECT nextval('public.t_id_seq')")].concat(),
+            false,
+        ),
+    ];
+    for (name, from, to, replaced) in &cases {
+        let desired = SqlFile::new(to);
+        for all in [false, true] {
+            let db = target(from);
+            let grant = if from.contains("PROCEDURE") { "PROCEDURE public.p()" } else { "FUNCTION public.f()" };
+            db.connect().batch(&format!("REVOKE EXECUTE ON {grant} FROM PUBLIC")).expect("revoke");
+            let (shadow, _shadow_db) = shadow_spec();
+            let options = Options { if_exists: all, cascade: all, ..Options::default() };
+            let plan =
+                schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+            apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: apply: {e}\n{}", plan.to_sql()));
+            let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+            assert!(again.is_empty(), "{name}: changes left after apply:\n{}", again.to_sql());
+            if *replaced {
+                let rows = db
+                    .connect()
+                    .query("SELECT count(*) FROM pg_proc WHERE proname IN ('f', 'p') AND pronamespace = 'public'::regnamespace AND proacl IS NOT NULL")
+                    .expect("query");
+                assert_eq!(rows[0][0].as_deref(), Some("1"), "{name}: the grants are lost:\n{}", plan.to_sql());
+            }
+        }
+    }
 }

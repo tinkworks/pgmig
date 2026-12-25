@@ -354,6 +354,11 @@ fn check(conn: &mut Conn, s: &Statement, expect: &Expect) -> std::result::Result
             let found = Mismatch::from(e);
             Err(Mismatch { message: format!("expected {}, but it failed with: {}", expected_error(code, text), found.message), ..found })
         }
+        // Only `no rows` can be expected of it.
+        Expect::Rows(_) if s.is_sensitive() => match conn.query_sensitive(&s.sql)?.len() {
+            0 => Ok(()),
+            n => Err(format!("expected no rows, but it returned {n} row(s)").into()),
+        },
         Expect::Rows(expected) => {
             let rows = conn.query(&s.sql)?;
             if rows == *expected {

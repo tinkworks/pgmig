@@ -231,6 +231,14 @@ SELECT 'hunter2'::integer;
 -- pgmig:sensitive
 -- pgmig:expect true
 SELECT 'hunter2';
+-- pgmig:test not empty
+-- pgmig:sensitive
+-- pgmig:expect no rows
+SELECT 'hunter2' UNION ALL SELECT 'hunter2';
+-- pgmig:test no rows fails
+-- pgmig:sensitive
+-- pgmig:expect no rows
+SELECT 'hunter2'::integer;
 -- pgmig:test expected
 -- pgmig:sensitive
 -- pgmig:expect error 22P02
@@ -238,12 +246,17 @@ SELECT 'hunter2'::integer;
 -- pgmig:sensitive
 -- pgmig:expect true
 SELECT 'hunter2' = 'hunter2';
+-- pgmig:sensitive
+-- pgmig:expect no rows
+SELECT 'hunter2' WHERE false;
 ";
     let files = Files::new(&[("schema/a.sql", COUNTERS), ("schema/a.test.sql", test)]);
     let report = files.schema(&SqlTestOptions::default()).expect("run");
     let failed: Vec<bool> = report.tests.iter().map(|t| t.failure.is_some()).collect();
-    assert_eq!(failed, [true, true, false], "{report:#?}");
+    assert_eq!(failed, [true, true, true, true, false], "{report:#?}");
     assert_eq!(failure(&report, "fails").sqlstate.as_deref(), Some("22P02"));
+    assert_eq!(failure(&report, "not empty").message, "expected no rows, but it returned 2 row(s)");
+    assert_eq!(failure(&report, "no rows fails").sqlstate.as_deref(), Some("22P02"));
     assert!(!format!("{report:?}").contains("hunter2"), "{report:#?}");
 }
 

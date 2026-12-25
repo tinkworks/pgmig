@@ -1,0 +1,11 @@
+CREATE TABLE public.t (id int, name text, note varchar(10));
+CREATE TABLE public.one (k int);
+CREATE VIEW public.reads_it WITH (security_barrier = true) AS SELECT t.name FROM public.t, public.one WHERE t.id > one.k;
+COMMENT ON VIEW public.reads_it IS 'kept';
+CREATE VIEW public.over_it AS SELECT reads_it.name FROM public.reads_it, public.one;
+CREATE VIEW public.shows_it AS SELECT t.id, t.name FROM public.t, public.one;
+CREATE MATERIALIZED VIEW public.stored AS SELECT over_it.name FROM public.over_it, public.one;
+CREATE INDEX stored_name ON public.stored (name);
+CREATE VIEW public.not_in_the_way AS SELECT t.name FROM public.t, public.one;
+INSERT INTO public.one VALUES (1);
+INSERT INTO public.t VALUES (1, 'a'), (2, 'b');

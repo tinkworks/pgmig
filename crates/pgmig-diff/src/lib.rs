@@ -148,9 +148,9 @@
 //! options (`security_barrier`, `security_invoker`, `check_option`) and comment. Two servers may print
 //! one view differently: `pgmig::same_views` settles that before the diff. A changed body
 //! plans `CREATE OR REPLACE VIEW` when the existing columns keep their names and types and new
-//! columns only appear at the end ([`ViewColumn::replaceable`]); otherwise the view is dropped
-//! and created again, and its comment is set again when it has one. An option change on an
-//! unchanged body is [`Change::AlterViewOptions`] (`ALTER VIEW ... SET/RESET`); a body change
+//! columns only appear at the end ([`ViewColumn::replaceable`]); otherwise, or when the view is in
+//! the way of another change (see "Dependent objects"), it is dropped and created again, and its
+//! comment is set again when it has one. An option change on an unchanged body is [`Change::AlterViewOptions`] (`ALTER VIEW ... SET/RESET`); a body change
 //! carries the desired options in its `CREATE [OR REPLACE] VIEW ... WITH (...)`.
 //!
 //! Materialized views have no `CREATE OR REPLACE` in Postgres: a changed definition, column list
@@ -174,6 +174,39 @@
 //! refused by Postgres, so the routine is dropped and created again; a changed input argument type
 //! is another signature, so the old one is dropped and the new one created. Comments plan
 //! `COMMENT ON FUNCTION` / `COMMENT ON PROCEDURE`.
+//!
+//! # Dependent objects
+//!
+//! Postgres refuses to change a column's type while a view, a materialized view or a SQL-standard
+//! function body uses the column, and to drop a view, function or type something uses. So a view or
+//! routine both models have is dropped before such a change and created again after it, also when
+//! it does not change itself: when it uses a column (or composite type attribute) whose type or
+//! collation changes, an enum that is recreated, a domain, table, view or routine that is dropped
+//! and created again, or another view or routine this drops. What it uses is what the catalog says
+//! (`pg_depend`, `pg_rewrite`), what its columns, arguments and results are of, and the types a
+//! view's printed definition casts to. A view of a partition uses the columns of the tables it is a
+//! partition of, whose changes reach it.
+//!
+//! One whose new version can replace it (`CREATE OR REPLACE`), and uses nothing that is there only after
+//! what it used is gone, is replaced before that goes instead. It keeps its grants, and what uses it (a
+//! column default, a check, a column of a view's row type) can stay.
+//!
+//! A sequence that goes while another relation takes its name is in the way like a dropped table. A
+//! `serial` column that becomes an identity, or back, is not: the planner renames the old sequence
+//! first and drops it last, and a view or routine that uses it is replaced in between, also when it
+//! does not change itself, so that it uses the new one. A materialized view, which cannot be
+//! replaced, is dropped and created again.
+//!
+//! Its comment, options and indexes are made again; a materialized view is filled again (see
+//! `PlanOptions::matview_no_data`). Grants and what else is not in the model are lost with the
+//! dropped object. Triggers and policies are not in the model yet; nor are the functions that
+//! checks, generated columns and indexes call, so Postgres refuses to drop such a function, and one a
+//! column default keeps calling.
+//!
+//! A dropped table's defaults go with it, except one that calls a dropped function which uses other
+//! objects (in a SQL-standard body, or as the type of an argument or the result). It is dropped first
+//! ([`Change::DropDefault`]): what the function uses may be the table, or lead to it through other
+//! changes, and then the two drops would depend on each other in a cycle.
 //!
 //! # Extensions
 //!
@@ -241,7 +274,9 @@ use pgmig_model::{
     Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
 };
 
+mod dropped_defaults;
 mod partitions;
+mod recreate;
 pub mod rename;
 
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
@@ -350,7 +385,8 @@ pub enum Change {
     /// The table with the constraints created with it (see the module doc).
     CreateTable(Table),
     /// `table` is the table as it was, so the planner sees what its columns referenced, with the
-    /// constraints dropped with it (not those dropped first by a [`Change::DropConstraint`]).
+    /// constraints and defaults dropped with it (not those dropped first by a
+    /// [`Change::DropConstraint`] or [`Change::DropDefault`]).
     /// `owned_sequences` are the sequences Postgres drops with it: those `OWNED BY` its columns
     /// that are not kept, and its identity columns' sequences. `ancestors` are the partitioned
     /// tables it is a partition of, directly or through others: a foreign key that references one
@@ -469,11 +505,15 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
-    /// `sequences` are the dropped default's.
+    /// `sequences` are the dropped default's. `functions` are those it calls, given when the table is
+    /// dropped too (see the module doc, "Dependent objects"); absent from older JSON,
+    /// and left out of it when empty.
     DropDefault {
         table: QualName,
         column: String,
         sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
@@ -1087,6 +1127,7 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
                 table: table.clone(),
                 column: new.name.clone(),
                 sequences: old_sequences.clone(),
+                functions: vec![],
                 ancestors: vec![],
             });
         }
@@ -1140,7 +1181,13 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
                 functions: own.default_functions,
                 ancestors,
             },
-            None => Change::DropDefault { table: t.name.clone(), column: column.to_owned(), sequences: Vec::new(), ancestors },
+            None => Change::DropDefault {
+                table: t.name.clone(),
+                column: column.to_owned(),
+                sequences: Vec::new(),
+                functions: vec![],
+                ancestors,
+            },
         });
     }
 }
@@ -1154,6 +1201,7 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
         }
     }
     changes.extend(prepared.changes);
+    dropped_defaults::drop_defaults_first(&mut changes);
     changes
 }
 
@@ -1366,11 +1414,14 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
-    diff_views(a, b, &mut changes);
-    diff_materialized_views(a, b, &mut changes);
-    diff_routines(a, b, &mut changes);
-    diff_constraints(a, b, &mut changes);
     continue_sequences(a, b, &mut changes);
+    // The changes so far are those a view or routine can be in the way of.
+    let recreated = recreate::recreated(a, b, &changes);
+    diff_views(a, b, &recreated, &mut changes);
+    diff_materialized_views(a, b, &recreated.views, &mut changes);
+    diff_routines(a, b, &recreated, &mut changes);
+    recreate::complete_dependencies(a, b, &mut changes);
+    diff_constraints(a, b, &mut changes);
     changes
 }
 
@@ -1435,7 +1486,8 @@ fn plain_nextval(column: &Column) -> Option<&QualName> {
 /// View changes: create and drop; a body change uses `CREATE OR REPLACE VIEW` when the existing
 /// columns keep their names and types and new columns only appear at the end, and drops and
 /// creates the view otherwise; an option change on an unchanged body is `ALTER VIEW ... SET/RESET`.
-fn diff_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+/// A view in `recreated` is dropped and created again, or replaced, whatever it changes ([`recreate`]).
+fn diff_views(a: &Model, b: &Model, recreated: &recreate::Recreated, changes: &mut Vec<Change>) {
     for (name, view) in &b.views {
         let target = CommentTarget::View(name.clone());
         match a.views.get(name) {
@@ -1443,28 +1495,29 @@ fn diff_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
                 changes.push(Change::CreateView(view.clone()));
                 set_comment(target, None, view.comment.as_ref(), changes);
             }
-            Some(old) => {
-                let body_changed = old.definition != view.definition || old.columns != view.columns;
-                if body_changed && ViewColumn::replaceable(&old.columns, &view.columns) {
-                    changes.push(Change::ReplaceView { from: old.clone(), to: view.clone() });
-                    set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
-                } else if body_changed {
-                    changes.push(Change::DropView(old.clone()));
-                    changes.push(Change::CreateView(view.clone()));
-                    set_comment(target, None, view.comment.as_ref(), changes);
-                } else {
-                    if old.options != view.options {
-                        let (set, reset) = view_options_diff(&old.options, &view.options);
-                        changes.push(Change::AlterViewOptions { view: name.clone(), set, reset });
-                    }
-                    set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
-                }
+            Some(old) if recreated.views.contains(name) => {
+                changes.push(Change::DropView(old.clone()));
+                changes.push(Change::CreateView(view.clone()));
+                set_comment(target, None, view.comment.as_ref(), changes);
             }
+            Some(old) => view_in_place(old, view, recreated.replaced_views.contains(name), changes),
         }
     }
     for old in a.views.values().filter(|v| !b.views.contains_key(&v.name)) {
         changes.push(Change::DropView(old.clone()));
     }
+}
+
+/// The changes that turn view `old` into `view` without dropping it, replacing it also when its body
+/// stays if `replace`.
+fn view_in_place(old: &View, view: &View, replace: bool, changes: &mut Vec<Change>) {
+    if replace || recreate::view_changed(old, view) {
+        changes.push(Change::ReplaceView { from: old.clone(), to: view.clone() });
+    } else if old.options != view.options {
+        let (set, reset) = view_options_diff(&old.options, &view.options);
+        changes.push(Change::AlterViewOptions { view: view.name.clone(), set, reset });
+    }
+    set_comment(CommentTarget::View(view.name.clone()), old.comment.as_ref(), view.comment.as_ref(), changes);
 }
 
 /// The `SET` entries and `RESET` names that turn view options `old` into `new`.
@@ -1491,10 +1544,16 @@ fn view_options_diff(old: &ViewOptions, new: &ViewOptions) -> (Vec<String>, Vec<
     (set, reset)
 }
 
+/// Whether a materialized view must be dropped and created again for its own change.
+fn matview_recreated(old: &MaterializedView, new: &MaterializedView) -> bool {
+    old.definition != new.definition || old.columns != new.columns || old.reloptions != new.reloptions
+}
+
 /// Materialized view changes: create and drop; a body or storage-option change drops the indexes
 /// first, drops the view, creates it again and recreates its indexes (Postgres has no
 /// `CREATE OR REPLACE MATERIALIZED VIEW`). Indexes on a kept view are compared like table indexes.
-fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+/// So does one in `recreated` ([`recreate`]).
+fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>, changes: &mut Vec<Change>) {
     for (name, view) in &b.materialized_views {
         let target = CommentTarget::MaterializedView(name.clone());
         match a.materialized_views.get(name) {
@@ -1506,7 +1565,7 @@ fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
             }
-            Some(old) if old.definition != view.definition || old.columns != view.columns || old.reloptions != view.reloptions => {
+            Some(old) if recreated.contains(name) => {
                 for index in &old.indexes {
                     changes.push(Change::DropIndex { table: name.clone(), index: index.clone() });
                 }
@@ -1518,28 +1577,7 @@ fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
             }
-            Some(old) => {
-                for index in &view.indexes {
-                    match old.index(&index.name) {
-                        Some(o) if o.definition == index.definition => {
-                            set_comment(index_target(name, index), o.comment.as_ref(), index.comment.as_ref(), changes);
-                        }
-                        Some(o) => {
-                            changes.push(Change::DropIndex { table: name.clone(), index: o.clone() });
-                            changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
-                            set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
-                        }
-                        None => {
-                            changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
-                            set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
-                        }
-                    }
-                }
-                for index in old.indexes.iter().filter(|i| view.index(&i.name).is_none()) {
-                    changes.push(Change::DropIndex { table: name.clone(), index: index.clone() });
-                }
-                set_comment(target, old.comment.as_ref(), view.comment.as_ref(), changes);
-            }
+            Some(old) => matview_in_place(old, view, changes),
         }
     }
     for old in a.materialized_views.values().filter(|m| !b.materialized_views.contains_key(&m.name)) {
@@ -1547,18 +1585,73 @@ fn diff_materialized_views(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     }
 }
 
+/// The changes that turn materialized view `old` into `view`, whose body and storage options are the
+/// same: those of its indexes and comments.
+fn matview_in_place(old: &MaterializedView, view: &MaterializedView, changes: &mut Vec<Change>) {
+    let name = &view.name;
+    for index in &view.indexes {
+        match old.index(&index.name) {
+            Some(o) if o.definition == index.definition => {
+                set_comment(index_target(name, index), o.comment.as_ref(), index.comment.as_ref(), changes);
+            }
+            Some(o) => {
+                changes.push(Change::DropIndex { table: name.clone(), index: o.clone() });
+                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+            }
+            None => {
+                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
+            }
+        }
+    }
+    for index in old.indexes.iter().filter(|i| view.index(&i.name).is_none()) {
+        changes.push(Change::DropIndex { table: name.clone(), index: index.clone() });
+    }
+    set_comment(CommentTarget::MaterializedView(name.clone()), old.comment.as_ref(), view.comment.as_ref(), changes);
+}
+
+/// The changes that turn a dropped and created again view, materialized view, function or procedure
+/// into its new version without dropping it, for a recreation only another object asked for that does
+/// not go after all (see `pgmig_plan::skip`). They take the place of `drop`, `create` and the changes to
+/// the object's comments and indexes. `None` when the two are not of one object, or it must be dropped
+/// for its own change.
+pub fn in_place(drop: &Change, create: &Change) -> Option<Vec<Change>> {
+    let mut changes = Vec::new();
+    match (drop, create) {
+        (Change::DropView(old), Change::CreateView(new)) if old.name == new.name && !recreate::view_recreated(old, new) => {
+            view_in_place(old, new, false, &mut changes);
+        }
+        (Change::DropMaterializedView(old), Change::CreateMaterializedView(new))
+            if old.name == new.name && !matview_recreated(old, new) =>
+        {
+            matview_in_place(old, new, &mut changes);
+        }
+        (Change::DropFunction(old), Change::CreateFunction(new)) if old.id() == new.id() && !recreate::routine_recreated(old, new) => {
+            routine_in_place(old, new, true, false, &mut changes);
+        }
+        (Change::DropProcedure(old), Change::CreateProcedure(new)) if old.id() == new.id() && !recreate::routine_recreated(old, new) => {
+            routine_in_place(old, new, false, false, &mut changes);
+        }
+        _ => return None,
+    }
+    Some(changes)
+}
+
 /// Function and procedure changes: create and drop; a body or attribute change is
 /// `CREATE OR REPLACE` when the return type and arguments are unchanged ([`Routine::replaceable`])
 /// and a drop and create otherwise. Overloads are distinct signatures in the maps.
-fn diff_routines(a: &Model, b: &Model, changes: &mut Vec<Change>) {
-    diff_routine_map(&a.functions, &b.functions, true, changes);
-    diff_routine_map(&a.procedures, &b.procedures, false, changes);
+/// A routine in `recreated` is dropped and created again whatever it changes ([`recreate`]).
+fn diff_routines(a: &Model, b: &Model, recreated: &recreate::Recreated, changes: &mut Vec<Change>) {
+    diff_routine_map(&a.functions, &b.functions, true, recreated, changes);
+    diff_routine_map(&a.procedures, &b.procedures, false, recreated, changes);
 }
 
 fn diff_routine_map(
     a: &std::collections::BTreeMap<RoutineId, Routine>,
     b: &std::collections::BTreeMap<RoutineId, Routine>,
     function: bool,
+    recreated: &recreate::Recreated,
     changes: &mut Vec<Change>,
 ) {
     let target = |id: &RoutineId| {
@@ -1566,33 +1659,35 @@ fn diff_routine_map(
     };
     let create = |r: Routine| if function { Change::CreateFunction(r) } else { Change::CreateProcedure(r) };
     let drop = |r: Routine| if function { Change::DropFunction(r) } else { Change::DropProcedure(r) };
-    let replace = |from: Routine, to: Routine| {
-        if function { Change::ReplaceFunction { from, to } } else { Change::ReplaceProcedure { from, to } }
-    };
     for (id, routine) in b {
         match a.get(id) {
             None => {
                 changes.push(create(routine.clone()));
                 set_comment(target(id), None, routine.comment.as_ref(), changes);
             }
-            Some(old) => {
-                let changed = old.result_ref != routine.result_ref || routine_changed(old, routine);
-                if !changed {
-                    set_comment(target(id), old.comment.as_ref(), routine.comment.as_ref(), changes);
-                } else if old.replaceable(routine) {
-                    changes.push(replace(old.clone(), routine.clone()));
-                    set_comment(target(id), old.comment.as_ref(), routine.comment.as_ref(), changes);
-                } else {
-                    changes.push(drop(old.clone()));
-                    changes.push(create(routine.clone()));
-                    set_comment(target(id), None, routine.comment.as_ref(), changes);
-                }
+            Some(old) if recreated.routines.contains(id) => {
+                changes.push(drop(old.clone()));
+                changes.push(create(routine.clone()));
+                set_comment(target(id), None, routine.comment.as_ref(), changes);
             }
+            Some(old) => routine_in_place(old, routine, function, recreated.replaced_routines.contains(id), changes),
         }
     }
     for old in a.values().filter(|r| !b.contains_key(&r.id())) {
         changes.push(drop(old.clone()));
     }
+}
+
+/// The changes that turn routine `old` into `routine` without dropping it, replacing it also when it
+/// stays the same if `replace`.
+fn routine_in_place(old: &Routine, routine: &Routine, function: bool, replace: bool, changes: &mut Vec<Change>) {
+    if replace || old.result_ref != routine.result_ref || routine_changed(old, routine) {
+        let (from, to) = (old.clone(), routine.clone());
+        changes.push(if function { Change::ReplaceFunction { from, to } } else { Change::ReplaceProcedure { from, to } });
+    }
+    let id = routine.id();
+    let target = if function { CommentTarget::Function(id) } else { CommentTarget::Procedure(id) };
+    set_comment(target, old.comment.as_ref(), routine.comment.as_ref(), changes);
 }
 
 /// Whether a routine's body or printed attributes differ (argument list and result type are
@@ -2342,6 +2437,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 table: table.clone(),
                 column: column(),
                 sequences: old.default_sequences.clone(),
+                functions: vec![],
                 ancestors: vec![],
             }),
             _ => {}
@@ -2577,7 +2673,13 @@ mod tests {
             ancestors: vec![],
             functions: Vec::new(),
         };
-        let drop = |column: &str| Change::DropDefault { table: t.clone(), column: column.into(), sequences: vec![], ancestors: vec![] };
+        let drop = |column: &str| Change::DropDefault {
+            table: t.clone(),
+            column: column.into(),
+            sequences: vec![],
+            functions: vec![],
+            ancestors: vec![],
+        };
         assert_eq!(
             changes,
             [
@@ -3321,7 +3423,13 @@ mod tests {
         let serial = Column { default: Some("nextval('s'::regclass)".into()), default_sequences: vec![s.clone()], ..col("id", "integer") };
         assert_eq!(
             diff(&model(vec![serial.clone()]), &model(vec![col("id", "integer")])),
-            vec![Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![s.clone()], ancestors: vec![] }]
+            vec![Change::DropDefault {
+                table: t.clone(),
+                column: "id".into(),
+                sequences: vec![s.clone()],
+                functions: vec![],
+                ancestors: vec![]
+            }]
         );
         assert_eq!(
             diff(&model(vec![col("id", "integer")]), &model(vec![serial])),
@@ -3749,7 +3857,7 @@ mod tests {
                 ancestors: vec![],
                 functions: Vec::new(),
             },
-            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: id(), sequences: vec![s.clone()], functions: vec![], ancestors: vec![] },
             Change::AddIdentity {
                 table: t.clone(),
                 column: id(),
@@ -3962,6 +4070,7 @@ mod tests {
             sql_body: false,
             comment: Some("a function".into()),
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         let procedure = Routine {
             name: QualName::new("public", "p"),
@@ -3981,6 +4090,7 @@ mod tests {
             sql_body: false,
             comment: None,
             dependencies: Vec::new(),
+            routine_dependencies: Vec::new(),
         };
         (function, procedure)
     }
@@ -4709,7 +4819,13 @@ mod tests {
         assert_eq!(diff(&with(None, None), &with(None, Some(default(Some("'own'::text"))))), [set("'own'::text")]);
         assert_eq!(
             diff(&with(Some("'p'::text"), None), &with(Some("'p'::text"), Some(default(None)))),
-            [Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p.clone()] }]
+            [Change::DropDefault {
+                table: c.clone(),
+                column: "v".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![p.clone()]
+            }]
         );
         // The parent's new default reaches the partition: one that keeps its own sets it again
         // after, one that takes the parent's has nothing to do.
@@ -4972,6 +5088,74 @@ mod tests {
             dependencies: Vec::new(),
             routine_dependencies: Vec::new(),
         }
+    }
+
+    /// `v` reading `columns` of `from`.
+    fn reading(mut v: View, from: &str, columns: &[&str]) -> View {
+        let columns = columns.iter().map(|c| (*c).to_owned()).collect();
+        v.dependencies.push(pgmig_model::Dependency { name: t(from), columns });
+        v
+    }
+
+    fn with_views(columns: Vec<Column>, views: &[View]) -> Model {
+        let mut m = model(columns);
+        m.views = views.iter().map(|v| (v.name.clone(), v.clone())).collect();
+        m
+    }
+
+    #[test]
+    fn views_in_the_way_of_a_type_change_are_recreated_and_others_left_alone() {
+        let table = model(vec![]).tables.keys().next().expect("a table").name.clone();
+        let views = [
+            reading(view("reads", " SELECT 1;", &[("n", "integer")]), &table, &["id"]),
+            reading(view("over", " SELECT 2;", &[("n", "integer")]), "reads", &["n"]),
+            reading(view("beside", " SELECT 3;", &[("n", "integer")]), &table, &["name"]),
+        ];
+        let at = |id: &str| with_views(vec![col("id", id), col("name", "text")], &views);
+        let kinds = |changes: &[Change]| changes.iter().map(|c| (c.kind(), c.object())).collect::<Vec<_>>();
+        let changes = kinds(&diff(&at("integer"), &at("bigint")));
+        assert_eq!(changes.len(), 5, "{changes:?}");
+        for name in ["public.reads", "public.over"] {
+            for kind in [ChangeKind::DropView, ChangeKind::CreateView] {
+                assert!(changes.contains(&(kind, name.to_owned())), "{kind} {name}: {changes:?}");
+            }
+        }
+        assert!(diff(&at("integer"), &at("integer")).is_empty());
+    }
+
+    #[test]
+    fn a_view_whose_body_changes_is_recreated_when_it_is_in_the_way() {
+        let table = model(vec![]).tables.keys().next().expect("a table").name.clone();
+        let body = |text: &str, reads: &str| [reading(view("v", text, &[("n", "integer")]), &table, &[reads])];
+        let a = with_views(vec![col("id", "integer"), col("name", "text")], &body(" SELECT 1;", "id"));
+        let b = with_views(vec![col("id", "bigint"), col("name", "text")], &body(" SELECT 2;", "id"));
+        assert!(!diff(&a, &b).iter().any(|c| matches!(c, Change::ReplaceView { .. })), "{:?}", diff(&a, &b));
+        // One whose new body no longer reads the column is replaced before the change.
+        let b = with_views(vec![col("id", "bigint"), col("name", "text")], &body(" SELECT 2;", "name"));
+        assert!(diff(&a, &b).iter().any(|c| matches!(c, Change::ReplaceView { .. })), "{:?}", diff(&a, &b));
+        // One that only starts to read it is replaced after the change.
+        let a = with_views(vec![col("id", "integer"), col("name", "text")], &body(" SELECT 1;", "name"));
+        let b = with_views(vec![col("id", "bigint"), col("name", "text")], &body(" SELECT 2;", "id"));
+        assert!(diff(&a, &b).iter().any(|c| matches!(c, Change::ReplaceView { .. })), "{:?}", diff(&a, &b));
+    }
+
+    /// Postgres refuses to change a type whose values a materialized view stores.
+    #[test]
+    fn a_materialized_view_storing_rows_of_a_table_is_recreated_when_a_column_changes_type() {
+        let table = model(vec![]).tables.keys().next().expect("a table").clone();
+        let mut stored = matview("mv", " SELECT t FROM t;", true);
+        stored.columns = vec![ViewColumn { name: "t".into(), type_name: table.to_string(), type_ref: Some(table.clone()) }];
+        let at = |id: &str| {
+            let mut m = model(vec![col("id", id)]);
+            m.materialized_views.insert(stored.name.clone(), stored.clone());
+            m
+        };
+        let changes = diff(&at("integer"), &at("bigint"));
+        let Some(Change::DropMaterializedView(dropped)) = changes.iter().find(|c| c.kind() == ChangeKind::DropMaterializedView) else {
+            panic!("no drop: {changes:?}")
+        };
+        assert_eq!(dropped.dependencies, [pgmig_model::Dependency { name: table, columns: vec!["id".into()] }]);
+        assert!(changes.iter().any(|c| c.kind() == ChangeKind::CreateMaterializedView), "{changes:?}");
     }
 
     #[test]

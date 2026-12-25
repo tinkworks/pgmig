@@ -1,0 +1,3 @@
+CREATE VIEW v AS SELECT 1 AS id;
+CREATE VIEW w AS SELECT id FROM v;
+CREATE TABLE t (n int, x w);

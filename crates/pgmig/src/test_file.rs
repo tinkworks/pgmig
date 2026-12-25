@@ -283,7 +283,10 @@ impl Parser<'_> {
                     dir.files().len()
                 } else {
                     let file = dir.find(&to).map_err(|e| self.bad(d.pos, e.to_string()))?;
-                    dir.files().iter().take_while(|f| f.name != file.name).count() + 1
+                    let at = dir.files().iter().position(|f| f.name == file.name);
+                    at.ok_or_else(|| {
+                        self.bad(d.pos, format!("{} is a checkpoint, and tests run the migrations: name one of them", file.name))
+                    })? + 1
                 };
                 let files = target
                     .checked_sub(*applied)
@@ -529,6 +532,20 @@ mod tests {
         ] {
             let m = message(parse(text));
             assert!(m.contains(expected), "{text}: {m}");
+        }
+    }
+
+    /// A checkpoint is not among the migrations a test applies, so its name gives no place to stop.
+    #[test]
+    fn a_checkpoint_is_no_migration_to_stop_at() {
+        let file = |name: &str| pgmig_migrate::File::new(name, "SELECT 1;").expect("file");
+        let files = ["1_a.sql", "2_b.sql", "2_b.checkpoint.sql", "3_c.sql"].map(file);
+        let dir = MigrationDir::embedded(files.to_vec(), None).expect("dir");
+        let parse = |to: &str| parse(Path::new("m.test.sql"), &format!("-- pgmig:test t\n-- pgmig:migrate {to}\nSELECT 1;"), Some(&dir));
+        let m = message(parse("2_b.checkpoint.sql"));
+        assert!(m.contains("2:1: 2_b.checkpoint.sql is a checkpoint"), "{m}");
+        for to in ["2", "2_b.sql"] {
+            assert!(matches!(parse(to).expect("parse")[0].steps[0], Step::Migrate { files: 2, .. }), "{to}");
         }
     }
 
