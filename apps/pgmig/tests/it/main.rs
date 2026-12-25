@@ -9,6 +9,7 @@ mod drift;
 #[cfg(unix)]
 mod edit;
 mod filters;
+mod fmt;
 mod json;
 mod lint;
 mod lock_safe_constraints;
@@ -16,8 +17,11 @@ mod migrate;
 mod migrate_down;
 mod plan_options;
 mod policy;
+mod policy_rules;
+mod remote;
 mod rename_hints;
 mod saved_plan;
+mod schema_views;
 #[cfg(unix)]
 mod sources;
 mod sql_test;

@@ -16,10 +16,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
-    ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase,
-    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SetOptions,
-    ShadowSpec, Skipped, Source, SqlTestOptions, SqlTestReport, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DiagramSyntax, DownOptions, DriftCheck, Error, Expected, Guard,
+    ImportLayout, ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs,
+    MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
+    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, SqlTestOptions, SqlTestReport, StatementPolicy, Suggestion, SumFile,
+    UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -100,6 +101,45 @@ pub struct FingerprintResponse {
     pub fingerprint: String,
 }
 
+/// `schema stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatsRequest {
+    pub source: Source,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    #[serde(default)]
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    #[serde(flatten)]
+    pub stats: SchemaStats,
+    /// `stats` as OpenMetrics text ([`SchemaStats::to_openmetrics`]).
+    pub openmetrics: String,
+}
+
+/// `schema diagram`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagramRequest {
+    pub source: Source,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    #[serde(default)]
+    pub options: Options,
+    #[serde(default)]
+    pub syntax: DiagramSyntax,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramResponse {
+    pub syntax: DiagramSyntax,
+    /// The diagram's source text.
+    pub diagram: String,
+}
+
 /// `schema validate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +178,19 @@ pub struct SchemaTestRequest {
 
 /// Failing tests are in the report, not an error.
 pub type SchemaTestResponse = SqlTestReport;
+
+/// `schema fmt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FmtRequest {
+    /// SQL files, or several of them merged; other sources are a `usage` error.
+    pub source: Source,
+    /// Write nothing: only report the files that are not in the canonical format.
+    #[serde(default)]
+    pub check: bool,
+}
+
+pub type FmtResponse = SchemaFmt;
 
 /// `schema apply`, first half: what would change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +294,17 @@ pub struct CleanPlanResponse {
 pub struct ApplyRequest {
     pub target: String,
     pub plan: Plan,
+    /// Rules the plan must pass before anything runs; one that denies it is a `policy_denied` error.
+    #[serde(default, skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
+}
+
+/// Check a plan against a policy as [`apply`] would now, and run nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPolicyRequest {
+    pub plan: Plan,
+    pub policy: StatementPolicy,
 }
 
 pub type ApplyResponse = ApplyReport;
@@ -269,6 +333,9 @@ pub struct SchemaPlanRequest {
 pub struct ApplySavedRequest {
     pub target: String,
     pub plan: SavedPlan,
+    /// As [`ApplyRequest::policy`].
+    #[serde(default, skip_serializing_if = "StatementPolicy::is_empty")]
+    pub policy: StatementPolicy,
 }
 
 pub type ApplySavedResponse = SavedApplied;
@@ -839,6 +906,8 @@ pub enum ErrorCode {
     Editor,
     /// A command source could not be run, failed, or printed no SQL.
     Command,
+    /// A remote migration directory could not be fetched, or holds no migrations.
+    Remote,
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
@@ -855,6 +924,9 @@ pub enum ErrorCode {
     /// `migrate down` was not run: irreversible steps, data it would destroy, a database that is not
     /// as the history says, or a history it cannot trust. Nothing was changed.
     DownBlocked,
+    /// A policy rule denies the statements about to run (their number, their kinds, the time); nothing
+    /// was run. `migrate down` reports it as a blocker of its `down_blocked`.
+    PolicyDenied,
     /// `verify`: the plan, applied in a shadow database to a copy of the current state, failed or
     /// did not make the desired state; the target was not changed and no migration was written. `verify` says which.
     VerifyFailed,
@@ -921,6 +993,7 @@ impl ErrorCode {
             ErrorCode::CheckpointCovers => "checkpoint_covers",
             ErrorCode::Editor => "editor",
             ErrorCode::Command => "command",
+            ErrorCode::Remote => "remote",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
             ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
@@ -928,6 +1001,7 @@ impl ErrorCode {
             ErrorCode::SchemaMigrationsVersion => "schema_migrations_version",
             ErrorCode::NeedsForce => "needs_force",
             ErrorCode::DownBlocked => "down_blocked",
+            ErrorCode::PolicyDenied => "policy_denied",
             ErrorCode::VerifyFailed => "verify_failed",
             ErrorCode::SavedPlan => "saved_plan",
             ErrorCode::PlanStale => "plan_stale",
@@ -1109,6 +1183,7 @@ impl From<&Error> for ApiError {
             Error::CheckpointCovers { path, .. } => err(ErrorCode::CheckpointCovers).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
             Error::Command { .. } => err(ErrorCode::Command),
+            Error::Remote { .. } => err(ErrorCode::Remote),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
             Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
@@ -1116,6 +1191,7 @@ impl From<&Error> for ApiError {
             Error::SchemaMigrationsVersion { path, .. } => err(ErrorCode::SchemaMigrationsVersion).at(path, None),
             Error::NeedsForce { .. } => err(ErrorCode::NeedsForce),
             Error::DownBlocked { .. } => err(ErrorCode::DownBlocked),
+            Error::PolicyDenied { .. } => err(ErrorCode::PolicyDenied),
             Error::VerifyFailed { remaining } => {
                 let mut e = err(ErrorCode::VerifyFailed);
                 e.verify =
@@ -1328,6 +1404,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationImport { .. }
         | Error::Directive { .. }
         | Error::Command { .. }
+        | Error::Remote { .. }
         | Error::Migrate(_)
         | Error::Checksum(_)
         | Error::CheckpointStale { .. }
@@ -1361,6 +1438,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::SchemaMigrationsVersion { .. }
         | Error::NeedsForce { .. }
         | Error::DownBlocked { .. }
+        | Error::PolicyDenied { .. }
         | Error::VerifyFailed { .. }
         | Error::VerifyStatement { .. }
         | Error::VerifySetup { .. }
@@ -1398,6 +1476,18 @@ pub fn schema_fingerprint(req: &FingerprintRequest) -> Result<FingerprintRespons
     Ok(FingerprintResponse { fingerprint: crate::schema_fingerprint(&req.source, &req.shadow, &req.options)? })
 }
 
+/// [`crate::schema_stats`].
+pub fn schema_stats(req: &StatsRequest) -> Result<StatsResponse, ApiError> {
+    let stats = crate::schema_stats(&req.source, &req.shadow, &req.options)?;
+    Ok(StatsResponse { openmetrics: stats.to_openmetrics(), stats })
+}
+
+/// [`crate::schema_diagram`].
+pub fn schema_diagram(req: &DiagramRequest) -> Result<DiagramResponse, ApiError> {
+    let diagram = crate::schema_diagram(&req.source, &req.shadow, &req.options, req.syntax)?;
+    Ok(DiagramResponse { syntax: req.syntax, diagram })
+}
+
 /// [`crate::schema_validate`]: errors in the files are diagnostics; an `Err` means they could not
 /// be checked.
 pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiError> {
@@ -1411,6 +1501,11 @@ pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiErr
 /// [`crate::schema_test`].
 pub fn schema_test(req: &SchemaTestRequest) -> Result<SchemaTestResponse, ApiError> {
     Ok(crate::schema_test(&req.desired, &req.tests, &req.shadow, &req.options)?)
+}
+
+/// [`crate::schema_fmt`].
+pub fn schema_fmt(req: &FmtRequest) -> Result<FmtResponse, ApiError> {
+    Ok(crate::schema_fmt(&req.source, req.check)?)
 }
 
 /// [`crate::migrate_hash`].
@@ -1577,13 +1672,19 @@ pub fn schema_plan(req: &SchemaPlanRequest) -> Result<SavedPlan, ApiError> {
     Ok(crate::schema_plan_saved(&req.target, &req.desired, &req.shadow, &req.options, req.verify)?)
 }
 
+/// [`crate::check_plan_policy`].
+pub fn check_policy(req: &CheckPolicyRequest) -> Result<(), ApiError> {
+    Ok(crate::check_plan_policy(&req.policy, &req.plan)?)
+}
+
 /// [`crate::check_saved`]: refuses a plan that is malformed or stale, and changes nothing.
 pub fn schema_check_saved(req: &ApplySavedRequest) -> Result<(), ApiError> {
     Ok(crate::check_saved(&req.target, &req.plan)?)
 }
 
-/// [`crate::apply_saved`].
+/// [`crate::check_plan_policy`], then [`crate::apply_saved`].
 pub fn apply_saved(req: &ApplySavedRequest) -> Result<ApplySavedResponse, ApiError> {
+    crate::check_plan_policy(&req.policy, &req.plan.plan)?;
     Ok(crate::apply_saved(&req.target, &req.plan)?)
 }
 
@@ -1592,8 +1693,9 @@ pub fn schema_verify(req: &VerifyRequest) -> Result<(), ApiError> {
     Ok(crate::schema_verify(&req.target, &req.desired, &req.plan, &req.shadow, &req.options)?)
 }
 
-/// [`crate::apply`].
+/// [`crate::check_plan_policy`], then [`crate::apply`].
 pub fn apply(req: &ApplyRequest) -> Result<ApplyResponse, ApiError> {
+    crate::check_plan_policy(&req.policy, &req.plan)?;
     Ok(crate::apply(&req.target, &req.plan)?)
 }
 
@@ -1635,6 +1737,15 @@ mod tests {
         let req: FingerprintRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
         assert_eq!((req.shadow, req.options), (ShadowSpec::Pgmem, Options::default()));
         round_trip(&ValidateRequest { source: sql.clone(), shadow: pg.clone() });
+        round_trip(&StatsRequest { source: sql.clone(), shadow: pg.clone(), options: options() });
+        let diagram = DiagramRequest { source: sql.clone(), shadow: pg.clone(), options: options(), syntax: DiagramSyntax::Graphviz };
+        let json = round_trip(&diagram);
+        assert!(json.ends_with(r#""syntax":"graphviz"}"#), "{json}");
+        let req: DiagramRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
+        assert_eq!(req.syntax, DiagramSyntax::Mermaid);
+        round_trip(&FmtRequest { source: sql.clone(), check: true });
+        let req: FmtRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
+        assert!(!req.check);
         round_trip(&PlanApplyRequest { target: "host=localhost".into(), desired: sql, shadow: pg, options: options(), verify: false });
         round_trip(&PlanApplyRequest {
             target: "t".into(),
@@ -1650,7 +1761,12 @@ mod tests {
             shadow: ShadowSpec::Pgmem,
             options: Options::default(),
         });
-        round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan() });
+        let json = round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan(), policy: StatementPolicy::default() });
+        assert!(!json.contains("policy"), "{json}");
+        let policy: StatementPolicy =
+            serde_json::from_str(r#"{"rules":{"cap":{"max_statements":2,"between":"08:00-18:00"}}}"#).expect("policy");
+        round_trip(&ApplyRequest { target: "host=localhost".into(), plan: plan(), policy: policy.clone() });
+        round_trip(&CheckPolicyRequest { plan: plan(), policy });
         round_trip(&SchemaPlanRequest {
             target: "t".into(),
             desired: Source::Sql("s.sql".into()),
@@ -1918,6 +2034,7 @@ mod tests {
             SchemaMigrationsVersion,
             NeedsForce,
             DownBlocked,
+            PolicyDenied,
         ] {
             assert_eq!(serde_json::to_string(&code).expect("serialize"), format!("\"{}\"", code.as_str()));
         }

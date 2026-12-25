@@ -12,6 +12,33 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
+  (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
+  artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
+  its `pgmig.sum` (and an artifact against its digests), and never written to disk; commands that write
+  to the directory refuse it. Library: the crate feature `remote` (off by default), `open_migrations`,
+  `Error::Remote`, `pgmig_migrate::Dir::in_memory` and `pgmig_lint::lint_migrations`; the new error code
+  is `remote`. A source that starts with `git+...://`, `http://`, `https://` or `oci://` was a path before.
+- `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
+  database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
+  `api::schema_stats` and the `schema_stats` method of the C ABI.
+- `pgmig schema diagram [SOURCE ...] [--syntax mermaid|graphviz]` (INS-8, #85) prints an entity-relationship
+  diagram: tables, columns with their keys, and foreign keys with their cardinality. Library:
+  `schema_diagram`, `api::schema_diagram` and the `schema_diagram` method of the C ABI.
+- Policy rules (DEC-5, #77): `[policy.rules.<name>]` in `pgmig.toml` denies a run by its number of
+  statements (`max_statements`) or their kinds (`deny`, `allow`: `drop_*`, `build_index`, ...), always
+  or in a time window (`between`, `days`, in UTC). `schema apply`, `schema apply --plan`, `schema
+  clean`, `migrate apply` and `migrate down` check the rules before anything runs, dry runs included,
+  and refuse with the rule's `message`. Library: `StatementPolicy`, `StatementRule`, `check_policy`,
+  `check_plan_policy`, a `policy` field on `ApplyOptions`, `DownOptions`, `api::ApplyRequest` and
+  `api::ApplySavedRequest`, and `api::check_policy` (also a method of the C ABI); the new error code
+  is `policy_denied`.
+- `pgmig schema fmt [SOURCE ...]` (INS-6, #78) rewrites schema files, and the files they import, in one
+  format: a line for each column of a table, other statements on one line or with a line for each clause,
+  keywords in upper case. Only whitespace and the case of unquoted keywords change, so the schema stays
+  the same, and formatting again changes nothing. `--check` writes nothing and exits with status 3 when
+  a file is not formatted. Migrations are refused. Library: `schema_fmt`, `api::schema_fmt`,
+  `pgmig_sql::format_sql` and the `schema_fmt` method of the C ABI.
 - `pgmig migrate checkpoint [VERSION]` (MIG-16, #71) writes the full schema the migrations make up to a
   version as `<version>_<description>.checkpoint.sql`, and `migrate apply` starts a new database from the
   newest one, recording the migrations it covers as applied (kind `checkpoint`) in the same
@@ -49,6 +76,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   prints the plan and runs the checks. Library: `migrate_down`, `DownOptions`, `DownTarget`,
   `Migrator::down`, `api::migrate_down` and the `migrate_down` method of the C ABI; the new error
   code is `down_blocked`.
+- Library: `pgmig::locks`, a table of the locks each kind of planned step takes and whether it rewrites or
+  scans a table, per Postgres major version, checked against Postgres 15 to 18 (#52). `plan_with_kinds`
+  plans like `plan_with` and also gives the kind of each statement; `locks::keeps_values` says whether a
+  column type change needs no rewrite.
 - The remaining lint rules (#76). `compat/restrictive` (off by default) reports a write of the previous
   app version that is now refused: a new `NOT NULL` or a new check. `ops/int-key-overflow` reports a new
   `integer` primary key or foreign key, `ops/column-alignment` a new table whose column order wastes

@@ -205,6 +205,78 @@ pretty-printed JSON document on stdout and nothing on stderr; a failure prints t
 still reported as text on stderr. `apply` never asks
 in JSON mode: pass `--auto-approve` or `--dry-run`.
 
+### `schema fmt`
+
+`pgmig schema fmt schema/` rewrites schema files (and the files they import; `to` in `pgmig.toml` without
+an argument) in one format, and prints the files that changed. `--check` writes nothing and exits
+with status `3` when a file is not formatted, for CI; with `--format json` the response has `files`, each
+with `path` and `changed`.
+
+```sql
+CREATE TABLE app.users (
+    id bigint PRIMARY KEY,
+    -- shown in the header
+    name text NOT NULL DEFAULT ''
+);
+CREATE INDEX users_name_idx ON app.users (lower(name)) WHERE name <> '';
+```
+
+- Only whitespace and the case of unquoted keywords change, so the files describe the same schema,
+  and formatting again changes nothing. No database is used.
+- The columns of a table and the attributes of a composite type have a line each. Another statement is
+  one line when it fits in 100 columns, and else has a line for each clause, list item or condition.
+- Names, types, literals, function bodies and comments stay as written, and so does one blank line
+  between statements. A statement the formatter does not understand is left alone.
+- Migrations are refused: `pgmig.sum` and the revisions table hold hashes of their text.
+
+Library: `pgmig::schema_fmt`, `api::schema_fmt`.
+
+### `schema stats`
+
+`pgmig schema stats postgres://localhost/app` prints statistics in OpenMetrics format, for a scrape target
+or a textfile collector. The database is only read.
+
+| Metric (gauge) | Labels | Value |
+| --- | --- | --- |
+| `pgmig_schema_objects` | `kind` | How many objects of the kind the schema has, 0 included: `schema`, `extension`, `table` (partitions too), `column` (of tables; a partition's are its parent's), `constraint`, `index` (those of constraints too), `view`, `materialized_view`, `sequence`, `enum`, `domain`, `composite`, `function`, `procedure`. |
+| `pgmig_table_size_bytes` | `schema`, `table` | `pg_table_size` of a table or materialized view: with its TOAST table, without its indexes. |
+| `pgmig_index_size_bytes` | `schema`, `table`, `index` | `pg_relation_size` of an index. |
+
+Partitioned tables and indexes hold nothing and have no size; their partitions do. SQL files and
+migrations have counts only. `--include`, `--exclude` and `--schema` choose the objects. With `--format json`
+the response has `objects`, `sizes` (`tables` and `indexes`, or null) and `openmetrics`, the text.
+
+Library: `pgmig::schema_stats`, `api::schema_stats`.
+
+### `schema diagram`
+
+`pgmig schema diagram schema/` prints an entity-relationship diagram of the tables: their columns, marked
+`PK`, `FK` and `UK` (unique on its own), and a line for each foreign key, labeled with its columns.
+`--syntax mermaid` (the default) or `--syntax graphviz`, for `dot -Tsvg`.
+
+```mermaid
+erDiagram
+    "app.posts" {
+        bigint id PK
+        bigint author_id FK
+    }
+    "app.users" {
+        bigint id PK
+        text email UK
+    }
+    "app.users" ||--o{ "app.posts" : "author_id"
+```
+
+- The end at the referenced table is "exactly one", or "zero or one" when a referencing column is nullable. The
+  other end is "zero or more", or "zero or one" when a key makes the referencing columns unique.
+- A partition is not drawn: its foreign keys are drawn at its partitioned table. A table that `--include`,
+  `--exclude` or `--schema` leaves out has no columns, and is there only when a foreign key references it.
+- Mermaid has no escapes: what it refuses in a type or name is written as `_` (`numeric(10_2)`), with
+  a column's real name after it.
+
+With `--format json` the response has `syntax` and `diagram`, the text. Library: `pgmig::schema_diagram`,
+`api::schema_diagram`.
+
 ### Rename hints: `-- pgmig:rename`
 
 pgmig never guesses a rename: a column that disappears while another of the same type appears is a
@@ -350,6 +422,54 @@ of the apply, another session can still change the schema. Use it to keep a revi
 running against a database that has moved on, not as mutual exclusion. Library: `pgmig::SavedPlan`,
 `api::schema_plan`, `api::apply_saved`.
 
+### Policy rules: `[policy.rules]`
+
+Rules in `pgmig.toml` judge the statements about to run, before `schema apply` (saved plans
+included), `schema clean`, `migrate apply` or `migrate down` runs any of them:
+
+```toml
+[policy.rules.small-changes]
+max_statements = 50
+message = "split this change: at most 50 statements in one run"
+
+[policy.rules.no-index-builds-by-day]
+deny = ["build_index"]
+between = "08:00-18:00"                  # UTC; past midnight when the end is before the start
+days = ["mon", "tue", "wed", "thu", "fri"]
+message = "index builds wait for the evening"
+
+[env.prod.policy.rules.additive]
+allow = ["create_*", "add_column", "build_index"]
+
+[env.local.policy.rules]
+small-changes = "off"
+```
+
+A rule has one of `deny` (no statement does this), `allow` (every statement does only this) and
+`max_statements` (`0`: a freeze); `between` and `days` limit when it applies, by the clock of the
+machine running pgmig. A denied run changes nothing and exits `1` with the rule's `message` and the
+statements that broke it (error code `policy_denied`; `migrate down` lists it with its other
+blockers), a dry run too. No flag overrides a rule. An environment's rule replaces the top level's
+rule of the same name.
+
+What a statement does is named by kind: `create_`, `alter_` or `drop_` and the object
+(`create_table`, `drop_index`, `alter_type`); its word (`insert`, `update`, `delete`, `truncate`,
+`do`, `reindex`, `grant`, ...; `SELECT ... INTO` is `create_table`, `DROP OWNED` is `drop_owned`);
+for `ALTER TABLE` also what each subcommand does (`add_column`, `drop_column`, `alter_column_type`,
+`set_not_null`, `add_constraint`, `validate_constraint`, `rename_column`, `attach_partition`, ...);
+`build_index` for `CREATE INDEX`, `REINDEX`, and a primary key, unique or exclusion constraint added
+to an existing table without `USING INDEX`; and `other`.
+An `allow` rule must cover each thing a statement does, and an index built by `ALTER TABLE` is a thing
+of its own: `ADD COLUMN a int UNIQUE` needs `add_column` and `build_index`, `ADD PRIMARY KEY` needs
+`add_constraint` and `build_index` (`alter_table` covers the subcommand, not the index). `CREATE INDEX`
+and `REINDEX` do nothing else, so `create_index` (or `create_*`) and `reindex` cover them without
+`build_index`; to stop every index build, use `deny = ["build_index"]`.
+`*` matches any run of characters. A name that matches no kind is an error (`pgmig config validate`).
+Rules see statements, not their consequences: what `CASCADE` drops, what the code in a `DO` block or
+a function runs, and indexes rebuilt by a type change are not judged, nor are the `before_sql` and
+`after_sql` hooks. `migrate apply` judges the statements of every file the run would apply together; on a new database
+that starts from a checkpoint, the checkpoint's instead of those of the migrations it covers.
+
 ### `schema clean`
 
 `pgmig schema clean --url <db>` (or `url` in `pgmig.toml`) drops every managed object in a
@@ -429,6 +549,41 @@ to do that, a checkpoint at the version before it still works.
 
 Library: `pgmig::migrate_checkpoint`, `ApplyOptions::checkpoints`, `api::migrate_checkpoint`; embedded
 migrations include a checkpoint like any other file.
+
+### Remote migration directories
+
+Wherever a migration directory is read (`--dir`, `[migrations] dir`, or a state such as `--to`), it can
+be a URL. `migrate apply`, `status`, `set`, `down`, `ls`, `show`, `validate` and `lint`, and `drift
+check`, then run without a checkout:
+
+| from | written as |
+|---|---|
+| a git branch, tag or full commit id | `git+https://github.com/acme/app.git#v1.4.0:db/migrations` |
+| a tar archive, plain or gzipped | `https://example.com/app-1.4.0.tar.gz#app-1.4.0/db/migrations` |
+| an OCI artifact | `oci://ghcr.io/acme/app-migrations:1.4.0` or `oci://...@sha256:<digest>` |
+
+After `#` comes the directory inside, the root when left out; for git the ref comes first (`#main`,
+`#main:db/migrations`, `#:db/migrations` for the default branch). A tag or branch can move between two
+commands: name a commit or a digest to run exactly what you reviewed.
+
+- The directory is fetched once per command and kept in memory. It is checked against its `pgmig.sum` as
+  a directory on disk is. One without any migrations is an error.
+- Commands that write to the directory (`migrate new`, `diff`, `hash`, ...) refuse a remote one, and
+  `migrate lint --git-base` needs one on disk.
+- Git runs the `git` program, so its credential helpers and ssh keys work (`git+ssh://git@host/repo.git`,
+  `git+file:///path`); it never prompts. Files are read as committed, without line-ending conversion.
+- An archive's URL can hold `user:password@` (percent-encoded: `/` is `%2F`), sent to that host only. pgmig prints URLs
+  without the user, the password and the query.
+- An OCI artifact's layers are archives, or single files named by their
+  `org.opencontainers.image.title`, as `oras push` makes them. A private registry uses the login in the
+  Docker config file (`auths` in `$DOCKER_CONFIG/config.json`, by default `~/.docker/config.json`);
+  credential helpers are not run.
+- Plain `http` is refused except to this machine. `HTTPS_PROXY` and `NO_PROXY` are honoured, and
+  `SSL_CERT_FILE` names a PEM file of root certificates to trust instead of the bundled ones.
+
+A failure to fetch has error code `remote`. Library: these are paths like any other with the crate
+feature `remote` (off by default; the CLI and the C ABI have it), and `pgmig::open_migrations` opens
+one.
 
 ### Migration directory layouts and `migrate import`
 

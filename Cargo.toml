@@ -37,6 +37,11 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 postgres = { version = "0.19", default-features = false }
 # The driver's logging facade, for the notices it would log.
 log = { version = "0.4", default-features = false }
+# Remote migration directories (pgmig's `remote` feature): HTTPS on the same rustls and `ring` as below,
+# pure-Rust gzip, tar without extended attributes (nothing is unpacked to disk).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # TLS: rustls on the `ring` provider only (no aws-lc).
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 tokio = { version = "1", default-features = false }

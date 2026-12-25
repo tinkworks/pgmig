@@ -25,9 +25,13 @@ pub mod migrate_apply;
 pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
+mod remote;
 pub mod same_views;
 pub mod saved_plan;
+mod schema_diagram;
+mod schema_fmt;
 mod schema_migrations;
+mod schema_stats;
 mod source;
 pub mod sql_test;
 mod test_file;
@@ -74,10 +78,17 @@ pub use pgmig_migrate::history;
 pub use pgmig_migrate::revisions;
 pub use pgmig_migrate::{Dir as MigrationDir, SUM_FILE, SumFile, SumLine, ValidateError as ChecksumError};
 pub use pgmig_model::{Model, fingerprint};
-pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with};
+/// What each kind of planned step locks, rewrites and scans.
+pub use pgmig_plan::locks;
+pub use pgmig_plan::{Cause as SkipCause, Plan, PlanOptions, Skipped, Unit as PlanUnit, plan, plan_with, plan_with_kinds};
+pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as PolicyViolation, statement_rules};
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
+pub use remote::open_migrations;
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+pub use schema_diagram::{DiagramSyntax, schema_diagram};
+pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
+pub use schema_stats::{IndexSize, ObjectCount, SchemaStats, Sizes, TableSize, schema_stats};
 use source::Prepared;
 pub use sql_test::{SqlTestFailure, SqlTestOptions, SqlTestReport, SqlTestResult, migrate_test, schema_test};
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
@@ -108,6 +119,10 @@ pub enum Error {
     /// A `migrate diff` or `migrate new` name with no ASCII letters or digits.
     #[error("migration name {name:?} has no letters or digits; names are made of a-z, 0-9 and _")]
     MigrationDescription { name: String },
+    /// A remote migration directory ([`open_migrations`]) could not be fetched or holds none. `dir`
+    /// is its URL without user, password and query.
+    #[error("{dir}: {reason}")]
+    Remote { dir: String, reason: String },
     /// The migration directory changed between planning and writing: another run wrote to it.
     #[error("{} changed while planning (another run wrote to it); run again", path.display())]
     MigrationDirChanged { path: PathBuf },
@@ -288,6 +303,9 @@ pub enum Error {
     /// [`migrate_down`]); nothing was changed.
     #[error("migrate down was not run: {}", migrate_down::blocker_messages(.blockers))]
     DownBlocked { blockers: Vec<Blocker> },
+    /// A rule of the [`StatementPolicy`] denies the statements about to run; nothing was run.
+    #[error("{}\nnothing was run", .violations.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    PolicyDenied { violations: Vec<PolicyViolation> },
     /// `--verify`: the plan, applied in a shadow database to a copy of the current state, leaves
     /// changes to make (other than those the policy skips).
     #[error("{}", verify::remaining_message(.remaining))]
@@ -480,7 +498,8 @@ pub enum Source {
     /// ([`sql_test`]).
     Sql(PathBuf),
     /// A migration directory: checked against its sum file, then every migration replayed in
-    /// version order. A directory with no migrations and no sum file is an empty state.
+    /// version order. A directory with no migrations and no sum file is an empty state. A remote
+    /// directory too ([`open_migrations`]), where that is an error.
     Migrations(PathBuf),
     /// A connection string (URL or key/value).
     Database(String),
@@ -500,11 +519,14 @@ pub enum Source {
 impl Source {
     /// `exec:<program> [argument ...]` is a command, split on whitespace outside single or double
     /// quotes (no escapes, no expansion: there is no shell); URLs and key/value connection strings
-    /// are databases; a directory holding a sum file ([`SUM_FILE`]) is a migration directory;
+    /// are databases; `git+<url>`, `https://` and `oci://` are remote migration directories
+    /// ([`open_migrations`]); a directory holding a sum file ([`SUM_FILE`]) is a migration directory;
     /// anything else is a path to SQL files (`./exec:x` for a file named like a command).
     pub fn parse(s: &str) -> Source {
         if let Some(command) = s.strip_prefix(source::EXEC_PREFIX) {
             Source::Command(source::split_words(command))
+        } else if remote::is_remote(s) {
+            Source::Migrations(PathBuf::from(s))
         } else if s.starts_with("postgres://") || s.starts_with("postgresql://") || s.contains('=') {
             Source::Database(s.to_owned())
         } else if Path::new(s).join(SUM_FILE).is_file() {
@@ -830,6 +852,7 @@ pub struct MigrateImport {
 /// file exists, a file name is invalid, or two migrations share a version. With `dry_run`, only
 /// report the renames and sum file that would be made.
 pub fn migrate_import(dir: &Path, layout: ImportLayout, dry_run: bool) -> Result<MigrateImport> {
+    remote::on_disk(dir, "migrate import")?;
     let imported = match layout {
         ImportLayout::GolangMigrate => pgmig_migrate::import::up_down(dir, dry_run)?,
         ImportLayout::Prefixed => pgmig_migrate::import::prefixed(dir, dry_run)?,
@@ -852,6 +875,7 @@ pub fn migrate_import(dir: &Path, layout: ImportLayout, dry_run: bool) -> Result
 /// `migrate hash`: write the sum file of the migration directory at `dir`. Returns it, and whether
 /// the file changed (it is left alone when it already matches).
 pub fn migrate_hash(dir: &Path) -> Result<(SumFile, bool)> {
+    remote::on_disk(dir, "migrate hash")?;
     // A missing directory is left for `open` to report.
     let _lock = if dir.is_dir() { lock_dir(dir)? } else { None };
     Ok(MigrationDir::open(dir)?.write_sum()?)
@@ -861,7 +885,7 @@ pub fn migrate_hash(dir: &Path) -> Result<(SumFile, bool)> {
 /// shadow database, replay every migration into it in order, statement by statement, and compare each
 /// checkpoint with the replay. A stale checkpoint is an error either way. Reports the first problem.
 pub fn migrate_validate(dir: &Path, shadow: Option<&ShadowSpec>) -> Result<()> {
-    let dir = MigrationDir::open(dir)?;
+    let dir = open_migrations(dir)?;
     pgmig_migrate::validate(&dir)?;
     check_no_imports(&dir)?;
     checkpoint::check_fresh(&dir)?;
@@ -874,7 +898,7 @@ pub fn migrate_validate(dir: &Path, shadow: Option<&ShadowSpec>) -> Result<()> {
 /// The migration directory at `path`, checked against its sum file and for imports, ready to
 /// replay. A directory with no migrations and no sum file has nothing to check.
 fn open_checked(path: &Path) -> Result<MigrationDir> {
-    let dir = MigrationDir::open(path)?;
+    let dir = open_migrations(path)?;
     if !dir.files().is_empty() || dir.read_sum()?.is_some() {
         pgmig_migrate::validate(&dir)?;
     }
@@ -937,7 +961,7 @@ impl Migrator {
     {
         let parsed = embedded_files(files)?;
         let sum = match sum {
-            Some(bytes) => Some(parse_sum(bytes)?),
+            Some(bytes) => Some(parse_sum(bytes, Path::new(SUM_FILE))?),
             None => None,
         };
         Ok(Migrator { dir: MigrationDir::embedded(parsed, sum)?, conn })
@@ -1020,9 +1044,9 @@ where
 }
 
 /// Parse embedded sum-file `bytes` as [`MigrationDir::read_sum`] reports a bad one on disk: not
-/// UTF-8, or malformed, named [`SUM_FILE`] (there is no directory for it to sit in).
-fn parse_sum(bytes: &[u8]) -> Result<SumFile> {
-    let path = PathBuf::from(SUM_FILE);
+/// UTF-8, or malformed, named `path`.
+fn parse_sum(bytes: &[u8], path: &Path) -> Result<SumFile> {
+    let path = path.to_owned();
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::Checksum(pgmig_migrate::ValidateError::Malformed { path: path.clone(), line: 1, reason: "not UTF-8" }))?;
     SumFile::parse(text).map_err(|e| Error::Checksum(pgmig_migrate::ValidateError::Malformed { path, line: e.line, reason: e.reason }))
@@ -1131,6 +1155,7 @@ fn migrate_diff_at(
     verify: bool,
     now: SystemTime,
 ) -> Result<MigrateDiff> {
+    remote::on_disk(dir, "migrate diff")?;
     opts.validate()?;
     let description = description(name)?;
     if editor.is_some_and(<[String]>::is_empty) {
@@ -1227,6 +1252,7 @@ pub fn migrate_new(dir: &Path, name: &str) -> Result<NewMigration> {
 }
 
 fn migrate_new_at(dir: &Path, name: &str, now: SystemTime) -> Result<NewMigration> {
+    remote::on_disk(dir, "migrate new")?;
     let description = description(name)?;
     // Nothing is planned from the directory's contents, so it is created first and read under the
     // lock: concurrent runs into a new directory all succeed.
@@ -1367,6 +1393,7 @@ pub fn migrate_baseline(dir: &Path, name: &str, target: &str, opts: &Options) ->
 }
 
 fn migrate_baseline_at(dir: &Path, name: &str, target: &str, opts: &Options, now: SystemTime) -> Result<NewMigration> {
+    remote::on_disk(dir, "migrate baseline")?;
     opts.validate()?;
     let description = description(name)?;
     let (lock, existing) = open_locked(dir)?;
@@ -1624,6 +1651,25 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let Opened { model: to, hints, .. } = open_model_hinted(desired, shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
+}
+
+/// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of
+/// this machine. Runs nothing. A rule that cannot be used is an [`Error::Options`].
+pub fn check_policy(policy: &StatementPolicy, statements: &[Judged]) -> Result<()> {
+    check_policy_at(policy, statements, SystemTime::now())
+}
+
+/// [`check_policy`] as of `now`.
+fn check_policy_at(policy: &StatementPolicy, statements: &[Judged], now: SystemTime) -> Result<()> {
+    let violations = policy.check_at(statements, now).map_err(|e| Error::Options(e.to_string()))?;
+    if violations.is_empty() { Ok(()) } else { Err(Error::PolicyDenied { violations }) }
+}
+
+/// [`check_policy`] on the statements of `plan`.
+pub fn check_plan_policy(policy: &StatementPolicy, plan: &Plan) -> Result<()> {
+    let places: Vec<String> = (1..=plan.statements.len()).map(|n| format!("statement {n}")).collect();
+    let judged: Vec<Judged> = plan.statements.iter().zip(&places).map(|(sql, place)| Judged { sql, place, sensitive: false }).collect();
+    check_policy(policy, &judged)
 }
 
 /// What [`apply`] did.

@@ -28,6 +28,11 @@
 //! | `diff.if_exists` | `--if-exists` | boolean |
 //! | `diff.cascade` | `--cascade` | boolean |
 //! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }`, or a `statement/*` rule (below) |
+//! | `policy.rules.<name>` | (none) a rule over the statements about to run ([`pgmig_plan::statement_rules`]) | a table of `deny`, `allow` or `max_statements`, with `between`, `days` and `message`; or `"off"` |
+//!
+//! Policy rules, under `[policy.rules.<name>]`, are checked before `schema apply`, `schema clean`,
+//! `migrate apply` and `migrate down` run anything. An environment's rule replaces the top level's rule
+//! of the same name whole (`"off"` turns it off there); rules it does not name stay in force.
 //!
 //! Lint rules are configured under `[lint.rules]`, one key per rule name or pattern
 //! (`"destructive/drop-table"`, `"lock/*"`, a bare `"destructive"`, `"*"`): a string is the
@@ -58,6 +63,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use pgmig_plan::StatementRule;
 
 /// The file looked for in the current directory when no path is given.
 pub const FILE_NAME: &str = "pgmig.toml";
@@ -104,6 +111,9 @@ pub struct Settings {
     /// `[lint.rules]`: a lint rule's level and force, by rule name or pattern (`"lock/*"`).
     /// Merged per rule between the top level and an environment when resolved.
     pub lint_rules: Option<BTreeMap<String, LintRuleSetting>>,
+    /// `[policy.rules]`: rules over the statements about to run, by name; `None` is `"off"`. Merged
+    /// per rule between the top level and an environment when resolved, without those that are off.
+    pub policy_rules: Option<BTreeMap<String, Option<StatementRule>>>,
 }
 
 /// One `[lint.rules]` entry: a level (`"error"`, `"warn"` or `"off"`; checked when parsed and
@@ -174,7 +184,7 @@ impl fmt::Debug for Settings {
             .field("exclude", &self.exclude)
             .field("schema", &self.schema)
             .field("format", &self.format)
-            .field("migrations_dir", &self.migrations_dir)
+            .field("migrations_dir", &self.migrations_dir.as_deref().map(redact_dir))
             .field("migrations_revisions_schema", &self.migrations_revisions_schema)
             .field("migrations_tx_mode", &self.migrations_tx_mode)
             .field("migrations_exec_order", &self.migrations_exec_order)
@@ -189,6 +199,7 @@ impl fmt::Debug for Settings {
             .field("diff_if_exists", &self.diff_if_exists)
             .field("diff_cascade", &self.diff_cascade)
             .field("lint_rules", &self.lint_rules)
+            .field("policy_rules", &self.policy_rules)
             .finish()
     }
 }
@@ -373,7 +384,8 @@ fn join(prefix: &str, key: &str) -> String {
     if prefix.is_empty() { key_segment(key) } else { format!("{prefix}.{}", key_segment(key)) }
 }
 
-const SETTING_KEYS: &[&str] = &["url", "shadow", "from", "to", "include", "exclude", "schema", "format", "migrations", "diff", "lint"];
+const SETTING_KEYS: &[&str] =
+    &["url", "shadow", "from", "to", "include", "exclude", "schema", "format", "migrations", "diff", "lint", "policy"];
 
 /// Reads one level's settings from `table`, recording what is wrong. `top` allows `env`.
 fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> Settings {
@@ -502,6 +514,7 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
                 _ => problems.push(Problem::key(&path, "expected a table")),
             },
             "lint" => s.lint_rules = lint_settings(value, &path, problems),
+            "policy" => s.policy_rules = policy_settings(value, &path, problems),
             "env" if prefix.is_empty() => {} // handled by the caller
             _ => problems.push(Problem::key(&path, unknown_key_message(prefix.is_empty()))),
         }
@@ -654,6 +667,134 @@ fn lint_statement_setting(key: &str, value: &toml::Value, path: &str, setting: &
              `unless_after` or `message`)",
         ));
     }
+}
+
+/// Parses `[policy]`: only `rules` is known, a table of named rules.
+fn policy_settings(value: &toml::Value, base: &str, problems: &mut Vec<Problem>) -> Option<BTreeMap<String, Option<StatementRule>>> {
+    let toml::Value::Table(p) = value else {
+        problems.push(Problem::key(base, "expected a table"));
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in p {
+        let path = join(base, k);
+        match (k.as_str(), v) {
+            ("rules", toml::Value::Table(rules)) => {
+                for (name, rule) in rules {
+                    let path = join(&path, name);
+                    match rule {
+                        toml::Value::String(off) if off == "off" => {
+                            out.insert(name.clone(), None);
+                        }
+                        toml::Value::Table(t) => {
+                            out.insert(name.clone(), Some(policy_rule(t, &path, problems)));
+                        }
+                        _ => problems.push(Problem::key(&path, "expected a table or \"off\"")),
+                    }
+                }
+            }
+            ("rules", _) => problems.push(Problem::key(&path, "expected a table ([policy.rules.<name>])")),
+            _ => problems.push(Problem::key(&path, "unknown key (expected `rules`)")),
+        }
+    }
+    Some(out)
+}
+
+/// Parses one `[policy.rules.<name>]`. A rule with a placeholder is checked once interpolated.
+fn policy_rule(t: &toml::Table, base: &str, problems: &mut Vec<Problem>) -> StatementRule {
+    let before = problems.len();
+    let mut rule = StatementRule::default();
+    let mut placeholder = false;
+    let mut string = |v: &toml::Value, path: &str, problems: &mut Vec<Problem>| match v {
+        toml::Value::String(v) => {
+            problems.extend(interpolate(v, path, &|_| Some(String::new())).err());
+            placeholder |= v.contains("${");
+            Some(v.clone())
+        }
+        _ => {
+            problems.push(Problem::key(path, "expected a string"));
+            None
+        }
+    };
+    for (k, v) in t {
+        let path = join(base, k);
+        match k.as_str() {
+            "deny" | "allow" | "days" => {
+                let toml::Value::Array(items) = v else {
+                    problems.push(Problem::key(&path, "expected an array of strings"));
+                    continue;
+                };
+                let items = items.iter().enumerate().filter_map(|(i, item)| string(item, &format!("{path}[{i}]"), problems)).collect();
+                match k.as_str() {
+                    "deny" => rule.deny = Some(items),
+                    "allow" => rule.allow = Some(items),
+                    _ => rule.days = Some(items),
+                }
+            }
+            "max_statements" => match v.as_integer().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => rule.max_statements = Some(n),
+                None => problems.push(Problem::key(&path, "expected a whole number, 0 or more")),
+            },
+            "between" => rule.between = string(v, &path, problems),
+            "message" => rule.message = string(v, &path, problems),
+            _ => problems
+                .push(Problem::key(&path, "unknown key (expected `deny`, `allow`, `max_statements`, `between`, `days` or `message`)")),
+        }
+    }
+    // One wrong key can make the rule look wrong in another way: say the first thing only.
+    if problems.len() == before && !placeholder {
+        problems.extend(policy_rule_problems(&rule, base));
+    }
+    rule
+}
+
+fn policy_rule_problems(rule: &StatementRule, base: &str) -> Vec<Problem> {
+    let key = |k: &str| if k.is_empty() { base.to_owned() } else { format!("{base}.{k}") };
+    rule.problems().into_iter().map(|(k, message)| Problem::key(&key(&k), message)).collect()
+}
+
+/// The policy rules in force: the environment's (whose key is `prefix`) over the top level's, rule by
+/// rule. Only a rule in force is interpolated.
+fn resolve_policy(
+    top: &Settings,
+    env: &Settings,
+    prefix: &str,
+    vars: &Vars,
+    problems: &mut Vec<Problem>,
+) -> Option<BTreeMap<String, Option<StatementRule>>> {
+    if top.policy_rules.is_none() && env.policy_rules.is_none() {
+        return None;
+    }
+    let mut merged = BTreeMap::new();
+    for (rules, base) in [(&top.policy_rules, "policy".to_owned()), (&env.policy_rules, join(prefix, "policy"))] {
+        for (name, rule) in rules.iter().flatten() {
+            merged.insert(name.clone(), (rule.clone(), join(&join(&base, "rules"), name)));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (name, (rule, base)) in merged {
+        let Some(mut rule) = rule else { continue };
+        let before = problems.len();
+        let mut fill = |v: &mut String, path: String| match interpolate(v, &path, &|name| vars.get(name)) {
+            Ok(value) => *v = value,
+            Err(p) => problems.push(p),
+        };
+        for (key, list) in [("deny", &mut rule.deny), ("allow", &mut rule.allow), ("days", &mut rule.days)] {
+            for (i, v) in list.iter_mut().flatten().enumerate() {
+                fill(v, format!("{base}.{key}[{i}]"));
+            }
+        }
+        for (key, value) in [("between", &mut rule.between), ("message", &mut rule.message)] {
+            if let Some(v) = value {
+                fill(v, format!("{base}.{key}"));
+            }
+        }
+        if problems.len() == before {
+            problems.extend(policy_rule_problems(&rule, &base));
+        }
+        out.insert(name, Some(rule));
+    }
+    Some(out)
 }
 
 /// The keys of `[migrations]`.
@@ -920,6 +1061,7 @@ impl Config {
             lint_rules.insert(name.clone(), LintRuleSetting { level, force: entry.force, pattern, statement });
         }
         let lint_rules = lint_present.then_some(lint_rules);
+        let policy_rules = resolve_policy(&self.top, section, &prefix, vars, &mut problems);
         if !problems.is_empty() {
             return Err(ConfigError::Invalid { path: self.path.clone(), problems });
         }
@@ -979,6 +1121,7 @@ impl Config {
             diff_if_exists: section.diff_if_exists.or(self.top.diff_if_exists),
             diff_cascade: section.diff_cascade.or(self.top.diff_cascade),
             lint_rules,
+            policy_rules,
         })
     }
 }
@@ -1010,7 +1153,23 @@ pub fn redact(target: &str) -> String {
 
 /// [`redact`] for a value of `from` or `to`: a command's arguments may be anything, so none is shown.
 fn redact_source(source: &str) -> String {
-    if source.starts_with("exec:") { "exec:***".to_owned() } else { redact(source) }
+    if source.starts_with("exec:") {
+        "exec:***".to_owned()
+    } else if ["git+", "http://", "https://", "oci://"].iter().any(|scheme| source.starts_with(scheme)) {
+        redact_dir(source)
+    } else {
+        redact(source)
+    }
+}
+
+/// A migration directory fit to print. In a remote one's URL a token can be the user or in the query, so
+/// everything up to the last `@` is hidden, and the query whole.
+fn redact_dir(dir: &str) -> String {
+    let Some((scheme, rest)) = dir.split_once("://") else { return dir.to_owned() };
+    let (user, rest) = rest.rsplit_once('@').map_or(("", rest), |(_, rest)| ("***@", rest));
+    let (url, fragment) = rest.find('#').map_or((rest, ""), |at| rest.split_at(at));
+    let (url, query) = url.split_once('?').map_or((url, ""), |(url, _)| (url, "?***"));
+    format!("{scheme}://{user}{url}{query}{fragment}")
 }
 
 fn redact_url(s: &str, start: usize) -> String {
@@ -1192,6 +1351,7 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
                 ]
                 .into(),
             ),
+            policy_rules: None,
         };
         assert_eq!(s, want);
         assert!(c.envs.is_empty());
@@ -1378,6 +1538,54 @@ skip = true
             resolve_err(&c, Some("dev"), &vars(&[("LEVEL", "warning")])),
             ["env.dev.lint.rules.\"destructive/drop-table\".level: expected \"error\", \"warn\" or \"off\""]
         );
+    }
+
+    #[test]
+    fn policy_rules_are_checked_and_merge_rule_by_rule() {
+        let c = parse(
+            "[policy.rules.cap]\nmax_statements = 20\nmessage = \"split it, see ${WIKI}\"\n\
+             [policy.rules.quiet]\ndeny = [\"build_index\"]\nbetween = \"08:00-18:00\"\ndays = [\"mon\"]\n\
+             [env.dev.policy.rules]\ncap = \"off\"\n[env.prod.policy.rules.quiet]\nallow = [\"${KIND}\"]\n",
+        );
+        let quiet = StatementRule {
+            deny: Some(vec!["build_index".into()]),
+            between: Some("08:00-18:00".into()),
+            days: Some(vec!["mon".into()]),
+            ..StatementRule::default()
+        };
+        let cap = StatementRule { max_statements: Some(20), message: Some("split it, see W".into()), ..StatementRule::default() };
+        let rules = |env, given: &[(&str, &str)]| c.resolve(env, &vars(given)).expect("resolve").policy_rules.expect("rules");
+        let top = rules(None, &[("WIKI", "W")]);
+        assert_eq!(top, BTreeMap::from([("cap".into(), Some(cap.clone())), ("quiet".into(), Some(quiet.clone()))]));
+        // Off in dev, so its placeholder is not needed there.
+        assert_eq!(rules(Some("dev"), &[]), BTreeMap::from([("quiet".into(), Some(quiet))]));
+        // Replaced whole in prod.
+        let allow = StatementRule { allow: Some(vec!["create_*".into()]), ..StatementRule::default() };
+        let prod = rules(Some("prod"), &[("WIKI", "W"), ("KIND", "create_*")]);
+        assert_eq!(prod, BTreeMap::from([("cap".into(), Some(cap)), ("quiet".into(), Some(allow))]));
+        let got = resolve_err(&c, Some("prod"), &vars(&[("WIKI", "W"), ("KIND", "nope")]));
+        assert!(got.len() == 1 && got[0].starts_with("env.prod.policy.rules.quiet.allow[0]: no kind of statement"), "{got:?}");
+        assert_eq!(resolve_err(&c, None, &vars(&[])).len(), 1);
+
+        for (text, want) in [
+            ("[policy]\nrule = 1\n", "policy.rule: unknown key (expected `rules`)"),
+            ("[policy]\nrules = 1\n", "policy.rules: expected a table ([policy.rules.<name>])"),
+            ("[policy.rules]\na = \"on\"\n", "policy.rules.a: expected a table or \"off\""),
+            ("[policy.rules.a]\nmessage = \"m\"\n", "policy.rules.a: expected exactly one of `deny`, `allow` and `max_statements`"),
+            ("[policy.rules.a]\nmax_statements = -1\n", "policy.rules.a.max_statements: expected a whole number, 0 or more"),
+            ("[policy.rules.a]\ndeny = \"do\"\n", "policy.rules.a.deny: expected an array of strings"),
+            ("[policy.rules.a]\ndeny = [\"do\", 1]\n", "policy.rules.a.deny[1]: expected a string"),
+            (
+                "[policy.rules.a]\nmax = 1\n",
+                "policy.rules.a.max: unknown key (expected `deny`, `allow`, `max_statements`, `between`, `days` or `message`)",
+            ),
+            (
+                "[env.x.policy.rules.a]\nmax_statements = 1\nbetween = \"8-18\"\n",
+                "env.x.policy.rules.a.between: expected a window such as \"08:00-18:00\" (UTC), its ends different",
+            ),
+        ] {
+            assert_eq!(problems(text), [want]);
+        }
     }
 
     #[test]
@@ -1602,7 +1810,12 @@ skip = true
         assert_eq!(redact("host=db password='hunter2"), "***");
         let s = Settings {
             url: Some("host=h password=hunter2".into()),
-            to: Some(vec!["postgres://u:hunter2@h/d".into(), "exec:dump --password hunter2".into()]),
+            to: Some(vec![
+                "postgres://u:hunter2@h/d".into(),
+                "exec:dump --password hunter2".into(),
+                "https://hunter2@h/a.tgz?sig=hunter2#m".into(),
+            ]),
+            migrations_dir: Some("git+https://u:hunter2@h/r.git#v1:m".into()),
             ..Settings::default()
         };
         assert!(!format!("{s:?} {:?}", Vars::only([("PW".to_owned(), "hunter2".to_owned())].into())).contains("hunter2"));

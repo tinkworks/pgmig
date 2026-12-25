@@ -18,6 +18,10 @@
 use std::fmt;
 use std::ops::Range;
 
+mod format;
+
+pub use format::{WIDTH, format_sql};
+
 /// A 1-based line and column; columns count characters, not bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
@@ -138,18 +142,25 @@ pub fn withhold(text: &str) -> Result<String, Error> {
         Err(_) if !text.to_ascii_lowercase().contains("pgmig:sensitive") => return Ok(text.to_owned()),
         Err(e) => return Err(e),
     };
-    let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
-    for s in file.statements.iter().filter(|s| s.is_sensitive()) {
-        let line = line_starts[s.pos.line as usize - 1];
-        let start = line + text[line..].chars().take(s.pos.col as usize - 1).map(char::len_utf8).sum::<usize>();
+    for (s, start) in file.statements.iter().zip(starts(text, &file)).filter(|(s, _)| s.is_sensitive()) {
         out.push_str(&text[done..start]);
         out.push_str(WITHHELD);
         done = start + s.sql.len();
     }
     out.push_str(&text[done..]);
     Ok(out)
+}
+
+/// The byte offset in `text` of each statement of `file`, which is `text` split.
+fn starts(text: &str, file: &File) -> Vec<usize> {
+    let lines: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let start = |pos: Pos| {
+        let line = lines[pos.line as usize - 1];
+        line + text[line..].chars().take(pos.col as usize - 1).map(char::len_utf8).sum::<usize>()
+    };
+    file.statements.iter().map(|s| start(s.pos)).collect()
 }
 
 /// The tokens of one statement's text, for deciding what kind of statement it is without parsing it:

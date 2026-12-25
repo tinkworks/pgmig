@@ -24,8 +24,13 @@ tls = ["pgmig-conn/tls"]
 # The embedded pgmem shadow (and pgmem itself). Off by default: a build that only runs migrations
 # against a real database, or uses a real Postgres shadow, does not need it. `pgmig-cli` turns it on.
 shadow = ["pgmig-shadow/pgmem", "dep:pgmem"]
+# Migration directories from a git ref, a tarball URL or an OCI artifact. Off by default: it brings an
+# HTTP client. `pgmig-cli` and `pgmig-ffi` turn it on.
+remote = ["tls", "dep:base64", "dep:flate2", "dep:rustls", "dep:sha2", "dep:tar", "dep:ureq"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 pgmig-config = { workspace = true }
 pgmig-conn = { workspace = true }
 pgmig-diff = { workspace = true }
@@ -39,9 +44,13 @@ pgmig-sql = { workspace = true }
 # integration tests can start a pgmem server as their target database when the feature is on.
 pgmem = { workspace = true, optional = true }
 regex = { workspace = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
 thiserror = { workspace = true }
+ureq = { workspace = true, optional = true }
 
 [lints]
 workspace = true

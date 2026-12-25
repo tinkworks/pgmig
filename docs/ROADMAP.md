@@ -73,12 +73,12 @@ plans are verified against real Postgres with the lock table test.
 - Schema and migration tests. (TST-1..3)
 - Remaining lint rules (restrictive changes, integer key overflow, column alignment, dynamic SQL,
   custom statement rules). Pre-apply policy checks. (DEC-5)
-- `schema fmt`, other directory layouts and import, event triggers, GitHub Action. (INS-6, MIG-19, OUT-2)
+- `schema fmt` (done, INS-6), other directory layouts and import, event triggers, GitHub Action. (INS-6, MIG-19, OUT-2)
 
 ## M7: More languages and fleet operations
 
 - Python (PyO3) and TypeScript (napi-rs) packages. (LIB-3, LIB-4)
-- Reference data sync, schema statistics, ER diagrams. (SRC-12, INS-7, INS-8)
+- Reference data sync, schema statistics (done, INS-7), ER diagrams (done, INS-8). (SRC-12, INS-7, INS-8)
 - Remote migration directories, multi-database fan-out, drift webhook. (MIG-20, MIG-21, DRF-4)
 
 ## M8: Long tail

@@ -69,7 +69,7 @@ one integration-test binary per crate, injected clock, doctests off).
 | Crate | Responsibility |
 |---|---|
 | `pgmig-model` | The schema model: object kinds, identities, references; canonical serialization and the schema fingerprint (`INS-4`). No I/O. |
-| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), SQL quoting and printing helpers, source positions for diagnostics. |
+| `pgmig-sql` | Statement splitting (dollar quotes, `-- pgmig:` directives), the layout of `schema fmt`, SQL quoting and printing helpers, source positions for diagnostics. |
 | `pgmig-conn` | A synchronous `Conn` (`batch`, `query` returning text values, SQLSTATE errors) over the `postgres` crate, used for real servers and for pgmem alike. TLS on rustls (`ring`), chosen by the conninfo's `sslmode` (`disable` to `verify-full`) and `sslrootcert`. |
 | `pgmig-shadow` | The shadow database: create, wipe, load SQL files with errors mapped back to file and line, and fork (`SHD-1..4`). |
 | `pgmig-inspect` | Catalog queries → `Model`, per Postgres major version, scoped by include/exclude filters. |
@@ -219,12 +219,16 @@ are two databases, which are compared by their text.
 
 ### Lock knowledge
 
-pgmem doesn't take or report locks, so lock and rewrite analysis is static: a table in `pgmig-plan`
-maps each kind of step to the lock it takes and whether it rewrites or scans the table, per Postgres
-major version (for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
+Lock and rewrite analysis is static, so that it needs no server: a table in `pgmig-plan`
+(`locks::StepKind::effects`) maps each kind of step to the locks it takes and whether it rewrites or scans the
+table, per Postgres major version, and `plan_with_kinds` gives the kind of each planned statement
+(for example: non-volatile `ADD COLUMN ... DEFAULT` is metadata-only; `varchar(n)` →
 `text` is binary-coercible; `SET NOT NULL` skips the scan when a validated check exists). The table
 is tested against real Postgres in CI by running each step in a transaction and reading `pg_locks`
-and the relation's `relfilenode` before and after.
+and the relation's `relfilenode` and scan count before and after (a `CONCURRENTLY` step, which has no
+transaction, is read while it waits for its lock). The statements of the diff corpus are run the same
+way, to see that none does more than its kind says. A change does not always say which kind it is
+(whether a default is volatile, say); then the plan gives the kind that does more.
 
 ## Lint
 
@@ -262,6 +266,16 @@ newest file's plus one when the clock does not give a greater one, and the name 
 `[a-z0-9_]`. Both refuse a directory that does not match its sum file, and rehash it after writing.
 A directory holding `pgmig.sum` is also a state wherever one is accepted (`--from`, `--to`,
 `SOURCE`): it is checked against the sum file and replayed in version order.
+
+A remote directory (`git+<url>#<ref>:<dir>`, `https://<archive>#<dir>`, `oci://<name>#<dir>`) is
+fetched once per command into memory, where it is the same type as migrations embedded in a binary:
+one place opens every directory, and nothing after it knows the difference. Nothing is unpacked to
+disk, so an archive's paths cannot escape. Git goes through the `git` program, for its credential
+helpers and ssh keys, and reads blobs without line-ending conversion; the rest is HTTPS on the TLS stack
+pgmig already has. Plain `http` is refused but to this machine, since what is fetched runs on a
+database, and OCI content is checked against its digests. A remote directory without migrations and
+without a sum file is an error, not an empty state. The crate feature `remote` keeps the HTTP client
+out of library builds that do not ask for it.
 
 ### Sum file
 
@@ -535,6 +549,21 @@ with the same advisory lock and hooks as the versioned engine). `schema plan` sa
 from- and to-fingerprints; `schema apply --plan <file>` re-inspects the target and refuses unless the
 fingerprint matches (`DEC-4`).
 
+Policy rules (`DEC-5`, `pgmig-plan`'s `statement_rules`) judge the statements about to run, not the
+changes: a plan may be edited or saved, and a migration file has no changes. A statement's kinds are
+read from its tokens, as `migrate down` does, and what is not recognized is `other`, so an `allow` rule
+fails closed. The CLI checks before it asks for approval, and `api::apply` checks again with the time
+at which it runs. `migrate apply` checks under the advisory lock, before the revisions table is made.
+
+### Formatting
+
+`schema fmt` (`INS-6`) works on tokens, not on parsed SQL, so there is no grammar that could disagree
+with the server's. It changes whitespace and the case of unquoted keywords, which the server folds, and
+nothing else. Each statement's result is compared with the original token by token, and the file's
+statements and directives with those it had; what differs is left as written. A statement is laid out
+until the result no longer changes, so formatting twice is formatting once. Tests check both over the
+corpus, and that each case's desired state inspects as the same model once formatted.
+
 ## Drift
 
 `drift check` computes the expected state (the migration directory replayed to the version recorded
@@ -608,6 +637,10 @@ cascade = false
 "lock/*" = "error"
 "naming/table" = { level = "warn", pattern = "^[a-z_]+$" }
 "statement/lock-timeout" = { level = "error", deny = "ALTER TABLE *", unless_before = "SET lock_timeout*" }
+
+[policy.rules.no-index-builds-by-day]
+deny = ["build_index"]
+between = "08:00-18:00"
 ```
 
 ## Errors
