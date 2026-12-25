@@ -27,8 +27,10 @@ pub mod migrate_maintain;
 pub mod migrate_status;
 pub mod same_views;
 pub mod saved_plan;
+mod schema_diagram;
 mod schema_fmt;
 mod schema_migrations;
+mod schema_stats;
 mod source;
 pub mod verify;
 
@@ -80,7 +82,9 @@ pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as Policy
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+pub use schema_diagram::{DiagramSyntax, schema_diagram};
 pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
+pub use schema_stats::{IndexSize, ObjectCount, SchemaStats, Sizes, TableSize, schema_stats};
 use source::Prepared;
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 

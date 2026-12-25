@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pgmig::{Conn, Shadow};
+use pgmig::{Conn, Shadow, ShadowSpec};
 
 pub fn postgres_dsn() -> Option<String> {
     std::env::var("PGMIG_TEST_DSN").ok().filter(|s| !s.is_empty())
@@ -81,4 +81,13 @@ pub fn shadow() -> (Shadow, Option<TestDb>) {
     }
     let db = TestDb::new();
     (Shadow::postgres(&db.conninfo).expect("postgres shadow"), Some(db))
+}
+
+/// Where SQL sources are loaded on the test backend. Keep the `TestDb` alive as long as it is used.
+pub fn shadow_spec() -> (ShadowSpec, Option<TestDb>) {
+    if postgres_dsn().is_none() {
+        return (ShadowSpec::Pgmem, None);
+    }
+    let db = TestDb::new();
+    (ShadowSpec::Postgres(db.conninfo.clone()), Some(db))
 }

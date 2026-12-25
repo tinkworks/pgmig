@@ -31,7 +31,7 @@ argument parser as text on stderr (exit 2).
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
 --baseline, --allow-dirty, --no-checkpoint and --no-lock can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
-(also the SOURCE of `schema inspect`, `schema fingerprint` and `schema validate`, and the desired state of `migrate
+(also the SOURCE of the `schema` commands that take one, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
 `format`, and the `migrate apply` flags under `[migrations]`: `dir`, `tx_mode`, `exec_order`,
 `lock_name`, `lock_mode` (`\"pgmig\"` or `\"golang-migrate\"`), `lock_timeout`, `before_sql`, `after_sql`.
@@ -566,6 +566,12 @@ enum TxModeArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum DiagramSyntaxArg {
+    Mermaid,
+    Graphviz,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ExecOrderArg {
     Linear,
     LinearSkip,
@@ -646,6 +652,37 @@ enum SchemaCommand {
         shadow: ShadowArg,
         #[command(flatten)]
         scope: ScopeArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Print statistics of a state's schema in OpenMetrics format: how many objects of each kind it has
+    /// and, for a database, the size of each table and index. The database is only read.
+    Stats {
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
+    /// Print an entity-relationship diagram of a state's tables and foreign keys, as Mermaid or
+    /// Graphviz text.
+    Diagram {
+        /// SQL file, directory of SQL files, migration directory, database URL, or
+        /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order (no
+        /// database).
+        source: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// The language of the diagram.
+        #[arg(long, value_enum, default_value = "mermaid")]
+        syntax: DiagramSyntaxArg,
         #[command(flatten)]
         format: FormatArg,
     },
@@ -1107,6 +1144,8 @@ impl Cli {
                 SchemaCommand::Diff { format, .. }
                 | SchemaCommand::Inspect { format, .. }
                 | SchemaCommand::Fingerprint { format, .. }
+                | SchemaCommand::Stats { format, .. }
+                | SchemaCommand::Diagram { format, .. }
                 | SchemaCommand::Plan { format, .. }
                 | SchemaCommand::Apply { format, .. }
                 | SchemaCommand::Clean { format, .. }
@@ -1480,6 +1519,26 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             let res = api::schema_fingerprint(&req)?;
             match format {
                 Format::Text => println!("{}", res.fingerprint),
+                Format::Json => print_json(&res)?,
+            }
+        }
+        SchemaCommand::Stats { source, shadow, scope, format: _ } => {
+            let source = sources(source, &s.to, "SOURCE", "to")?;
+            let res = api::schema_stats(&api::StatsRequest { source, shadow: shadow.spec(s), options: scope.options(s)? })?;
+            match format {
+                Format::Text => print!("{}", res.openmetrics),
+                Format::Json => print_json(&res)?,
+            }
+        }
+        SchemaCommand::Diagram { source, shadow, scope, syntax, format: _ } => {
+            let syntax = match syntax {
+                DiagramSyntaxArg::Mermaid => pgmig::DiagramSyntax::Mermaid,
+                DiagramSyntaxArg::Graphviz => pgmig::DiagramSyntax::Graphviz,
+            };
+            let source = sources(source, &s.to, "SOURCE", "to")?;
+            let res = api::schema_diagram(&api::DiagramRequest { source, shadow: shadow.spec(s), options: scope.options(s)?, syntax })?;
+            match format {
+                Format::Text => print!("{}", res.diagram),
                 Format::Json => print_json(&res)?,
             }
         }

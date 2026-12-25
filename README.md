@@ -231,6 +231,52 @@ CREATE INDEX users_name_idx ON app.users (lower(name)) WHERE name <> '';
 
 Library: `pgmig::schema_fmt`, `api::schema_fmt`.
 
+### `schema stats`
+
+`pgmig schema stats postgres://localhost/app` prints statistics in OpenMetrics format, for a scrape target
+or a textfile collector. The database is only read.
+
+| Metric (gauge) | Labels | Value |
+| --- | --- | --- |
+| `pgmig_schema_objects` | `kind` | How many objects of the kind the schema has, 0 included: `schema`, `extension`, `table` (partitions too), `column` (of tables; a partition's are its parent's), `constraint`, `index` (those of constraints too), `view`, `materialized_view`, `sequence`, `enum`, `domain`, `composite`, `function`, `procedure`. |
+| `pgmig_table_size_bytes` | `schema`, `table` | `pg_table_size` of a table or materialized view: with its TOAST table, without its indexes. |
+| `pgmig_index_size_bytes` | `schema`, `table`, `index` | `pg_relation_size` of an index. |
+
+Partitioned tables and indexes hold nothing and have no size; their partitions do. SQL files and
+migrations have counts only. `--include`, `--exclude` and `--schema` choose the objects. With `--format json`
+the response has `objects`, `sizes` (`tables` and `indexes`, or null) and `openmetrics`, the text.
+
+Library: `pgmig::schema_stats`, `api::schema_stats`.
+
+### `schema diagram`
+
+`pgmig schema diagram schema/` prints an entity-relationship diagram of the tables: their columns, marked
+`PK`, `FK` and `UK` (unique on its own), and a line for each foreign key, labeled with its columns.
+`--syntax mermaid` (the default) or `--syntax graphviz`, for `dot -Tsvg`.
+
+```mermaid
+erDiagram
+    "app.posts" {
+        bigint id PK
+        bigint author_id FK
+    }
+    "app.users" {
+        bigint id PK
+        text email UK
+    }
+    "app.users" ||--o{ "app.posts" : "author_id"
+```
+
+- The end at the referenced table is "exactly one", or "zero or one" when a referencing column is nullable. The
+  other end is "zero or more", or "zero or one" when a key makes the referencing columns unique.
+- A partition is not drawn: its foreign keys are drawn at its partitioned table. A table that `--include`,
+  `--exclude` or `--schema` leaves out has no columns, and is there only when a foreign key references it.
+- Mermaid has no escapes: what it refuses in a type or name is written as `_` (`numeric(10_2)`), with
+  a column's real name after it.
+
+With `--format json` the response has `syntax` and `diagram`, the text. Library: `pgmig::schema_diagram`,
+`api::schema_diagram`.
+
 ### Rename hints: `-- pgmig:rename`
 
 pgmig never guesses a rename: a column that disappears while another of the same type appears is a

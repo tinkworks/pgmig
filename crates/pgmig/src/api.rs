@@ -16,10 +16,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DownOptions, DriftCheck, Error, Expected, Guard, ImportLayout,
-    ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs, MigrateRebase,
-    MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan, SchemaFmt,
-    SetOptions, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
+    ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DiagramSyntax, DownOptions, DriftCheck, Error, Expected, Guard,
+    ImportLayout, ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs,
+    MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
+    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, StatementPolicy, Suggestion, SumFile, UncomparedView, UnusedHint,
+    filter::PatternError,
 };
 
 /// `schema diff`.
@@ -98,6 +99,45 @@ pub struct FingerprintRequest {
 pub struct FingerprintResponse {
     /// `h1:<base64 SHA-256>` of the managed objects' canonical form ([`pgmig_model::canonical`]).
     pub fingerprint: String,
+}
+
+/// `schema stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatsRequest {
+    pub source: Source,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    #[serde(default)]
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    #[serde(flatten)]
+    pub stats: SchemaStats,
+    /// `stats` as OpenMetrics text ([`SchemaStats::to_openmetrics`]).
+    pub openmetrics: String,
+}
+
+/// `schema diagram`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagramRequest {
+    pub source: Source,
+    #[serde(default)]
+    pub shadow: ShadowSpec,
+    #[serde(default)]
+    pub options: Options,
+    #[serde(default)]
+    pub syntax: DiagramSyntax,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramResponse {
+    pub syntax: DiagramSyntax,
+    /// The diagram's source text.
+    pub diagram: String,
 }
 
 /// `schema validate`.
@@ -1394,6 +1434,18 @@ pub fn schema_fingerprint(req: &FingerprintRequest) -> Result<FingerprintRespons
     Ok(FingerprintResponse { fingerprint: crate::schema_fingerprint(&req.source, &req.shadow, &req.options)? })
 }
 
+/// [`crate::schema_stats`].
+pub fn schema_stats(req: &StatsRequest) -> Result<StatsResponse, ApiError> {
+    let stats = crate::schema_stats(&req.source, &req.shadow, &req.options)?;
+    Ok(StatsResponse { openmetrics: stats.to_openmetrics(), stats })
+}
+
+/// [`crate::schema_diagram`].
+pub fn schema_diagram(req: &DiagramRequest) -> Result<DiagramResponse, ApiError> {
+    let diagram = crate::schema_diagram(&req.source, &req.shadow, &req.options, req.syntax)?;
+    Ok(DiagramResponse { syntax: req.syntax, diagram })
+}
+
 /// [`crate::schema_validate`]: errors in the files are diagnostics; an `Err` means they could not
 /// be checked.
 pub fn schema_validate(req: &ValidateRequest) -> Result<ValidateResponse, ApiError> {
@@ -1633,6 +1685,12 @@ mod tests {
         let req: FingerprintRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
         assert_eq!((req.shadow, req.options), (ShadowSpec::Pgmem, Options::default()));
         round_trip(&ValidateRequest { source: sql.clone(), shadow: pg.clone() });
+        round_trip(&StatsRequest { source: sql.clone(), shadow: pg.clone(), options: options() });
+        let diagram = DiagramRequest { source: sql.clone(), shadow: pg.clone(), options: options(), syntax: DiagramSyntax::Graphviz };
+        let json = round_trip(&diagram);
+        assert!(json.ends_with(r#""syntax":"graphviz"}"#), "{json}");
+        let req: DiagramRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
+        assert_eq!(req.syntax, DiagramSyntax::Mermaid);
         round_trip(&FmtRequest { source: sql.clone(), check: true });
         let req: FmtRequest = serde_json::from_str(r#"{"source":{"kind":"sql","data":"s.sql"}}"#).expect("request");
         assert!(!req.check);
