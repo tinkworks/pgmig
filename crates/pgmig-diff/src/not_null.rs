@@ -107,7 +107,8 @@ fn table_renames(
         let Some(to) = to else { continue };
         let given = default_not_null_name(&table.name, column);
         match old.get(column) {
-            Some(Some(from)) if from != to && !parents_name_is_fixed(a, b, table, column) => {
+            _ if is_kept(a, b, table, column) => {}
+            Some(Some(from)) if from != to => {
                 out.push((column.clone(), from.clone(), to.clone()));
             }
             // `SET NOT NULL` gives the server's name, or one that cannot be told when that is taken.
@@ -121,7 +122,8 @@ fn table_renames(
     let wanted: Vec<String> = out.iter().map(|(_, _, to)| to.clone()).chain(added).collect();
     for (column, name) in old {
         let Some(name) = name else { continue };
-        if wanted.contains(name) && !matches!(new.get(column), Some(Some(_))) {
+        let kept = || is_kept(a, b, table, column);
+        if wanted.contains(name) && !kept() && !matches!(new.get(column), Some(Some(_))) {
             out.push((column.clone(), name.clone(), temporary_not_null_name(column)));
         }
     }
@@ -129,11 +131,17 @@ fn table_renames(
     out
 }
 
-/// Whether the `NOT NULL` of `column` of partitioned `table` cannot be renamed: Postgres renames it on the
-/// partitions too, and fails when one that stays has it under another name.
-fn parents_name_is_fixed(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
+/// Whether the `NOT NULL` of `column` of `table` keeps the name it has or is given: Postgres renames it on the
+/// partitions and children too, and fails when one that stays has it under another name. That can also be one
+/// that is `NOT NULL` before its parent is.
+fn is_kept(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
+    if [a, b].iter().any(|m| m.tables.get(table).is_some_and(|t| t.kept_not_null.contains(column))) {
+        return true;
+    }
+    let nullable = a.not_null_constraint(table, column).is_none();
     a.tables.values().any(|t| {
-        t.inherited.not_null.contains_key(column)
+        t.partition_of.is_some()
+            && (t.inherited.not_null.contains_key(column) || (nullable && a.not_null_constraint(&t.name, column).is_some()))
             && b.tables.get(&t.name).is_none_or(|t| t.partition_of.is_some())
             && a.partition_ancestors(&t.name).iter().any(|p| p.name == *table)
     })
@@ -167,10 +175,14 @@ pub fn with_reachable_names(a: &Model, b: &Model) -> Model {
     out.names_not_null = a.names_not_null && b.names_not_null;
     for t in out.tables.values_mut() {
         let table = t.name.clone();
+        // No plan changes what a table inherits.
+        if let Some(old) = a.tables.get(&table) {
+            t.kept_not_null.clone_from(&old.kept_not_null);
+        }
         for c in t.columns.iter_mut().filter(|c| c.not_null) {
             if !a.names_not_null {
                 c.not_null_name = None;
-            } else if !b.names_not_null || parents_name_is_fixed(a, b, &table, &c.name) {
+            } else if !b.names_not_null || is_kept(a, b, &table, &c.name) {
                 let kept = a.not_null_constraint(&table, &c.name);
                 c.not_null_name = kept.filter(|name| *name != default_not_null_name(&table.name, &c.name));
             }

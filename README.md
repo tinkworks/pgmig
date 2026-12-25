@@ -303,8 +303,11 @@ those names behind. When both the current state and the shadow database have suc
 name that differs (`CONSTRAINT id_required NOT NULL`). `migrate diff` does not know the server its files will
 run on and pgmem has the names, so **if your databases are older than Postgres 18**, where that statement
 fails, use a Postgres shadow of their version or `--skip rename_not_null`. `schema diff` and `schema apply`
-ask the database. The names of a partitioned table's constraints stay as they are while a partition attached
-with a name of its own keeps Postgres from renaming them.
+ask the database. The names stay as they are where Postgres cannot rename them: on a partitioned table while a
+partition attached with a name of its own stays, and on tables that share a column through `INHERITS` under
+different names. When another constraint in the schema already has the name that `SET NOT NULL` would give, the
+server picks another one: the name is then a difference of its own, which the next diff plans (and `--verify`
+reports).
 
 What else differs between the renamed object and its desired state is planned as usual, after the
 rename. A hint applies when the old object exists in the current state, the new one in the desired

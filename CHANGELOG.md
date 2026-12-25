@@ -180,7 +180,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   compared only when both servers name them. **If your databases are older than Postgres 18 and you use `migrate
   diff` with the pgmem shadow**, pass `--skip rename_not_null` or use a Postgres shadow of their version: the
   statement fails there. A saved plan or fingerprint of a schema with such names changes. Library:
-  `Column::not_null_name`, `Inherited::not_null`, `Model::names_not_null` and `with_reachable_names` are new, and
+  `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Model::names_not_null` and `with_reachable_names` are new, and
   `PlanOptions::not_null_names` is gone.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or

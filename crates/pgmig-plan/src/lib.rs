@@ -3264,6 +3264,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         }
     }
 

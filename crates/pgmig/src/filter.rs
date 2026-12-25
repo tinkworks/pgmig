@@ -359,6 +359,7 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
         t.constraints.retain(|c| !uses(&c.columns));
         t.indexes.retain(|i| !uses(&i.columns));
         t.inherited.not_null.retain(|column, _| !gone.contains(column));
+        t.kept_not_null.retain(|column| !gone.contains(column));
         let keep = &inherited_indexes[&t.name];
         t.inherited.indexes = std::mem::take(&mut t.inherited.indexes)
             .into_iter()
@@ -806,6 +807,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -821,6 +823,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });
@@ -985,6 +988,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         };
         m.tables.insert(parent.name.clone(), parent);
         let partition = Table {
@@ -1004,6 +1008,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         };
         m.tables.insert(partition.name.clone(), partition);
 
@@ -1077,6 +1082,7 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
         };
         let mut m = Model::empty_database();
         let root = table(

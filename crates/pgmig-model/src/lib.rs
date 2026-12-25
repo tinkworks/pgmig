@@ -13,7 +13,7 @@
 //! `views`, `materialized_views`, `functions` and `procedures` are left out when empty, so a model
 //! without them keeps the JSON it had; JSON without them reads as empty maps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -563,6 +563,12 @@ pub struct Table {
     /// table that is not a partition. Absent from older JSON, and left out of it when empty.
     #[serde(default, skip_serializing_if = "Inherited::is_empty")]
     pub inherited: Inherited,
+    /// The columns whose `NOT NULL` constraint Postgres cannot rename on this table because of `INHERITS`,
+    /// which the model does not hold otherwise: the table has it from a parent, or a child has the column
+    /// `NOT NULL` under another name or from another parent too. Names of these are not compared. Absent
+    /// from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kept_not_null: BTreeSet<String>,
     /// `UNLOGGED` (`relpersistence = 'u'`). Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlogged: bool,
@@ -1687,6 +1693,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1841,6 +1848,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
             },
         );
         let want = r#"{

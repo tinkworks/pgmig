@@ -143,3 +143,121 @@ fn a_partitioned_table_keeps_the_name_an_attached_partition_does_not_have() {
         assert_eq!(names(&db, "%").1, ["c_id_not_null", "c_v_not_null", "q_id_not_null", "q_v_not_null"]);
     }
 }
+
+/// Postgres renames a constraint that a table has through `INHERITS` with the parent's, on every child or not at
+/// all. The model does not hold `INHERITS`, and the copy that hints are tried on is made without it.
+#[test]
+fn what_inherits_keeps_from_being_renamed_is_not_planned() {
+    let cases = [
+        (
+            "child renamed",
+            "CREATE TABLE p (id int NOT NULL); CREATE TABLE c () INHERITS (p);",
+            "-- pgmig:rename table public.c d\nCREATE TABLE p (id int NOT NULL);\nCREATE TABLE d () INHERITS (p);",
+            0,
+        ),
+        (
+            "child with its own NOT NULL renamed",
+            "CREATE TABLE p (id int NOT NULL); CREATE TABLE c (id int NOT NULL) INHERITS (p);",
+            "-- pgmig:rename table public.c d\nCREATE TABLE p (id int NOT NULL);\nCREATE TABLE d (id int NOT NULL) INHERITS (p);",
+            0,
+        ),
+        (
+            "parent renamed, a grandchild has its own",
+            "CREATE TABLE p (id int NOT NULL); CREATE TABLE c () INHERITS (p); CREATE TABLE g (id int NOT NULL) INHERITS (c);",
+            "-- pgmig:rename table public.p q\nCREATE TABLE q (id int NOT NULL);\nCREATE TABLE c () INHERITS (q);\n\
+             CREATE TABLE g (id int NOT NULL) INHERITS (c);",
+            0,
+        ),
+        (
+            "a written name on a parent",
+            "CREATE TABLE p (id int NOT NULL); CREATE TABLE c (id int NOT NULL) INHERITS (p);",
+            "CREATE TABLE p (id int CONSTRAINT x NOT NULL);\nCREATE TABLE c (id int NOT NULL) INHERITS (p);",
+            0,
+        ),
+        (
+            "a child of two parents",
+            "CREATE TABLE p (id int CONSTRAINT n NOT NULL); CREATE TABLE o (id int CONSTRAINT n NOT NULL); CREATE TABLE c () INHERITS (p, o);",
+            "CREATE TABLE p (id int CONSTRAINT x NOT NULL);\nCREATE TABLE o (id int CONSTRAINT x NOT NULL);\nCREATE TABLE c () INHERITS (p, o);",
+            0,
+        ),
+        (
+            "a parent set NOT NULL after its child",
+            "CREATE TABLE p (id int); CREATE TABLE c (id int NOT NULL) INHERITS (p);",
+            "CREATE TABLE p (id int CONSTRAINT x NOT NULL);\nCREATE TABLE c (id int NOT NULL) INHERITS (p);",
+            0,
+        ),
+        (
+            "a parent whose child has its name",
+            "CREATE TABLE p (id int NOT NULL); CREATE TABLE c () INHERITS (p);",
+            "CREATE TABLE p (id int CONSTRAINT x NOT NULL);\nCREATE TABLE c () INHERITS (p);",
+            1,
+        ),
+    ];
+    for (name, from, to, renames) in cases {
+        let db = target(from);
+        let (shadow, _keep) = shadow();
+        println!("{name}");
+        let statements = save_and_apply(&db, &File::new(to), &shadow);
+        let planned = statements.iter().filter(|s| s.contains("RENAME CONSTRAINT")).count();
+        assert_eq!(planned, if names(&db, "%").0 { renames } else { 0 }, "{name}: {statements:?}");
+    }
+}
+
+/// A partition that is `NOT NULL` before its parent is keeps its name, so the parent keeps the one it is given.
+#[test]
+fn a_partitioned_table_set_not_null_after_its_partition_keeps_the_given_name() {
+    let db = target(
+        "CREATE TABLE p (id int, v text) PARTITION BY RANGE (id);\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\
+         ALTER TABLE c ALTER COLUMN v SET NOT NULL;",
+    );
+    let (shadow, _keep) = shadow();
+    let to = File::new(
+        "CREATE TABLE p (id int, v text CONSTRAINT v_required NOT NULL) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n",
+    );
+    save_and_apply(&db, &to, &shadow);
+    if names(&db, "p").0 {
+        assert_eq!(names(&db, "p").1, ["p_v_not_null"]);
+    }
+}
+
+/// Migrations written one after the other with the default shadow run on Postgres 18: the replay of the first,
+/// which renames a parent's constraint, has the names of its partitions that Postgres has (tinkworks/pgmem#528).
+#[cfg(feature = "shadow")]
+#[test]
+fn a_migration_after_a_parents_rename_uses_the_partitions_new_names() {
+    let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-dir", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let parent = |name: &str| format!("CREATE TABLE p (id int CONSTRAINT {name} NOT NULL) PARTITION BY RANGE (id);\n");
+    let tree = "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (id);\n\
+                CREATE TABLE g PARTITION OF c DEFAULT;\n";
+    let steps = [
+        (format!("{}{tree}", parent("first")), "PARTITION OF"),
+        (format!("{}{tree}", parent("second")), "ALTER TABLE public.p RENAME CONSTRAINT first TO second"),
+        (format!("{}{tree}", parent("third")), "ALTER TABLE public.p RENAME CONSTRAINT second TO third"),
+        (
+            format!(
+                "{}CREATE TABLE c (id int NOT NULL) PARTITION BY RANGE (id);\nCREATE TABLE g PARTITION OF c DEFAULT;\n",
+                parent("third")
+            ),
+            "ALTER TABLE public.c RENAME CONSTRAINT third TO c_id_not_null",
+        ),
+    ];
+    let mut written = Vec::new();
+    for (i, (sql, expected)) in steps.iter().enumerate() {
+        let to = File::new(sql);
+        let res =
+            pgmig::migrate_diff(&dir, &format!("step{i}"), &to.source(), &ShadowSpec::Pgmem, &Options::default()).expect("migrate diff");
+        assert!(res.sql.contains(expected), "step {i}: {}", res.sql);
+        written.push(res.sql);
+    }
+    std::fs::remove_dir_all(&dir).expect("remove dir");
+    // Not on pgmem, where the last one needs the name the second did not give (tinkworks/pgmem#528).
+    let db = TestDb::new();
+    if postgres_dsn().is_some() && names(&db, "%").0 {
+        written.iter().for_each(|sql| db.connect().batch(sql).expect(sql));
+        assert_eq!(names(&db, "g").1, ["c_id_not_null"]);
+    }
+}

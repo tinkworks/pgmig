@@ -190,6 +190,22 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
     let mut renamed = inspect(sh.conn())?;
     // The copy's server may name `NOT NULL` constraints that the target's does not.
     renamed.names_not_null &= current.names_not_null;
+    // The copy has no `INHERITS`, so what that keeps from being renamed is not seen there.
+    for t in current.tables.values().filter(|t| !t.kept_not_null.is_empty()) {
+        let (mut table, mut columns) = (t.name.clone(), t.kept_not_null.clone());
+        for c in renames {
+            match c {
+                Change::RenameTable { from, to } if *from == table => table.name.clone_from(to),
+                Change::RenameColumn { table: of, from, to } if *of == table && columns.remove(from) => {
+                    columns.insert(to.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(copy) = renamed.tables.get_mut(&table) {
+            copy.kept_not_null = columns;
+        }
+    }
     Ok(renamed)
 }
 

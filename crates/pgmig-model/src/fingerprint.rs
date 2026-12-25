@@ -178,6 +178,8 @@ pub fn canonical(model: &Model) -> String {
             partition_key,
             partition_of,
             inherited: _,
+            // It says which names are left out below.
+            kept_not_null,
             unlogged,
             reloptions,
             replica_identity,
@@ -205,7 +207,7 @@ pub fn canonical(model: &Model) -> String {
         let mut columns: Vec<_> = columns.iter().collect();
         columns.sort_by(|a, b| a.name.cmp(&b.name));
         for c in columns {
-            write_column(&mut w, c);
+            write_column(&mut w, c, kept_not_null.contains(&c.name));
         }
         let mut constraints: Vec<_> = constraints.iter().collect();
         constraints.sort_by(|a, b| a.name.cmp(&b.name));
@@ -378,7 +380,7 @@ fn generated(g: Generated) -> &'static str {
 }
 
 /// A column's record, and after it that of its `NOT NULL` constraint's name.
-fn write_column(w: &mut Writer, c: &Column) {
+fn write_column(w: &mut Writer, c: &Column, kept_not_null: bool) {
     let Column {
         name,
         type_name,
@@ -429,8 +431,9 @@ fn write_column(w: &mut Writer, c: &Column) {
         };
     }
     w.end();
-    // Written only when it is not the server's own, which the names of the table and column say.
-    if let Some(constraint) = not_null_name {
+    // Written only when it is not the server's own, which the names of the table and column say, and not when
+    // Postgres cannot rename it: the diff does not compare it then.
+    if let Some(constraint) = not_null_name.as_ref().filter(|_| !kept_not_null) {
         w.tag("not_null_name").str(name).str(constraint).end();
     }
 }
@@ -633,6 +636,7 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");

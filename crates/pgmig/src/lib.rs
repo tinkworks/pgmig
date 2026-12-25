@@ -27,6 +27,7 @@ pub mod migrate_apply;
 pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
+mod partition_names;
 mod reference_data;
 mod remote;
 pub mod rollout;
@@ -824,7 +825,7 @@ fn exec_file_stepwise(
     after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
 ) -> Result<()> {
     for (index, stmt) in file.statements.iter().enumerate() {
-        migrate_apply::run_statement(conn, stmt).map_err(|source| Error::Load {
+        partition_names::run_in_shadow(conn, stmt).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,

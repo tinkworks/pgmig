@@ -297,6 +297,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
                 partition_key: row.get(3).cloned().flatten(),
                 partition_of,
                 inherited: Default::default(),
+                kept_not_null: BTreeSet::new(),
                 unlogged,
                 reloptions,
                 replica_identity,
@@ -541,8 +542,8 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
 
 /// The names of the tables' `NOT NULL` constraints, where the server has them: those a table has of its
 /// own that the server would not have given ([`Column::not_null_name`]), and those of partitions that
-/// are their parent's under another name ([`pgmig_model::Inherited::not_null`]). What a table has through
-/// `INHERITS` is left alone: Postgres renames it with the parent's only.
+/// are their parent's under another name ([`pgmig_model::Inherited::not_null`]). Those that cannot be renamed
+/// because of `INHERITS` are marked ([`Table::kept_not_null`]).
 ///
 /// Runs before the partitions' columns are cut down to their own.
 fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
@@ -551,20 +552,20 @@ fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualN
     }
     let what = "NOT NULL constraints";
     let sql = format!(
-        "SELECT n.nspname, c.relname, co.conkey, co.conname, co.coninhcount > 0 FROM pg_constraint co \
+        "SELECT n.nspname, c.relname, co.conkey, co.conname, co.coninhcount FROM pg_constraint co \
          JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE co.contype = 'n' AND c.relkind IN ('r', 'p') AND {USER_SCHEMA}"
     );
-    let mut names: BTreeMap<(QualName, String), (String, bool)> = BTreeMap::new();
+    let mut names: BTreeMap<(QualName, String), (String, i64)> = BTreeMap::new();
     for row in run(conn, what, &sql)? {
         let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
         let Some(column) = int_array(&text(&row, 2, what)?).find_map(|n| attnames.get(&(table.clone(), n))) else { continue };
-        names.insert((table, column.clone()), (text(&row, 3, what)?, text(&row, 4, what)? == "t"));
+        names.insert((table, column.clone()), (text(&row, 3, what)?, number(&row, 4, what)?));
     }
     for t in model.tables.values_mut() {
         for c in &mut t.columns {
             let Some((name, inherited)) = names.get(&(t.name.clone(), c.name.clone())) else { continue };
-            if !inherited {
+            if *inherited == 0 {
                 c.not_null_name = Some(name).filter(|n| **n != default_not_null_name(&t.name.name, &c.name)).cloned();
             } else if let Some(p) = &t.partition_of
                 && names.get(&(p.parent.clone(), c.name.clone())).is_some_and(|(parents, _)| parents != name)
@@ -573,7 +574,55 @@ fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualN
             }
         }
     }
+    let sql = "SELECT cn.nspname, c.relname, pn.nspname, p.relname FROM pg_inherits h \
+               JOIN pg_class c ON c.oid = h.inhrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace \
+               JOIN pg_class p ON p.oid = h.inhparent JOIN pg_namespace pn ON pn.oid = p.relnamespace \
+               WHERE p.relkind = 'r'";
+    let mut inherits = Vec::new();
+    for row in run(conn, what, sql)? {
+        let child = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        inherits.push((child, QualName::new(text(&row, 2, what)?, text(&row, 3, what)?)));
+    }
+    for (table, column) in kept_not_null(model, &names, &inherits) {
+        if let Some(t) = model.tables.get_mut(&table) {
+            t.kept_not_null.insert(column);
+        }
+    }
     Ok(())
+}
+
+/// The columns, by table, whose `NOT NULL` constraint cannot be renamed because of `INHERITS`
+/// ([`Table::kept_not_null`]). `names` has each constraint's name and how many parents it is from, `inherits`
+/// each child and one of its parents.
+fn kept_not_null(
+    model: &Model,
+    names: &BTreeMap<(QualName, String), (String, i64)>,
+    inherits: &[(QualName, QualName)],
+) -> BTreeSet<(QualName, String)> {
+    // Those that would fail on a child, or on one of its children: the parent's is renamed on them all.
+    let mut fails: BTreeSet<(QualName, String)> = BTreeSet::new();
+    loop {
+        let before = fails.len();
+        for (child, parent) in inherits {
+            for c in model.tables.get(parent).into_iter().flat_map(|t| &t.columns) {
+                let (of_child, of_parent) = ((child.clone(), c.name.clone()), (parent.clone(), c.name.clone()));
+                let differs = match names.get(&of_child) {
+                    Some((name, parents)) => *parents > 1 || names.get(&of_parent).is_none_or(|(n, _)| n != name),
+                    // A foreign table, say: what it has is not known.
+                    None => !model.tables.contains_key(child),
+                };
+                if differs || fails.contains(&of_child) {
+                    fails.insert(of_parent);
+                }
+            }
+        }
+        if fails.len() == before {
+            break;
+        }
+    }
+    let children: BTreeSet<&QualName> = inherits.iter().map(|(child, _)| child).collect();
+    fails.extend(names.iter().filter(|((t, _), (_, parents))| *parents > 0 && children.contains(t)).map(|(of, _)| of.clone()));
+    fails
 }
 
 /// Whether `model` holds any object (other than the schema itself) in `schema`.
