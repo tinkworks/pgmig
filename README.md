@@ -315,7 +315,8 @@ are not written to a checkpoint. If a later migration is the first
 to do that, a checkpoint at the version before it still works.
 
 - **Used** only on a database without history that is like a new one: no objects, and no schema or
-  extension of its own; the session's current schema must be `public`. Otherwise every file runs and
+  extension of its own; the session's current schema must be `public`, and stay so (no covered migration
+  makes a schema named like the role, which the default `search_path` puts first). Otherwise every file runs and
   `checkpoint_skipped` says why. `migrate apply N` uses a checkpoint only if it covers at most N files.
   `--no-checkpoint` never uses one.
 - **Assertions** (`-- pgmig:assert`) of the covered migrations are not evaluated, as with `--baseline`.
@@ -325,6 +326,9 @@ to do that, a checkpoint at the version before it still works.
   covered. Statements say so themselves; in a `DO` block, or a function when a migration runs code, pgmig looks for the words
   (`CREATE ROLE`, `ALTER DATABASE`, `GRANT a TO b`, ...). It cannot see a role made by SQL that is put
   together from smaller pieces.
+- **`NOT NULL` constraints** have names on Postgres 18, which a checkpoint keeps. Postgres 17 and older
+  don't, so if your databases are on 18, use pgmem or Postgres 18 as the shadow; an older one refuses a
+  migration that writes such a name, and can't see one that a rename left behind.
 - **Sensitive statements** (`-- pgmig:sensitive`) in a covered migration: every statement of the checkpoint
   is marked too, and a refusal leaves out their text and the values that differ.
 - **Shadow**: a Postgres shadow keeps what is in no schema (a publication, an event trigger, ...) after a

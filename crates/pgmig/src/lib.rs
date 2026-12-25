@@ -633,6 +633,7 @@ impl Options {
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
             matview_no_data: false,
+            ..PlanOptions::default()
         }
     }
 

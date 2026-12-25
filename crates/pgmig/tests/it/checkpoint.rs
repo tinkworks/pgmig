@@ -390,6 +390,85 @@ fn a_sensitive_statement_stays_so() {
     assert!(!std::fs::read_to_string(&first.file).expect("read").contains("sensitive"));
 }
 
+/// Whether the test backend keeps the names of `NOT NULL` constraints: Postgres 18, and pgmem.
+fn names_not_null(db: &TestDb) -> bool {
+    let rows = db.connect().query("SELECT current_setting('server_version_num')::int >= 180000").expect("version");
+    rows[0][0].as_deref() == Some("t")
+}
+
+/// A later file may drop or validate a `NOT NULL` constraint by a name that was written, or that is
+/// the one of a table or column renamed since.
+#[test]
+fn not_null_constraints_keep_their_names() {
+    let named = "CREATE TABLE t (id int CONSTRAINT id_set NOT NULL, v text);";
+    if !names_not_null(&TestDb::new()) {
+        // The name is lost on this shadow: a database of a newer version would get another.
+        let err = Migrations::new(&[(A, named)]).checkpoint(None).expect_err("named");
+        assert!(err.to_string().contains("does not keep the name of a NOT NULL constraint"), "{err}");
+        return;
+    }
+    let m = Migrations::new(&[
+        (A, named),
+        (B, "CREATE TABLE a (id int PRIMARY KEY, x int NOT NULL); ALTER TABLE a RENAME TO b; ALTER TABLE b RENAME COLUMN x TO y;"),
+    ]);
+    m.checkpoint(None).expect("checkpoint");
+    m.validate().expect("valid");
+    m.write(C, "ALTER TABLE t DROP CONSTRAINT id_set; ALTER TABLE b DROP CONSTRAINT a_x_not_null;");
+    let (scratch, fresh) = (TestDb::new(), TestDb::new());
+    apply(&scratch, &m, &from_scratch()).expect("replay");
+    let r = apply(&fresh, &m, &ApplyOptions::default()).expect("from the checkpoint");
+    assert!(r.checkpoint.is_some(), "{:?}", r.checkpoint_skipped);
+    assert_same_schema(&fresh, &scratch);
+
+    // Not something `CREATE TABLE` can say.
+    assert_refused(&[("ALTER TABLE t ADD CONSTRAINT v_set NOT NULL v NOT VALID;", "NOT NULL constraint public.t.v")]);
+}
+
+/// Unqualified names go to a schema earlier on the `search_path` than `public` as soon as it exists.
+#[test]
+fn a_schema_that_takes_the_unqualified_names_is_replayed() {
+    let db = TestDb::new();
+    let role = db.connect().query("SELECT current_user").expect("role")[0][0].clone().expect("role");
+    let mut makes = vec![format!("CREATE SCHEMA {role};")];
+    // pgmem does not run `CREATE SCHEMA` in a `DO` block (tinkworks/pgmem#505).
+    if postgres_dsn().is_some() {
+        makes.push("DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', current_user); END $$;".to_owned());
+    }
+    for make in makes {
+        // Qualified for the shadow's sake, whose role may be the same.
+        let m = Migrations::new(&[(A, &format!("{make} CREATE TABLE public.t (id int);"))]);
+        m.checkpoint(None).expect("checkpoint");
+        let db = TestDb::new();
+        let r = apply(&db, &m, &ApplyOptions::default()).expect("replay");
+        assert_eq!((statuses(&r), &r.checkpoint), (vec![FileStatus::Applied], &None));
+        let why = r.checkpoint_skipped.expect("why");
+        assert!(why.contains("comes before public on the session's search_path"), "{why}");
+    }
+    let m = Migrations::new(&[(A, "CREATE SCHEMA other; CREATE TABLE t (id int);")]);
+    m.checkpoint(None).expect("checkpoint");
+    assert!(apply(&TestDb::new(), &m, &ApplyOptions::default()).expect("apply").checkpoint.is_some());
+}
+
+/// The revisions schema is there before the first file runs.
+#[test]
+fn a_checkpoint_that_makes_the_revisions_schema_is_not_used() {
+    let m = Migrations::new(&[(A, "CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.t (id int);")]);
+    m.checkpoint(None).expect("checkpoint");
+    let opts = |schema: &str| ApplyOptions { revisions_schema: schema.into(), ..ApplyOptions::default() };
+    let r = apply(&TestDb::new(), &m, &opts("app")).expect("replay");
+    assert_eq!((statuses(&r), r.checkpoint), (vec![FileStatus::Applied], None));
+    assert!(r.checkpoint_skipped.expect("why").contains("makes the revisions schema app"));
+    assert!(apply(&TestDb::new(), &m, &opts("ops")).expect("apply").checkpoint.is_some());
+}
+
+/// Real Postgres only: pgmem does not parse `CREATE TABLE ... OF`.
+#[test]
+fn a_typed_table_is_refused() {
+    if postgres_dsn().is_some() {
+        assert_refused(&[("CREATE TYPE addr AS (z int); CREATE TABLE home OF addr;", "storage of public.home: row type addr")]);
+    }
+}
+
 /// Real Postgres only: the catalogs show what a `DO` block hides. pgmem has none of these.
 #[test]
 fn what_a_do_block_hides_is_refused() {

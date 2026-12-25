@@ -195,7 +195,7 @@ fn comment(t: &[String]) -> Vec<Effect> {
 }
 
 /// A name as the server folds it: an unquoted one to lower case, a quoted one as written.
-fn norm(token: &str) -> String {
+pub(crate) fn norm(token: &str) -> String {
     match token.strip_prefix('"') {
         Some(quoted) => quoted.to_owned(),
         None => token.to_ascii_lowercase(),

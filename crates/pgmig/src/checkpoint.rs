@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
-use crate::down_statements::{Effect, classify_plan};
+use crate::down_statements::{Effect, classify_plan, norm};
 use crate::migrate_down::{excerpt, facts, user_types};
 use crate::{Conn, Error, MigrationDir, Model, PlanOptions, Result, Shadow, ShadowSpec, diff, inspect, migrate_apply, plan_with};
 
@@ -82,7 +82,8 @@ pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec
     let (replayed, mut reasons) = replay.state()?;
     // A Postgres shadow is one database: wiped here, before the checkpoint runs in it.
     drop(replay);
-    let plan = plan_with(&diff(&Model::empty_database(), &replayed.model), &PlanOptions::default())?;
+    let names = PlanOptions { not_null_names: replayed.not_null_names.clone(), ..PlanOptions::default() };
+    let plan = plan_with(&diff(&Model::empty_database(), &replayed.model), &names)?;
     let header = pgmig_migrate::checkpoint_header(&covered);
     let sql = if replayed.sensitive { mark_sensitive(&header, &split(&path, &plan.to_sql())?) } else { header + &plan.to_sql() };
     let file = split(&path, &sql)?;
@@ -180,19 +181,41 @@ pub(crate) fn choose<'a>(conn: &mut Conn, d: &'a MigrationDir, limit: usize, rev
             }
         }
     }
-    if choice.start.is_some()
-        && let Some(why) = not_new(conn, revisions_schema)?
-    {
-        choice.start = None;
-        choice.skipped = Some(why);
+    if let Some((c, covered)) = choice.start {
+        let why = match revisions_schema_made(d, c, revisions_schema)? {
+            Some(why) => Some(why),
+            None => not_new(conn, d, covered, revisions_schema)?,
+        };
+        if why.is_some() {
+            choice = Choice { start: None, skipped: why };
+        }
     }
     Ok(choice)
+}
+
+/// Why `checkpoint` cannot run when it makes the revisions schema: that one is there by then, which a
+/// migration's `IF NOT EXISTS` allows for and the checkpoint does not.
+fn revisions_schema_made(d: &MigrationDir, checkpoint: &pgmig_migrate::File, revisions_schema: &str) -> Result<Option<String>> {
+    let path = d.path.join(&checkpoint.name);
+    let file = split(&path, text(&path, checkpoint)?)?;
+    let made = file.statements.iter().any(|s| created_schema(&s.sql).is_some_and(|n| n == revisions_schema));
+    Ok(made.then(|| format!("{} makes the revisions schema {revisions_schema}, which is there already", path.display())))
+}
+
+/// The schema a `CREATE SCHEMA` statement names.
+fn created_schema(sql: &str) -> Option<String> {
+    let t = pgmig_sql::tokens(sql);
+    if t.len() < 3 || t[0] != "CREATE" || t[1] != "SCHEMA" {
+        return None;
+    }
+    let at = if t[2] == "IF" { 5 } else { 2 };
+    t.get(at).map(|name| norm(name))
 }
 
 /// Why the database is not like the empty one a checkpoint was made for: a schema or an extension that
 /// is there already may be what a migration's `IF NOT EXISTS` allows for, and an unqualified name in
 /// the migrations goes to the session's current schema where the checkpoint names `public`.
-fn not_new(conn: &mut Conn, revisions_schema: &str) -> Result<Option<String>> {
+fn not_new(conn: &mut Conn, d: &MigrationDir, covered: &[pgmig_migrate::File], revisions_schema: &str) -> Result<Option<String>> {
     let model = crate::without_schema(&inspect(conn)?, revisions_schema);
     let found = diff(&Model::empty_database(), &model);
     if let Some(c) = found.first() {
@@ -200,10 +223,43 @@ fn not_new(conn: &mut Conn, revisions_schema: &str) -> Result<Option<String>> {
     }
     let rows = conn.query("SELECT current_schema()")?;
     let schema = rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten();
-    Ok(match schema.as_deref() {
-        Some("public") => None,
-        other => Some(format!("the session's current schema is {}, not public", other.unwrap_or("unset"))),
-    })
+    if schema.as_deref() != Some("public") {
+        return Ok(Some(format!("the session's current schema is {}, not public", schema.as_deref().unwrap_or("unset"))));
+    }
+    // A schema that comes before `public` on the path takes the unqualified names once a migration
+    // makes it: by default one named like the role.
+    let rows = conn.query("SELECT current_setting('search_path'), current_user")?;
+    let mut row = rows.into_iter().next().unwrap_or_default().into_iter().map(Option::unwrap_or_default);
+    let (search_path, role) = (row.next().unwrap_or_default(), row.next().unwrap_or_default());
+    for entry in search_path.split(',').map(str::trim) {
+        let name = match entry.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
+            Some("$user") => role.clone(),
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => entry.to_lowercase(),
+        };
+        if name == "public" {
+            break;
+        }
+        for f in covered {
+            if crate::split_migration(d, f)?.statements.iter().any(|s| may_create_schema(&s.sql, &name)) {
+                return Ok(Some(format!(
+                    "{} makes the schema {name}, which comes before public on the session's search_path",
+                    d.path.join(&f.name).display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a statement makes the schema `name`, or runs code that may.
+fn may_create_schema(sql: &str, name: &str) -> bool {
+    if let Some(made) = created_schema(sql) {
+        return made == name;
+    }
+    let words = words(sql);
+    let says = words.windows(2).any(|w| w[0] == "create" && w[1] == "schema");
+    says && (sql.to_lowercase().contains(&name.to_lowercase()) || words.iter().any(|w| w == "current_user" || w == "session_user"))
 }
 
 pub(crate) fn text<'a>(path: &Path, f: &'a pgmig_migrate::File) -> Result<&'a str> {
@@ -245,6 +301,8 @@ struct Replay {
     /// something may have called it.
     bodies: Vec<String>,
     runs_code: bool,
+    /// The server keeps the names of `NOT NULL` constraints (Postgres 18, pgmem).
+    names_not_null: bool,
     /// A statement so far is marked `-- pgmig:sensitive`: no text or value it may have left is shown.
     sensitive: bool,
 }
@@ -253,11 +311,13 @@ impl Replay {
     fn start(shadow: &ShadowSpec) -> Result<Replay> {
         let mut sh = shadow.open()?;
         let before = lasting(sh.conn())?;
+        let rows = sh.conn().query("SELECT current_setting('server_version_num')::int >= 180000")?;
+        let names_not_null = rows.first().and_then(|r| r.first()).and_then(Option::as_deref) == Some("t");
         // What an earlier run left would look like nothing new.
         if let Some(left) = before.iter().find(|name| !name.starts_with("database ")) {
             return Err(Error::CheckpointUnreadable(format!("the shadow database is not a new one, it has the {left}; drop it")));
         }
-        Ok(Replay { sh, before, reasons: Vec::new(), bodies: Vec::new(), runs_code: false, sensitive: false })
+        Ok(Replay { sh, before, reasons: Vec::new(), bodies: Vec::new(), runs_code: false, names_not_null, sensitive: false })
     }
 
     fn run(&mut self, d: &MigrationDir, f: &pgmig_migrate::File) -> Result<()> {
@@ -273,6 +333,9 @@ impl Replay {
                     let what = if s.is_sensitive() { "it" } else { &what };
                     self.reasons.push(at(&format!("{what} is not modelled")));
                 }
+            }
+            if !self.names_not_null && names_a_not_null(&s.sql) {
+                self.reasons.push(at("this shadow does not keep the name of a NOT NULL constraint; use pgmem or Postgres 18"));
             }
             let words = words(&s.sql);
             let shared = touches_shared(&words);
@@ -306,6 +369,11 @@ impl Replay {
         }
         Ok((state, reasons))
     }
+}
+
+/// Whether a statement names a `NOT NULL` constraint.
+fn names_a_not_null(sql: &str) -> bool {
+    pgmig_sql::tokens(sql).windows(4).any(|t| t[0] == "CONSTRAINT" && t[2] == "NOT" && t[3] == "NULL")
 }
 
 /// The words of a statement, bodies and string literals included, in lower case.
@@ -414,11 +482,11 @@ const UNMODELLED: &[(&str, &str)] = &[
     ),
     (
         "storage of",
-        "SELECT n.nspname || '.' || c.relname, 'access method ' || coalesce(a.amname, '-') || ', tablespace ' || coalesce(s.spcname, '-') \
+        "SELECT n.nspname || '.' || c.relname, 'row type ' || coalesce(y.typname, '-') || ', access method ' || coalesce(a.amname, '-') || ', tablespace ' || coalesce(s.spcname, '-') \
          || ', options ' || coalesce((SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(c.reloptions) o), '-') \
          || ', TOAST options ' || coalesce((SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(t.reloptions) o), '-') \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_am a ON a.oid = c.relam \
-         LEFT JOIN pg_tablespace s ON s.oid = c.reltablespace LEFT JOIN pg_class t ON t.oid = c.reltoastrelid \
+         LEFT JOIN pg_tablespace s ON s.oid = c.reltablespace LEFT JOIN pg_class t ON t.oid = c.reltoastrelid LEFT JOIN pg_type y ON y.oid = c.reloftype \
          WHERE c.relkind IN ('r', 'p', 'm', 'i', 'I') AND c.oid >= 16384 AND n.nspname <> 'pg_toast'",
     ),
     // Ubuntu's Postgres 16.16 stamps every column with an option of its own, `pg_attver`: the WAL position
@@ -431,6 +499,18 @@ const UNMODELLED: &[(&str, &str)] = &[
           FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped) a \
          JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.oid >= 16384 AND (a.target <> -1 OR a.options <> '-')",
+    ),
+    // Postgres 18 and pgmem name them; before that there are none.
+    (
+        "NOT NULL constraint",
+        "SELECT n.nspname || '.' || c.relname || '.' || a.attname, x.conname || ', validated ' || x.convalidated::text || ', no inherit ' \
+         || x.connoinherit::text FROM pg_constraint x JOIN pg_class c ON c.oid = x.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.conkey[1] WHERE x.contype = 'n'",
+    ),
+    (
+        "NOT NULL constraint of the domain",
+        "SELECT n.nspname || '.' || y.typname, x.conname || ', validated ' || x.convalidated::text FROM pg_constraint x \
+         JOIN pg_type y ON y.oid = x.contypid JOIN pg_namespace n ON n.oid = y.typnamespace WHERE x.contype = 'n'",
     ),
     (
         "clustering of",
@@ -457,6 +537,8 @@ struct State {
     /// The rows of each table and materialized view (their number and digest), and the position of
     /// each sequence, by object.
     data: BTreeMap<String, String>,
+    /// The `NOT NULL` constraints that do not have the name the server gives one.
+    not_null_names: BTreeMap<(QualName, String), String>,
     /// [`Replay::sensitive`].
     sensitive: bool,
 }
@@ -481,7 +563,7 @@ impl State {
                 }
             }
         }
-        Ok(State { model, facts: found, data: data(conn)?, sensitive: false })
+        Ok(State { model, facts: found, data: data(conn)?, not_null_names: not_null_names(conn)?, sensitive: false })
     }
 
     /// What `made`, the state of a checkpoint, has that this one, of a replay, does not, and the
@@ -505,6 +587,23 @@ impl State {
         }
         Ok(out)
     }
+}
+
+/// The names of `NOT NULL` constraints (Postgres 18) that a new table's would not get by itself: one
+/// that was written, or was made before its table or column was renamed.
+fn not_null_names(conn: &mut Conn) -> Result<BTreeMap<(QualName, String), String>> {
+    let rows = conn.query(
+        "SELECT n.nspname, c.relname, a.attname, x.conname FROM pg_constraint x JOIN pg_class c ON c.oid = x.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.conkey[1] \
+         WHERE x.contype = 'n' AND x.conname <> c.relname || '_' || a.attname || '_not_null'",
+    )?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        if let [Some(schema), Some(table), Some(column), Some(name)] = row.as_slice() {
+            out.insert((QualName::new(schema, table), column.clone()), name.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// The rows of a query over a catalog the server may not have (pgmem).
