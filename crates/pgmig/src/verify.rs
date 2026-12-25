@@ -49,9 +49,17 @@ pub enum Current<'a> {
 
 /// Statements run together: in one transaction, or each committing on its own.
 struct Unit<'a> {
-    /// Each statement with its 0-based index in the plan or file.
-    statements: Vec<(usize, &'a str)>,
+    statements: Vec<Step<'a>>,
     transaction: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    /// 0-based index in the plan or file.
+    index: usize,
+    sql: &'a str,
+    /// `-- pgmig:sensitive` in the file: its text is not shown.
+    sensitive: bool,
 }
 
 /// Check that `plan`, applied to a copy of `current`, reaches `to` (the desired state's model, as
@@ -72,7 +80,10 @@ pub fn verify_plan_with(current: Current, plan: &Plan, to: &Model, renames: &[Re
 fn plan_units(plan: &Plan) -> Vec<Unit<'_>> {
     plan.units()
         .into_iter()
-        .map(|u| Unit { statements: u.statements.map(|i| (i, plan.statements[i].as_str())).collect(), transaction: u.transactional })
+        .map(|u| Unit {
+            statements: u.statements.map(|index| Step { index, sql: plan.statements[index].as_str(), sensitive: false }).collect(),
+            transaction: u.transactional,
+        })
         .collect()
 }
 
@@ -102,7 +113,8 @@ pub fn verify_migration_sql_with(
 fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Unit<'a>>> {
     // Assertions are not run: the shadow has no data.
     let (no_tx, commits) = crate::migrate_apply::check_directives(path, file)?;
-    let all: Vec<(usize, &str)> = file.statements.iter().enumerate().map(|(i, s)| (i, s.sql.as_str())).collect();
+    let step = |(index, s): (usize, &'a pgmig_sql::Statement)| Step { index, sql: s.sql.as_str(), sensitive: s.is_sensitive() };
+    let all: Vec<Step> = file.statements.iter().enumerate().map(step).collect();
     let units = crate::migrate_apply::segments(no_tx, &commits, all.len())
         .into_iter()
         .map(|seg| Unit { statements: all[seg.range].to_vec(), transaction: seg.transaction })
@@ -181,11 +193,8 @@ pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
     let plan = plan_with(&diff(&Model::empty_database(), from), &PlanOptions::default())?;
     for unit in plan_units(&plan) {
         let transaction = unit.transaction;
-        let mut statements = transaction
-            .then_some("BEGIN")
-            .into_iter()
-            .chain(unit.statements.iter().map(|(_, s)| *s))
-            .chain(transaction.then_some("COMMIT"));
+        let mut statements =
+            transaction.then_some("BEGIN").into_iter().chain(unit.statements.iter().map(|s| s.sql)).chain(transaction.then_some("COMMIT"));
         if let Some((statement, e)) = statements.find_map(|s| conn.batch(s).err().map(|e| (s, e))) {
             if transaction {
                 let _ = conn.batch("ROLLBACK");
@@ -206,9 +215,11 @@ fn run_unit(conn: &mut Conn, unit: &Unit) -> Result<()> {
     if unit.transaction {
         conn.batch("BEGIN").map_err(|e| fail(conn, None, "BEGIN", e))?;
     }
-    for (i, statement) in &unit.statements {
-        if let Err(e) = conn.batch(statement) {
-            return Err(fail(conn, Some(*i), statement, e));
+    for s in &unit.statements {
+        let (res, shown) =
+            if s.sensitive { (conn.run_sensitive(s.sql).map(drop), pgmig_sql::WITHHELD) } else { (conn.batch(s.sql), s.sql) };
+        if let Err(e) = res {
+            return Err(fail(conn, Some(s.index), shown, e));
         }
     }
     if unit.transaction {

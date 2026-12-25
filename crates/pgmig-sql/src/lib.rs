@@ -8,6 +8,10 @@
 //!
 //! Directives directly above a statement (no blank line between) belong to that statement, as do
 //! directives inside it. Any other directive belongs to the file.
+//!
+//! `-- pgmig:sensitive` marks a statement whose text must never be logged or echoed
+//! ([`Statement::shown`], [`withhold`]). One that would mark no statement, or a statement other than
+//! the one it is written next to, is an error, so a misplaced mark never leaves a secret unmarked.
 
 use std::fmt;
 
@@ -33,7 +37,14 @@ pub struct Directive {
     pub pos: Pos,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The directive that marks a statement whose text must never be logged or echoed.
+pub const SENSITIVE: &str = "sensitive";
+/// What is shown in place of a sensitive statement's text. Not SQL, so output that holds it does not
+/// run by accident.
+pub const WITHHELD: &str = "<sensitive statement>";
+
+/// `Debug` shows a sensitive statement as [`WITHHELD`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
     /// The statement text as written, without the terminating `;` and surrounding whitespace or
     /// comments.
@@ -43,7 +54,24 @@ pub struct Statement {
     pub directives: Vec<Directive>,
 }
 
+impl fmt::Debug for Statement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Statement").field("sql", &self.shown()).field("pos", &self.pos).field("directives", &self.directives).finish()
+    }
+}
+
 impl Statement {
+    /// Whether it is marked `-- pgmig:sensitive`.
+    pub fn is_sensitive(&self) -> bool {
+        self.directives.iter().any(|d| d.name == SENSITIVE)
+    }
+
+    /// The text to show in messages, reports and the revisions table: `sql`, or [`WITHHELD`] for a
+    /// sensitive statement.
+    pub fn shown(&self) -> &str {
+        if self.is_sensitive() { WITHHELD } else { &self.sql }
+    }
+
     /// The file position of the `n`th character (1-based) of `sql`, the form Postgres reports
     /// error positions in. Out-of-range values clamp to the statement's start or end.
     pub fn locate(&self, n: u32) -> Pos {
@@ -85,11 +113,38 @@ pub enum ErrorKind {
     UnterminatedComment,
     #[error("directive without a name; expected `-- pgmig:<name>`")]
     DirectiveWithoutName,
+    #[error("pgmig:sensitive must be on a line of its own directly above its statement (no blank line between), or inside it")]
+    MisplacedSensitive,
+    #[error("pgmig:sensitive takes no arguments")]
+    SensitiveArguments,
 }
 
 /// Split SQL text into statements and directives.
 pub fn split(text: &str) -> Result<File, Error> {
     Splitter::new(text).run()
+}
+
+/// `text` with each sensitive statement replaced by [`WITHHELD`], everything else as written. Text
+/// that does not split is returned as it is when it never says `pgmig:sensitive`, and is an error
+/// when it does.
+pub fn withhold(text: &str) -> Result<String, Error> {
+    let file = match split(text) {
+        Ok(file) => file,
+        Err(_) if !text.contains("pgmig:sensitive") => return Ok(text.to_owned()),
+        Err(e) => return Err(e),
+    };
+    let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for s in file.statements.iter().filter(|s| s.is_sensitive()) {
+        let line = line_starts[s.pos.line as usize - 1];
+        let start = line + text[line..].chars().take(s.pos.col as usize - 1).map(char::len_utf8).sum::<usize>();
+        out.push_str(&text[done..start]);
+        out.push_str(WITHHELD);
+        done = start + s.sql.len();
+    }
+    out.push_str(&text[done..]);
+    Ok(out)
 }
 
 /// The tokens of one statement's text, for deciding what kind of statement it is without parsing it:
@@ -229,7 +284,7 @@ impl<'a> Splitter<'a> {
                     if self.stmt.is_none() {
                         self.newlines += 1;
                         if self.newlines >= 2 {
-                            self.file.directives.append(&mut self.pending);
+                            self.pending_to_file()?;
                         }
                     }
                 }
@@ -284,8 +339,17 @@ impl<'a> Splitter<'a> {
             }
         }
         self.finish();
-        self.file.directives.append(&mut self.pending);
+        self.pending_to_file()?;
         Ok(self.file)
+    }
+
+    /// The pending directives belong to no statement. A `sensitive` one was meant for one.
+    fn pending_to_file(&mut self) -> Result<(), Error> {
+        if let Some(d) = self.pending.iter().find(|d| d.name == SENSITIVE) {
+            return Err(Error { pos: d.pos, kind: ErrorKind::MisplacedSensitive });
+        }
+        self.file.directives.append(&mut self.pending);
+        Ok(())
     }
 
     /// Statement text from `start` to the current position.
@@ -353,6 +417,17 @@ impl<'a> Splitter<'a> {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         if name.is_empty() {
             return Err(self.err(start, ErrorKind::DirectiveWithoutName));
+        }
+        if name == SENSITIVE {
+            // The arguments may be the secret itself: they are not shown.
+            if !args.trim().is_empty() {
+                return Err(self.err(start, ErrorKind::SensitiveArguments));
+            }
+            // After `...;` on the same line it would mark the next statement, not the one before it.
+            let line = self.line_starts[self.line_starts.partition_point(|&s| s <= start) - 1];
+            if self.stmt.is_none() && !self.text[line..start].trim().is_empty() {
+                return Err(self.err(start, ErrorKind::MisplacedSensitive));
+            }
         }
         Ok(Some(Directive { name: name.to_owned(), args: args.trim().to_owned(), pos: self.pos(start) }))
     }
@@ -422,7 +497,11 @@ impl<'a> Splitter<'a> {
                 self.i = j + 1 + n + tag.len();
                 Ok(())
             }
-            None => Err(self.err(start, ErrorKind::UnterminatedDollarQuote(tag.to_owned()))),
+            None => {
+                let mut directives = self.stmt.iter().flat_map(|s| &s.directives).chain(&self.pending);
+                let tag = if directives.any(|d| d.name == SENSITIVE) { WITHHELD } else { tag };
+                Err(self.err(start, ErrorKind::UnterminatedDollarQuote(tag.to_owned())))
+            }
         }
     }
 }
@@ -480,6 +559,40 @@ mod tests {
         let f = split("-- a table\n/* b */ SELECT 1 /* in */ + 1;").expect("split");
         assert_eq!(f.statements[0].sql, "SELECT 1 /* in */ + 1");
         assert_eq!(f.statements[0].pos, pos(2, 9));
+    }
+
+    #[test]
+    fn sensitive_statements_are_not_shown() {
+        let text = "SELECT 'é'; -- c\n-- pgmig:sensitive\n/* é */ ALTER ROLE a PASSWORD 'hunter2'; SELECT 1;\n\
+                    ALTER ROLE b -- pgmig:sensitive\n PASSWORD 'hunter2';\n";
+        let f = split(text).expect("split");
+        assert_eq!(f.statements.iter().map(Statement::is_sensitive).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(f.statements[0].shown(), "SELECT 'é'");
+        assert!(f.statements[1].sql.contains("hunter2"));
+        assert!(!format!("{f:?}").contains("hunter2") && format!("{f:?}").contains(WITHHELD));
+        assert_eq!(
+            withhold(text).expect("withhold"),
+            "SELECT 'é'; -- c\n-- pgmig:sensitive\n/* é */ <sensitive statement>; SELECT 1;\n<sensitive statement>;\n"
+        );
+        assert_eq!(withhold("SELECT 1;\r\n").as_deref(), Ok("SELECT 1;\r\n"));
+        assert_eq!(withhold("SELECT '").as_deref(), Ok("SELECT '"));
+        assert!(withhold("-- pgmig:sensitive\nSELECT '").is_err());
+    }
+
+    #[test]
+    fn a_sensitive_mark_that_marks_nothing_is_an_error() {
+        for (text, at) in [
+            ("-- pgmig:sensitive\n\nSELECT 1;", pos(1, 1)),
+            ("SELECT 1;\n-- pgmig:sensitive\n", pos(2, 1)),
+            ("SELECT 1; -- pgmig:sensitive\nSELECT 2;", pos(1, 11)),
+        ] {
+            assert_eq!(err(text), Error { pos: at, kind: ErrorKind::MisplacedSensitive }, "{text}");
+        }
+        let e = err("-- pgmig:sensitive hunter2\nSELECT 1;");
+        assert_eq!(e.kind, ErrorKind::SensitiveArguments);
+        assert!(!e.to_string().contains("hunter2"));
+        assert!(!err("-- pgmig:sensitive\nSELECT $hunter2$ x").to_string().contains("hunter2"));
+        assert!(err("SELECT $tag$ x").to_string().contains("$tag$"));
     }
 
     #[test]

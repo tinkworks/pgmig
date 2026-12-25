@@ -71,7 +71,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct StatementContext<'a> {
     /// The migration file the statement is in.
     pub file: &'a Path,
-    /// The statement as written, with its position and `-- pgmig:` directives.
+    /// The statement as written, with its position and `-- pgmig:` directives. A message that quotes
+    /// it uses [`pgmig_sql::Statement::shown`]: a `-- pgmig:sensitive` one must not be echoed.
     pub statement: &'a pgmig_sql::Statement,
     /// 0-based index of the statement in its file.
     pub index: usize,
@@ -161,7 +162,9 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         let file_nolint = nolint_patterns(&split.directives);
         let is_linted = linted[file_index];
         for (index, statement) in split.statements.iter().enumerate() {
-            sh.conn().batch(&statement.sql).map_err(|source| Error::Load {
+            let ran =
+                if statement.is_sensitive() { sh.conn().run_sensitive(&statement.sql).map(drop) } else { sh.conn().batch(&statement.sql) };
+            ran.map_err(|source| Error::Load {
                 path: path.clone(),
                 pos: source.position.map_or(statement.pos, |n| statement.locate(n)),
                 source,

@@ -299,6 +299,19 @@ fn a_dry_run_reports_and_changes_nothing() {
     assert_eq!(env.versions(), ["1", "2"]);
 }
 
+/// What a down says about a `-- pgmig:sensitive` statement does not quote it.
+#[test]
+fn a_sensitive_statement_is_not_quoted() {
+    let files =
+        ["CREATE TABLE a (t text);", "-- pgmig:sensitive\nINSERT INTO a VALUES ('hunter2');\n-- pgmig:sensitive\nSET hunter2.x = 'y';"];
+    let env = Env::new(&files, true);
+    let report = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry run");
+    assert_eq!((report.irreversible.len(), report.unmodelled.len()), (1, 1), "{report:?}");
+    assert!(report.irreversible[0].detail.contains("<sensitive statement>"), "{report:?}");
+    let shown = format!("{report:?}").to_lowercase();
+    assert!(!shown.contains("hunter2"), "{shown}");
+}
+
 /// Done when: a table that holds rows is not dropped.
 #[test]
 fn a_table_with_rows_is_not_dropped() {
