@@ -12,7 +12,7 @@ an `[env.<name>]` section, selected with `--env <name>`, overrides them key by k
 
 ```toml
 shadow = "pgmem"                  # --shadow: `pgmem` or the URL of an empty Postgres database
-to = "schema/"                    # --to (and the SOURCE of `schema inspect` / `schema validate`)
+to = "schema/"                    # --to (and the SOURCE of the `schema` commands that take one)
 exclude = ["public.tmp_*"]        # --exclude (array; replaces, never extends, the level below)
 format = "text"                   # --format: "text" or "json"
 

@@ -8,7 +8,7 @@
 //! | `url` | `--url` (the target database) | string |
 //! | `shadow` | `--shadow` | string |
 //! | `from` | `--from` | string, or array of strings (sources to merge, in order) |
-//! | `to` | `--to`; also the `SOURCE` of `schema inspect` and `schema validate` | string, or array of strings (sources to merge, in order) |
+//! | `to` | `--to`; also the `SOURCE` of the `schema` commands that take one | string, or array of strings (sources to merge, in order) |
 //! | `include` | `--include` | array of strings |
 //! | `exclude` | `--exclude` | array of strings |
 //! | `schema` | `--schema` (manage only this schema's objects) | string |
@@ -27,6 +27,7 @@
 //! | `diff.concurrent_indexes` | `--concurrent-indexes` | boolean |
 //! | `diff.if_exists` | `--if-exists` | boolean |
 //! | `diff.cascade` | `--cascade` | boolean |
+//! | `drift.webhook` | `--webhook` (`drift check`) | string |
 //! | `lint.rules.<rule>` | (none) a lint rule's level (`lint`, below) | `"error"`, `"warn"` or `"off"`, or `{ level = ..., force = ..., pattern = ... }`, or a `statement/*` rule (below) |
 //! | `policy.rules.<name>` | (none) a rule over the statements about to run ([`pgmig_plan::statement_rules`]) | a table of `deny`, `allow` or `max_statements`, with `between`, `days` and `message`; or `"off"` |
 //!
@@ -112,6 +113,8 @@ pub struct Settings {
     pub diff_if_exists: Option<bool>,
     /// `[diff] cascade`: `CASCADE` on generated drops.
     pub diff_cascade: Option<bool>,
+    /// `[drift] webhook`: where `drift check` posts its report when the database drifted.
+    pub drift_webhook: Option<String>,
     /// `[lint.rules]`: a lint rule's level and force, by rule name or pattern (`"lock/*"`).
     /// Merged per rule between the top level and an environment when resolved.
     pub lint_rules: Option<BTreeMap<String, LintRuleSetting>>,
@@ -202,6 +205,8 @@ impl fmt::Debug for Settings {
             .field("diff_concurrent_indexes", &self.diff_concurrent_indexes)
             .field("diff_if_exists", &self.diff_if_exists)
             .field("diff_cascade", &self.diff_cascade)
+            // The whole URL may be a secret.
+            .field("drift_webhook", &self.drift_webhook.as_ref().map(|_| "***"))
             .field("lint_rules", &self.lint_rules)
             .field("policy_rules", &self.policy_rules)
             .finish()
@@ -399,7 +404,7 @@ fn join(prefix: &str, key: &str) -> String {
 }
 
 const SETTING_KEYS: &[&str] =
-    &["url", "shadow", "from", "to", "include", "exclude", "schema", "format", "migrations", "diff", "lint", "policy"];
+    &["url", "shadow", "from", "to", "include", "exclude", "schema", "format", "migrations", "diff", "drift", "lint", "policy"];
 
 /// Reads one level's settings from `table`, recording what is wrong. `top` allows `env`.
 fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> Settings {
@@ -527,6 +532,7 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
                 }
                 _ => problems.push(Problem::key(&path, "expected a table")),
             },
+            "drift" => s.drift_webhook = drift_settings(value, &path, problems),
             "lint" => s.lint_rules = lint_settings(value, &path, problems),
             "policy" => s.policy_rules = policy_settings(value, &path, problems),
             "env" | "rollout" if prefix.is_empty() => {} // handled by the caller
@@ -569,6 +575,27 @@ fn sources_setting(value: &toml::Value, path: &str, problems: &mut Vec<Problem>)
 /// The key of source `i` of `n` in `path`: a single one is the key itself, as when written as a string.
 fn source_path(path: &str, i: usize, n: usize) -> String {
     if n == 1 { path.to_owned() } else { format!("{path}[{i}]") }
+}
+
+/// Parses `[drift]`: only `webhook` is known, a string.
+fn drift_settings(value: &toml::Value, base: &str, problems: &mut Vec<Problem>) -> Option<String> {
+    let toml::Value::Table(d) = value else {
+        problems.push(Problem::key(base, "expected a table"));
+        return None;
+    };
+    let mut webhook = None;
+    for (k, v) in d {
+        let path = join(base, k);
+        match (k.as_str(), v) {
+            ("webhook", toml::Value::String(v)) => {
+                problems.extend(interpolate(v, &path, &|_| Some(String::new())).err());
+                webhook = Some(v.clone());
+            }
+            ("webhook", _) => problems.push(Problem::key(&path, "expected a string")),
+            _ => problems.push(Problem::key(&path, "unknown key (expected `webhook`)")),
+        }
+    }
+    webhook
 }
 
 /// Parses `[lint]`: only `rules` is known, a table of rule name/pattern entries.
@@ -1087,6 +1114,7 @@ impl Config {
         let migrations_lock_timeout = one(&section.migrations_lock_timeout, &self.top.migrations_lock_timeout, "migrations.lock_timeout");
         let migrations_before_sql = one(&section.migrations_before_sql, &self.top.migrations_before_sql, "migrations.before_sql");
         let migrations_after_sql = one(&section.migrations_after_sql, &self.top.migrations_after_sql, "migrations.after_sql");
+        let drift_webhook = one(&section.drift_webhook, &self.top.drift_webhook, "drift.webhook");
         let mut many = |env: &Option<Vec<String>>, top: &Option<Vec<String>>, key: &str| -> Option<Vec<String>> {
             let (values, path) = match (env, top) {
                 (Some(v), _) => (v, join(&prefix, key)),
@@ -1209,6 +1237,7 @@ impl Config {
             diff_concurrent_indexes: section.diff_concurrent_indexes.or(self.top.diff_concurrent_indexes),
             diff_if_exists: section.diff_if_exists.or(self.top.diff_if_exists),
             diff_cascade: section.diff_cascade.or(self.top.diff_cascade),
+            drift_webhook,
             lint_rules,
             policy_rules,
         })
@@ -1405,6 +1434,7 @@ schema = "app"
 format = "text"
 migrations = { dir = "m", revisions_schema = "ops", tx_mode = "none", exec_order = "linear-skip", lock_name = "l", lock_mode = "golang-migrate", lock_timeout = "5s", before_sql = "SET LOCAL lock_timeout = '1s'", after_sql = "SELECT 1" }
 diff = { skip = ["drop_table", "drop_column"], verify = true, concurrent_indexes = true, if_exists = true, cascade = true }
+drift = { webhook = "w" }
 lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "warn", force = true }, "ops/*" = { force = true } } }
 "#,
         );
@@ -1432,6 +1462,7 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
             diff_concurrent_indexes: Some(true),
             diff_if_exists: Some(true),
             diff_cascade: Some(true),
+            drift_webhook: Some("w".into()),
             lint_rules: Some(
                 [
                     ("destructive/drop-table".to_owned(), LintRuleSetting { level: Some("error".into()), ..Default::default() }),
@@ -1469,6 +1500,22 @@ lint = { rules = { "destructive/drop-table" = "error", "lock/*" = { level = "war
         let ci = c.resolve(Some("ci"), &vars(&[("CI_JOB", "7")])).expect("ci");
         assert_eq!((ci.url.as_deref(), ci.migrations_dir.as_deref()), (Some("host=top"), Some("ci/migrations")));
         assert_eq!(ci.migrations_revisions_schema.as_deref(), Some("ci_7"));
+    }
+
+    #[test]
+    fn the_drift_webhook_is_interpolated_and_never_printed() {
+        let c = parse("[drift]\nwebhook = \"https://h/${T}\"\n[env.dev.drift]\nwebhook = \"https://dev/s3cret\"\n[env.qa]\n");
+        assert!(!format!("{c:?}").contains("s3cret"), "{c:?}");
+        for (env, want) in [(None, "https://h/t0k"), (Some("qa"), "https://h/t0k"), (Some("dev"), "https://dev/s3cret")] {
+            let s = c.resolve(env, &vars(&[("T", "t0k")])).expect("resolve");
+            assert_eq!(s.drift_webhook.as_deref(), Some(want));
+            assert!(!format!("{s:?}").contains(want), "{s:?}");
+        }
+        let got = problems("[drift]\nwebhook = 1\nurl = \"u\"\n[env.dev]\ndrift = \"u\"\n");
+        assert_eq!(
+            got,
+            ["drift.url: unknown key (expected `webhook`)", "drift.webhook: expected a string", "env.dev.drift: expected a table"]
+        );
     }
 
     #[test]
