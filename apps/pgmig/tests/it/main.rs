@@ -14,6 +14,7 @@ mod fmt;
 mod json;
 mod lint;
 mod lock_safe_constraints;
+mod lsp;
 mod migrate;
 mod migrate_down;
 mod plan_options;

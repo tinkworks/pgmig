@@ -64,8 +64,9 @@ fn kind(s: &str) -> Option<Kind> {
     }
 }
 
-/// Whether `s` names a remote migration directory rather than a path.
-pub(crate) fn is_remote(s: &str) -> bool {
+/// Whether `s` names a remote migration directory rather than a path. The text alone decides, whatever is
+/// on disk: [`open_migrations`] fetches every `s` this is true for.
+pub fn is_remote(s: &str) -> bool {
     kind(s).is_some()
 }
 

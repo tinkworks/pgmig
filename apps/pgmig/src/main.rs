@@ -1,3 +1,5 @@
+mod lsp;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,7 +36,7 @@ argument parser as text on stderr (exit 2). `migrate apply --rollout` prints its
 each database's error in it, when a database fails too.
 
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
---baseline, --allow-dirty, --no-checkpoint, --rollout and --no-lock can be set in
+--baseline, --allow-dirty, --no-checkpoint, --rollout, --no-lock and --trust-workspace can be set in
 pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
 (also the SOURCE of the `schema` commands that take one, and the desired state of `migrate
 diff`), `include`, `exclude`, `schema`,
@@ -89,6 +91,31 @@ enum Command {
     /// Work with the configuration file (pgmig.toml).
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Run a language server on stdin and stdout, for an editor to start: the errors of `schema
+    /// validate` and the findings of `migrate lint` as diagnostics, checked at the start and after
+    /// each save. The config file and relative paths are looked up in the workspace folder the editor
+    /// opened.
+    Lsp(LspArgs),
+}
+
+#[derive(clap::Args)]
+struct LspArgs {
+    /// The schema to validate: SQL file, directory of SQL files, migration directory, or
+    /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order.
+    source: Vec<String>,
+    #[command(flatten)]
+    dir: DirArg,
+    #[command(flatten)]
+    shadow: ShadowArg,
+    /// Also check the schema (`to`) and the migrations (`[migrations] dir`) that the config file names,
+    /// and use its shadow server. Checking runs their SQL, which can read and write your files, and the
+    /// commands in `to`. Without it only what is given as arguments is used, and the config file itself is
+    /// checked, because an editor starts the server in any directory you open.
+    #[arg(long)]
+    trust_workspace: bool,
+    /// Accepted because some editors add it: stdin and stdout are the only transport.
+    #[arg(long, hide = true)]
+    stdio: bool,
 }
 
 #[derive(Subcommand)]
@@ -1150,6 +1177,13 @@ fn load_settings(cli: &Cli) -> anyhow::Result<Loaded> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The language server loads the config file itself, after the editor named the directory.
+    if let Command::Lsp(args) = &cli.command {
+        return lsp::serve(&cli, args).unwrap_or_else(|e| {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        });
+    }
     // `config validate` reports the file's problems itself, so it does not load it first.
     let loaded = if matches!(cli.command, Command::Config(_)) { Ok(Loaded::default()) } else { load_settings(&cli) };
     let config_format = loaded.as_ref().ok().and_then(|l| match l.settings.format.as_deref() {
@@ -1226,6 +1260,7 @@ impl Cli {
                     None => None,
                 }
             }
+            Command::Lsp(_) => None,
         }
     }
 }
@@ -1458,6 +1493,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
             return Ok(if res.is_valid() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
+        Command::Lsp(_) => unreachable!("lsp is run by `main`"),
     };
     let s = settings;
     match command {
