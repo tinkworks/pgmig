@@ -690,6 +690,202 @@ fn functions_that_use_a_replaced_sequence_use_the_new_one() {
     }
 }
 
+/// A view or function that moves off something dropped for good, to something made only after that
+/// drop, is dropped and created again; one that can be replaced first still is, and a view over a
+/// partition that outlives its parent is left alone. The function cases need real Postgres: pgmem
+/// records nothing of a `BEGIN ATOMIC` body (tinkworks/pgmem#387).
+fn moves_off_dropped_objects(all: bool) {
+    let e = |values: &str| format!("CREATE TYPE public.e AS ENUM ({values}); CREATE TABLE public.y (id integer, k public.e); ");
+    let (old, new) = (e("'a', 'b'"), e("'a'"));
+    let x = "CREATE TABLE public.x (id integer, k public.e); ";
+    let of = |body: &str| format!("CREATE VIEW public.v AS {body}; ");
+    let (of_x, of_y) = (of("SELECT id FROM public.x"), of("SELECT id FROM public.y WHERE k IS NOT NULL"));
+    let f = |body: &str| format!("CREATE FUNCTION public.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC {body}; END; ");
+    let g = |ty: &str| format!("CREATE FUNCTION public.g() RETURNS {ty} LANGUAGE sql AS 'SELECT 1'; ");
+    let parent = "CREATE TABLE public.p (id integer, k public.e) PARTITION BY LIST (id); ";
+    let (domain, composite) = ("CREATE DOMAIN public.d AS integer; ", "CREATE TYPE public.c AS (n integer); ");
+    let y_of = |ty: &str| format!("CREATE TABLE public.y (id integer, k {ty}); ");
+    let at = "CREATE TABLE public.y (id integer, at timestamp); \
+              CREATE MATERIALIZED VIEW public.vm AS SELECT id, at::pg_catalog.date AS d FROM public.y; ";
+    let by_day = of("SELECT id, at::pg_catalog.date AS d FROM public.y");
+    // A name, both states, and whether `v` (or `vm`) or `f` is dropped and created again.
+    let cases = [
+        ("a table", [&old[..], x, &of_x].concat(), [&new[..], &of_y].concat(), true),
+        ("a table, to what is there", [&old[..], x, &of_x].concat(), [&new[..], &of("SELECT id FROM public.y")].concat(), false),
+        (
+            "a table, through a view that goes too",
+            [&old[..], x, "CREATE VIEW public.u AS SELECT id FROM public.x; ", &of("SELECT id FROM public.u")].concat(),
+            [&new[..], &of_y].concat(),
+            true,
+        ),
+        (
+            "a table of a composite type whose attribute changes type, by a function",
+            ["CREATE TYPE public.c AS (n integer); CREATE TABLE public.x (id integer, k public.c); ", &f("SELECT count(id) FROM public.x")]
+                .concat(),
+            ["CREATE TYPE public.c AS (n bigint); ", &f("SELECT 1::bigint WHERE (NULL::public.c).n IS NULL")].concat(),
+            true,
+        ),
+        (
+            "a table whose default calls a recreated function",
+            [&g("integer"), "CREATE TABLE public.x (id integer, n integer DEFAULT public.g()); ", &of_x].concat(),
+            [&g("bigint")[..], &of("SELECT 1 AS id WHERE public.g() > 0")].concat(),
+            true,
+        ),
+        (
+            "a table whose sequence's name a table takes",
+            ["CREATE TABLE public.x (id integer, n serial); ", &of_x].concat(),
+            ["CREATE TABLE public.x_n_seq (id integer); ", &of("SELECT id FROM public.x_n_seq")].concat(),
+            true,
+        ),
+        (
+            "a partition of a table that is created again",
+            [
+                "CREATE TABLE public.p (id integer) PARTITION BY LIST (id); \
+                 CREATE TABLE public.x PARTITION OF public.p FOR VALUES IN (1); ",
+                &of_x,
+            ]
+            .concat(),
+            ["CREATE VIEW public.p AS SELECT 1 AS id; ", &of("SELECT id FROM public.p")].concat(),
+            true,
+        ),
+        (
+            "a domain",
+            [&old[..], "CREATE DOMAIN public.d AS public.e; ", &of("SELECT 1 AS id WHERE 'a'::public.d IS NOT NULL")].concat(),
+            [&new[..], &of_y].concat(),
+            true,
+        ),
+        (
+            "a composite type",
+            [&old[..], "CREATE TYPE public.c AS (n public.e); ", &of("SELECT 1 AS id WHERE NULL::public.c IS NULL")].concat(),
+            [&new[..], &of_y].concat(),
+            true,
+        ),
+        (
+            "a table, to a column that stops using a dropped domain",
+            [domain, "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &of_x].concat(),
+            [&y_of("integer")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a dropped composite type",
+            [composite, "CREATE TABLE public.x (id integer, k public.c); ", &y_of("public.c[]"), &of_x].concat(),
+            [&y_of("text")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a recreated enum",
+            [&old[..], x, &of_x].concat(),
+            ["CREATE TYPE public.e AS ENUM ('a'); ", &y_of("text"), &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, to a column that stops using a dropped domain over a recreated enum",
+            [
+                "CREATE TYPE public.e AS ENUM ('a', 'b'); CREATE DOMAIN public.d AS public.e; \
+                 CREATE TABLE public.x (id integer, k public.d); ",
+                &y_of("public.d"),
+                &of_x,
+            ]
+            .concat(),
+            ["CREATE TYPE public.e AS ENUM ('a'); ", &y_of("text"), &of_y].concat(),
+            false,
+        ),
+        (
+            "a domain, to a column that stops using it",
+            [domain, &y_of("public.d"), &of("SELECT 1 AS id WHERE 1::public.d IS NOT NULL")].concat(),
+            [&y_of("integer")[..], &of_y].concat(),
+            false,
+        ),
+        (
+            "a table, by a function, to a column that stops using a dropped domain",
+            [domain, "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &f("SELECT count(id) FROM public.x")].concat(),
+            [&y_of("integer")[..], &f("SELECT count(k) FROM public.y")].concat(),
+            false,
+        ),
+        (
+            "a table named like a built-in type, which others cast to",
+            ["CREATE TABLE public.date (id integer); ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
+            "a domain named like a built-in type, which others cast to",
+            ["CREATE DOMAIN public.date AS text; ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
+            "a composite type named like a built-in type, which others cast to",
+            ["CREATE TYPE public.date AS (n integer); ", at, &by_day].concat(),
+            [at, &by_day].concat(),
+            false,
+        ),
+        (
+            "a parent whose partition stays",
+            [&old[..], parent, "CREATE TABLE public.x PARTITION OF public.p FOR VALUES IN (1); ", &of_x].concat(),
+            [&new[..], x, &of_x].concat(),
+            false,
+        ),
+        (
+            "a table, by a function",
+            [&old[..], x, &f("SELECT count(id) FROM public.x")].concat(),
+            [&new[..], &f("SELECT count(k) FROM public.y")].concat(),
+            true,
+        ),
+        (
+            "a table, by a function, to what is there",
+            [&old[..], x, &f("SELECT count(id) FROM public.x")].concat(),
+            [&new[..], &f("SELECT count(id) FROM public.y")].concat(),
+            false,
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (name, from, to, recreated) in &cases {
+        if from.contains("ATOMIC") && postgres_dsn().is_none() {
+            eprintln!("skipped: {name}: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+            continue;
+        }
+        let desired = SqlFile::new(to);
+        let db = target(from);
+        let (shadow, _shadow_db) = shadow_spec();
+        let options = Options { if_exists: all, cascade: all, ..Options::default() };
+        let plan = match schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options) {
+            Ok(plan) => plan,
+            Err(e) => {
+                failed.push(format!("{name}: plan: {e}"));
+                continue;
+            }
+        };
+        let sql = plan.to_sql();
+        if let Err(e) = apply(&db.conninfo, &plan) {
+            failed.push(format!("{name}: apply: {e}\n{sql}"));
+            continue;
+        }
+        let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+        if !again.is_empty() {
+            failed.push(format!("{name}: changes left after apply:\n{}", again.to_sql()));
+        }
+        let dropped = sql.lines().any(|l| {
+            ["DROP VIEW", "DROP MATERIALIZED VIEW", "DROP FUNCTION"].iter().any(|d| l.starts_with(d))
+                && (l.contains("public.v") || l.contains("public.f("))
+        });
+        if dropped != *recreated {
+            failed.push(format!("{name}: recreated: {dropped}\n{sql}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn what_moves_off_a_dropped_object_waits_for_what_its_drop_makes_room_for() {
+    moves_off_dropped_objects(false);
+}
+
+#[test]
+fn what_moves_off_a_dropped_object_waits_with_if_exists_and_cascade() {
+    moves_off_dropped_objects(true);
+}
+
 /// A function that stops using what is dropped and created again is replaced before the drop, so what
 /// uses the function stays, and so do its grants. One that starts using something the plan makes only
 /// after that drop is still dropped and created again. Real Postgres only: pgmem records nothing of a

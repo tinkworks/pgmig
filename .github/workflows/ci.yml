@@ -106,8 +106,11 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
+      # Only the dependencies are saved: every run compiles the workspace's own crates again, so their test
+      # binaries would only make the entry slower to restore. Also goes: what tests left in target/tmp, where a
+      # symlink that leads out of `target` would get the whole entry refused.
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -128,12 +131,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+        part: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
         with:
           sha: ${{ inputs.ref }}
+          # `rust` and `postgres` build the same thing, so they share one entry.
+          deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
@@ -167,10 +172,8 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
-      # What tests left behind: a symlink there that leads out of `target` would get the whole
-      # entry refused.
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -221,7 +224,8 @@ jobs:
       - run: typos
 
   # The same tests against every supported Postgres major version: proves the corpus describes
-  # real Postgres, not just pgmem. Each version is split into the parts of the matrix, as in `rust`.
+  # real Postgres, not just pgmem. Each version is split into the parts of the matrix, as in `rust`:
+  # four, so that the four shards of each long test, next to each other in the list, land in one part each.
   postgres:
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.only != 'true' && (inputs.job == '' || inputs.job == 'all') }}
@@ -231,7 +235,7 @@ jobs:
       fail-fast: false
       matrix:
         version: ["15", "16", "17", "18"]
-        part: ["1/3", "2/3", "3/3"]
+        part: ["1/4", "2/4", "3/4", "4/4"]
     services:
       postgres:
         image: postgres:${{ matrix.version }}
@@ -249,10 +253,25 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
+          # The entry of `rust`: the same build.
+          deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
-      - if: ${{ !inputs.test || matrix.part == '1/3' }}
+      # The server is thrown away with the job, so it need not survive a crash: every test creates and drops
+      # databases, and each of those otherwise waits for the disk. A service container takes no server arguments.
+      # Most of what is left is planning the inspector's joins of nearly empty catalogs, in sessions that each run
+      # them once: there, looking for a better plan costs more than it saves.
+      - name: Turn off durability and most of the planner's search
+        run: |
+          for setting in fsync synchronous_commit full_page_writes enable_mergejoin enable_memoize enable_material; do
+            psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET $setting = off"
+          done
+          for setting in join_collapse_limit from_collapse_limit; do
+            psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET $setting = 1"
+          done
+          psql -h 127.0.0.1 -U postgres -c "SELECT pg_reload_conf()"
+      - if: ${{ !inputs.test || matrix.part == '1/4' }}
         run: |
           if [ -z "$TEST" ]; then
             set -- --partition "slice:$PART"
@@ -277,7 +296,7 @@ jobs:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -330,7 +349,7 @@ jobs:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -406,7 +425,7 @@ jobs:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -434,7 +453,7 @@ jobs:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
+        run: ci-setup workspace-cache trim
       - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

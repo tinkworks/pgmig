@@ -383,11 +383,13 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
          ORDER BY 1, 2, a.attnum",
         owned_class = not_owned_by_extension("pg_class", "c.oid")
     );
-    let mut resolved: BTreeMap<String, Option<QualName>> = BTreeMap::new();
+    let columns = run(conn, "columns", &columns)?;
+    let literals = columns.iter().filter_map(column_default).flat_map(|d| nextval_arguments(&d)).collect();
+    let default_relations = resolve_relations(conn, &literals)?;
     let mut attnames: BTreeMap<(QualName, String), String> = BTreeMap::new();
     // Tables with a column the catalog marks as inherited (see [`keep_partitions_own`]).
     let mut marked: BTreeSet<QualName> = BTreeSet::new();
-    for row in run(conn, "columns", &columns)? {
+    for row in columns {
         let table = QualName::new(text(&row, 0, "columns")?, text(&row, 1, "columns")?);
         let name = text(&row, 2, "columns")?;
         attnames.insert((table.clone(), text(&row, 10, "columns")?), name.clone());
@@ -396,17 +398,16 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         }
         let expression = row.get(5).cloned().flatten();
         let generated_column = generated_column_info(&row, &expression);
-        // A generated column's expression lives in `pg_attrdef` too, but it is not a default.
-        let default = if generated_column.is_none() { expression } else { None };
+        let default = column_default(&row);
         // A `nextval` default may name an extension-owned sequence: it resolves here by name
         // (so the planner orders the default after its creation) even though the sequence
         // itself is excluded from the model above.
         let mut default_sequences = Vec::new();
         for literal in default.as_deref().map(nextval_arguments).unwrap_or_default() {
-            if let Some(seq) = resolve_cached(conn, &mut resolved, &literal)?
-                && !default_sequences.contains(&seq)
+            if let Some(seq) = default_relations.get(&literal)
+                && !default_sequences.contains(seq)
             {
-                default_sequences.push(seq);
+                default_sequences.push(seq.clone());
             }
         }
         let generated = match row.get(9).cloned().flatten().as_deref() {
@@ -1274,6 +1275,12 @@ fn generated_column_info(row: &Row, expression: &Option<String>) -> Option<Gener
     Some(GeneratedColumn { expression: expression.clone().unwrap_or_default(), kind })
 }
 
+/// A column's default. A generated column's expression lives in `pg_attrdef` too, but it is not one.
+fn column_default(row: &Row) -> Option<String> {
+    let expression = row.get(5).cloned().flatten();
+    if generated_column_info(row, &expression).is_some() { None } else { expression }
+}
+
 /// A column row's explicit storage mode and its type's default (`attstorage`, `typstorage`;
 /// columns 15 and 16), when the column differs from its type's default.
 fn column_storage(row: &Row) -> Option<ColumnStorage> {
@@ -1388,13 +1395,33 @@ pub fn nextval_arguments(expr: &str) -> Vec<String> {
     out
 }
 
-/// [`resolve_relation`], remembering answers in `resolved` by literal.
-fn resolve_cached(conn: &mut Conn, resolved: &mut BTreeMap<String, Option<QualName>>, literal: &str) -> Result<Option<QualName>> {
-    if let Some(found) = resolved.get(literal) {
-        return Ok(found.clone());
+/// The relations `regclass` literals name, by literal. A literal that names no relation is left out.
+///
+/// Under inspection's search path a literal prints as its sequence's quoted schema and name, so all
+/// of them are found with one query. `to_regclass`, a query for each literal, is only for what that
+/// leaves (a `pg_catalog` relation, or one that is not a sequence): pgmem's reads the whole catalog,
+/// which made inspection quadratic in the number of `serial` columns.
+fn resolve_relations(conn: &mut Conn, literals: &BTreeSet<String>) -> Result<BTreeMap<String, QualName>> {
+    let what = "column default sequences";
+    let mut found = BTreeMap::new();
+    if literals.is_empty() {
+        return Ok(found);
     }
-    let found = resolve_relation(conn, literal)?;
-    resolved.insert(literal.to_owned(), found.clone());
+    let sequences = "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), n.nspname, c.relname \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S'";
+    for row in run(conn, what, sequences)? {
+        let printed = text(&row, 0, what)?;
+        if literals.contains(&printed) {
+            found.insert(printed, QualName::new(text(&row, 1, what)?, text(&row, 2, what)?));
+        }
+    }
+    for literal in literals {
+        if !found.contains_key(literal)
+            && let Some(name) = resolve_relation(conn, literal)?
+        {
+            found.insert(literal.clone(), name);
+        }
+    }
     Ok(found)
 }
 

@@ -35,7 +35,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 
 | ID | Feature | Milestone |
 |---|---|---|
-| SHD-1 | Embedded in-memory Postgres (pgmem) as the default shadow database: no Docker, no server binary, starts in milliseconds. | M1 |
+| SHD-1 | Embedded in-memory Postgres (pgmem) as the default shadow database: no Docker, no server binary, starts in milliseconds (2.1 ms for the first in a process, measured 2026-12-25 on a 4-vCPU cloud VM with `make bench`: [BENCHMARKS.md](BENCHMARKS.md)). | M1 |
 | SHD-2 | A real Postgres DSN as the shadow database, for extensions or features pgmem does not support. | M1 |
 | SHD-3 | The shadow database is wiped before each use; pgmig refuses to use a non-empty real database as a shadow. | M1 |
 | SHD-4 | Fast fork of a loaded schema to try several candidate plans without replaying DDL. | M3 |
@@ -198,9 +198,9 @@ Rules (ID = `category/name`):
 
 | ID | Feature | Milestone |
 |---|---|---|
-| TST-1 | Schema tests in `.test.sql` files: run SQL against a fresh copy of the desired state and assert results, expected errors, or boolean conditions; table-driven cases; parallel by default. | M6 |
-| TST-2 | Migration tests: migrate to a version, seed data, migrate further, assert the data survived. | M6 |
-| TST-3 | `--run <regex>` to select tests. | M6 |
+| TST-1 | Schema tests in `.test.sql` files: run SQL against a fresh copy of the desired state and assert results, expected errors, or boolean conditions; table-driven cases; parallel by default. Done: `schema test`. | M6 |
+| TST-2 | Migration tests: migrate to a version, seed data, migrate further, assert the data survived. Done: `migrate test`. | M6 |
+| TST-3 | `--run <regex>` to select tests. Done. | M6 |
 | TST-4 | Plan profiling against real Postgres: locks taken, rewrites, and duration per statement, with bounds in tests. | M8 |
 
 ## 10. Configuration

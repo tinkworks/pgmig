@@ -234,21 +234,23 @@ fn run_shard(shard: usize) {
     );
 }
 
-/// An entry of `pgmem_known_failures.txt` that names no case (a renamed or deleted one) is in no
-/// shard's reach, so it is checked here.
+/// An entry of `pgmem_known_failures.txt` or `pgmem_shadow_drift.txt` that names no case (a renamed or
+/// deleted one) is in no shard's reach, so it is checked here.
 #[test]
 fn known_failures_name_existing_cases() {
     let names: BTreeSet<String> = cases().into_iter().map(|(name, _)| name).collect();
-    let missing: Vec<_> = known_failures().into_iter().filter(|k| !names.contains(k)).collect();
-    assert!(missing.is_empty(), "corpus/pgmem_known_failures.txt names cases that do not exist: {missing:?}");
+    for file in ["pgmem_known_failures.txt", "pgmem_shadow_drift.txt"] {
+        let missing: Vec<_> = listed(file).into_iter().filter(|k| !names.contains(k)).collect();
+        assert!(missing.is_empty(), "corpus/{file} names cases that do not exist: {missing:?}");
+    }
 }
 
 /// The default setup is a pgmem shadow and a Postgres target, which the shards never combine: every
-/// case's `to.sql`, loaded into both, must diff as empty, declared rows included, or each apply changes it again. The cases
-/// that differ must be exactly those of `corpus/pgmem_shadow_drift.txt`. Needs a real Postgres.
+/// case's `to.sql`, loaded into both, must diff as empty, declared rows included, or each apply changes it
+/// again. The cases that differ must be exactly the shard's entries of `corpus/pgmem_shadow_drift.txt`.
+/// Needs a real Postgres.
 #[cfg(feature = "shadow")]
-#[test]
-fn a_pgmem_shadow_leaves_nothing_to_change_on_postgres() {
+fn run_drift_shard(shard: usize) {
     if postgres_dsn().is_none() {
         return;
     }
@@ -256,10 +258,12 @@ fn a_pgmem_shadow_leaves_nothing_to_change_on_postgres() {
         let same = pgmig::same_views(on_postgres, on_pgmem, on_pgmem, &ShadowSpec::Pgmem).expect("compare views");
         diff(on_postgres, &same.to)
     };
-    let known: BTreeSet<String> = listed("pgmem_shadow_drift.txt");
+    let mine: Vec<_> = cases().into_iter().enumerate().filter(|(i, _)| i % DRIFT_SHARDS == shard).map(|(_, case)| case).collect();
+    let mut known = listed("pgmem_shadow_drift.txt");
+    known.retain(|k| mine.iter().any(|(name, _)| name == k));
     let mut report = String::new();
     let mut drifting = BTreeSet::new();
-    for (name, dir) in cases() {
+    for (name, dir) in mine {
         let sql = read_opt(&dir.join("to.sql"));
         let target = TestDb::new();
         let mut conn = target.connect();
@@ -291,6 +295,29 @@ fn rows_differ(sql: &str, a: &mut Conn, b: &mut Conn) -> bool {
     let declared = declared_data(Path::new("to.sql"), sql).expect("directives");
     !reference_data_changes(&declared, a, b, &[]).expect("compare rows").is_empty()
 }
+
+#[cfg(feature = "shadow")]
+const DRIFT_SHARDS: usize = 4;
+
+#[cfg(feature = "shadow")]
+macro_rules! drift_shards {
+    ($($name:ident = $n:expr),* $(,)?) => {
+        $(#[test] fn $name() { run_drift_shard($n); })*
+        /// Fails if `DRIFT_SHARDS` and the tests above disagree: a shard without a test would skip its cases.
+        #[test]
+        fn every_drift_shard_has_a_test() {
+            assert_eq!([$($n),*], std::array::from_fn::<usize, DRIFT_SHARDS, _>(|i| i));
+        }
+    };
+}
+
+#[cfg(feature = "shadow")]
+drift_shards!(
+    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_0 = 0,
+    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_1 = 1,
+    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_2 = 2,
+    a_pgmem_shadow_leaves_nothing_to_change_on_postgres_3 = 3,
+);
 
 macro_rules! shards {
     ($($name:ident = $n:expr),* $(,)?) => {

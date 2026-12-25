@@ -19,6 +19,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   are `insert_rows`, `update_row` and `delete_rows`. Tables without a directive are not read. `--verify` of
   `schema apply` no longer runs `INSERT`, `UPDATE` and `DELETE` statements of the plan, since its copy has no
   rows. Library: `declared_data`, `reference_data_changes`, `pgmig_diff::rows`.
+- `pgmig lsp` (OUT-3, #90) is a language server on stdin and stdout: editors show the errors of `schema
+  validate`, the findings of `migrate lint` and the problems of `pgmig.toml` as diagnostics, checked at
+  the start and after each save. A schema, a migration directory or a shadow server that only the config
+  file names needs `--trust-workspace`, because checking runs its SQL. Library: `is_remote`.
 - `pgmig schema lint [SOURCE ...]` (DEC-7, #61) judges the desired state itself: SQL files, migration
   directories or the output of commands are loaded into the shadow database and the rules run over the
   schema they describe. `schema/missing-primary-key` reports a table without a primary key,
@@ -136,9 +140,22 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `data/not-null-no-default` and `data/set-not-null`. Objects are followed by their catalog
   identity, so a rename is not a drop; the `compat/*` and `data/*` rules leave alone what the
   migration file made itself.
+- `pgmig schema test` and `pgmig migrate test` (TST-1, TST-2, TST-3, #75) run tests written in SQL,
+  `.test.sql` files: `-- pgmig:test <name>` starts one, `-- pgmig:expect` says that a statement returns
+  true, certain rows or none, or fails with a SQLSTATE, and `-- pgmig:case` lines make a test
+  table-driven. A schema test runs in a fresh copy of the desired state. A migration test starts empty
+  and applies migrations with `-- pgmig:migrate <version>`, with data in between. Tests run in parallel
+  (`--parallel <n>`), each in its own database, and `--run <regex>` selects them. `examples/shop` is an
+  example. Library: `schema_test`, `migrate_test`, `SqlTestOptions`, `SqlTestReport`, also in `api` and
+  the C ABI.
 
 ### Changed
 
+- `schema inspect` and `schema diff` are faster on schemas with many `serial` columns (#223): their sequences are
+  read with one query, not one each, and `schema diff` loads two sources that are not databases at the same
+  time in embedded shadows, which takes more memory. 1,000 tables diff in 8.1 s, before 126 s
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+- A directory of SQL files used as a desired state leaves out files named `*.test.sql`: they are tests.
 - Library: `from` and `to` of `pgmig_config::Settings` are lists of sources (`Option<Vec<String>>`).
 - `pgmig` and `pgmig-conn` take their own TLS (rustls on `ring`, bundled roots, `sslmode` and
   `sslrootcert` in a conninfo, `Conn::connect_with_tls`) from a new `tls` feature, on by default.
@@ -156,6 +173,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
   dropped before the change and created again after it, in order, with its comment, options and indexes (#45).
   A view or function that changes so that it no longer uses what is in the way is replaced in place first.
+  One that moves off a table, domain or composite type that is dropped for good, to something made only after that
+  drop (a recreated enum's column, say), is dropped and created again.
   The same holds for a sequence that a table, view or other sequence replaces under its name. What uses a `serial`
   column's sequence when the column becomes an identity, or back, is replaced in place (a materialized view is
   created again).

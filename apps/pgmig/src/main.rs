@@ -1,3 +1,5 @@
+mod lsp;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,7 +17,8 @@ const AFTER_HELP: &str = "\
 Exit codes:
   0  success
   1  error (also: `schema validate` or `migrate validate` found errors; `migrate lint`
-     or `schema lint` reported an error-level finding)
+     or `schema lint` reported an error-level finding; a test of `schema test` or `migrate test`
+     failed)
   2  usage error (unknown flag, missing argument)
   3  `--exit-code` was given and the plan is not empty (`migrate status`: the database is not up
      to date: files pending, or problems); `drift check` (always): the database drifted
@@ -34,10 +37,11 @@ argument parser as text on stderr (exit 2). `migrate apply --rollout` prints its
 each database's error in it, when a database fails too.
 
 Configuration: every flag except --dry-run, --auto-approve, --edit, --exit-code, --force,
---baseline, --allow-dirty, --no-checkpoint, --rollout and --no-lock can be set in
-pgmig.toml (or the file given to --config), under the flag's name: `url`, `shadow`, `from`, `to`
+--baseline, --allow-dirty, --no-checkpoint, --rollout, --no-lock, --run, --parallel and
+--trust-workspace can be set in pgmig.toml (or the file given to --config), under the flag's name:
+`url`, `shadow`, `from`, `to`
 (also the SOURCE of the `schema` commands that take one, and the desired state of `migrate
-diff`), `include`, `exclude`, `schema`,
+diff` and `schema test`), `include`, `exclude`, `schema`,
 `format`, and the `migrate apply` flags under `[migrations]`: `dir`, `tx_mode`, `exec_order`,
 `lock_name`, `lock_mode` (`\"pgmig\"` or `\"golang-migrate\"`), `lock_timeout`, `before_sql`, `after_sql`.
 `[migrations] revisions_schema`
@@ -89,6 +93,31 @@ enum Command {
     /// Work with the configuration file (pgmig.toml).
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Run a language server on stdin and stdout, for an editor to start: the errors of `schema
+    /// validate` and the findings of `migrate lint` as diagnostics, checked at the start and after
+    /// each save. The config file and relative paths are looked up in the workspace folder the editor
+    /// opened.
+    Lsp(LspArgs),
+}
+
+#[derive(clap::Args)]
+struct LspArgs {
+    /// The schema to validate: SQL file, directory of SQL files, migration directory, or
+    /// `exec:<command>` whose output is SQL (config: `to`). Several are merged, in order.
+    source: Vec<String>,
+    #[command(flatten)]
+    dir: DirArg,
+    #[command(flatten)]
+    shadow: ShadowArg,
+    /// Also check the schema (`to`) and the migrations (`[migrations] dir`) that the config file names,
+    /// and use its shadow server. Checking runs their SQL, which can read and write your files, and the
+    /// commands in `to`. Without it only what is given as arguments is used, and the config file itself is
+    /// checked, because an editor starts the server in any directory you open.
+    #[arg(long)]
+    trust_workspace: bool,
+    /// Accepted because some editors add it: stdin and stdout are the only transport.
+    #[arg(long, hide = true)]
+    stdio: bool,
 }
 
 #[derive(Subcommand)]
@@ -509,6 +538,26 @@ enum MigrateCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Run migration tests: `.test.sql` files in which each test migrates an empty database to a
+    /// version, adds data, migrates further and says what must be there.
+    ///
+    /// The format is that of `schema test`, and `-- pgmig:migrate <version>` (a version, a file name
+    /// or `latest`) between statements applies the files up to and including that one as `migrate
+    /// apply` does, with `tx_mode`, `before_sql`, `after_sql` and `revisions_schema` of the config
+    /// file. The directory must match pgmig.sum. Exits 1 when a test fails.
+    Test {
+        /// `.test.sql` files, or directories holding them.
+        #[arg(required = true, value_name = "PATH")]
+        tests: Vec<PathBuf>,
+        #[command(flatten)]
+        dir: DirArg,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        select: TestArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
     /// Lint the migration files: replay them in the shadow database and run the lint rules
     /// over the semantic change each statement makes. Findings print as
     /// `file:line:col: level [rule]: message` (text), one JSON document, or GitHub
@@ -821,6 +870,29 @@ enum SchemaCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+    /// Run schema tests: `.test.sql` files whose tests each run in a fresh copy of the desired state.
+    ///
+    /// `-- pgmig:test <name>` starts a test; statements before the first one run in every test. A
+    /// statement must not fail, and a line above it can say more: `-- pgmig:expect true`, `--
+    /// pgmig:expect error [SQLSTATE] [text]`, `-- pgmig:expect row <value> | ...` (one line for each
+    /// row) or `-- pgmig:expect no rows`. `-- pgmig:case <name>: <key>=<value> ...` lines under the
+    /// `test` line run it once for each, with `${key}` replaced. Exits 1 when a test fails.
+    Test {
+        /// `.test.sql` files, or directories holding them.
+        #[arg(required = true, value_name = "PATH")]
+        tests: Vec<PathBuf>,
+        /// The desired state: SQL file, directory of SQL files (its `.test.sql` files are left out),
+        /// migration directory, or `exec:<command>` whose output is SQL (config: `to`). Repeat it to
+        /// merge several, in order.
+        #[arg(long, value_name = "SOURCE")]
+        to: Vec<String>,
+        #[command(flatten)]
+        shadow: ShadowArg,
+        #[command(flatten)]
+        select: TestArgs,
+        #[command(flatten)]
+        format: FormatArg,
+    },
     /// Rewrite SQL files in a canonical format, and print the files that changed. Only whitespace and
     /// the case of keywords change, so the schema stays the same; no database is used.
     Fmt {
@@ -833,6 +905,23 @@ enum SchemaCommand {
         #[command(flatten)]
         format: FormatArg,
     },
+}
+
+#[derive(clap::Args)]
+struct TestArgs {
+    /// Run only the tests whose name, `<test>` or `<test>/<case>`, this regular expression matches
+    /// (anywhere in it: use `^` and `$` for the whole name). It is an error when none does.
+    #[arg(long, value_name = "REGEX")]
+    run: Option<String>,
+    /// How many tests run at a time (default: the number of CPUs).
+    #[arg(long, value_name = "N")]
+    parallel: Option<usize>,
+}
+
+impl TestArgs {
+    fn options(self) -> pgmig::SqlTestOptions {
+        pgmig::SqlTestOptions { run: self.run, parallel: self.parallel }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1150,6 +1239,13 @@ fn load_settings(cli: &Cli) -> anyhow::Result<Loaded> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The language server loads the config file itself, after the editor named the directory.
+    if let Command::Lsp(args) = &cli.command {
+        return lsp::serve(&cli, args).unwrap_or_else(|e| {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        });
+    }
     // `config validate` reports the file's problems itself, so it does not load it first.
     let loaded = if matches!(cli.command, Command::Config(_)) { Ok(Loaded::default()) } else { load_settings(&cli) };
     let config_format = loaded.as_ref().ok().and_then(|l| match l.settings.format.as_deref() {
@@ -1195,6 +1291,7 @@ impl Cli {
                 | SchemaCommand::Apply { format, .. }
                 | SchemaCommand::Clean { format, .. }
                 | SchemaCommand::Validate { format, .. }
+                | SchemaCommand::Test { format, .. }
                 | SchemaCommand::Fmt { format, .. },
             )
             | Command::Migrate(
@@ -1213,7 +1310,8 @@ impl Cli {
                 | MigrateCommand::Edit { format, .. }
                 | MigrateCommand::Rm { format, .. }
                 | MigrateCommand::Rebase { format, .. }
-                | MigrateCommand::Validate { format, .. },
+                | MigrateCommand::Validate { format, .. }
+                | MigrateCommand::Test { format, .. },
             )
             | Command::Drift(DriftCommand::Check { format, .. })
             | Command::Config(ConfigCommand::Validate { format }) => format.format,
@@ -1226,6 +1324,7 @@ impl Cli {
                     None => None,
                 }
             }
+            Command::Lsp(_) => None,
         }
     }
 }
@@ -1458,6 +1557,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             }
             return Ok(if res.is_valid() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
+        Command::Lsp(_) => unreachable!("lsp is run by `main`"),
     };
     let s = settings;
     match command {
@@ -1546,6 +1646,11 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
             if !res.is_valid() {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        SchemaCommand::Test { tests, to, shadow, select, format: _ } => {
+            let desired = sources(to, &s.to, "--to", "to")?;
+            let req = api::SchemaTestRequest { desired, tests, shadow: shadow.spec(s), options: select.options() };
+            return print_tests(&api::schema_test(&req)?, format);
         }
         SchemaCommand::Lint { source, shadow, scope, format: lf } => {
             let source = sources(source, &s.to, "SOURCE", "to")?;
@@ -1652,6 +1757,22 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 ),
                 Format::Json => print_json(&res)?,
             }
+        }
+        MigrateCommand::Test { tests, dir: d, shadow, select, format: _ } => {
+            let req = api::MigrateTestRequest {
+                dir: dir(d)?,
+                tests,
+                shadow: shadow.spec(s),
+                apply: pgmig::ApplyOptions {
+                    tx_mode: s.migrations_tx_mode.as_deref().and_then(pgmig::TxMode::parse).unwrap_or_default(),
+                    before_sql: s.migrations_before_sql.clone(),
+                    after_sql: s.migrations_after_sql.clone(),
+                    revisions_schema: revisions_schema(s),
+                    ..pgmig::ApplyOptions::default()
+                },
+                options: select.options(),
+            };
+            return print_tests(&api::migrate_test(&req)?, format);
         }
         MigrateCommand::Checkpoint { version, dir: d, shadow, format: _ } => {
             let res = api::migrate_checkpoint(&api::MigrateCheckpointRequest { dir: dir(d)?, version, shadow: shadow.spec(s) })?;
@@ -2340,6 +2461,30 @@ fn migrate_down(req: &api::MigrateDownRequest, target: &Target, format: Format) 
         _ => {}
     }
     Ok(code)
+}
+
+/// A line for each test on stdout, with what went wrong under the ones that failed, and the counts.
+fn print_tests(report: &pgmig::SqlTestReport, format: Format) -> anyhow::Result<ExitCode> {
+    if format == Format::Json {
+        print_json(report)?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        for t in &report.tests {
+            let (name, file) = (t.full_name(), t.file.display());
+            match &t.failure {
+                None => writeln!(out, "ok    {file}: {name} ({} ms)", t.duration_ms)?,
+                Some(f) => {
+                    writeln!(out, "FAIL  {file}: {name} ({} ms)", t.duration_ms)?;
+                    writeln!(out, "      {file}:{}:{}: {}", f.line, f.col, f.message.replace('\n', "\n      "))?;
+                    if let Some(statement) = &f.statement {
+                        writeln!(out, "      in: {}", statement.replace('\n', "\n          "))?;
+                    }
+                }
+            }
+        }
+        writeln!(out, "{} passed, {} failed", report.passed, report.failed)?;
+    }
+    Ok(if report.is_success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// The database `schema apply` changes, as shown: password redacted, and where it was set.

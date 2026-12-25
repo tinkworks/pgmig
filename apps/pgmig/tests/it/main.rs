@@ -14,6 +14,7 @@ mod fmt;
 mod json;
 mod lint;
 mod lock_safe_constraints;
+mod lsp;
 mod migrate;
 mod migrate_down;
 mod plan_options;
@@ -27,4 +28,5 @@ mod schema_lint;
 mod schema_views;
 #[cfg(unix)]
 mod sources;
+mod sql_test;
 mod support;

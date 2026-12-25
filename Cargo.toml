@@ -47,6 +47,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 tokio = { version = "1", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = { version = "1", default-features = false }
+# `--run` of `schema test` and `migrate test`; pgmem already builds it.
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # `preserve_order`: JSON reports keep the field order of their structs when they pass through a `Value`.
 serde_json = { version = "1", default-features = false, features = ["std", "preserve_order"] }
@@ -97,3 +99,10 @@ strip = true
 inherits = "dev"
 debug = false
 incremental = false
+
+# The dependencies are compiled only when their cache misses, and pgmem is most of the tests' CPU time: on a
+# 4-vCPU VM (2026-12-25, `cargo nextest run --workspace --cargo-profile ci --partition slice:6/8`) the tests took
+# 25.6 s without this, 15.6 s with pgmem's crates alone at 1, and 9.4 s with every dependency at 1. Building
+# everything from nothing went from 37 s to 101 s.
+[profile.ci.package."*"]
+opt-level = 1

@@ -37,6 +37,8 @@ mod schema_fmt;
 mod schema_migrations;
 mod schema_stats;
 mod source;
+pub mod sql_test;
+mod test_file;
 pub mod verify;
 
 pub use checkpoint::{MigrateCheckpoint, migrate_checkpoint};
@@ -90,7 +92,7 @@ pub use pgmig_plan::{Judged, StatementPolicy, StatementRule, Violation as Policy
 pub use pgmig_shadow::{PUBLIC_COMMENT as PUBLIC_SCHEMA_COMMENT_SQL, Shadow};
 use reference_data::CurrentRows;
 pub use reference_data::{DeclaredData, declared_data, reference_data_changes};
-pub use remote::open_migrations;
+pub use remote::{is_remote, open_migrations};
 pub use rollout::{DatabaseReport, MigrateRollout, RolloutDatabase, RolloutEvent, RolloutStage, StageReport, StageStatus, migrate_rollout};
 pub use same_views::{SameViews, UncomparedView, same_views};
 pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
@@ -98,6 +100,7 @@ pub use schema_diagram::{DiagramSyntax, schema_diagram};
 pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
 pub use schema_stats::{IndexSize, ObjectCount, SchemaStats, Sizes, TableSize, schema_stats};
 use source::Prepared;
+pub use sql_test::{SqlTestFailure, SqlTestOptions, SqlTestReport, SqlTestResult, migrate_test, schema_test};
 pub use verify::{Current, verify_migration_sql, verify_migration_sql_with, verify_plan, verify_plan_with};
 
 #[derive(Debug, thiserror::Error)]
@@ -505,7 +508,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(tag = "kind", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
     /// A `.sql` file, or a directory of them loaded in lexical order, after the files they
-    /// `-- pgmig:import`.
+    /// `-- pgmig:import`. The `.test.sql` files of a directory are left out: they are tests
+    /// ([`sql_test`]).
     Sql(PathBuf),
     /// A migration directory: checked against its sum file, then every migration replayed in
     /// version order. A directory with no migrations and no sum file is an empty state. A remote
@@ -1600,15 +1604,36 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
+    let (from_model, rows, opened) = open_both(from, to, shadow)?;
+    diff_opened(from_model, rows, opened, shadow, opts, names)
+}
+
+/// `from`'s model, its rows of the tables `to` declares, and `to` opened. Two embedded shadows are two
+/// databases, so they are loaded at the same time. When both sources fail, the error is `from`'s.
+fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Model, CurrentRows, Opened)> {
+    let embedded = matches!(shadow, ShadowSpec::Pgmem);
+    let one_by_one = !embedded || matches!(from, Source::Database(_)) || matches!(to, Source::Database(_));
+    // Read one after the other: a source can be a command.
     let from = Prepared::new(from)?;
-    let to = Desired::read(to)?;
-    // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
-    let (from_model, rows) = {
-        let (model, mut loaded) = from.open(shadow)?;
-        let rows = to.current_rows(loaded.conn(), &model)?;
-        (model, rows)
-    };
-    diff_from_model(from_model, rows, to, shadow, opts, names)
+    let to = Desired::read(to);
+    if one_by_one {
+        // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
+        let (from_model, rows, to) = {
+            let (model, mut loaded) = from.open(shadow)?;
+            let to = to?;
+            let rows = to.current_rows(loaded.conn(), &model)?;
+            (model, rows, to)
+        };
+        return Ok((from_model, rows, to.open(shadow)?));
+    }
+    std::thread::scope(|s| {
+        let from = s.spawn(|| from.open(shadow));
+        let to = to.and_then(|to| to.open(shadow));
+        let (from_model, mut loaded) = from.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let to = to?;
+        let rows = reference_data::read_current(loaded.conn(), &from_model, &to.declared, to.hints.iter().map(|h| &h.rename))?;
+        Ok((from_model, rows, to))
+    })
 }
 
 /// [`diff_sources`] from the database on the caller's connection, which is only read.
@@ -1617,14 +1642,15 @@ fn diff_from_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Opti
     let to = Desired::read(to)?;
     let from_model = inspect(conn)?;
     let rows = to.current_rows(conn, &from_model)?;
-    diff_from_model(from_model, rows, to, shadow, opts, names)
+    diff_opened(from_model, rows, to.open(shadow)?, shadow, opts, names)
 }
 
-/// [`diff_sources`] with `from`'s model, and its rows of the tables `to` declares, already read.
-fn diff_from_model(
+/// [`diff_sources`] with `from`'s model, and its rows of the tables `to` declares, already read, and `to`
+/// open.
+fn diff_opened(
     from_model: Model,
     rows: CurrentRows,
-    to: Desired,
+    to: Opened,
     shadow: &ShadowSpec,
     opts: &Options,
     names: &PlanOptions,
@@ -1632,7 +1658,7 @@ fn diff_from_model(
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
-    let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
+    let Opened { model: full, mut loaded, hints, declared, prepared } = to;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);
     let from_fingerprint = pgmig_model::fingerprint(&a);

@@ -1,0 +1,5 @@
+CREATE TYPE e AS ENUM ('a');
+CREATE TABLE y (id int, k e);
+CREATE TABLE z (id int);
+CREATE VIEW v AS SELECT y.id FROM y, z WHERE y.k IS NOT NULL;
+CREATE VIEW kept AS SELECT y.id FROM y, z;

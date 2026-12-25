@@ -48,6 +48,7 @@ cargo lint                          # clippy --all-targets -D warnings
 cargo fmt --all --check
 cargo deny check
 make bless                          # rewrite corpus plan.sql files
+make bench                          # inspect and diff at 25 to 1,000 tables (docs/BENCHMARKS.md)
 PGMIG_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo t   # against real Postgres
 ```
 
@@ -70,7 +71,7 @@ It lints the changed crates and the crates that use them, and runs the tests of 
 code 125 means "can't tell", never "passed": the last line names the files nothing checked. Never ignore `corpus/`: tests
 of `pgmig` and `pgmig-sql` read it, so after a corpus change run those too. `PGMIG_TEST_DSN` works as with `cargo t`.
 
-CI splits the pgmem tests into 8 runs and each Postgres version into 3 (nextest `--partition slice:i/n`, the
+CI splits the pgmem tests into 4 runs and each Postgres version into 4 (nextest `--partition slice:i/n`, the
 `part:` matrices of `ci.yml`; `scripts/check-ci-partitions.sh` fails when a matrix lacks a part). The required
 check is still `ci`. CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
 actionlint, zizmor, shellcheck and typos; `ci` is the one check to require. `ci.yml` can run one job at a commit:
@@ -118,5 +119,6 @@ one-unit test pgmig::it corpus::shard_3 --range <last green sha>..<red sha> -- -
 - `crates/pgmig-plan` — `plan(changes) -> Plan` (ordered SQL); `locks`: what each kind of step locks, rewrites and scans.
 - `crates/pgmig` — library surface (`schema_diff`, `schema_inspect`, `Source`, `ShadowSpec`) and the
   integration tests, including the corpus runner (`tests/it/corpus.rs`).
-- `apps/pgmig` — the `pgmig` CLI (package `pgmig-cli`).
+- `apps/pgmig` — the `pgmig` CLI (package `pgmig-cli`); `lsp.rs`: the language server.
+- `examples/shop` — schema, migrations and `.test.sql` tests of both; `sql_test::the_example_suite_passes` runs them.
 - `corpus/` — diff corpus and `pgmem_known_failures.txt`.
