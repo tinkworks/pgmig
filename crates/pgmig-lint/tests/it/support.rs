@@ -68,7 +68,26 @@ impl Drop for ShadowDb {
         if let Some((admin, name)) = &self.postgres
             && let Ok(mut c) = Conn::connect(admin)
         {
-            let _ = c.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            drop_database(&mut c, name);
         }
     }
+}
+
+/// Drops a test database. `DROP DATABASE` sleeps 100 ms when it finds a session still connected, `FORCE` or
+/// not, and a test's own connection can be one: end the sessions first and look again every millisecond.
+fn drop_database(admin: &mut Conn, name: &str) {
+    end_sessions(admin, name);
+    let _ = admin.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+}
+
+/// Ends every session on database `name` and waits, for a few seconds at most, until they are gone.
+fn end_sessions(admin: &mut Conn, name: &str) {
+    let _ = admin.batch(&format!(
+        "DO $$ BEGIN FOR i IN 1..1000 LOOP
+            PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}';
+            EXIT WHEN NOT FOUND;
+            PERFORM pg_sleep(0.001);
+            PERFORM pg_stat_clear_snapshot();
+        END LOOP; END $$"
+    ));
 }

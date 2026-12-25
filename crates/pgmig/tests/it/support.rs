@@ -66,9 +66,28 @@ impl Drop for TestDb {
         if let Keep::Postgres { admin, name } = &self.keep
             && let Ok(mut c) = Conn::connect(admin)
         {
-            let _ = c.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            drop_database(&mut c, name);
         }
     }
+}
+
+/// Drops a test database. `DROP DATABASE` sleeps 100 ms when it finds a session still connected, `FORCE` or
+/// not, and a test's own connection can be one: end the sessions first and look again every millisecond.
+fn drop_database(admin: &mut Conn, name: &str) {
+    end_sessions(admin, name);
+    let _ = admin.batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+}
+
+/// Ends every session on database `name` and waits, for a few seconds at most, until they are gone.
+pub fn end_sessions(admin: &mut Conn, name: &str) {
+    let _ = admin.batch(&format!(
+        "DO $$ BEGIN FOR i IN 1..1000 LOOP
+            PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}';
+            EXIT WHEN NOT FOUND;
+            PERFORM pg_sleep(0.001);
+            PERFORM pg_stat_clear_snapshot();
+        END LOOP; END $$"
+    ));
 }
 
 /// A shadow database on the test backend. Keep the `TestDb` alive as long as the shadow.
@@ -90,4 +109,21 @@ pub fn shadow_spec() -> (ShadowSpec, Option<TestDb>) {
     }
     let db = TestDb::new();
     (ShadowSpec::Postgres(db.conninfo.clone()), Some(db))
+}
+
+#[test]
+fn a_test_database_has_no_sessions_left_when_it_is_dropped() {
+    let Some(admin) = postgres_dsn() else {
+        eprintln!("skipped: a pgmem test database is a server of its own, dropped with it");
+        return;
+    };
+    let db = TestDb::new();
+    let Keep::Postgres { name, .. } = &db.keep else { panic!("not a Postgres database") };
+    let _open = [db.connect(), db.connect()];
+    let mut admin = Conn::connect(&admin).expect("connect");
+    let sessions =
+        |admin: &mut Conn| admin.query(&format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}'")).expect("count");
+    assert_eq!(sessions(&mut admin), [[Some("2".to_owned())]]);
+    end_sessions(&mut admin, name);
+    assert_eq!(sessions(&mut admin), [[Some("0".to_owned())]]);
 }
