@@ -242,6 +242,13 @@ Rules have IDs like `lock/index-not-concurrent`, a default severity, and a confi
 (`error`/`warn`/`off`, `force`). Suppression: `-- pgmig:nolint [rule ...]` on a file or statement.
 Reporters: human text, JSON, GitHub annotations.
 
+`schema lint` judges the desired state itself. Its rules see one model, the one the files end with,
+and return the objects they object to. To say where an object comes from, pgmig asks the shadow
+database for the names of its objects after each statement (one query, not an inspection): an object
+is the statement's after which it first appears, and that statement's or its file's `nolint`
+suppresses the finding. `--include`, `--exclude` and `--schema` choose what is reported; the rules
+still see the rest.
+
 Two kinds of rule look at text, because the catalog does not hold what they judge.
 `security/dynamic-sql` reads the tokens of a PL/pgSQL body the catalog returns, follows the variables
 an executed string is built from, and does not follow other functions. `statement/<name>` rules are
@@ -570,6 +577,12 @@ corpus, and that each case's desired state inspects as the same model once forma
 in the revisions table, or the desired-state files) and the live state, and diffs them. The output is
 the plan that would bring the live database back to the expected state, plus a non-zero exit code.
 
+`--webhook` posts that report once, on drift only. Its URL may be a secret as a whole, so messages name
+the host alone, and redirects are not followed. The URL is checked before the comparison runs: a webhook
+that can never work should fail the first run, not the first drift. A failed delivery exits `1`, not `3`:
+whoever waits for the post would otherwise not learn that it is missing. The HTTP client is that of
+remote migration directories, in the same crate feature.
+
 ## Configuration
 
 `pgmig.toml`, TOML so it needs no new language:
@@ -591,7 +604,7 @@ schema = "app"
 ```
 
 Keys are named after the flags they stand for: `url`, `shadow`, `from`, `to` (also the source of
-`schema inspect` and `schema validate`), `include`, `exclude`, `schema` (the `--schema` scope),
+`schema inspect`, `schema lint` and `schema validate`), `include`, `exclude`, `schema` (the `--schema` scope),
 `format`, `migrations.dir` (`--dir`), and `migrations.revisions_schema` (the schema of the
 revisions table; no flag). Top-level keys apply to every environment;
 `[env.<name>]`, selected with `--env`, overrides them key by key (arrays replace), and a flag wins
@@ -621,6 +634,9 @@ skip = ["drop_table"]
 concurrent_indexes = true
 if_exists = true
 cascade = false
+
+[drift]
+webhook = "https://hooks.example.com/pgmig/${DRIFT_TOKEN}"
 
 [lint.rules]
 "lock/*" = "error"

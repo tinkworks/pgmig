@@ -55,6 +55,21 @@ After any change: `cargo fmt --all --check && cargo c && cargo lint && cargo t`,
 `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` and
 `cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity`.
 
+While working, a quicker check of a commit or the working tree
+(`cargo binstall one-unit@0.2.0`, or `cargo install one-unit --version 0.2.0 --locked`):
+
+```bash
+one-unit affected origin/main --all-features --ignore README.md --ignore DESIGN.md --ignore CHANGELOG.md --ignore AGENTS.md --ignore docs --ignore .github
+```
+
+Keep `--all-features`: the integration tests of `pgmig` need its `shadow` feature, which a workspace build gets from
+`pgmig-cli`, and without it they fail when `pgmig` changed and `pgmig-cli` didn't.
+
+It lints the changed crates and the crates that use them, and runs the tests of the changed crates only, with `cargo test`
+(one process per binary, no nextest time limits). It does not replace the commands above, and CI runs everything. Exit
+code 125 means "can't tell", never "passed": the last line names the files nothing checked. Never ignore `corpus/`: tests
+of `pgmig` and `pgmig-sql` read it, so after a corpus change run those too. `PGMIG_TEST_DSN` works as with `cargo t`.
+
 CI splits the pgmem tests into 8 runs and each Postgres version into 3 (nextest `--partition slice:i/n`, the
 `part:` matrices of `ci.yml`; `scripts/check-ci-partitions.sh` fails when a matrix lacks a part). The required
 check is still `ci`. CI also runs `cargo deny --locked check`, `cargo shear`, `lock-rules`, `repo-rules` (rules in `repo-rules.toml`),
@@ -80,6 +95,14 @@ failed test alone at a commit in that range until you find the one that broke it
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
+```
+
+Or on your machine, one command for the whole range, without touching the checkout (the test's name is the one nextest
+prints; it builds each commit in turn, oldest first, and stops at the first that fails):
+
+```bash
+one-unit test <crate>::<target> <test name> --range <last green sha>..<red sha>
+one-unit test pgmig::it corpus::shard_3 --range <last green sha>..<red sha> -- --features shadow   # pgmig needs the feature
 ```
 
 ## Map

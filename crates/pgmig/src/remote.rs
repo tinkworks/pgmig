@@ -23,7 +23,7 @@ mod archive;
 #[cfg(feature = "remote")]
 mod git;
 #[cfg(feature = "remote")]
-mod http;
+pub(crate) mod http;
 #[cfg(feature = "remote")]
 mod oci;
 
@@ -91,7 +91,7 @@ pub(crate) fn on_disk(path: &Path, command: &str) -> Result<()> {
 /// Where the host starts in `rest`, a URL after `://`, and whether what is before it (user and password)
 /// is written as a URL allows. A password with a bare `/`, `?` or `#` ends the authority early, so
 /// `bob:hun/ter2@h` looks like a host `bob` with the port `hun`: no port, and an `@` still to come.
-fn host_start(rest: &str) -> (usize, bool) {
+pub(crate) fn host_start(rest: &str) -> (usize, bool) {
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let start = authority.rfind('@').map_or(0, |at| at + 1);
     let host = &authority[start..];
