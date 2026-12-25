@@ -575,12 +575,16 @@ impl From<pgmig_migrate::revisions::Error> for Failure {
 pub fn migrate_apply(target: &str, dir: &Path, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
     // Options first, before the directory is read or any connection is made.
     check_options(opts)?;
-    let dir = crate::open_migrations(dir)?;
+    apply_dir(target, &crate::open_migrations(dir)?, opts)
+}
+
+/// [`migrate_apply`] with the directory already open.
+pub(crate) fn apply_dir(target: &str, dir: &MigrationDir, opts: &ApplyOptions) -> Result<MigrateApplyReport> {
     // Checked and split before connecting, as always: a bad sum file, an import or an unsplittable
     // file is reported even when the target cannot be reached.
-    let prepared = prepare_all(&dir, opts)?;
+    let prepared = prepare_all(dir, opts)?;
     let mut conn = Conn::connect(target)?;
-    apply_prepared(&mut conn, &dir, &prepared, opts)
+    apply_prepared(&mut conn, dir, &prepared, opts)
 }
 
 /// [`migrate_apply`] on a connection the caller built ([`Conn::from_client`]): no conninfo is
@@ -594,7 +598,7 @@ pub(crate) fn apply_with_conn(conn: &mut Conn, dir: &MigrationDir, opts: &ApplyO
 }
 
 /// The options that cannot be used at all, checked before any directory read or connection.
-fn check_options(opts: &ApplyOptions) -> Result<()> {
+pub(crate) fn check_options(opts: &ApplyOptions) -> Result<()> {
     if opts.revisions_schema.is_empty() {
         return Err(Error::Options("revisions_schema must be a schema name, not an empty string".into()));
     }

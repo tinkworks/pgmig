@@ -303,6 +303,29 @@ fn apply_from_a_tarball_url() {
     }
 }
 
+/// Every database of a rollout gets the migrations the first one got, also when what the URL serves changes
+/// meanwhile.
+#[test]
+fn a_rollout_fetches_the_directory_once() {
+    let home = Temp::new();
+    let (first, later) = (tar_gz("", &hashed(&[("1_users.sql", USERS)])), tar_gz("", &two_migrations()));
+    let fetched = AtomicU32::new(0);
+    let server =
+        Server::start(move |_| Response::ok(if fetched.fetch_add(1, Ordering::Relaxed) == 0 { first.clone() } else { later.clone() }));
+    let dbs = [TestDb::new(), TestDb::new()];
+    let mut config = format!("[migrations]\ndir = \"http://{}/app.tar.gz\"\n", server.host);
+    for (i, db) in dbs.iter().enumerate() {
+        let url = Value::from(db.conninfo.as_str());
+        config += &format!("[env.e{i}]\nurl = {url}\n[[rollout.stages]]\nname = \"s{i}\"\nenvs = [\"e{i}\"]\n");
+    }
+    std::fs::write(home.0.join("pgmig.toml"), config).expect("write");
+    ok(&pgmig_in(&home, &["migrate", "apply", "--rollout"]));
+    assert_eq!(server.seen().len(), 1);
+    for db in &dbs {
+        assert!(has_table(db, "users") && !has_table(db, "orders"));
+    }
+}
+
 /// What is fetched is checked against its sum file before a statement runs.
 #[test]
 fn a_tarball_that_does_not_match_its_sum_file() {
