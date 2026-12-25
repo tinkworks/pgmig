@@ -762,13 +762,13 @@ fn moves_off_dropped_objects(all: bool) {
         ),
         (
             "a table, to a column that stops using a dropped domain",
-            [&domain[..], "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &of_x].concat(),
+            [domain, "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &of_x].concat(),
             [&y_of("integer")[..], &of_y].concat(),
             false,
         ),
         (
             "a table, to a column that stops using a dropped composite type",
-            [&composite[..], "CREATE TABLE public.x (id integer, k public.c); ", &y_of("public.c[]"), &of_x].concat(),
+            [composite, "CREATE TABLE public.x (id integer, k public.c); ", &y_of("public.c[]"), &of_x].concat(),
             [&y_of("text")[..], &of_y].concat(),
             false,
         ),
@@ -792,14 +792,13 @@ fn moves_off_dropped_objects(all: bool) {
         ),
         (
             "a domain, to a column that stops using it",
-            [&domain[..], &y_of("public.d"), &of("SELECT 1 AS id WHERE 1::public.d IS NOT NULL")].concat(),
+            [domain, &y_of("public.d"), &of("SELECT 1 AS id WHERE 1::public.d IS NOT NULL")].concat(),
             [&y_of("integer")[..], &of_y].concat(),
             false,
         ),
         (
             "a table, by a function, to a column that stops using a dropped domain",
-            [&domain[..], "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &f("SELECT count(id) FROM public.x")]
-                .concat(),
+            [domain, "CREATE TABLE public.x (id integer, k public.d); ", &y_of("public.d"), &f("SELECT count(id) FROM public.x")].concat(),
             [&y_of("integer")[..], &f("SELECT count(k) FROM public.y")].concat(),
             false,
         ),
