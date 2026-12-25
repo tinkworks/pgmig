@@ -216,8 +216,7 @@ fn run_unit(conn: &mut Conn, unit: &Unit) -> Result<()> {
         conn.batch("BEGIN").map_err(|e| fail(conn, None, "BEGIN", e))?;
     }
     for s in &unit.statements {
-        let (res, shown) =
-            if s.sensitive { (conn.run_sensitive(s.sql).map(drop), pgmig_sql::WITHHELD) } else { (conn.batch(s.sql), s.sql) };
+        let (res, shown) = if s.sensitive { (conn.run_sensitive(s.sql), pgmig_sql::WITHHELD) } else { (conn.batch(s.sql), s.sql) };
         if let Err(e) = res {
             return Err(fail(conn, Some(s.index), shown, e));
         }

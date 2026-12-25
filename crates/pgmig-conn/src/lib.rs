@@ -123,6 +123,21 @@ pub struct Conn {
 /// What an [`Error`] of [`Conn::run_sensitive`] says instead of the server's message.
 const MESSAGE_WITHHELD: &str = "the server's message is withheld, it may quote the sensitive statement";
 
+/// Added for SQLSTATE 42883 without a position: an unknown function normally has one.
+const NO_BINARY_OUTPUT: &str = "; if the statement returns rows, a column's type may have no binary output, which a sensitive statement needs: cast the column to text";
+/// What [`Conn::query_sensitive`] says when the driver lost the server's error.
+const CAUSE_LOST: &str = "the sensitive statement failed and its cause is unknown: the driver lost the server's error while it looked up the type of a result column";
+
+/// The error of a sensitive statement, without the server's message.
+fn withheld(e: postgres::Error) -> Error {
+    let mut e = Error::from(e);
+    if let Some(code) = &e.code {
+        let hint = if code == "42883" && e.position.is_none() { NO_BINARY_OUTPUT } else { "" };
+        e.message = format!("{MESSAGE_WITHHELD}{hint}");
+    }
+    e
+}
+
 /// A column of a sensitive query's result: `t` or `f` for a boolean, `?` for any other value.
 struct Opaque(&'static str);
 
@@ -245,33 +260,49 @@ impl Conn {
         Ok(())
     }
 
-    /// Run one statement whose text must not be logged or echoed (`-- pgmig:sensitive`). An error the
-    /// server reports keeps its SQLSTATE and position but not its message, which can quote the
-    /// statement. In the rows a boolean is `t` or `f`, NULL is `None` and any other value is `?`.
+    /// Run one statement whose text must not be logged or echoed (`-- pgmig:sensitive`), ignoring any
+    /// rows. An error the server reports keeps its SQLSTATE and position but not its message, which
+    /// can quote the statement.
     ///
     /// It uses the extended protocol without a named statement, because the driver logs (`log` crate,
     /// debug level) the text of every simple-protocol and prepared statement. Notices the statement
     /// raises are dropped on a connection [`Conn::connect`] made; with [`Conn::connect_with_tls`] and
     /// [`Conn::from_client`] they go to the notice callback of the caller's config. What the server
     /// writes to its own log is the server's configuration.
-    pub fn run_sensitive(&mut self, sql: &str) -> Result<Vec<Row>> {
-        self.quiet.store(true, Ordering::Relaxed);
-        let res = self.client.query_typed(sql, &[]);
-        self.quiet.store(false, Ordering::Relaxed);
-        let withheld = |e: postgres::Error| {
-            let mut e = Error::from(e);
-            if e.code.is_some() {
-                MESSAGE_WITHHELD.clone_into(&mut e.message);
-            }
-            e
-        };
+    ///
+    /// The driver asks for results in binary, so a statement that returns a column of a type without
+    /// binary output (`aclitem`) fails with SQLSTATE 42883, though it works through [`Conn::batch`].
+    pub fn run_sensitive(&mut self, sql: &str) -> Result<()> {
+        // Not `query_typed`: that one looks up the result columns' types before it reads the outcome.
+        self.muted(|client| client.execute_typed(sql, &[])).map(drop).map_err(withheld)
+    }
+
+    /// [`Conn::run_sensitive`] for a query whose rows matter: a boolean is `t` or `f`, NULL is `None`
+    /// and any other value is `?`.
+    ///
+    /// When it fails in a transaction and returns a column of a type the driver has to look up (an
+    /// enum, a domain), the driver loses the server's error: this one then says so, without a SQLSTATE.
+    pub fn query_sensitive(&mut self, sql: &str) -> Result<Vec<Row>> {
+        let rows = self.muted(|client| client.query_typed(sql, &[])).map_err(|e| {
+            let e = withheld(e);
+            // The type lookup's error in the transaction the query has just aborted, not the query's.
+            if e.code.as_deref() == Some("25P02") { Error { code: None, message: CAUSE_LOST.to_owned(), position: None } } else { e }
+        })?;
         let mut out = Vec::new();
-        for r in res.map_err(withheld)? {
+        for r in rows {
             let row: Result<Row> =
                 (0..r.len()).map(|i| Ok(r.try_get::<_, Option<Opaque>>(i).map_err(withheld)?.map(|v| v.0.to_owned()))).collect();
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Run `f` with the connection's notices dropped.
+    fn muted<T>(&mut self, f: impl FnOnce(&mut postgres::Client) -> T) -> T {
+        self.quiet.store(true, Ordering::Relaxed);
+        let res = f(&mut self.client);
+        self.quiet.store(false, Ordering::Relaxed);
+        res
     }
 
     /// Run a query and return its rows as text.

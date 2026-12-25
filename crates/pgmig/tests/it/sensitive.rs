@@ -86,6 +86,62 @@ fn the_in_flight_mark_does_not_hold_the_text() {
     assert!(!revisions(&db).contains(SECRET));
 }
 
+/// The driver looks up an enum's type with a query of its own; in the aborted transaction that query's
+/// 25P02 must not stand in for the statement's own error.
+#[test]
+fn a_failing_statement_that_returns_an_enum_keeps_its_sqlstate() {
+    for tx_mode in [TxMode::File, TxMode::All, TxMode::None] {
+        let db = TestDb::new();
+        db.connect()
+            .batch("CREATE TYPE k AS ENUM ('a'); CREATE TABLE t (id int PRIMARY KEY, k k); INSERT INTO t VALUES (1, 'a')")
+            .expect("setup");
+        let d = Dir::new("-- pgmig:sensitive\nINSERT INTO t VALUES (1, 'a') RETURNING k;\n");
+        let opts = ApplyOptions { tx_mode, baseline: None, allow_dirty: true, ..ApplyOptions::default() };
+        let e = migrate_apply(&db.conninfo, &d.0, &opts).expect_err("duplicate key");
+        assert_withheld(&e, "23505");
+        assert!(!everything(&e).contains("25P02"), "{e:?}");
+        assert!(revisions(&db).contains("23505"), "{tx_mode:?}");
+    }
+}
+
+/// An assertion's rows are needed, so there the lookup cannot be avoided: the error says that the cause
+/// is lost and does not pass 25P02 off as it.
+#[test]
+fn a_query_that_loses_its_error_says_so() {
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch("CREATE TYPE k AS ENUM ('a'); BEGIN").expect("setup");
+    let e = conn.query_sensitive("SELECT 'a'::k, 1 / (count(*) - 1) FROM (VALUES ('hunter2')) v").expect_err("division by zero");
+    assert_eq!(e.code, None, "{e}");
+    assert!(e.message.contains("cause is unknown"), "{e}");
+    conn.batch("ROLLBACK").expect("rollback");
+    let e = conn.query_sensitive("SELECT 1 / (count(*) - 1) FROM (VALUES ('hunter2')) v").expect_err("division by zero");
+    assert_eq!(e.code.as_deref(), Some("22012"), "{e}");
+}
+
+/// Only Postgres has types without binary output here: pgmem may answer such a query.
+#[test]
+fn a_type_without_binary_output_is_explained() {
+    if std::env::var_os("PGMIG_TEST_DSN").is_none() {
+        return;
+    }
+    let e = TestDb::new().connect().run_sensitive("SELECT 'postgres=r/postgres'::aclitem").expect_err("no binary output");
+    assert_eq!(e.code.as_deref(), Some("42883"), "{e}");
+    assert!(e.message.contains("cast the column to text"), "{e}");
+}
+
+/// The hint about a leftover index stays, without the index's name.
+#[test]
+fn a_failed_sensitive_concurrent_index_still_warns() {
+    let db = TestDb::new();
+    db.connect().batch("CREATE TABLE t (a int); INSERT INTO t VALUES (7), (7)").expect("setup");
+    let d = Dir::new("-- pgmig:txmode none\n\n-- pgmig:sensitive\nCREATE UNIQUE INDEX CONCURRENTLY hunter2 ON t (a);\n");
+    let opts = ApplyOptions { allow_dirty: true, ..ApplyOptions::default() };
+    let e = migrate_apply(&db.conninfo, &d.0, &opts).expect_err("duplicates");
+    assert_withheld(&e, "23505");
+    assert!(e.to_string().contains("INVALID index"), "{e}");
+}
+
 #[test]
 fn a_sensitive_assertion_is_withheld() {
     for (query, says) in [

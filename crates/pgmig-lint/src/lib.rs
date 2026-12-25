@@ -162,8 +162,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
         let file_nolint = nolint_patterns(&split.directives);
         let is_linted = linted[file_index];
         for (index, statement) in split.statements.iter().enumerate() {
-            let ran =
-                if statement.is_sensitive() { sh.conn().run_sensitive(&statement.sql).map(drop) } else { sh.conn().batch(&statement.sql) };
+            let ran = if statement.is_sensitive() { sh.conn().run_sensitive(&statement.sql) } else { sh.conn().batch(&statement.sql) };
             ran.map_err(|source| Error::Load {
                 path: path.clone(),
                 pos: source.position.map_or(statement.pos, |n| statement.locate(n)),

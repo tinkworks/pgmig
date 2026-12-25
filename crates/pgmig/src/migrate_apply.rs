@@ -716,7 +716,7 @@ fn evaluate(conn: &mut Conn, p: &Prepared, in_transaction: bool, applied_files: 
     let mut group: Vec<FailedAssertion> = Vec::new();
     let mut group_passed = false;
     for a in &p.assertions {
-        let res = if a.sensitive { conn.run_sensitive(&a.sql) } else { conn.query(&a.sql) };
+        let res = if a.sensitive { conn.query_sensitive(&a.sql) } else { conn.query(&a.sql) };
         let rows = match res {
             Ok(rows) => rows,
             Err(source) => return Err(broken(a, source.message.clone(), source.code.clone())),
@@ -904,7 +904,22 @@ pub(crate) fn run_file(conn: &mut Conn, path: &Path, file: &pgmig_sql::File) -> 
 /// Run a statement of a file. One marked `-- pgmig:sensitive` runs so that neither the driver's log
 /// nor the error shows its text ([`Conn::run_sensitive`]).
 pub(crate) fn run_statement(conn: &mut Conn, s: &pgmig_sql::Statement) -> std::result::Result<(), pgmig_conn::Error> {
-    if s.is_sensitive() { conn.run_sensitive(&s.sql).map(drop) } else { conn.batch(&s.sql) }
+    if s.is_sensitive() { conn.run_sensitive(&s.sql) } else { conn.batch(&s.sql) }
+}
+
+/// `source` with the leftover-index hint of [`Error::MigrationFailed`] when `s` is a sensitive `CREATE
+/// INDEX CONCURRENTLY`: that error has only the placeholder to go by. It leaves the index's name out.
+fn sensitive_index_hint(s: &pgmig_sql::Statement, mut source: pgmig_conn::Error) -> pgmig_conn::Error {
+    if s.is_sensitive() && source.code.as_deref() != Some("25001") {
+        let tokens = pgmig_sql::tokens(&s.sql);
+        let mut words = tokens.iter().map(AsRef::<str>::as_ref).filter(|w| *w != "UNIQUE");
+        if ["CREATE", "INDEX", "CONCURRENTLY"].iter().all(|w| words.next() == Some(*w)) {
+            source.message.push_str(
+                "; a failed CREATE INDEX CONCURRENTLY can leave an INVALID index behind (`pg_index.indisvalid` is false): remove it with DROP INDEX CONCURRENTLY, then try again",
+            );
+        }
+    }
+    source
 }
 
 /// Take the session-level advisory lock `key`, polling until `timeout`.
@@ -1478,7 +1493,7 @@ fn no_transaction(
         marked.execution_ms = elapsed(t);
         table.update(conn, &marked)?;
         let began = Instant::now();
-        run_statement(conn, s).map_err(|source| Failure::Statement { index, source })?;
+        run_statement(conn, s).map_err(|source| Failure::Statement { index, source: sensitive_index_hint(s, source) })?;
         rep.statement_timings.push(timing(index, s, began));
         rev.progress(&history::statement_hash(&s.sql));
         rev.execution_ms = elapsed(t);

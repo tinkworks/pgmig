@@ -11,7 +11,9 @@
 //!
 //! `-- pgmig:sensitive` marks a statement whose text must never be logged or echoed
 //! ([`Statement::shown`], [`withhold`]). One that would mark no statement, or a statement other than
-//! the one it is written next to, is an error, so a misplaced mark never leaves a secret unmarked.
+//! the one it is written next to, is an error, and so is one in other letter case, so a misplaced mark
+//! never leaves a secret unmarked. Like every directive it is a `--` comment: in a block comment
+//! (`/* pgmig:sensitive */`) it is plain text and marks nothing.
 
 use std::fmt;
 
@@ -117,6 +119,8 @@ pub enum ErrorKind {
     MisplacedSensitive,
     #[error("pgmig:sensitive takes no arguments")]
     SensitiveArguments,
+    #[error("pgmig:sensitive must be written in lower case")]
+    SensitiveCase,
 }
 
 /// Split SQL text into statements and directives.
@@ -130,7 +134,7 @@ pub fn split(text: &str) -> Result<File, Error> {
 pub fn withhold(text: &str) -> Result<String, Error> {
     let file = match split(text) {
         Ok(file) => file,
-        Err(_) if !text.contains("pgmig:sensitive") => return Ok(text.to_owned()),
+        Err(_) if !text.to_ascii_lowercase().contains("pgmig:sensitive") => return Ok(text.to_owned()),
         Err(e) => return Err(e),
     };
     let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
@@ -410,7 +414,12 @@ impl<'a> Splitter<'a> {
 
     /// Parse the line comment `text[start..end]` as a directive, if it is one.
     fn directive(&self, start: usize, end: usize) -> Result<Option<Directive>, Error> {
-        let Some(rest) = self.text[start + 2..end].trim_start().strip_prefix("pgmig:") else {
+        let text = self.text[start + 2..end].trim_start();
+        let mark = text.split(char::is_whitespace).next().unwrap_or_default();
+        if mark.to_ascii_lowercase().strip_prefix("pgmig:") == Some(SENSITIVE) && mark.strip_prefix("pgmig:") != Some(SENSITIVE) {
+            return Err(self.err(start, ErrorKind::SensitiveCase));
+        }
+        let Some(rest) = text.strip_prefix("pgmig:") else {
             return Ok(None);
         };
         let rest = rest.trim_end();
@@ -588,6 +597,13 @@ mod tests {
         ] {
             assert_eq!(err(text), Error { pos: at, kind: ErrorKind::MisplacedSensitive }, "{text}");
         }
+        for text in ["-- pgmig:Sensitive\nSELECT 1;", "SELECT 1 -- PGMIG:sensitive\n;", "-- pgmig:SENSITIVE hunter2\nSELECT 1;"] {
+            let e = err(text);
+            assert_eq!(e.kind, ErrorKind::SensitiveCase, "{text}");
+            assert!(!e.to_string().contains("hunter2"));
+            assert!(withhold(text).is_err(), "{text}");
+        }
+        assert!(!split("/* pgmig:sensitive */ SELECT 1;").expect("a block comment is no directive").statements[0].is_sensitive());
         let e = err("-- pgmig:sensitive hunter2\nSELECT 1;");
         assert_eq!(e.kind, ErrorKind::SensitiveArguments);
         assert!(!e.to_string().contains("hunter2"));

@@ -163,7 +163,11 @@ ALTER ROLE app PASSWORD '...';
 `<sensitive statement>` stands for it in errors, JSON, `migrate show`, `migrate down` and the revisions
 table. When it fails you get the SQLSTATE and the position, not the server's message, which can quote
 the statement. A mark that would apply to no statement (a blank line after it, or on the same line
-after a `;`) or that has arguments is an error before anything runs. It does not hide what the
+after a `;`), that has arguments or that is not in lower case is an error before anything runs; a block
+comment (`/* pgmig:sensitive */`) is no mark. A marked statement that returns a column of a type without
+binary output (`aclitem`) fails with SQLSTATE 42883: cast the column to text. A marked assertion that
+fails and returns an enum, a domain or another type of the database's own can be reported without its
+SQLSTATE. It does not hide what the
 statement leaves in the catalog, which pgmig reads back: a function body or a default it creates is in
 `schema inspect` and in plans. The revisions table and the report keep the unsalted SHA-256 of the
 statement, and the server's own log follows the server's settings (`log_statement`,

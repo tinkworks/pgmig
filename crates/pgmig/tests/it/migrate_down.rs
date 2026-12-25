@@ -312,6 +312,26 @@ fn a_sensitive_statement_is_not_quoted() {
     assert!(!shown.contains("hunter2"), "{shown}");
 }
 
+/// A sensitive comment on a table's column is modelled like any other; on a view's column it is not, and
+/// what is said about the statement leaves the view's name out.
+#[test]
+fn a_sensitive_column_comment_is_unmodelled_only_when_it_is() {
+    let files = [
+        "CREATE TABLE a (t text); CREATE VIEW hunter2 AS SELECT t FROM a;",
+        "-- pgmig:sensitive\nCOMMENT ON COLUMN a.t IS 'x';",
+        "-- pgmig:sensitive\nCOMMENT ON COLUMN hunter2.t IS 'x';",
+    ];
+    for (files, unmodelled) in [(&files[..2], 0), (&files[..], 1)] {
+        let env = Env::new(files, true);
+        let report = env.down(DownTarget::Steps(1), |d| d.dry_run = true).expect("dry run");
+        // What the catalog comparison reports about the relation is not about the statement's text.
+        let of_statement: Vec<String> =
+            report.unmodelled.iter().filter(|u| u.object.contains(" statement ")).map(|u| format!("{u:?}")).collect();
+        assert_eq!(of_statement.len(), unmodelled, "{report:?}");
+        assert!(of_statement.iter().all(|u| !u.contains("hunter2")), "{of_statement:?}");
+    }
+}
+
 /// Done when: a table that holds rows is not dropped.
 #[test]
 fn a_table_with_rows_is_not_dropped() {
