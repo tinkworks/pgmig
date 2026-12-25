@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{
-    Conn, Error, Loaded, MigrationDir, Model, Result, ShadowSpec, Source, exec_file_stepwise, files, hints, inspect, open_checked,
-    replay_stepwise,
+    Conn, DeclaredData, Error, Loaded, MigrationDir, Model, Result, ShadowSpec, Source, exec_file_stepwise, files, hints, inspect,
+    open_checked, reference_data, replay_stepwise, split_migration,
 };
 
 /// What [`Source::parse`] takes for a command: `exec:python manage.py dump_schema`.
@@ -80,6 +80,43 @@ impl Prepared {
             }
         }
         Ok(out)
+    }
+
+    /// The declared reference data of the SQL files and command output, checked against each other. A
+    /// directive in a migration has no effect.
+    pub(crate) fn declared_data(&self) -> Result<Vec<DeclaredData>> {
+        let Prepared::Shadow(parts) = self else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for part in parts {
+            if let Part::Files(files) = part {
+                out.extend(reference_data::collect(files)?);
+            }
+        }
+        if !out.is_empty() {
+            reference_data::check(&out, self.has_sensitive()?)?;
+        }
+        Ok(out)
+    }
+
+    /// Whether a statement of any part is marked `-- pgmig:sensitive`.
+    fn has_sensitive(&self) -> Result<bool> {
+        let Prepared::Shadow(parts) = self else { return Ok(false) };
+        for part in parts {
+            let found = match part {
+                Part::Files(files) => files.iter().flat_map(|f| &f.file.statements).any(pgmig_sql::Statement::is_sensitive),
+                Part::Migrations(dir) => {
+                    let mut found = false;
+                    for f in dir.files() {
+                        found |= split_migration(dir, f)?.statements.iter().any(pgmig_sql::Statement::is_sensitive);
+                    }
+                    found
+                }
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Connect to the database, or execute the parts in a fresh shadow database.

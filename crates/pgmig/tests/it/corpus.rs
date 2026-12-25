@@ -10,6 +10,9 @@
 //! the renames, and the rest is diffed against `from` as it is once they ran (see
 //! [`pgmig_diff::rename`]). A hint that does not apply changes nothing.
 //!
+//! `-- pgmig:data` in `to.sql` declares rows as it does for `schema diff`: the plan gives the target the
+//! rows `to.sql` leaves in the shadow, and once applied no row is left to change either.
+//!
 //! `options.toml` sets the case's plan options; a missing file is the defaults, and an unknown key
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
 //! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
@@ -20,7 +23,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pgmig::{Change, Model, PlanOptions, ShadowSpec, diff, diff_with_casts, inspect, plan_with, rename_hints, renamed_copy, resolve};
+use pgmig::{
+    Change, Conn, Model, PlanOptions, ShadowSpec, declared_data, diff, diff_with_casts, inspect, plan_with, reference_data_changes,
+    rename_hints, renamed_copy, resolve,
+};
 
 use crate::support::{TestDb, backend_name, postgres_dsn, shadow};
 
@@ -99,7 +105,9 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
 
     let to_sql = read_opt(&dir.join("to.sql"));
     let same = same_as(&a, &b)?;
-    let changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
+    let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
+    let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
+    changes.extend(rows);
     let planned = plan_with(&changes, &case_options(dir)?).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
@@ -124,7 +132,8 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>) -> Result<(), Stri
         conn.batch(&script).map_err(|e| format!("applying the plan: {e}\n{sql}"))?;
     }
     let applied = inspect(&mut conn).map_err(|e| format!("inspecting after apply: {e}"))?;
-    let left = diff(&applied, &same_as(&applied, &b)?);
+    let mut left = diff(&applied, &same_as(&applied, &b)?);
+    left.extend(row_changes(&to_sql, &mut conn, &mut sh, &[])?);
     if !left.is_empty() {
         return Err(format!("changes left after applying the plan: {left:?}"));
     }
@@ -160,6 +169,13 @@ pub fn changes_with_hints(a: &Model, b: &Model, to_sql: &str, sh: &mut pgmig::Sh
     let mut changes = renames;
     changes.extend(diff_with_casts(&renamed, b, sh.conn()));
     Ok(changes)
+}
+
+/// The changes that give the target the rows `to_sql` declares (and left in `sh`) once `changes` are
+/// made. A renamed copy on Postgres is made in a database of its own, so `sh` still holds `to_sql`.
+pub(crate) fn row_changes(to_sql: &str, target: &mut Conn, sh: &mut pgmig::Shadow, changes: &[Change]) -> Result<Vec<Change>, String> {
+    let declared = declared_data(Path::new("to.sql"), to_sql).map_err(|e| e.to_string())?;
+    reference_data_changes(&declared, target, sh.conn(), changes).map_err(|e| format!("comparing rows: {e}"))
 }
 
 fn bless() -> bool {
@@ -230,8 +246,9 @@ fn known_failures_name_existing_cases() {
 }
 
 /// The default setup is a pgmem shadow and a Postgres target, which the shards never combine: every
-/// case's `to.sql`, loaded into both, must diff as empty, or each apply changes it again. The cases
-/// that differ must be exactly the shard's entries of `corpus/pgmem_shadow_drift.txt`. Needs a real Postgres.
+/// case's `to.sql`, loaded into both, must diff as empty, declared rows included, or each apply changes it
+/// again. The cases that differ must be exactly the shard's entries of `corpus/pgmem_shadow_drift.txt`.
+/// Needs a real Postgres.
 #[cfg(feature = "shadow")]
 fn run_drift_shard(shard: usize) {
     if postgres_dsn().is_none() {
@@ -256,7 +273,8 @@ fn run_drift_shard(shard: usize) {
         let outcome = match shadow.load(&sql) {
             Err(e) => format!("pgmem cannot load to.sql: {e}"),
             Ok(()) => match drift(&on_postgres, &inspect(shadow.conn()).expect("inspect pgmem")) {
-                changes if changes.is_empty() => continue,
+                changes if changes.is_empty() && !rows_differ(&sql, &mut conn, shadow.conn()) => continue,
+                changes if changes.is_empty() => "declared rows are printed differently".to_owned(),
                 changes => format!("{changes:?}"),
             },
         };
@@ -269,6 +287,13 @@ fn run_drift_shard(shard: usize) {
         new.is_empty() && fixed.is_empty(),
         "corpus/pgmem_shadow_drift.txt is out of date.\nnewly drifting: {new:?}\nno longer drifting (remove them): {fixed:?}{report}"
     );
+}
+
+/// Whether a declared table's rows, as `sql` leaves them in both databases, are printed differently.
+#[cfg(feature = "shadow")]
+fn rows_differ(sql: &str, a: &mut Conn, b: &mut Conn) -> bool {
+    let declared = declared_data(Path::new("to.sql"), sql).expect("directives");
+    !reference_data_changes(&declared, a, b, &[]).expect("compare rows").is_empty()
 }
 
 #[cfg(feature = "shadow")]

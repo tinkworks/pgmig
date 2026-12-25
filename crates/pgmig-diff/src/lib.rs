@@ -259,6 +259,11 @@
 //! desired order differs from the order the target would have are reported by
 //! [`column_order_warnings`].
 //!
+//! # Reference data
+//!
+//! A model holds no rows. Those of tables declared with `-- pgmig:data` are compared apart, by
+//! [`diff_rows`], and their changes follow those of [`diff`] (see [`rows`]).
+//!
 //! # Serialization
 //!
 //! [`Change`], [`CommentTarget`] and [`EnumPosition`] are adjacently tagged: `{"kind": "<variant
@@ -279,8 +284,10 @@ mod dropped_defaults;
 mod partitions;
 mod recreate;
 pub mod rename;
+pub mod rows;
 
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
+pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
 
 /// An object that can carry a comment. New kinds (constraints, indexes) add a variant here, a
 /// matching `Object` in the planner, and a comparison in [`diff`].
@@ -856,6 +863,27 @@ pub enum Change {
     },
     /// `DROP EXTENSION`; the extension as it was. Its objects go with it.
     DropExtension(Extension),
+    /// `INSERT` of declared rows the table lacks, in one statement (so they may reference each
+    /// other). `overriding` is `OVERRIDING SYSTEM VALUE`. See [`rows`] for this and the next two.
+    InsertRows {
+        table: QualName,
+        columns: Vec<String>,
+        rows: Vec<Row>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        overriding: bool,
+    },
+    /// `UPDATE` of the row with this key: the columns that differ from the declared row.
+    UpdateRow {
+        table: QualName,
+        key: Vec<ColumnValue>,
+        set: Vec<ColumnValue>,
+    },
+    /// `DELETE` of the rows with these values in `columns`, which no declared row has.
+    DeleteRows {
+        table: QualName,
+        columns: Vec<String>,
+        keys: Vec<Row>,
+    },
 }
 
 /// Declares [`ChangeKind`] with one variant per [`Change`] variant, and its names.
@@ -969,6 +997,9 @@ change_kinds! {
     CreateExtension => "create_extension",
     AlterExtension => "alter_extension",
     DropExtension => "drop_extension",
+    InsertRows => "insert_rows",
+    UpdateRow => "update_row",
+    DeleteRows => "delete_rows",
 }
 
 impl std::fmt::Display for ChangeKind {
@@ -1062,6 +1093,7 @@ impl Change {
                 QualName::new(table.schema.clone(), index.name.clone()).to_string()
             }
             Change::DetachPartition { table, .. } | Change::AttachPartition { table, .. } => table.to_string(),
+            Change::InsertRows { table, .. } | Change::UpdateRow { table, .. } | Change::DeleteRows { table, .. } => table.to_string(),
             Change::UnsupportedPartitionChange { name, .. } => name.to_string(),
             Change::RenameTable { from, .. }
             | Change::RenameEnum { from, .. }
@@ -4009,6 +4041,18 @@ mod tests {
                 to: Extension { name: "citext".into(), schema: "ext".into(), version: "1.9".into() },
             },
             Change::DropExtension(Extension { name: "citext".into(), schema: "public".into(), version: "1.8".into() }),
+            Change::InsertRows {
+                table: QualName::new("public", "t"),
+                columns: vec!["id".into(), "v".into()],
+                rows: vec![vec![Some("1".into()), None]],
+                overriding: true,
+            },
+            Change::UpdateRow {
+                table: QualName::new("public", "t"),
+                key: vec![ColumnValue { column: "id".into(), value: Some("1".into()) }],
+                set: vec![ColumnValue { column: "v".into(), value: None }],
+            },
+            Change::DeleteRows { table: QualName::new("public", "t"), columns: vec!["id".into()], keys: vec![vec![Some("1".into())]] },
             Change::SetColumnStorage { table: QualName::new("public", "t"), column: "id".into(), storage: StorageMode::External },
             Change::SetColumnCompression {
                 table: QualName::new("public", "t"),
@@ -4213,6 +4257,9 @@ mod tests {
             Change::CreateProcedure(_) => 75,
             Change::DropProcedure(_) => 76,
             Change::ReplaceProcedure { .. } => 77,
+            Change::InsertRows { .. } => 78,
+            Change::UpdateRow { .. } => 79,
+            Change::DeleteRows { .. } => 80,
         }
     }
 
@@ -4220,7 +4267,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..78).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..81).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);

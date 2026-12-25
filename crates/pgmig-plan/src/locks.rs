@@ -227,6 +227,13 @@ kinds! {
     CommentOnConstraint,
     /// The check that no row holds an enum value the plan removes.
     CheckRows,
+    /// `INSERT` of declared rows; the other tables are those its foreign keys reference. What a
+    /// trigger does is not said, here and in the next one.
+    InsertRows,
+    /// `UPDATE` or `DELETE` of declared rows, found by their key; the other tables are those with a foreign key to
+    /// it, whose `ON DELETE` or `ON UPDATE` action may change them, and those it references. The scan is for
+    /// a key, or a foreign key, without an index the server uses.
+    ChangeRows,
 }
 
 impl StepKind {
@@ -307,6 +314,8 @@ impl StepKind {
             StepKind::CreateView | StepKind::CreateMaterializedViewNoData => Effects::on_others(AccessShare),
             StepKind::CreateMaterializedView => Effects::on_others(AccessShare).scan(),
             StepKind::CheckRows => Effects::on(AccessShare).scan(),
+            StepKind::InsertRows => Effects::on(RowExclusive).and(RowShare),
+            StepKind::ChangeRows => Effects::on(RowExclusive).and(RowExclusive).scan(),
 
             StepKind::RestrictDomain => Effects::on_others(Share).scan(),
         })
@@ -370,6 +379,8 @@ impl StepKind {
             // One change, many statements, each with a kind of its own (see `recreate_steps` in the crate root): the
             // costliest.
             Change::RecreateEnum { .. } => StepKind::AlterColumnType,
+            Change::InsertRows { .. } => StepKind::InsertRows,
+            Change::UpdateRow { .. } | Change::DeleteRows { .. } => StepKind::ChangeRows,
             Change::CreateSchema(_)
             | Change::DropSchema(_)
             | Change::CreateExtension(_)

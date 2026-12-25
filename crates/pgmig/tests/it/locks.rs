@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use pgmig::locks::{Effects, StepKind, TableLock, keeps_values};
 use pgmig::{Conn, inspect, plan_with_kinds};
 
-use crate::corpus::{case_options, cases, changes_with_hints, read_opt, same_as};
+use crate::corpus::{case_options, cases, changes_with_hints, read_opt, row_changes, same_as};
 use crate::support::{TestDb, postgres_dsn, shadow};
 
 /// What every case starts from: `t` is the table the steps are on.
@@ -135,6 +135,15 @@ fn table_and_column_cases() -> Vec<Case> {
             "",
             "DO $$ BEGIN IF EXISTS (SELECT 1 FROM public.t WHERE v::text = 'gone') THEN RAISE EXCEPTION 'used'; END IF; END $$",
         ),
+        case(InsertRows, "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES r", "INSERT INTO t VALUES (2, 1, 'y', 1)"),
+        case(ChangeRows, "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES r ON DELETE CASCADE", "DELETE FROM r WHERE id = 1").on("r"),
+        case(
+            ChangeRows,
+            "ALTER TABLE r ADD v int UNIQUE; ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES r (v) ON UPDATE CASCADE NOT VALID;
+             UPDATE r SET v = 1",
+            "UPDATE r SET v = 2 WHERE id = 1",
+        )
+        .on("r"),
     ]
 }
 
@@ -436,7 +445,9 @@ fn check_corpus_case(dir: &std::path::Path) -> Result<(), String> {
     sh.load(&to_sql).map_err(|e| e.to_string())?;
     let a = inspect(&mut conn).map_err(|e| e.to_string())?;
     let b = same_as(&a, &inspect(sh.conn()).map_err(|e| e.to_string())?)?;
-    let changes = changes_with_hints(&a, &b, &to_sql, &mut sh)?;
+    let mut changes = changes_with_hints(&a, &b, &to_sql, &mut sh)?;
+    let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
+    changes.extend(rows);
     let (plan, kinds) = plan_with_kinds(&changes, &case_options(dir)?).map_err(|e| e.to_string())?;
     assert_eq!(plan.statements.len(), kinds.len());
     for (i, (sql, kind)) in plan.statements.iter().zip(kinds).enumerate() {

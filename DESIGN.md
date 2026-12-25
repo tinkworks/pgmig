@@ -182,6 +182,23 @@ and ignored, so it can stay in the files after it ran. The copy is built like th
 from what pgmig models, so a hint that applies to a schema with objects pgmig does not model
 (a default calling a function, say) fails with a clear error instead of a guess.
 
+### Reference data
+
+The model holds no rows. A `-- pgmig:data` directive (`SRC-12`) names a table whose rows are part of the desired
+state; the SQL that inserts them is only executed, and the rows are read back from the shadow database and compared with the
+target's (or the replayed migrations') by key. Both sides are read as text under the same session settings, set for that
+query only, with `row_security = off`, so hidden rows are an error and not missing ones. The differences are changes
+like any other (`InsertRows`, `UpdateRow`, `DeleteRows`): the policy can skip them, and the planner runs them after
+the table's columns have settled and before the constraints, indexes and materialized views that check or read the
+rows. Among declared tables, referenced ones go first; a referenced table's deletes go last, so that an `ON DELETE`
+action does not reach rows about to reference another row. A default that may vary between two loads (any call but
+`nextval`) is refused unless the columns are listed: each diff would find a change. In a key it is always refused: no
+row would match, and `sync` would replace them all. Enum values the plan renames are renamed in the current rows
+before they are compared. Recreating an enum checks its columns before any row changes, so a plan that
+removes a value a current row of a declared table holds is refused. Statements are plain
+`INSERT`s and `UPDATE`s rather than `ON CONFLICT`, so a database that is not as it was planned fails instead of being overwritten.
+Fingerprints do not cover rows.
+
 ### Views from two servers
 
 When the desired state was read from a pgmem shadow, a view both sides have that differs, but only in the qualifiers of names, in

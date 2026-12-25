@@ -317,6 +317,69 @@ pgmig does not model that a copied statement needs (a default calling a function
 extension) fails with error code `rename_hint` and the statement that failed. Remove the hint then,
 or rename the object by hand.
 
+### Reference data: `-- pgmig:data`
+
+Rows are data, and pgmig leaves them alone. For a small lookup table whose rows belong to the schema, say so
+in a desired-state SQL file and insert them there:
+
+```sql
+-- pgmig:data sync public.statuses
+CREATE TABLE statuses (code text PRIMARY KEY, label text NOT NULL);
+INSERT INTO statuses VALUES ('open', 'Open'), ('closed', 'Closed');
+```
+
+`schema diff`, `schema apply`, `schema plan` and `migrate diff` then plan the `INSERT`, `UPDATE` and `DELETE`
+statements that bring the table to those rows, with the rest of the plan and in its transaction. The mode says
+how far that goes:
+
+| Mode | Missing rows | Rows that differ | Rows not declared |
+| --- | --- | --- | --- |
+| `insert` | inserted | left alone | left alone |
+| `upsert` | inserted | updated | left alone |
+| `sync` | inserted | updated | deleted |
+
+The full form is `-- pgmig:data <mode> <schema>.<table> [(<column>, ...)] [key (<column>, ...)]`. It may stand
+anywhere in the file, once per table; names follow SQL, as in a rename hint.
+
+- Rows are matched by the primary key, or by the columns after `key`. A key must not be NULL or repeated.
+- All columns but generated ones are compared and written, or only the key and the columns listed. A column left out
+  takes its default in a new row and is never compared. List the columns when a default changes from one load
+  to the next (`now()`, `gen_random_uuid()`): without a list that is an error. A key column with such a default is
+  always an error, even when the rows give its value: name other columns with `key`.
+- A new row gets the default the plan sets for a column left out. When the default stays and the plan only replaces a
+  function it calls, the row can still get the value of the old function: replace the function first.
+- `upsert` and `sync` refuse a `GENERATED ALWAYS AS IDENTITY` column outside the key, which an `UPDATE` cannot
+  set: list the other columns.
+- The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
+  are compared as the server prints them.
+- A table is synced after the declared tables its foreign keys reference. Rows of a table that foreign keys reference are
+  deleted last, once the rows that referenced them have moved on. A row something else still
+  references makes the delete fail or cascade, as the foreign key says.
+- Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
+  table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes
+  either, since deletes run last. Such a plan fails and is rolled back: make the change in two steps.
+- Renaming an enum value renames it in the rows. Removing one that a row of a declared table still holds is refused:
+  first apply a desired state that keeps the value and gives no row it, then remove the value.
+- Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
+  constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
+  If the plan also drops a column of the partitioned table, or makes a column the rows leave out an identity, while it attaches, detaches or drops a partition, it can end in
+  a cycle: change the rows on their own. So too when a partition is detached: rows declared in it are taken as still there,
+  and only the next diff inserts them again.
+- Rows are matched by the key as the database prints it now. Change the type of a key column in one step and the rows in
+  another: a value that prints differently in the new type (`1` and `1.00`) looks like another row.
+- The rows must be the same on each load. Only defaults are checked: a call such as `gen_random_uuid()` in the `INSERT`
+  itself is not seen, and makes other rows every time.
+- A sequence is not moved: when rows are declared with values for a `serial` or identity column, the
+  application's next insert may take the same value. Leave the column out and use another key.
+- `--skip insert_rows`, `--skip update_row` and `--skip delete_rows` leave those changes out.
+- The whole table is read from both sides, so keep this to small tables. The plan shows the declared values: a desired
+  state with a `-- pgmig:sensitive` statement cannot declare rows.
+
+`drift check` against desired-state files reports declared rows that differ; those of a table that lacks a
+key column are not compared, and the missing column is reported. A directive in a migration does
+nothing. `schema inspect`, fingerprints and `--verify` cover the schema only: a saved plan is not stale when only rows
+changed since, and `--verify` of `schema apply` does not run statements that change rows.
+
 ### Tests in SQL: `schema test` and `migrate test`
 
 `.test.sql` files hold tests of the desired state and of migrations. [examples/shop](examples/shop) is a

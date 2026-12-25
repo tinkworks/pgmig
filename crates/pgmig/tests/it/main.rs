@@ -35,6 +35,7 @@ mod migrate_status;
 mod partitions;
 mod policy;
 mod quoting;
+mod reference_data;
 mod rename_hints;
 mod revisions;
 #[cfg(feature = "shadow")]

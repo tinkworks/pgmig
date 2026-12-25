@@ -245,6 +245,17 @@
 //! only an added enum value is. The policy ([`skip`]) still sees what each creates (the new name)
 //! and drops (the old one), so a skipped rename takes with it the changes that name the new object.
 //!
+//! # Reference data
+//!
+//! The rows of declared tables ([`pgmig_diff::rows`]) are changed in the order the diff gives them, once the
+//! tables they are in are ready: columns added, converted and dropped, constraints and unique
+//! indexes that go dropped, as well as the foreign keys and tables that reference them. What checks or reads the rows
+//! comes after them: `SET NOT NULL`, new constraints (a foreign key that references the table included),
+//! indexes and materialized views. Rows of a partitioned table also wait for a partition the plan
+//! attaches, unless the plan adds one of those to the partitioned table: the attach comes after it, so the
+//! rows go first and must fit the partitions there are. The rows run in the plan's transaction. Values are written as quoted
+//! literals, which the server converts to the column's type.
+//!
 //! # Locks
 //!
 //! [`plan_with_kinds`] also says what kind of step each statement is; [`locks`] says which locks a
@@ -270,8 +281,8 @@ use graph::{Deps, Node, Object};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
-    OwnedBy, QualName, ReplicaIdentity, Routine, RoutineId, Sequence, SequenceOptions, View, ViewColumn, ViewOptions, extension_schema_key,
-    is_default_extension_schema, quote_ident, quote_literal,
+    OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId, Sequence, SequenceOptions, View, ViewColumn, ViewOptions,
+    extension_schema_key, is_default_extension_schema, quote_ident, quote_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -506,7 +517,13 @@ pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, 
             _ => None,
         })
         .collect();
-    let tables = Tables { whole, rekeyed, partitions: Partitions::of(changes), continued: Continued::of(changes) };
+    let tables = Tables {
+        whole,
+        rekeyed,
+        partitions: Partitions::of(changes),
+        continued: Continued::of(changes),
+        defaulted: Defaulted::of(changes),
+    };
     // Hinted renames run first, whatever else is planned: every other change names the objects as
     // they are called once the renames are made (see [`pgmig_diff::rename`]). A detached
     // partition's renames of its copies of its parent's indexes are sorted with the rest: they
@@ -558,6 +575,7 @@ struct Tables<'a> {
     rekeyed: BTreeSet<&'a QualName>,
     partitions: Partitions<'a>,
     continued: Continued<'a>,
+    defaulted: Defaulted<'a>,
 }
 
 /// The sequences a plan replaces with new ones that go on from their position: a `serial` column's
@@ -704,6 +722,51 @@ impl<'a> Continued<'a> {
     }
 }
 
+/// The columns whose default or identity a plan sets, while it inserts declared rows that leave them
+/// out: the rows take their value from it.
+struct Defaulted<'a> {
+    columns: BTreeSet<(&'a QualName, &'a str)>,
+    /// Those that become an identity.
+    identities: BTreeSet<(&'a QualName, &'a str)>,
+}
+
+impl<'a> Defaulted<'a> {
+    fn of(changes: &'a [Change]) -> Defaulted<'a> {
+        let mut inserts: BTreeMap<&QualName, &[String]> = BTreeMap::new();
+        for c in changes {
+            if let Change::InsertRows { table, columns, .. } = c {
+                inserts.insert(table, columns);
+            }
+        }
+        let (mut columns, mut identities) = (BTreeSet::new(), BTreeSet::new());
+        for c in changes {
+            let (Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }) = c else { continue };
+            if inserts.get(table).is_some_and(|listed| !listed.contains(column)) {
+                columns.insert((table, column.as_str()));
+                if matches!(c, Change::AddIdentity { .. }) {
+                    identities.insert((table, column.as_str()));
+                }
+            }
+        }
+        Defaulted { columns, identities }
+    }
+
+    fn deps(&self, change: &Change, d: &mut Deps) {
+        match change {
+            Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }
+                if self.columns.contains(&(table, column.as_str())) =>
+            {
+                d.settles.push(Object::Defaults(table.clone()));
+            }
+            // An identity needs its column to be NOT NULL first, and the rows need the identity.
+            Change::SetNotNull { table, column, .. } if self.identities.contains(&(table, column.as_str())) => {
+                d.after.retain(|o| *o != Object::Rows(table.clone()));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The partitions a plan detaches and attaches, which order the changes to their parents (see
 /// [`graph::Object::Inherited`]).
 pub(crate) struct Partitions<'a> {
@@ -720,6 +783,9 @@ pub(crate) struct Partitions<'a> {
     /// The detached partitions' indexes and constraints from their parents, by table (see
     /// [`Change::DetachPartition`]).
     copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
+    /// Partitioned tables with a change their partitions have too that waits for declared rows (a new
+    /// index, constraint or `SET NOT NULL`). An attach follows it, so the rows cannot wait for the attach.
+    rows_before_attach: BTreeSet<&'a QualName>,
 }
 
 impl<'a> Partitions<'a> {
@@ -752,7 +818,8 @@ impl<'a> Partitions<'a> {
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies }
+        let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -1064,7 +1131,11 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
-        .map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions, &tables.continued) })
+        .map(|c| {
+            let mut deps = deps(c, &tables.partitions, &tables.continued);
+            tables.defaulted.deps(c, &mut deps);
+            Node { phase: phase(c, &tables.partitions), deps }
+        })
         .collect();
     loop {
         match graph::sort(&nodes) {
@@ -1220,6 +1291,8 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::SetColumnCompression { .. }
         | Change::SetTablePersistence { .. }
         | Change::AlterTableOptions { .. } => 9,
+        // After the columns they set have settled, before the constraints that check them.
+        Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } => 9,
         // Resetting the replica identity releases its old index, so it runs before a new one is
         // set (and before the index is dropped or replaced).
         Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
@@ -1255,6 +1328,14 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.requires.push(Object::Detached(t.clone()));
     }
     continued.deps(change, &mut d);
+    if !matches!(change, Change::AttachPartition { partition_of, .. } if partitions.rows_before_attach.contains(&partition_of.parent)) {
+        d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
+    }
+    d.after.extend(waits_for_rows(change).into_iter().cloned().map(Object::Rows));
+    if matches!(change, Change::CreateMaterializedView(_)) {
+        // Its query can read a declared table through a view or a function, which the change does not say.
+        d.after.push(Object::AllRows);
+    }
     // Tables, sequences and indexes share the relation namespace (see [`Object::Relation`]).
     let relations = |objects: &[Object]| -> Vec<Object> {
         objects
@@ -1271,6 +1352,40 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
     d.creates.extend(created);
     d.drops.extend(dropped);
     d
+}
+
+/// The tables whose declared rows wait for `change` ([`Object::ReadyForRows`]): it makes a column
+/// they set, or removes what would refuse them.
+fn settled_for_rows(change: &Change) -> Vec<&QualName> {
+    match change {
+        Change::AddColumn { table, .. }
+        | Change::AlterColumnType { table, .. }
+        | Change::DropNotNull { table, .. }
+        | Change::DropIdentity { table, .. }
+        | Change::DropColumn { table, .. }
+        | Change::AttachPartition { partition_of: PartitionOf { parent: table, .. }, .. } => vec![table],
+        Change::DropConstraint { table, constraint } => {
+            std::iter::once(table).chain(constraint.references.as_ref().map(|r| &r.table)).collect()
+        }
+        Change::DropIndex { table, index } if index.definition.starts_with("CREATE UNIQUE INDEX ") => vec![table],
+        Change::DropTable { table, .. } => table.constraints.iter().filter_map(|c| Some(&c.references.as_ref()?.table)).collect(),
+        Change::RecreateEnum { columns, .. } => columns.iter().map(|c| &c.table).collect(),
+        // A new partition takes rows of its parent.
+        Change::CreateTable(t) => t.partition_of.iter().map(|p| &p.parent).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The tables whose declared rows `change` checks or reads, so it runs after they are in place
+/// ([`Object::Rows`]).
+fn waits_for_rows(change: &Change) -> Vec<&QualName> {
+    match change {
+        Change::SetNotNull { table, .. } | Change::CreateIndex { table, .. } => vec![table],
+        Change::AddConstraint { table, constraint } => {
+            std::iter::once(table).chain(constraint.references.as_ref().map(|r| &r.table)).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The table whose columns, constraints or indexes `change` changes, which its partitions have
@@ -1321,6 +1436,7 @@ fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
             alters: [of(table, columns), of(parent, columns), vec![Object::Inherited(parent.clone())]].concat(),
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             releases: [vec![Object::Table(parent.clone())], of(parent, columns)].concat(),
+            ..Deps::default()
         }),
         Change::AttachPartition { table, partition_of, columns } => {
             let parent = &partition_of.parent;
@@ -1579,7 +1695,14 @@ fn object_deps(change: &Change) -> Deps {
             creates.push(Object::NewColumn(composite.clone(), attribute.clone()));
             let mut drops: Vec<Object> = held.map(|t| Object::OldValues(t.clone())).collect();
             drops.push(Object::OldColumn(composite.clone(), attribute.clone()));
-            Deps { creates, drops, alters: vec![Object::Type(composite.clone()), column(composite, attribute)], requires, releases }
+            Deps {
+                creates,
+                drops,
+                alters: vec![Object::Type(composite.clone()), column(composite, attribute)],
+                requires,
+                releases,
+                ..Deps::default()
+            }
         }
         Change::AddColumn { table, column: c } => {
             let mut requires = vec![in_table(table)];
@@ -1616,6 +1739,7 @@ fn object_deps(change: &Change) -> Deps {
                 alters: vec![column(table, c), Object::ColumnType(table.clone(), c.clone())],
                 requires,
                 releases,
+                ..Deps::default()
             }
         }
         Change::AddConstraint { table, constraint: c } => {
@@ -1772,6 +1896,26 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
         }
+        Change::InsertRows { table, columns, .. } => {
+            let mut d = rows_deps(table, columns.iter().map(String::as_str));
+            d.after.push(Object::Defaults(table.clone()));
+            d
+        }
+        Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
+        Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
+    }
+}
+
+/// A change to declared rows of `table` that names `columns`.
+fn rows_deps<'a>(table: &QualName, columns: impl Iterator<Item = &'a str>) -> Deps {
+    let mut requires = vec![Object::Table(table.clone())];
+    requires.extend(columns.map(|c| Object::Column(table.clone(), c.to_owned())));
+    Deps {
+        alters: vec![Object::AllRows],
+        requires,
+        settles: vec![Object::Rows(table.clone()), Object::AllRows],
+        after: vec![Object::ReadyForRows(table.clone())],
+        ..Deps::default()
     }
 }
 
@@ -2751,6 +2895,18 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             s
         }
         Change::DropTable { table: t, .. } => drop("TABLE", n(&t.name)),
+        Change::InsertRows { table, columns, rows, overriding } => {
+            let columns = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let overriding = if *overriding { " OVERRIDING SYSTEM VALUE" } else { "" };
+            let rows: Vec<String> = rows.iter().map(|r| format!("    ({})", r.iter().map(value).collect::<Vec<_>>().join(", "))).collect();
+            format!("INSERT INTO {} ({columns}){overriding} VALUES\n{}", n(table), rows.join(",\n"))
+        }
+        Change::UpdateRow { table, key, set } => {
+            let set: Vec<String> = set.iter().map(|v| format!("{} = {}", quote_ident(&v.column), value(&v.value))).collect();
+            let key = row_condition(key.iter().map(|v| (&v.column, &v.value)));
+            format!("UPDATE {} SET {} WHERE {key}", n(table), set.join(", "))
+        }
+        Change::DeleteRows { table, columns, keys } => format!("DELETE FROM {} WHERE {}", n(table), rows_condition(columns, keys)),
         Change::CreateView(_)
         | Change::DropView(_)
         | Change::ReplaceView { .. }
@@ -2958,6 +3114,35 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             };
             format!("COMMENT ON {object} IS {}", comment.as_deref().map_or("NULL".to_owned(), quote_literal))
         }
+    }
+}
+
+/// A value the server printed, as a literal it converts back to the column's type.
+fn value(v: &Option<String>) -> String {
+    v.as_ref().map_or_else(|| "NULL".to_owned(), |v| quote_literal(v))
+}
+
+/// The condition that finds the row with these values.
+fn row_condition<'a>(key: impl Iterator<Item = (&'a String, &'a Option<String>)>) -> String {
+    let is = |(c, v): (&String, &Option<String>)| match v {
+        Some(v) => format!("{} = {}", quote_ident(c), quote_literal(v)),
+        None => format!("{} IS NULL", quote_ident(c)),
+    };
+    key.map(is).collect::<Vec<_>>().join(" AND ")
+}
+
+/// The condition that finds the rows with any of `keys` in `columns`.
+fn rows_condition(columns: &[String], keys: &[Vec<Option<String>>]) -> String {
+    if let [column] = columns
+        && keys.len() > 1
+        && keys.iter().flatten().all(Option::is_some)
+    {
+        return format!("{} IN ({})", quote_ident(column), keys.iter().flatten().map(value).collect::<Vec<_>>().join(", "));
+    }
+    let rows: Vec<String> = keys.iter().map(|k| row_condition(columns.iter().zip(k))).collect();
+    match rows.as_slice() {
+        [one] => one.clone(),
+        many => many.iter().map(|r| format!("({r})")).collect::<Vec<_>>().join(" OR "),
     }
 }
 

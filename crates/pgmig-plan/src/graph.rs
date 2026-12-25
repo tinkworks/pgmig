@@ -7,7 +7,8 @@
 //! - a step that `releases` an object (stops referencing it, or drops something that referenced
 //!   it) runs before the step that drops it;
 //! - a step that drops an object runs before a step that creates an object of the same identity;
-//! - steps that alter the same object run in phase order.
+//! - steps that alter the same object run in phase order;
+//! - a step runs after the steps that settle an object it is `after`.
 //!
 //! Among steps whose dependencies are met, the lowest `(phase, index)` runs first, so the order is
 //! stable and unrelated steps keep the planner's fixed phases and the diff's order.
@@ -88,6 +89,18 @@ pub enum Object {
     /// The counterpart of [`Object::OldValues`]: the attribute type change creates it and a step
     /// starting a use of the type requires it, so the use starts after the change. Nothing drops it.
     NewValues(QualName),
+    /// A table as its declared rows need it: its columns are there and typed, and what would refuse
+    /// the new rows is gone. Only in [`Deps::settles`] and [`Deps::after`].
+    ReadyForRows(QualName),
+    /// A table's declared rows: settled by the steps that insert, update and delete them, and waited
+    /// for by the steps that check or read them. Only in [`Deps::settles`] and [`Deps::after`].
+    Rows(QualName),
+    /// The defaults and identities that a table's new declared rows take their left-out columns from:
+    /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
+    Defaults(QualName),
+    /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
+    /// it for the materialized views the plan creates.
+    AllRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those
     /// uses by phase (see `pgmig_plan`), not by this object, whose edges only tie an
@@ -106,6 +119,10 @@ pub struct Deps {
     pub requires: Vec<Object>,
     /// Objects referenced before the step and not after it: they may only be dropped afterwards.
     pub releases: Vec<Object>,
+    /// Objects the step leaves as the steps `after` them need them. Unlike the others, `settles` and
+    /// `after` only order steps: a policy that skips one step does not skip the other with it.
+    pub settles: Vec<Object>,
+    pub after: Vec<Object>,
 }
 
 /// A step to order: its fixed phase (the tie-break) and its dependencies.
@@ -153,10 +170,12 @@ fn edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
     let mut creators: BTreeMap<&Object, Vec<usize>> = BTreeMap::new();
     let mut droppers: BTreeMap<&Object, Vec<usize>> = BTreeMap::new();
     let mut alterers: BTreeMap<&Object, Vec<usize>> = BTreeMap::new();
+    let mut settlers: BTreeMap<&Object, Vec<usize>> = BTreeMap::new();
     for (i, n) in nodes.iter().enumerate() {
         n.deps.creates.iter().for_each(|o| creators.entry(o).or_default().push(i));
         n.deps.drops.iter().for_each(|o| droppers.entry(o).or_default().push(i));
         n.deps.alters.iter().for_each(|o| alterers.entry(o).or_default().push(i));
+        n.deps.settles.iter().for_each(|o| settlers.entry(o).or_default().push(i));
     }
     let all = |map: &BTreeMap<&Object, Vec<usize>>, o: &Object| map.get(o).cloned().unwrap_or_default();
 
@@ -167,6 +186,9 @@ fn edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
         }
         for o in &n.deps.releases {
             edges.extend(all(&droppers, o).into_iter().map(|d| (i, d)));
+        }
+        for o in &n.deps.after {
+            edges.extend(all(&settlers, o).into_iter().map(|s| (s, i)));
         }
         for o in &n.deps.creates {
             edges.extend(all(&droppers, o).into_iter().map(|d| (d, i)));

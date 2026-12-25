@@ -3,7 +3,8 @@
 //!
 //! The copy is schema only: no rows. A change that fails or misbehaves only because of the data
 //! (`SET NOT NULL` over NULLs, a unique index over duplicates, a `USING` cast a value does not
-//! survive) is not caught. How the copy is made depends on the current state ([`Current`]):
+//! survive) is not caught. On a copy of a live database an `INSERT`, `UPDATE` or `DELETE` of the plan
+//! (declared rows, or an edit) is not run: it may need rows the copy lacks. How the copy is made depends on the current state ([`Current`]):
 //!
 //! - A migration directory (`migrate diff`) is replayed, every file executed as written, so the
 //!   copy is faithful: extensions, functions, views and anything else the files create are there.
@@ -124,7 +125,20 @@ fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Uni
 
 fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
     let sh = copy(current, shadow)?;
-    verify_units_in(sh, units, to, renames, shadow, opts)
+    if let Current::Migrations(_) = current {
+        return verify_units_in(sh, units, to, renames, shadow, opts);
+    }
+    // The copy has no rows: changing them there could only fail for want of the others.
+    let schema_only: Vec<Unit> = units
+        .iter()
+        .map(|u| Unit { statements: u.statements.iter().copied().filter(|s| !changes_rows(s.sql)).collect(), transaction: u.transaction })
+        .collect();
+    verify_units_in(sh, &schema_only, to, renames, shadow, opts)
+}
+
+/// Whether a statement is an `INSERT`, `UPDATE` or `DELETE`.
+fn changes_rows(sql: &str) -> bool {
+    pgmig_sql::tokens(sql).first().is_some_and(|t| matches!(t.as_str(), "INSERT" | "UPDATE" | "DELETE"))
 }
 
 /// [`verify_units`] starting from a shadow that already holds the current state (a fork of it).

@@ -79,6 +79,10 @@
 //!
 //! The rule is applied until nothing more is skipped, so what is left always plans and applies.
 //!
+//! Declared rows (`insert_rows`, `update_row`, `delete_rows`) are skipped with the changes that make
+//! their table and columns or an enum value they hold. Rows that need other rows are not looked at: with `insert_rows` skipped, an
+//! update to a value only a skipped row has fails on its foreign key, and nothing is applied.
+//!
 //! A view, materialized view or routine dropped and created again only because it uses a sequence
 //! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
 //! dropped and created again for that, is not in the way of anything: it is changed in place
@@ -386,7 +390,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
         // An enum value not added (or not renamed): what names it as a literal waits with it.
         Change::AddEnumValue { name, value: label, .. } | Change::RenameEnumValue { name, to: label, .. }
-            if statement.is_some_and(|st| mentions_label(st, name, label)) =>
+            if statement.is_some_and(|st| mentions_label(st, name, label)) || names_value(c, label) =>
         {
             return true;
         }
@@ -474,6 +478,17 @@ fn mentions_label(statement: &str, name: &QualName, label: &str) -> bool {
     })
 }
 
+/// Whether `c` writes `text` to a declared row, or finds rows by it. Conservative: the column may
+/// not be of the enum.
+fn names_value(c: &Change, text: &str) -> bool {
+    match c {
+        Change::InsertRows { rows, .. } => rows.iter().flatten().flatten().any(|v| v == text),
+        Change::UpdateRow { key, set, .. } => key.iter().chain(set).any(|v| v.value.as_deref() == Some(text)),
+        Change::DeleteRows { keys, .. } => keys.iter().flatten().flatten().any(|v| v == text),
+        _ => false,
+    }
+}
+
 /// Whether `statement` casts to type `name` the way the server prints it (`::name`,
 /// `::schema.name`, also `::name[]`). Conservative like [`mentions_label`].
 fn mentions_type(statement: &str, name: &QualName) -> bool {
@@ -522,6 +537,9 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | CreateIndex { table, .. }
         | DropIndex { table, .. }
         | RenameColumn { table, .. }
+        | InsertRows { table, .. }
+        | UpdateRow { table, .. }
+        | DeleteRows { table, .. }
         | RenameIndex { table, .. } => vec![table],
         AddConstraint { table, constraint } | DropConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
             let mut out = vec![table];

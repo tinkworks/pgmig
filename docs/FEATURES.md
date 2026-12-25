@@ -25,7 +25,7 @@ Directives inside SQL files are comments with the prefix `-- pgmig:`.
 | SRC-9 | Scope: one schema (unqualified output) or the whole database (qualified output, schemas managed). | M1 |
 | SRC-10 | Ownership modes: manage objects only (default), or also roles, grants and default privileges. | M4 |
 | SRC-11 | `-- pgmig:sensitive` marks statements whose text must never be logged or echoed (for example role passwords). | M4 |
-| SRC-12 | Reference data as code: declare rows for small lookup tables and sync them (insert-only, upsert, or full sync with deletes). | M7 |
+| SRC-12 | Reference data as code: declare rows for small lookup tables and sync them (insert-only, upsert, or full sync with deletes), with a `-- pgmig:data` directive. Done. | M7 |
 
 ## 2. Shadow database
 
