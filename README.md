@@ -882,6 +882,12 @@ vim.lsp.enable("pgmig")
   missing, malformed or stale sum is refused, and so is a name or version that is not a migration's.
   `pgmig::embedded_sum(files)` computes the sum from the same pairs, to generate it or to test that
   the embedded one is current. No directory is read.
+- **Lint from memory.** `api::migrate_lint_files` gives the report of `migrate lint` for
+  `(file name, bytes)` pairs, such as a pull request's files read through an API. `base` holds the
+  base branch's files in place of `--git-base`, and `api::lint_config` reads the levels from a
+  `pgmig.toml` (`Config::parse`). No directory is read and git is not run; with the `shadow` feature
+  the migrations run in pgmem, in the process. Their SQL can read and write its files (`COPY`) and
+  take any time, so lint a stranger's pull request only in a sandbox.
 - **The caller's connection.** `Conn::from_client` wraps a `postgres::Client` the service built
   itself, with whatever `MakeTlsConnect` it already uses for the rest of its database access (for
   example `tokio-postgres-rustls`'s): its CA, roots, verifier and `sslmode` are in effect, and pgmig

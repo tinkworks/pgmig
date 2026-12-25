@@ -29,7 +29,7 @@ default = ["tls"]
 tls = ["pgmig-conn/tls"]
 # The embedded pgmem shadow (and pgmem itself). Off by default: a build that only runs migrations
 # against a real database, or uses a real Postgres shadow, does not need it. `pgmig-cli` turns it on.
-shadow = ["pgmig-shadow/pgmem", "dep:pgmem"]
+shadow = ["pgmig-lint/pgmem", "pgmig-shadow/pgmem", "dep:pgmem"]
 # Migration directories from a git ref, a tarball URL or an OCI artifact, and the drift webhook. Off by default: it brings an
 # HTTP client. `pgmig-cli` and `pgmig-ffi` turn it on.
 remote = ["tls", "dep:base64", "dep:flate2", "dep:rustls", "dep:sha2", "dep:tar", "dep:ureq"]
@@ -41,6 +41,7 @@ pgmig-config = { workspace = true }
 pgmig-conn = { workspace = true }
 pgmig-diff = { workspace = true }
 pgmig-inspect = { workspace = true }
+pgmig-lint = { workspace = true, default-features = false }
 pgmig-migrate = { workspace = true }
 pgmig-model = { workspace = true }
 pgmig-plan = { workspace = true }

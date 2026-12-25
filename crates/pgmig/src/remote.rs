@@ -302,7 +302,7 @@ impl Files {
 /// neither hidden nor a down migration.
 #[cfg(feature = "remote")]
 fn is_migration_file(name: &str) -> bool {
-    name == crate::SUM_FILE || (name.ends_with(".sql") && !name.starts_with('.') && !pgmig_migrate::is_down_file(name))
+    name == crate::SUM_FILE || pgmig_migrate::is_read(name)
 }
 
 #[cfg(test)]

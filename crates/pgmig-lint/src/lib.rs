@@ -17,7 +17,8 @@
 //!
 //! With [`Options::git_base`], the directory is also compared with a git base ref: only new
 //! migration files (not in the base tree) are linted, and `history/non-linear` flags new files
-//! that sort before an already-merged migration and edits to already-merged files.
+//! that sort before an already-merged migration and edits to already-merged files. [`lint_against`]
+//! does the same with the base's files in memory ([`BaseFiles`]), without git or a directory.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ pub mod schema;
 mod statement;
 
 pub use config::{Level, LintConfig, RuleConfig};
+pub use history::BaseFiles;
 /// The migration-directory error an [`Error::Migrate`] wraps, re-exported so callers can
 /// classify it without depending on `pgmig-migrate` themselves.
 pub use pgmig_migrate::Error as MigrateDirError;
@@ -125,9 +127,10 @@ pub struct FileContext<'a> {
     pub file: &'a Path,
     /// The rule's configured `pattern` option.
     pub pattern: Option<&'a str>,
-    /// The `--git-base` ref when one was given; file-level git comparisons are off otherwise.
+    /// The `--git-base` ref, or the name of the [`BaseFiles`], when one was given; file-level
+    /// comparisons with the base are off otherwise.
     pub git_base: Option<&'a str>,
-    /// The file was already merged in `git_base` and its working-tree bytes changed.
+    /// The file was already merged in `git_base` and its contents changed.
     pub git_edited: bool,
     /// A new file whose version sorts before this already-merged migration at `git_base`.
     pub git_out_of_order_before: Option<&'a str>,
@@ -183,21 +186,44 @@ pub fn lint_migrations(
     shadow: &str,
     options: &Options,
 ) -> Result<Report> {
+    let load = || options.git_base.as_ref().map(|reference| history::Base::from_git(&dir.path, reference)).transpose();
+    lint(dir, load, config, rules, shadow, options.last)
+}
+
+/// [`lint_migrations`] with the base's files in memory in place of [`Options::git_base`]: `dir` need not
+/// be on disk ([`pgmig_migrate::Dir::in_memory`]), and git is not run. `last` is [`Options::last`].
+pub fn lint_against(
+    dir: &pgmig_migrate::Dir,
+    base: Option<&BaseFiles>,
+    config: &LintConfig,
+    rules: &[Box<dyn Rule>],
+    shadow: &str,
+    last: Option<usize>,
+) -> Result<Report> {
+    lint(dir, || Ok(base.map(|b| history::Base::from_files(b, dir.files()))), config, rules, shadow, last)
+}
+
+/// `load_base` runs once `config` is known to be valid.
+fn lint(
+    dir: &pgmig_migrate::Dir,
+    load_base: impl FnOnce() -> Result<Option<history::Base>>,
+    config: &LintConfig,
+    rules: &[Box<dyn Rule>],
+    shadow: &str,
+    last: Option<usize>,
+) -> Result<Report> {
     let defined = config.statement_rules();
     let rules: Vec<&dyn Rule> = rules.iter().map(AsRef::as_ref).chain(defined.iter().map(|r| r as &dyn Rule)).collect();
     let rules = rules.as_slice();
     config.validate(&rules.iter().map(|r| r.name()).collect::<Vec<_>>())?;
-    let start = match options.last {
+    let start = match last {
         Some(n) => dir.files().len().saturating_sub(n),
         None => 0,
     };
-    let git = match &options.git_base {
-        Some(reference) => Some(history::GitBase::load(&dir.path, reference)?),
-        None => None,
-    };
-    let statuses = git.as_ref().map(|g| g.statuses(dir.files()));
+    let base = load_base()?;
+    let statuses = base.as_ref().map(|b| b.statuses(dir.files()));
     let linted: Vec<bool> = (0..dir.files().len()).map(|i| i >= start && statuses.as_ref().is_none_or(|s| s[i].new)).collect();
-    let history_findings = file_findings(dir, git.as_ref(), statuses.as_deref(), config, rules)?;
+    let history_findings = file_findings(dir, base.as_ref(), statuses.as_deref(), config, rules)?;
     if !linted.iter().any(|&l| l) {
         return Ok(Report::new(history_findings));
     }
@@ -269,12 +295,12 @@ pub fn lint_migrations(
 /// File-level rule findings (`history/non-linear`), with the file's `-- pgmig:nolint` honoured.
 fn file_findings(
     dir: &pgmig_migrate::Dir,
-    git: Option<&history::GitBase>,
+    base: Option<&history::Base>,
     statuses: Option<&[history::FileStatus]>,
     config: &LintConfig,
     rules: &[&dyn Rule],
 ) -> Result<Vec<Finding>> {
-    let Some(git) = git else { return Ok(Vec::new()) };
+    let Some(base) = base else { return Ok(Vec::new()) };
     let statuses = statuses.unwrap_or(&[]);
     let mut findings = Vec::new();
     for (file, status) in dir.files().iter().zip(statuses) {
@@ -287,7 +313,7 @@ fn file_findings(
             let ctx = FileContext {
                 file: &path,
                 pattern: effective.pattern,
-                git_base: Some(&git.reference),
+                git_base: Some(&base.reference),
                 git_edited: status.edited,
                 git_out_of_order_before: status.out_of_order_before.as_deref(),
             };

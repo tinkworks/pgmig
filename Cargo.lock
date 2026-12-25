@@ -720,6 +720,7 @@ dependencies = [
  "pgmig-conn",
  "pgmig-diff",
  "pgmig-inspect",
+ "pgmig-lint",
  "pgmig-migrate",
  "pgmig-model",
  "pgmig-plan",

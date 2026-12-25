@@ -79,6 +79,8 @@ pub use pgmig_diff::{
     resolve, suggest,
 };
 pub use pgmig_inspect::inspect;
+/// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
+pub use pgmig_lint as lint;
 /// What a database's history leaves to apply, lock keys and statement hashes.
 pub use pgmig_migrate::history;
 /// The revisions table in the target database.
