@@ -525,8 +525,6 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
     inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
-    // Said only of a schema with something to name, so that an empty one is the same on every server.
-    model.names_not_null &= !model.tables.is_empty();
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
     let bare: Vec<String> = model.schemas.keys().filter(|s| *s != "public" && !has_objects_in_schema(&model, s)).cloned().collect();

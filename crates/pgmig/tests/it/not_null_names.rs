@@ -261,3 +261,59 @@ fn a_migration_after_a_parents_rename_uses_the_partitions_new_names() {
         assert_eq!(names(&db, "g").1, ["c_id_not_null"]);
     }
 }
+
+/// Partitions with names of their own, by every way the copy of the current state has to make them.
+const OWN: &str = "CREATE TABLE p (id int, w int, x int) PARTITION BY RANGE (id);\n\
+                   CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (id);\n\
+                   CREATE TABLE g PARTITION OF c FOR VALUES FROM (1) TO (5);\n\
+                   CREATE TABLE h (id int, w int CONSTRAINT h_required NOT NULL, x int);\n";
+
+/// The rest of [`OWN`]: names on `c`, that its partition `g` has too and `h` has not. The two trade the server's.
+fn own_names(named: bool) -> &'static str {
+    if named {
+        "ALTER TABLE c ADD CONSTRAINT c_x_not_null NOT NULL w;\n\
+         ALTER TABLE c ADD CONSTRAINT x_required NOT NULL x;\n\
+         ALTER TABLE c ATTACH PARTITION h FOR VALUES FROM (5) TO (10);\n"
+    } else {
+        "ALTER TABLE c ALTER w SET NOT NULL;\nALTER TABLE c ALTER x SET NOT NULL;\n"
+    }
+}
+
+/// The copy of the current state has the names of a partition's own constraints, so a plan for another table
+/// says nothing of them, and `--verify` finds none left.
+#[test]
+fn a_partitions_own_names_survive_the_copy_of_the_current_state() {
+    let named = names(&TestDb::new(), "%").0;
+    let h = if named { OWN.to_owned() } else { OWN.replace("CREATE TABLE h (id int, w int CONSTRAINT h_required NOT NULL, x int);\n", "") };
+    // `h` needs the parent's `NOT NULL` on `x` to be attached.
+    let own = format!("{h}{}", if named { "ALTER TABLE h ALTER x SET NOT NULL;\n" } else { "" }) + own_names(named);
+    for (users, desired, expected) in [
+        (
+            "CREATE TABLE users (id int);",
+            "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);",
+            "ALTER TABLE public.users RENAME TO accounts",
+        ),
+        ("CREATE TABLE users (id int);", "CREATE TABLE users (id int, n int);", "ALTER TABLE public.users ADD COLUMN n integer"),
+    ] {
+        let db = target(&format!("{own}{users}"));
+        let before = names(&db, "%");
+        let (shadow, _keep) = shadow();
+        assert_eq!(save_and_apply(&db, &File::new(&format!("{own}{desired}")), &shadow), [expected]);
+        assert_eq!(names(&db, "%"), before);
+    }
+}
+
+/// The first plan into an empty database gives a partition's own constraint its name, with no second diff.
+#[test]
+fn a_partitions_own_name_is_in_the_first_plan() {
+    let db = TestDb::new();
+    let to = File::new(
+        "CREATE TABLE p (id int, w int) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c (id int, w int CONSTRAINT w_required NOT NULL);\n\
+         ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n",
+    );
+    let (shadow, _keep) = shadow();
+    save_and_apply(&db, &to, &shadow);
+    let (named, names) = names(&db, "c");
+    assert_eq!(names, if named { &["w_required"][..] } else { &[] });
+}

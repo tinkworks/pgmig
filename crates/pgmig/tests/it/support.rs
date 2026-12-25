@@ -9,6 +9,11 @@ pub fn postgres_dsn() -> Option<String> {
     std::env::var("PGMIG_TEST_DSN").ok().filter(|s| !s.is_empty())
 }
 
+/// What inspection says of a new database on this backend.
+pub fn new_database() -> pgmig::Model {
+    pgmig::inspect(&mut TestDb::new().connect()).expect("inspect")
+}
+
 /// Plan statements, or changes as skipped ones print, without the renames of `NOT NULL` constraints: whether
 /// they are there depends on the server's version. The corpus and `not_null_names` test them.
 pub fn without_not_null_names(lines: &[String]) -> Vec<&str> {

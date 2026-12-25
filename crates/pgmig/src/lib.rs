@@ -691,13 +691,10 @@ impl Options {
     /// [`filter_model`], then [`scope_model`] in schema mode. Applied to both sides of a diff.
     pub fn managed(&self, model: &Model) -> Model {
         let m = filter_model(&without_schema(model, &self.revisions_schema), &self.filter);
-        let mut m = match &self.schema {
+        match &self.schema {
             Some(s) => scope_model(&m, s),
             None => m,
-        };
-        // As inspection says it of a database that has only these.
-        m.names_not_null &= !m.tables.is_empty();
-        m
+        }
     }
 
     /// How printed plans name objects under these options.

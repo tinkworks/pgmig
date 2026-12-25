@@ -66,8 +66,7 @@ pub struct Model {
     pub procedures: BTreeMap<RoutineId, Routine>,
     /// The server names `NOT NULL` constraints (Postgres 18 and later, pgmem), so a column without a
     /// [`Column::not_null_name`] has the name the server gives by itself. When false, the names are not
-    /// known and are not compared; also false without tables. Absent from older JSON, and left out of it
-    /// when false.
+    /// known and are not compared. Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_not_null: bool,
 }

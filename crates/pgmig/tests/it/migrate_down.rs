@@ -12,7 +12,7 @@ use pgmig::{
 
 use pgmig::Conn;
 
-use crate::support::{TestDb, postgres_dsn};
+use crate::support::{TestDb, new_database, postgres_dsn};
 
 /// A shadow on the test backend; keep the database alive as long as the spec is used.
 fn shadow_spec() -> (ShadowSpec, Option<TestDb>) {
@@ -233,7 +233,7 @@ fn round_trip(case: &Case) {
             .down(DownTarget::Steps(1), |d| d.allow_irreversible = case.lossy)
             .unwrap_or_else(|e| panic!("{}: down to {n}: {e}", case.name));
         assert!(report.applied, "{}", case.name);
-        let expected = if n == 0 { Options::default().managed(&Model::empty_database()) } else { after[n - 1].clone() };
+        let expected = if n == 0 { Options::default().managed(&new_database()) } else { after[n - 1].clone() };
         if env.schema() != expected {
             let d = pgmig::diff(&env.schema(), &expected);
             panic!("{}: after down to {n} the schema differs from a database that stopped there: {d:?}", case.name);

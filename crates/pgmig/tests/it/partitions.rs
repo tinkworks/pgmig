@@ -3,7 +3,7 @@
 use pgmig::{Filter, Model, Options, apply, diff, filter_model, inspect, plan, schema_plan_clean};
 use pgmig_model::{ConstraintKind, PartitionOf, QualName};
 
-use crate::support::{TestDb, shadow, without_not_null_names};
+use crate::support::{TestDb, new_database, shadow, without_not_null_names};
 
 fn q(name: &str) -> QualName {
     QualName::new("public", name)
@@ -116,7 +116,7 @@ fn clean_drops_partitions_before_their_parents() {
     let c = schema_plan_clean(&db.conninfo, &Options::default()).expect("plan clean");
     assert_eq!(c.plan.statements, ["DROP TABLE public.t_1_a", "DROP TABLE public.t_1", "DROP TABLE public.t_2", "DROP TABLE public.t"]);
     apply(&db.conninfo, &c.plan).expect("apply");
-    assert_eq!(Options::default().managed(&inspect(&mut db.connect()).expect("inspect")), Model::empty_database());
+    assert_eq!(Options::default().managed(&inspect(&mut db.connect()).expect("inspect")), new_database());
 }
 
 /// The catalog marks what a partition has from its parent, so an index or unique
