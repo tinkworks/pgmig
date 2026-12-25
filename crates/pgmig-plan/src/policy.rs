@@ -20,9 +20,11 @@
 //!
 //! and, for what the graph does not record:
 //!
-//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition` and the
-//!   `drop_constraint` of its foreign keys that only cleared the way for the drop are skipped, so
-//!   a partition stays attached and the table keeps its foreign keys;
+//! - a table whose `drop_table` is skipped stays as it is: the `detach_partition`, the
+//!   `drop_constraint` of its foreign keys and the `drop_default` that only cleared the way for the
+//!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults.
+//!   Such a `drop_default` is skipped only with the table, not by its own kind: the default goes with
+//!   the table either way;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -81,18 +83,25 @@
 //! their table and columns or an enum value they hold. Rows that need other rows are not looked at: with `insert_rows` skipped, an
 //! update to a value only a skipped row has fails on its foreign key, and nothing is applied.
 //!
+//! A view, materialized view or routine dropped and created again only because it uses a sequence
+//! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
+//! dropped and created again for that, is not in the way of anything: it is changed in place
+//! ([`pgmig_diff::in_place`]), or left alone when it does not change itself. Otherwise each later run
+//! would drop and create it again, with its grants lost each time. One replaced only to use the new
+//! sequence of the name is left alone too, and one that changes can use the old one, which has the name.
+//!
 //! A skipped change leaves a difference between the database and the desired state, so every
 //! later diff finds it again and reports it as skipped again: with `drop_table` skipped, a table
 //! removed from the desired state stays in the database and in every report.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
 use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
-use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, statement};
+use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, object_deps, statement};
 
 /// A change the policy left out. Serialized as `{"kind", "object", "statement", "because"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,16 +139,46 @@ impl std::fmt::Display for Skipped {
 /// a change left out (see the module doc). Both keep the order of `changes`; statements are
 /// printed as `opts` says.
 pub fn skip(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions) -> (Vec<Change>, Vec<Skipped>) {
+    let mut changes = changes.to_vec();
     if kinds.is_empty() {
-        return (changes.to_vec(), Vec::new());
+        return (changes, Vec::new());
     }
+    loop {
+        let skipped = left_out(&changes, kinds, opts);
+        let needless = needless_recreations(&changes, &skipped);
+        if needless.is_empty() {
+            let mut kept = Vec::new();
+            let mut out = Vec::new();
+            for (change, skip) in changes.into_iter().zip(skipped) {
+                match skip {
+                    None => kept.push(change),
+                    Some(skip) => out.push(skip),
+                }
+            }
+            return (kept, out);
+        }
+        // Asked again, as a change in place can be of a skipped kind too. Each round has fewer
+        // recreations, so this ends.
+        changes = without_recreations(changes, needless);
+    }
+}
+
+/// For each of `changes`, how [`skip`] reports it when it is left out.
+fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions) -> Vec<Option<Skipped>> {
     let partitions = Partitions::of(changes);
     let continued = Continued::of(changes);
-    let deps: Vec<Deps> = changes.iter().map(|c| deps(c, &partitions, &continued)).collect();
+    let mut deps: Vec<Deps> = changes.iter().map(|c| deps(c, &partitions, &continued)).collect();
+    // The name of a sequence that goes on from one of the same name: with the new one skipped, the old
+    // one has it.
+    let named: BTreeSet<Object> = changes.iter().flat_map(sequence_drops).cloned().map(Object::Sequence).collect();
+    for (_, d) in changes.iter().zip(&mut deps).filter(|(c, _)| makes_view_or_routine(c)) {
+        d.requires.retain(|o| !named.contains(o));
+    }
     let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c)).then(|| statement(c, opts))).collect();
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
-    let mut skipped: Vec<Option<Option<Cause>>> = changes.iter().map(|c| kinds.contains(&c.kind()).then_some(None)).collect();
+    let mut skipped: Vec<Option<Option<Cause>>> =
+        changes.iter().map(|c| (kinds.contains(&c.kind()) && !clears_way(c, changes)).then_some(None)).collect();
     // A sequence Postgres drops with a column, a table or an identity is dropped all the same.
     if kinds.contains(&ChangeKind::DropSequence) {
         for (i, change) in changes.iter().enumerate() {
@@ -159,15 +198,125 @@ pub fn skip(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
             }
         }
     }
-    let mut kept = Vec::new();
+    let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
+        skip.map(|because| Skipped { kind: change.kind(), object: change.object(), statement, because })
+    };
+    changes.iter().zip(skipped).zip(statements).map(report).collect()
+}
+
+/// A view, materialized view or routine that is dropped and created again, or replaced, without need.
+struct Needless {
+    /// The indices of its drop and its create; both that of its replacement.
+    drop: usize,
+    create: usize,
+    /// What changes it in place.
+    in_place: Vec<Change>,
+}
+
+/// The recreations of `changes` that were only there for a sequence whose drop is `skipped`, or for
+/// one another (see the module doc).
+fn needless_recreations(changes: &[Change], skipped: &[Option<Skipped>]) -> Vec<Needless> {
+    // What was to go and stays.
+    let mut stays: BTreeSet<Object> = BTreeSet::new();
+    let mut goes: BTreeSet<Object> = BTreeSet::new();
+    for (change, skip) in changes.iter().zip(skipped) {
+        let sequences = sequence_drops(change).iter().cloned().map(Object::Sequence);
+        if skip.is_some() { stays.extend(sequences) } else { goes.extend(sequences) }
+    }
+    if stays.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for ((change, skip), statement) in changes.iter().zip(skipped).zip(statements) {
-        match skip {
-            None => kept.push(change.clone()),
-            Some(because) => out.push(Skipped { kind: change.kind(), object: change.object(), statement, because }),
+    // Those only replaced to use a new sequence.
+    for (i, change) in changes.iter().enumerate() {
+        let (from, to) = match change {
+            Change::ReplaceView { from, to } => (Change::DropView(from.clone()), Change::CreateView(to.clone())),
+            Change::ReplaceFunction { from, to } => (Change::DropFunction(from.clone()), Change::CreateFunction(to.clone())),
+            Change::ReplaceProcedure { from, to } => (Change::DropProcedure(from.clone()), Change::CreateProcedure(to.clone())),
+            _ => continue,
+        };
+        let used = object_deps(&from).releases;
+        let Some(mut in_place) = pgmig_diff::in_place(&from, &to) else { continue };
+        // Its comment is a change of its own already.
+        in_place.retain(|c| !matches!(c, Change::SetComment { .. }));
+        let same = in_place.iter().all(|c| matches!(c, Change::AlterViewOptions { .. }));
+        if same && used.iter().any(|o| stays.contains(o)) && !used.iter().any(|o| goes.contains(o)) {
+            out.push(Needless { drop: i, create: i, in_place });
         }
     }
-    (kept, out)
+    let kept: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_none()).collect();
+    let left: Vec<Change> = kept.iter().map(|&i| changes[i].clone()).collect();
+    let (partitions, continued) = (Partitions::of(&left), Continued::of(&left));
+    let deps: Vec<Deps> = left.iter().map(|c| deps(c, &partitions, &continued)).collect();
+    let mut recreations: Vec<(usize, usize, Vec<Change>)> = Vec::new();
+    for (d, drop) in left.iter().enumerate() {
+        if let Some((c, in_place)) = left.iter().enumerate().find_map(|(c, create)| Some((c, pgmig_diff::in_place(drop, create)?))) {
+            recreations.push((d, c, in_place));
+        }
+    }
+    let mut droppers: BTreeMap<&Object, BTreeSet<usize>> = BTreeMap::new();
+    for (i, d) in deps.iter().enumerate() {
+        d.drops.iter().for_each(|o| {
+            droppers.entry(o).or_default().insert(i);
+        });
+    }
+    loop {
+        let needless = recreations.iter().position(|(d, _, _)| {
+            let used = &deps[*d].releases;
+            let goes = |o: &Object| droppers.get(o).is_some_and(|by| by.iter().any(|i| i != d));
+            used.iter().any(|o| stays.contains(o)) && !used.iter().any(goes)
+        });
+        let Some(found) = needless else { return out };
+        let (d, c, in_place) = recreations.remove(found);
+        for o in &deps[d].drops {
+            if let Some(by) = droppers.get_mut(o) {
+                by.remove(&d);
+            }
+        }
+        stays.extend(deps[d].drops.iter().cloned());
+        out.push(Needless { drop: kept[d], create: kept[c], in_place });
+    }
+}
+
+/// `changes` with each of `needless` changed in place, where its drop was.
+fn without_recreations(changes: Vec<Change>, needless: Vec<Needless>) -> Vec<Change> {
+    let mut gone: BTreeSet<usize> = needless.iter().map(|n| n.create).collect();
+    for n in &needless {
+        gone.extend((0..changes.len()).filter(|&i| comes_with(&changes[i], &changes[n.drop])));
+    }
+    let mut in_place: BTreeMap<usize, Vec<Change>> = needless.into_iter().map(|n| (n.drop, n.in_place)).collect();
+    let mut out = Vec::new();
+    for (i, change) in changes.into_iter().enumerate() {
+        match in_place.remove(&i) {
+            Some(instead) => out.extend(instead),
+            None if gone.contains(&i) => {}
+            None => out.push(change),
+        }
+    }
+    out
+}
+
+/// Whether `c` is a comment or index of the object `drop` drops: made again with it.
+fn comes_with(c: &Change, drop: &Change) -> bool {
+    match (drop, c) {
+        (Change::DropView(v), Change::SetComment { target: CommentTarget::View(name), .. }) => v.name == *name,
+        (
+            Change::DropMaterializedView(m),
+            Change::SetComment { target: CommentTarget::MaterializedView(name) | CommentTarget::Index { table: name, .. }, .. }
+            | Change::CreateIndex { table: name, .. }
+            | Change::DropIndex { table: name, .. },
+        ) => m.name == *name,
+        (Change::DropFunction(r), Change::SetComment { target: CommentTarget::Function(id), .. })
+        | (Change::DropProcedure(r), Change::SetComment { target: CommentTarget::Procedure(id), .. }) => r.id() == *id,
+        _ => false,
+    }
+}
+
+/// Whether `c` drops a default of a table that `changes` drop: the default goes with the table
+/// whether or not `drop_default` is skipped, so it is not skipped by its kind, only with the table.
+fn clears_way(c: &Change, changes: &[Change]) -> bool {
+    matches!(c, Change::DropDefault { table, .. }
+        if changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *table)))
 }
 
 /// The sequences Postgres drops with `c` without a `DROP SEQUENCE`: those a dropped column or
@@ -178,6 +327,29 @@ fn implicit_sequence_drops(c: &Change) -> &[QualName] {
         Change::DropIdentity { sequence, .. } => std::slice::from_ref(sequence),
         _ => &[],
     }
+}
+
+/// The sequences `c` drops, with a `DROP SEQUENCE` or without.
+fn sequence_drops(c: &Change) -> &[QualName] {
+    match c {
+        Change::DropSequence(s) => std::slice::from_ref(&s.name),
+        _ => implicit_sequence_drops(c),
+    }
+}
+
+/// Whether `c` creates or replaces a view, materialized view or routine.
+fn makes_view_or_routine(c: &Change) -> bool {
+    use Change::*;
+    matches!(
+        c,
+        CreateView(_)
+            | ReplaceView { .. }
+            | CreateMaterializedView(_)
+            | CreateFunction(_)
+            | ReplaceFunction { .. }
+            | CreateProcedure(_)
+            | ReplaceProcedure { .. }
+    )
 }
 
 /// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`.
@@ -193,7 +365,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
     }
     match s {
         // A table not dropped: what only cleared the way for its drop waits with it.
-        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } if *table == kept.name) =>
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
         {
             return true;
         }
@@ -679,7 +851,7 @@ mod tests {
     fn a_type_change_using_a_cast_goes_with_its_default() {
         let t = QualName::new("public", "t");
         let changes = vec![
-            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "c".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
             Change::AlterColumnType {
                 table: t.clone(),
                 column: "c".into(),
@@ -752,7 +924,13 @@ mod tests {
             set_default("m", "'a'::public.mood"),
             set_default("other", "'a'::public.mood"),
             Change::AddConstraint { table: t.clone(), constraint: check },
-            Change::DropDefault { table: QualName::new("public", "u"), column: "m".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault {
+                table: QualName::new("public", "u"),
+                column: "m".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::RecreateEnum]), &PlanOptions::default());
         // The other table's and column's changes stay; the converted column's go with the recreate.
@@ -993,6 +1171,36 @@ mod tests {
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropView]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(skipped.len(), 2);
+    }
+
+    /// Neither half of a recreation is left without the change it makes way for, nor that change
+    /// without it.
+    #[test]
+    fn a_type_change_and_the_recreation_of_a_view_that_reads_the_column_are_skipped_together() {
+        let v = test_view("v", &[("t", &["id"])]);
+        let changes = vec![
+            Change::AlterColumnType {
+                table: QualName::new("public", "t"),
+                column: "id".into(),
+                type_name: "bigint".into(),
+                type_ref: None,
+                old_type_ref: None,
+                using: None,
+                collation: None,
+            },
+            Change::DropView(v.clone()),
+            Change::CreateView(v),
+        ];
+        let order = crate::plan(&changes).expect("plan").statements;
+        assert!(
+            order[0].starts_with("DROP VIEW") && order[1].starts_with("ALTER TABLE") && order[2].starts_with("CREATE VIEW"),
+            "{order:?}"
+        );
+        for kind in [ChangeKind::AlterColumnType, ChangeKind::DropView, ChangeKind::CreateView] {
+            let (kept, skipped) = skip(&changes, &kinds(&[kind]), &PlanOptions::default());
+            assert!(kept.is_empty(), "{kind}: {kept:?}");
+            assert_eq!(skipped.len(), 3, "{kind}");
+        }
     }
 
     #[test]

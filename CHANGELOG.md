@@ -19,6 +19,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   are `insert_rows`, `update_row` and `delete_rows`. Tables without a directive are not read. `--verify` of
   `schema apply` no longer runs `INSERT`, `UPDATE` and `DELETE` statements of the plan, since its copy has no
   rows. Library: `declared_data`, `reference_data_changes`, `pgmig_diff::rows`.
+- `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
+  `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
+  tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is
+  checked. Library: `migrate_rollout`, `api::migrate_rollout`, `Config::rollout` and the
+  `migrate_rollout` method of the C ABI.
+- Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
+  (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
+  artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
+  its `pgmig.sum` (and an artifact against its digests), and never written to disk; commands that write
+  to the directory refuse it. Library: the crate feature `remote` (off by default), `open_migrations`,
+  `Error::Remote`, `pgmig_migrate::Dir::in_memory` and `pgmig_lint::lint_migrations`; the new error code
+  is `remote`. A source that starts with `git+...://`, `http://`, `https://` or `oci://` was a path before.
 - `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
   database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
   `api::schema_stats` and the `schema_stats` method of the C ABI.
@@ -128,6 +140,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
+  when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
+  rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
+  dropped before the change and created again after it, in order, with its comment, options and indexes (#45).
+  A view or function that changes so that it no longer uses what is in the way is replaced in place first.
+  The same holds for a sequence that a table, view or other sequence replaces under its name. What uses a `serial`
+  column's sequence when the column becomes an identity, or back, is replaced in place (a materialized view is
+  created again).
+  What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
+  grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
+  policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its
@@ -149,8 +172,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   parentheses, `ORDER BY` and `LIMIT` of a `VALUES` list, the precision of `timestamp(0)`, `time(0)` and `interval(0)`,
   the `(p,s)` of a cast of an `ARRAY[...]`, the `::text` of a `ROW(...)`, which table the column of a `RIGHT
   JOIN ... USING` comes from, and the schema of a function where the current view calls the built-in one of that name.
-  There may be more; a Postgres shadow sees them all. A view that is now left alone no longer hides
-  #45: changing the type of a column it reads can fail when the plan runs, where dropping every view let it pass.
+  There may be more; a Postgres shadow sees them all.
 - Changing a `serial` column to an identity, or an identity to `serial`, restarted the numbers at 1, so
   the next insert repeated a key. The new sequence now goes on from the old one's position, read when
   the plan runs (#242). If the plan also changes the sequence's start, a position that the new start is already

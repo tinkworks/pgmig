@@ -45,6 +45,10 @@
 //! level's setting. Whether a configured name matches a rule is checked when linting runs
 //! (the catalogue lives in `pgmig-lint`), not here.
 //!
+//! `[[rollout.stages]]` (top level only; `--rollout` of `migrate apply`) lists the stages of a rollout
+//! in order: each a `name` and `envs`, the environments whose databases it migrates. An environment is
+//! in one stage at most and has a `url` of its own.
+//!
 //! Top-level keys apply everywhere; an `[env.<name>]` section overrides them key by key (an array
 //! replaces the one below it, it does not extend it). [`Config::resolve`] applies the precedence
 //! below the command line (`[env.<name>]` over top level); the caller puts its flags on top and
@@ -184,7 +188,7 @@ impl fmt::Debug for Settings {
             .field("exclude", &self.exclude)
             .field("schema", &self.schema)
             .field("format", &self.format)
-            .field("migrations_dir", &self.migrations_dir)
+            .field("migrations_dir", &self.migrations_dir.as_deref().map(redact_dir))
             .field("migrations_revisions_schema", &self.migrations_revisions_schema)
             .field("migrations_tx_mode", &self.migrations_tx_mode)
             .field("migrations_exec_order", &self.migrations_exec_order)
@@ -211,6 +215,16 @@ pub struct Config {
     pub path: PathBuf,
     pub top: Settings,
     pub envs: BTreeMap<String, Settings>,
+    /// `[[rollout.stages]]`, in order; empty when there is none.
+    pub rollout: Vec<RolloutStage>,
+}
+
+/// One `[[rollout.stages]]` entry: the environments whose databases are migrated before the next
+/// stage starts. Each is defined, has a `url` of its own and is in no other stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutStage {
+    pub name: String,
+    pub envs: Vec<String>,
 }
 
 /// One thing wrong with a file. `key` is the dotted path of the offending key, when there is one.
@@ -515,7 +529,7 @@ fn settings(table: &toml::Table, prefix: &str, problems: &mut Vec<Problem>) -> S
             },
             "lint" => s.lint_rules = lint_settings(value, &path, problems),
             "policy" => s.policy_rules = policy_settings(value, &path, problems),
-            "env" if prefix.is_empty() => {} // handled by the caller
+            "env" | "rollout" if prefix.is_empty() => {} // handled by the caller
             _ => problems.push(Problem::key(&path, unknown_key_message(prefix.is_empty()))),
         }
     }
@@ -797,6 +811,80 @@ fn resolve_policy(
     Some(out)
 }
 
+/// Parses `[rollout]`: only `stages` is known, an array of tables with `name` and `envs`.
+fn rollout_stages(value: &toml::Value, envs: &BTreeMap<String, Settings>, problems: &mut Vec<Problem>) -> Vec<RolloutStage> {
+    let toml::Value::Table(rollout) = value else {
+        problems.push(Problem::key("rollout", "expected a table"));
+        return Vec::new();
+    };
+    for key in rollout.keys().filter(|k| *k != "stages") {
+        problems.push(Problem::key(&join("rollout", key), "unknown key (expected `stages`)"));
+    }
+    let stages = match rollout.get("stages") {
+        Some(toml::Value::Array(stages)) if !stages.is_empty() => stages,
+        _ => {
+            problems.push(Problem::key("rollout.stages", "expected at least one stage ([[rollout.stages]])"));
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<RolloutStage> = Vec::with_capacity(stages.len());
+    for (i, stage) in stages.iter().enumerate() {
+        let path = format!("rollout.stages[{i}]");
+        let toml::Value::Table(stage) = stage else {
+            problems.push(Problem::key(&path, "expected a table of `name` and `envs`"));
+            continue;
+        };
+        for key in stage.keys().filter(|k| !matches!(k.as_str(), "name" | "envs")) {
+            problems.push(Problem::key(&format!("{path}.{}", key_segment(key)), "unknown key (expected `name` or `envs`)"));
+        }
+        let name = match stage.get("name") {
+            Some(toml::Value::String(name)) if !name.is_empty() => name.clone(),
+            _ => {
+                problems.push(Problem::key(&format!("{path}.name"), "expected a name for the stage"));
+                String::new()
+            }
+        };
+        if !name.is_empty() && out.iter().any(|s| s.name == name) {
+            problems.push(Problem::key(&format!("{path}.name"), format!("another stage is named `{name}`")));
+        }
+        let names = match stage.get("envs") {
+            Some(toml::Value::Array(names)) if !names.is_empty() => names.as_slice(),
+            _ => {
+                problems.push(Problem::key(&format!("{path}.envs"), "expected an array of at least one environment"));
+                &[]
+            }
+        };
+        let mut stage = RolloutStage { name, envs: Vec::with_capacity(names.len()) };
+        for (j, env) in names.iter().enumerate() {
+            match rollout_env(env, envs) {
+                Ok(env) if out.iter().chain([&stage]).any(|s| s.envs.contains(&env)) => {
+                    let message = format!("environment `{env}` is already in the rollout");
+                    problems.push(Problem::key(&format!("{path}.envs[{j}]"), message));
+                }
+                Ok(env) => stage.envs.push(env),
+                Err(message) => problems.push(Problem::key(&format!("{path}.envs[{j}]"), message)),
+            }
+        }
+        out.push(stage);
+    }
+    out
+}
+
+/// The environment `value` names, or why a rollout cannot use it.
+fn rollout_env(value: &toml::Value, envs: &BTreeMap<String, Settings>) -> Result<String, String> {
+    let toml::Value::String(name) = value else {
+        return Err("expected the name of an environment".to_owned());
+    };
+    let Some(settings) = envs.get(name) else {
+        return Err(format!("no environment `{name}`"));
+    };
+    // With the top level's `url`, a forgotten one would migrate some other database.
+    if settings.url.is_none() {
+        return Err(format!("environment `{name}` has no `url` of its own"));
+    }
+    Ok(name.clone())
+}
+
 /// The keys of `[migrations]`.
 const MIGRATIONS_KEYS: &[&str] =
     &["dir", "revisions_schema", "tx_mode", "exec_order", "lock_name", "lock_mode", "lock_timeout", "before_sql", "after_sql"];
@@ -879,7 +967,7 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
 fn unknown_key_message(top: bool) -> String {
     let mut keys: Vec<&str> = SETTING_KEYS.to_vec();
     if top {
-        keys.push("env");
+        keys.extend(["env", "rollout"]);
     }
     format!("unknown key (expected one of {})", keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", "))
 }
@@ -923,8 +1011,9 @@ impl Config {
             }
             Some(_) => problems.push(Problem::key("env", "expected a table of environments ([env.<name>])")),
         }
+        let rollout = table.get("rollout").map(|v| rollout_stages(v, &envs, &mut problems)).unwrap_or_default();
         problems.sort_by(|a, b| a.key.cmp(&b.key));
-        if problems.is_empty() { Ok(Config { path, top, envs }) } else { Err(ConfigError::Invalid { path, problems }) }
+        if problems.is_empty() { Ok(Config { path, top, envs, rollout }) } else { Err(ConfigError::Invalid { path, problems }) }
     }
 
     /// Reads and parses the file at `path`.
@@ -1153,7 +1242,23 @@ pub fn redact(target: &str) -> String {
 
 /// [`redact`] for a value of `from` or `to`: a command's arguments may be anything, so none is shown.
 fn redact_source(source: &str) -> String {
-    if source.starts_with("exec:") { "exec:***".to_owned() } else { redact(source) }
+    if source.starts_with("exec:") {
+        "exec:***".to_owned()
+    } else if ["git+", "http://", "https://", "oci://"].iter().any(|scheme| source.starts_with(scheme)) {
+        redact_dir(source)
+    } else {
+        redact(source)
+    }
+}
+
+/// A migration directory fit to print. In a remote one's URL a token can be the user or in the query, so
+/// everything up to the last `@` is hidden, and the query whole.
+fn redact_dir(dir: &str) -> String {
+    let Some((scheme, rest)) = dir.split_once("://") else { return dir.to_owned() };
+    let (user, rest) = rest.rsplit_once('@').map_or(("", rest), |(_, rest)| ("***@", rest));
+    let (url, fragment) = rest.find('#').map_or((rest, ""), |at| rest.split_at(at));
+    let (url, query) = url.split_once('?').map_or((url, ""), |(url, _)| (url, "?***"));
+    format!("{scheme}://{user}{url}{query}{fragment}")
 }
 
 fn redact_url(s: &str, start: usize) -> String {
@@ -1794,7 +1899,12 @@ skip = true
         assert_eq!(redact("host=db password='hunter2"), "***");
         let s = Settings {
             url: Some("host=h password=hunter2".into()),
-            to: Some(vec!["postgres://u:hunter2@h/d".into(), "exec:dump --password hunter2".into()]),
+            to: Some(vec![
+                "postgres://u:hunter2@h/d".into(),
+                "exec:dump --password hunter2".into(),
+                "https://hunter2@h/a.tgz?sig=hunter2#m".into(),
+            ]),
+            migrations_dir: Some("git+https://u:hunter2@h/r.git#v1:m".into()),
             ..Settings::default()
         };
         assert!(!format!("{s:?} {:?}", Vars::only([("PW".to_owned(), "hunter2".to_owned())].into())).contains("hunter2"));
@@ -1825,6 +1935,42 @@ skip = true
         assert!(matches!(Config::discover(Some(&dir.join("missing.toml")), &dir), Err(ConfigError::Io { .. })));
         std::fs::remove_file(&path).expect("rm");
         std::fs::remove_dir(&dir).expect("rmdir");
+    }
+
+    #[test]
+    fn rollout_stages_name_environments_with_a_url_of_their_own() {
+        let envs = "[env.a]\nurl = \"x\"\n[env.b]\nurl = \"y\"\n[env.none]\n";
+        let c = parse(&format!(
+            "url = \"top\"\n{envs}[[rollout.stages]]\nname = \"one\"\nenvs = [\"b\"]\n[[rollout.stages]]\nname = \"two\"\nenvs = [\"a\"]\n"
+        ));
+        let stage = |name: &str, env: &str| RolloutStage { name: name.to_owned(), envs: vec![env.to_owned()] };
+        assert_eq!(c.rollout, [stage("one", "b"), stage("two", "a")]);
+        assert!(parse(envs).rollout.is_empty());
+
+        let of = |stages: &str| problems(&format!("url = \"top\"\nrollout.stages = {stages}\n{envs}"));
+        assert_eq!(
+            of(r#"[1, { name = "s", envs = ["a", "a", "none", "x", 1] }, { name = "s", envs = ["a"], every = 1 }, { envs = [] }]"#),
+            [
+                "rollout.stages[0]: expected a table of `name` and `envs`",
+                "rollout.stages[1].envs[1]: environment `a` is already in the rollout",
+                "rollout.stages[1].envs[2]: environment `none` has no `url` of its own",
+                "rollout.stages[1].envs[3]: no environment `x`",
+                "rollout.stages[1].envs[4]: expected the name of an environment",
+                "rollout.stages[2].envs[0]: environment `a` is already in the rollout",
+                "rollout.stages[2].every: unknown key (expected `name` or `envs`)",
+                "rollout.stages[2].name: another stage is named `s`",
+                "rollout.stages[3].envs: expected an array of at least one environment",
+                "rollout.stages[3].name: expected a name for the stage",
+            ]
+        );
+        assert_eq!(of("[]"), ["rollout.stages: expected at least one stage ([[rollout.stages]])"]);
+        assert_eq!(problems("rollout = 1"), ["rollout: expected a table"]);
+        assert_eq!(
+            problems("[rollout]\nstage = 1"),
+            ["rollout.stage: unknown key (expected `stages`)", "rollout.stages: expected at least one stage ([[rollout.stages]])"]
+        );
+        // Only at the top level.
+        assert!(problems("[env.a.rollout]\n")[0].starts_with("env.a.rollout: unknown key"));
     }
 
     #[test]

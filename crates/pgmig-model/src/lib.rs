@@ -286,9 +286,13 @@ pub struct Routine {
     /// `obj_description` of the routine.
     pub comment: Option<String>,
     /// The modeled objects the routine references in its signature (argument and result types, and
-    /// `pg_depend` entries), by name. Used to order plan statements; not compared by the diff or
-    /// the fingerprint.
+    /// `pg_depend` entries: a SQL-standard body's relations, with their columns), by name. Used to
+    /// order plan statements; not compared by the diff or the fingerprint.
     pub dependencies: Vec<Dependency>,
+    /// The functions and procedures a SQL-standard body (or an argument default) calls, from
+    /// `pg_depend`, as for [`View::routine_dependencies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routine_dependencies: Vec<RoutineId>,
 }
 
 impl Routine {
@@ -1934,6 +1938,7 @@ mod tests {
             sql_body: false,
             comment: Some("a function".into()),
             dependencies: vec![Dependency { name: QualName::new("public", "t"), columns: vec![] }],
+            routine_dependencies: vec![],
         };
         let overload = Routine {
             name: QualName::new("public", "f"),
@@ -1961,6 +1966,7 @@ mod tests {
             sql_body: true,
             comment: None,
             dependencies: vec![],
+            routine_dependencies: vec![RoutineId::new(QualName::new("public", "fn"), vec!["integer".into()])],
         };
         let mut m = Model::empty_database();
         m.functions.insert(function.clone().id(), function.clone());

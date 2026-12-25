@@ -200,6 +200,11 @@
 //! [`PlanOptions::matview_no_data`] is set, and `WITH DATA` otherwise. Comments wait for the
 //! view or materialized view to exist.
 //!
+//! A view, materialized view or routine in the way of another change (a column type change, a
+//! recreated enum) is a drop and a create in the changes (see `pgmig_diff`, "Dependent objects").
+//! The drop runs before that change and the create after it ([`graph::Object::OldColumn`],
+//! [`graph::Object::NewColumn`]).
+//!
 //! # Functions and procedures
 //!
 //! Functions and procedures are created after the schemas and user-defined types their signatures
@@ -622,7 +627,8 @@ impl<'a> Continued<'a> {
     }
 
     /// Orders the statements of [`Continued::steps`]: the step that renames the old sequence frees
-    /// its name, and the drop of the old sequence comes after it.
+    /// its name, and the drop of the old sequence comes after it. A replaced view or routine can stop
+    /// using the old sequence under either name, so it only goes before that drop.
     fn deps(&self, change: &Change, d: &mut Deps) {
         let sequence = |name: &QualName| Object::Sequence(name.clone());
         match change {
@@ -646,6 +652,15 @@ impl<'a> Continued<'a> {
             Change::DropSequence(Sequence { name, .. }) | Change::DropIdentity { sequence: name, .. } => {
                 if let Some(old) = self.renamed.get(name) {
                     d.drops = vec![sequence(old)];
+                }
+            }
+            Change::ReplaceView { .. } | Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => {
+                for o in &mut d.releases {
+                    if let Object::Sequence(name) = o
+                        && let Some(old) = self.renamed.get(name)
+                    {
+                        *o = sequence(old);
+                    }
                 }
             }
             _ => {}
@@ -1062,14 +1077,40 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 }
 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
-    let nodes: Vec<Node> = changes
+    let mut nodes: Vec<Node> = changes
         .iter()
         .map(|c| Node { phase: phase(c, &tables.partitions), deps: deps(c, &tables.partitions, &tables.continued) })
         .collect();
-    match graph::sort(&nodes) {
-        Ok(order) => Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
-        Err(graph::Cycle(steps)) => Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect())),
+    loop {
+        match graph::sort(&nodes) {
+            Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
+            Err(graph::Cycle(steps)) => {
+                if !release_generated(changes, &mut nodes, &steps) {
+                    return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
+                }
+            }
+        }
     }
+}
+
+/// Lets a function go before a dropped table whose generated column calls it, when the table going
+/// first is part of `cycle`. Only `CASCADE` can drop them in that order, but the expression cannot be
+/// dropped by itself, as a default is (see `pgmig_diff`, "Dependent objects"). Whether it changed
+/// `nodes`: each time it takes away a release, so sorting again comes to an end.
+fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&table, &function) in cycle.iter().zip(next) {
+        let Change::DropTable { table: t, .. } = changes[table] else { continue };
+        let (Change::DropFunction(f) | Change::DropProcedure(f)) = changes[function] else { continue };
+        let id = f.id();
+        if t.columns.iter().any(|c| c.generated.is_some() && c.default_functions.contains(&id)) {
+            let releases = &mut nodes[table].deps.releases;
+            let before = releases.len();
+            releases.retain(|o| *o != Object::Routine(id.clone()));
+            return releases.len() < before;
+        }
+    }
+    false
 }
 
 /// Whether `change` is one the planner refuses ([`Error::Unsupported`]): it has no statement.
@@ -1484,10 +1525,14 @@ fn object_deps(change: &Change) -> Deps {
         Change::RecreateEnum { name, columns, constraints, indexes, .. } => {
             let mut alters = Vec::new();
             let mut requires = vec![Object::Schema(name.schema.clone())];
+            let mut creates = vec![Object::Type(name.clone()), Object::NewValues(name.clone())];
+            let mut drops = vec![Object::Type(name.clone()), Object::OldValues(name.clone())];
             for col in columns {
                 alters.push(column(&col.table, &col.column));
                 alters.push(Object::ColumnType(col.table.clone(), col.column.clone()));
                 requires.push(in_table(&col.table));
+                creates.push(Object::NewColumn(col.table.clone(), col.column.clone()));
+                drops.push(Object::OldColumn(col.table.clone(), col.column.clone()));
             }
             for c in constraints {
                 alters.push(constraint(&c.table, &c.constraint.name));
@@ -1497,13 +1542,7 @@ fn object_deps(change: &Change) -> Deps {
                 alters.push(index_object(&i.table, &i.index.name));
                 requires.push(in_table(&i.table));
             }
-            Deps {
-                creates: vec![Object::Type(name.clone()), Object::NewValues(name.clone())],
-                drops: vec![Object::Type(name.clone()), Object::OldValues(name.clone())],
-                alters,
-                requires,
-                ..Deps::default()
-            }
+            Deps { creates, drops, alters, requires, ..Deps::default() }
         }
         Change::UnsupportedEnumChange { .. }
         | Change::UnsupportedDomainChange { .. }
@@ -1593,9 +1632,13 @@ fn object_deps(change: &Change) -> Deps {
             // Postgres refuses the change while a table column uses the composite type, directly
             // or through what holds it: the uses that end go first, the ones that start after.
             let held = std::iter::once(composite).chain(holders);
+            let mut creates: Vec<Object> = held.clone().map(|t| Object::NewValues(t.clone())).collect();
+            creates.push(Object::NewColumn(composite.clone(), attribute.clone()));
+            let mut drops: Vec<Object> = held.map(|t| Object::OldValues(t.clone())).collect();
+            drops.push(Object::OldColumn(composite.clone(), attribute.clone()));
             Deps {
-                creates: held.clone().map(|t| Object::NewValues(t.clone())).collect(),
-                drops: held.map(|t| Object::OldValues(t.clone())).collect(),
+                creates,
+                drops,
                 alters: vec![Object::Type(composite.clone()), column(composite, attribute)],
                 requires,
                 releases,
@@ -1631,7 +1674,14 @@ fn object_deps(change: &Change) -> Deps {
                 releases.extend(types([old_type_ref]));
                 releases.extend(old_values([old_type_ref]));
             }
-            Deps { alters: vec![column(table, c), Object::ColumnType(table.clone(), c.clone())], requires, releases, ..Deps::default() }
+            Deps {
+                creates: vec![Object::NewColumn(table.clone(), c.clone())],
+                drops: vec![Object::OldColumn(table.clone(), c.clone())],
+                alters: vec![column(table, c), Object::ColumnType(table.clone(), c.clone())],
+                requires,
+                releases,
+                ..Deps::default()
+            }
         }
         Change::AddConstraint { table, constraint: c } => {
             let columns: Vec<Object> = c.columns.iter().map(|col| column(table, col)).collect();
@@ -1757,10 +1807,10 @@ fn object_deps(change: &Change) -> Deps {
             releases: sequences(old_sequences.iter().filter(|s| !used.contains(s))),
             ..Deps::default()
         },
-        Change::DropDefault { table, column: c, sequences: used, ancestors } => Deps {
+        Change::DropDefault { table, column: c, sequences: used, functions, ancestors } => Deps {
             alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
-            releases: sequences(used),
+            releases: [sequences(used), routine_objects(functions)].concat(),
             ..Deps::default()
         },
         Change::SetNotNull { table, column: c, ancestors } | Change::DropNotNull { table, column: c, ancestors } => Deps {
@@ -1814,12 +1864,17 @@ fn routine_requires(routine: &Routine) -> Vec<Object> {
     out.extend(types(routine.args.iter().map(|a| &a.type_ref)));
     out.extend(types([&routine.result_ref]));
     out.extend(dependency_objects(&routine.dependencies));
+    out.extend(new_columns(&routine.dependencies));
+    out.extend(routine_objects(&routine.routine_dependencies));
     out
 }
 
-/// What a routine releases when it stops existing: the same as what it requires.
+/// What a routine releases when it stops existing: what it requires, as it was.
 fn routine_releases(routine: &Routine) -> Vec<Object> {
-    routine_requires(routine)
+    let mut out = routine_requires(routine);
+    out.retain(|o| !matches!(o, Object::NewColumn(..)));
+    out.extend(old_columns(&routine.dependencies));
+    out
 }
 
 fn routine_create_deps(r: &Routine) -> Deps {
@@ -1831,7 +1886,31 @@ fn routine_drop_deps(r: &Routine) -> Deps {
 }
 
 fn routine_replace_deps(from: &Routine, to: &Routine) -> Deps {
-    Deps { alters: vec![Object::Routine(to.id())], requires: routine_requires(to), releases: routine_releases(from), ..Deps::default() }
+    let requires = routine_requires(to);
+    let releases = released_by_replace(routine_releases(from), &requires);
+    Deps { alters: vec![Object::Routine(to.id())], requires, releases, ..Deps::default() }
+}
+
+/// What a replaced view or routine `releases`, without the old side of what it `requires` the new
+/// side of. One in the way of a change is dropped and created again instead (`pgmig_diff`,
+/// "Dependent objects"), so one that is replaced only has to follow the change.
+fn released_by_replace(mut releases: Vec<Object>, requires: &[Object]) -> Vec<Object> {
+    releases.retain(|o| match o {
+        Object::OldValues(t) => !requires.contains(&Object::NewValues(t.clone())),
+        Object::OldColumn(t, c) => !requires.contains(&Object::NewColumn(t.clone(), c.clone())),
+        _ => true,
+    });
+    releases
+}
+
+/// The columns of `dependencies` before a change of their type.
+fn old_columns(dependencies: &[Dependency]) -> impl Iterator<Item = Object> {
+    dependencies.iter().flat_map(|d| d.columns.iter().map(|c| Object::OldColumn(d.name.clone(), c.clone())))
+}
+
+/// The columns of `dependencies` after a change of their type.
+fn new_columns(dependencies: &[Dependency]) -> impl Iterator<Item = Object> {
+    dependencies.iter().flat_map(|d| d.columns.iter().map(|c| Object::NewColumn(d.name.clone(), c.clone())))
 }
 
 /// The column objects of a view or materialized view.
@@ -1873,6 +1952,7 @@ fn view_requires(
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
     out.extend(casts.into_iter().map(Object::NewValues));
+    out.extend(new_columns(dependencies));
     out
 }
 
@@ -1891,6 +1971,7 @@ fn view_releases(
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
     out.extend(casts.into_iter().map(Object::OldValues));
+    out.extend(old_columns(dependencies));
     out
 }
 
@@ -1914,6 +1995,7 @@ fn view_replace_deps(from: &View, to: &View) -> Deps {
     let creates = view_column_objects(&to.name, &to.columns);
     let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies, &to.routine_dependencies);
     let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies, &from.routine_dependencies);
+    let releases = released_by_replace(releases, &requires);
     Deps { creates, alters: vec![Object::View(to.name.clone())], requires, releases, ..Deps::default() }
 }
 
@@ -2537,7 +2619,13 @@ fn recreate_steps(change: &Change, opts: &PlanOptions) -> Vec<Step> {
         let column = quote_ident(&col.column);
         if col.default.is_some() {
             out.push(Step::of(
-                &Change::DropDefault { table: col.table.clone(), column: col.column.clone(), sequences: vec![], ancestors: vec![] },
+                &Change::DropDefault {
+                    table: col.table.clone(),
+                    column: col.column.clone(),
+                    sequences: vec![],
+                    functions: vec![],
+                    ancestors: vec![],
+                },
                 opts,
             ));
         }
@@ -3244,7 +3332,7 @@ mod tests {
 
                 collation: None,
             },
-            Change::DropDefault { table: t, column: "n".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t, column: "n".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -3263,7 +3351,7 @@ mod tests {
             Change::DropSchema("old".into()),
             Change::SetNotNull { table: t.clone(), column: "a".into(), ancestors: vec![] },
             Change::CreateTable(table("public", "b", vec![])),
-            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "a".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
             Change::CreateTable(table("public", "a", vec![])),
             Change::CreateSchema("new".into()),
         ];
@@ -3711,7 +3799,7 @@ mod tests {
         let changes = [
             Change::AddIdentity { table: t.clone(), column: "id".into(), type_name: "integer".into(), identity, continues: None },
             Change::DropSequence(sequence("t_id_seq", "integer", opts("integer", 1))),
-            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], ancestors: vec![] },
+            Change::DropDefault { table: t.clone(), column: "id".into(), sequences: vec![seq], functions: vec![], ancestors: vec![] },
         ];
         assert_eq!(
             sql(&changes),
@@ -5357,7 +5445,13 @@ mod tests {
                 ancestors: vec![p.clone()],
                 functions: Vec::new(),
             },
-            Change::DropDefault { table: c.clone(), column: "v".into(), sequences: vec![], ancestors: vec![p1.clone(), p.clone()] },
+            Change::DropDefault {
+                table: c.clone(),
+                column: "v".into(),
+                sequences: vec![],
+                functions: vec![],
+                ancestors: vec![p1.clone(), p.clone()],
+            },
             Change::SetNotNull { table: c.clone(), column: "w".into(), ancestors: vec![p1.clone(), p.clone()] },
             Change::CreateSequence(sequence("s", "bigint", SequenceOptions::defaults("bigint", 1).expect("options"))),
         ];

@@ -15,7 +15,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables.
+//! joins, so the graph never sees a cycle between tables. The planner breaks one kind before giving
+//! up (`release_generated`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -43,6 +44,13 @@ pub enum Object {
     /// over the column (on either side) alter it, so those keys go before the change and come
     /// back after, without being ordered against the column's other constraints.
     ColumnType(QualName, String),
+    /// A column (or composite type attribute) as it is before its type changes: the change drops it,
+    /// and a view or routine that uses the column and goes before the change releases it. Postgres
+    /// refuses the change while one uses the column. Nothing creates it.
+    OldColumn(QualName, String),
+    /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
+    /// using the column requires it, so it is created after the change. Nothing drops it.
+    NewColumn(QualName, String),
     /// A sequence, standalone or (by its implicit name) an identity column's.
     Sequence(QualName),
     /// A table constraint by its table and name. A foreign key requires the constraint whose

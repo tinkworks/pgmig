@@ -29,6 +29,7 @@
  *     migrate_status      migrate_set         migrate_down
  *     drift_check         config_validate     check_policy
  *     schema_fmt          schema_stats        schema_diagram
+ *     migrate_rollout
  *
  * Ownership: every `char*` returned by `pgmig_call` is owned by the caller
  * and must be released exactly once with `pgmig_free`. `pgmig_free(NULL)`

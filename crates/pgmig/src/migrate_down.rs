@@ -256,7 +256,7 @@ impl MigrateDown {
 /// `migrate down`: undo the newest migrations of the database at `target` as `down.to` says, for the
 /// objects `opts` manages. See the module docs.
 pub fn migrate_down(target: &str, dir: &Path, shadow: &ShadowSpec, opts: &Options, down: &DownOptions) -> Result<MigrateDown> {
-    let d = MigrationDir::open(dir)?;
+    let d = crate::open_migrations(dir)?;
     let mut conn = Conn::connect(target)?;
     down_on_conn(&mut conn, &d, shadow, opts, down)
 }

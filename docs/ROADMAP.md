@@ -79,7 +79,7 @@ plans are verified against real Postgres with the lock table test.
 
 - Python (PyO3) and TypeScript (napi-rs) packages. (LIB-3, LIB-4)
 - Reference data sync (done, SRC-12), schema statistics (done, INS-7), ER diagrams (done, INS-8). (SRC-12, INS-7, INS-8)
-- Remote migration directories, multi-database fan-out, drift webhook. (MIG-20, MIG-21, DRF-4)
+- Remote migration directories, multi-database fan-out (done, MIG-21), drift webhook. (MIG-20, MIG-21, DRF-4)
 
 ## M8: Long tail
 

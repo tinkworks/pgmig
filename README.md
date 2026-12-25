@@ -360,6 +360,13 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   first apply a desired state that keeps the value and gives no row it, then remove the value.
 - Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
   constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
+  If the plan also drops a column of the partitioned table while it attaches, detaches or drops a partition, it can end in
+  a cycle: change the rows on their own. So too when a partition is detached: rows declared in it are taken as still there,
+  and only the next diff inserts them again.
+- Rows are matched by the key as the database prints it now. Change the type of a key column in one step and the rows in
+  another: a value that prints differently in the new type (`1` and `1.00`) looks like another row.
+- The rows must be the same on each load. Only defaults are checked: a call such as `gen_random_uuid()` in the `INSERT`
+  itself is not seen, and makes other rows every time.
 - A sequence is not moved: when rows are declared with values for a `serial` or identity column, the
   application's next insert may take the same value. Leave the column out and use another key.
 - `--skip insert_rows`, `--skip update_row` and `--skip delete_rows` leave those changes out.
@@ -494,6 +501,51 @@ A failure prints the usual error object (`code` `migration`, `message`, `sqlstat
 | `checkpoint` | The checkpoint this new database started from, with the fields of `files[]`; else null. It is not in `files[]` or `applied`; its statements are in `statements`. |
 | `checkpoint_skipped` | Why the newest checkpoint was not used on this new database; else null. |
 
+### `migrate apply --rollout`
+
+`pgmig migrate apply --rollout` applies the migrations to many databases, in stages. A stage is a list
+of environments in `pgmig.toml`:
+
+```toml
+[migrations]
+dir = "migrations"
+
+[env.staging]
+url = "${STAGING_URL}"
+[env.eu]
+url = "${EU_URL}"
+[env.us]
+url = "${US_URL}"
+
+[[rollout.stages]]
+name = "canary"
+envs = ["staging"]
+
+[[rollout.stages]]
+name = "production"
+envs = ["eu", "us"]
+```
+
+Stages run in order, and the databases of a stage one after another. Every database of a stage is
+tried, also after one failed; when any failed, the later stages do not run and the exit status is 1.
+What was applied stays applied: after a fix, run the same command again, and it finds nothing to do in
+the databases that are done. Every environment's settings are read before the first database is
+touched, so an undefined variable in the last stage stops the rollout at once. An environment is in one
+stage at most and needs a `url` of its own (the top level's would be some other database). Its other
+settings apply as with `--env`, and the flags of `migrate apply` hold for every database; `--url` and
+`--env` are refused. With `--dry-run` every stage is checked, also after a failure. A migration directory is
+read once for the whole rollout, so a remote one that changes meanwhile is the same for every database.
+
+For tenants in schemas of one database, give each its own environment, with the schema in the `url`
+(`options=-csearch_path%3Dtenant_a`) and a `migrations.revisions_schema` of its own.
+The schemas must exist, and a new tenant's first run needs `--allow-dirty`: the database already holds the
+other tenants' objects.
+
+`--format json` prints `succeeded` and `stages[]`: `name`, `status` (`succeeded`, `failed` or `not_run`)
+and `databases[]` with `name`, `target` (the password as `***`), `report` (as above) or `error` (the
+usual error object); both are null for a database that was not run. Library: `migrate_rollout`,
+`api::migrate_rollout`.
+
 ### `migrate checkpoint`
 
 `pgmig migrate checkpoint [VERSION] --dir migrations/` writes the full schema the migrations make up
@@ -538,6 +590,41 @@ to do that, a checkpoint at the version before it still works.
 
 Library: `pgmig::migrate_checkpoint`, `ApplyOptions::checkpoints`, `api::migrate_checkpoint`; embedded
 migrations include a checkpoint like any other file.
+
+### Remote migration directories
+
+Wherever a migration directory is read (`--dir`, `[migrations] dir`, or a state such as `--to`), it can
+be a URL. `migrate apply`, `status`, `set`, `down`, `ls`, `show`, `validate` and `lint`, and `drift
+check`, then run without a checkout:
+
+| from | written as |
+|---|---|
+| a git branch, tag or full commit id | `git+https://github.com/acme/app.git#v1.4.0:db/migrations` |
+| a tar archive, plain or gzipped | `https://example.com/app-1.4.0.tar.gz#app-1.4.0/db/migrations` |
+| an OCI artifact | `oci://ghcr.io/acme/app-migrations:1.4.0` or `oci://...@sha256:<digest>` |
+
+After `#` comes the directory inside, the root when left out; for git the ref comes first (`#main`,
+`#main:db/migrations`, `#:db/migrations` for the default branch). A tag or branch can move between two
+commands: name a commit or a digest to run exactly what you reviewed.
+
+- The directory is fetched once per command and kept in memory. It is checked against its `pgmig.sum` as
+  a directory on disk is. One without any migrations is an error.
+- Commands that write to the directory (`migrate new`, `diff`, `hash`, ...) refuse a remote one, and
+  `migrate lint --git-base` needs one on disk.
+- Git runs the `git` program, so its credential helpers and ssh keys work (`git+ssh://git@host/repo.git`,
+  `git+file:///path`); it never prompts. Files are read as committed, without line-ending conversion.
+- An archive's URL can hold `user:password@` (percent-encoded: `/` is `%2F`), sent to that host only. pgmig prints URLs
+  without the user, the password and the query.
+- An OCI artifact's layers are archives, or single files named by their
+  `org.opencontainers.image.title`, as `oras push` makes them. A private registry uses the login in the
+  Docker config file (`auths` in `$DOCKER_CONFIG/config.json`, by default `~/.docker/config.json`);
+  credential helpers are not run.
+- Plain `http` is refused except to this machine. `HTTPS_PROXY` and `NO_PROXY` are honoured, and
+  `SSL_CERT_FILE` names a PEM file of root certificates to trust instead of the bundled ones.
+
+A failure to fetch has error code `remote`. Library: these are paths like any other with the crate
+feature `remote` (off by default; the CLI and the C ABI have it), and `pgmig::open_migrations` opens
+one.
 
 ### Migration directory layouts and `migrate import`
 

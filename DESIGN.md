@@ -284,6 +284,16 @@ newest file's plus one when the clock does not give a greater one, and the name 
 A directory holding `pgmig.sum` is also a state wherever one is accepted (`--from`, `--to`,
 `SOURCE`): it is checked against the sum file and replayed in version order.
 
+A remote directory (`git+<url>#<ref>:<dir>`, `https://<archive>#<dir>`, `oci://<name>#<dir>`) is
+fetched once per command into memory, where it is the same type as migrations embedded in a binary:
+one place opens every directory, and nothing after it knows the difference. Nothing is unpacked to
+disk, so an archive's paths cannot escape. Git goes through the `git` program, for its credential
+helpers and ssh keys, and reads blobs without line-ending conversion; the rest is HTTPS on the TLS stack
+pgmig already has. Plain `http` is refused but to this machine, since what is fetched runs on a
+database, and OCI content is checked against its digests. A remote directory without migrations and
+without a sum file is an error, not an empty state. The crate feature `remote` keeps the HTTP client
+out of library builds that do not ask for it.
+
 ### Sum file
 
 ```
@@ -610,6 +620,12 @@ Only the top level and the selected environment are interpolated, so another env
 variables need not be set. Errors name keys and variables, never values (URLs hold passwords).
 The file is `--config <path>`, or `pgmig.toml` in the current directory; parent directories are not
 searched. `pgmig config validate` checks it.
+
+`[[rollout.stages]]` lists the stages of `migrate apply --rollout`: each a `name` and `envs`. Stages name
+environments rather than URLs, so that each database keeps its own settings and a name to report. An
+environment there must set its own `url`: with the top level's, a forgotten one would migrate some other
+database. A failing stage is finished before the rollout stops, so that one run shows every database
+with the problem; put databases that must not be tried after a failure in a later stage.
 
 Later sections, rejected as unknown keys until they exist:
 

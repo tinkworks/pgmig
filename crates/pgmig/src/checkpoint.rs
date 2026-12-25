@@ -61,6 +61,7 @@ pub struct MigrateCheckpoint {
 /// The directory must match its sum file, and the checkpoint must make what the migrations make (see
 /// the module docs); otherwise nothing is written. An existing checkpoint is never replaced.
 pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec) -> Result<MigrateCheckpoint> {
+    crate::remote::on_disk(dir, "migrate checkpoint")?;
     // Held until the sum file is written.
     let _lock = if dir.is_dir() { Some(pgmig_migrate::DirLock::acquire(dir)?) } else { None };
     let d = crate::open_checked(dir)?;

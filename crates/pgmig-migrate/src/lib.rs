@@ -267,7 +267,13 @@ impl Dir {
     /// The path is empty, so a file is named by itself (`1_a.sql`) and the sum file as
     /// [`SUM_FILE`] in errors and reports.
     pub fn embedded(files: Vec<File>, sum: Option<SumFile>) -> Result<Dir> {
-        let mut dir = Dir::from_files(Path::new(""), files)?;
+        Dir::in_memory(Path::new(""), files, sum)
+    }
+
+    /// [`Dir::embedded`] with a name: `path`, which need not exist, stands for the directory in
+    /// errors and reports (where the files were downloaded from, say).
+    pub fn in_memory(path: &Path, files: Vec<File>, sum: Option<SumFile>) -> Result<Dir> {
+        let mut dir = Dir::from_files(path, files)?;
         dir.sum_source = SumSource::Memory(sum);
         Ok(dir)
     }
