@@ -668,32 +668,37 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             let object = format!("{} statement {}", f.name, i + 1);
             for effect in classify(&s.sql) {
                 match effect {
+                    // It names words of the statement.
+                    Effect::Unmodelled(_) if s.is_sensitive() => {
+                        unmodelled.push(Unmodelled { object: object.clone(), detail: format!("`{}` is not modelled", s.shown()) })
+                    }
                     Effect::Lossy { kind, detail } => from_statements.push(Irreversible {
                         kind: kind.into(),
                         object: object.clone(),
-                        detail: format!("`{}` {detail}", excerpt(&s.sql)),
+                        detail: format!("`{}` {detail}", excerpt(s.shown())),
                     }),
                     Effect::Repeat { kind, key, detail } => repeats.entry(key).or_default().push(Irreversible {
                         kind: kind.into(),
                         object: object.clone(),
-                        detail: format!("`{}` is {detail}", excerpt(&s.sql)),
+                        detail: format!("`{}` is {detail}", excerpt(s.shown())),
                     }),
                     Effect::CommentOnColumn(relation) => {
                         // The model holds the comments of the columns of tables and composite types only.
                         let known =
                             |m: &Model| m.tables.keys().any(|n| n.name == relation) || m.composites.keys().any(|n| n.name == relation);
                         if !(known(wanted) || known(live)) {
+                            let relation = if s.is_sensitive() { "a relation".to_owned() } else { format!("{relation:?}") };
                             unmodelled.push(Unmodelled {
                                 object: object.clone(),
                                 detail: format!(
-                                    "`{}`: a comment on a column of {relation:?}, which is no table pgmig knows, is not modelled",
-                                    excerpt(&s.sql)
+                                    "`{}`: a comment on a column of {relation}, which is no table pgmig knows, is not modelled",
+                                    excerpt(s.shown())
                                 ),
                             });
                         }
                     }
                     Effect::Unmodelled(what) => unmodelled
-                        .push(Unmodelled { object: object.clone(), detail: format!("`{}`: {what} is not modelled", excerpt(&s.sql)) }),
+                        .push(Unmodelled { object: object.clone(), detail: format!("`{}`: {what} is not modelled", excerpt(s.shown())) }),
                 }
             }
         }

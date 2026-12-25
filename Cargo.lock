@@ -651,6 +651,7 @@ dependencies = [
 name = "pgmig"
 version = "0.2.2"
 dependencies = [
+ "log",
  "pgmem",
  "pgmig-config",
  "pgmig-conn",
@@ -694,6 +695,7 @@ dependencies = [
 name = "pgmig-conn"
 version = "0.2.2"
 dependencies = [
+ "log",
  "postgres",
  "rustls",
  "thiserror",
