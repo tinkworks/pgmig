@@ -881,6 +881,8 @@ pub enum ErrorCode {
     Editor,
     /// A command source could not be run, failed, or printed no SQL.
     Command,
+    /// A remote migration directory could not be fetched, or holds no migrations.
+    Remote,
     /// `migrate apply` onto a database without history that already holds objects, without
     /// `--baseline` or `--allow-dirty`.
     DirtyDatabase,
@@ -966,6 +968,7 @@ impl ErrorCode {
             ErrorCode::CheckpointCovers => "checkpoint_covers",
             ErrorCode::Editor => "editor",
             ErrorCode::Command => "command",
+            ErrorCode::Remote => "remote",
             ErrorCode::DirtyDatabase => "dirty_database",
             ErrorCode::SchemaMigrationsDirty => "schema_migrations_dirty",
             ErrorCode::SchemaMigrationsMissing => "schema_migrations_missing",
@@ -1155,6 +1158,7 @@ impl From<&Error> for ApiError {
             Error::CheckpointCovers { path, .. } => err(ErrorCode::CheckpointCovers).at(path, None),
             Error::Editor { .. } => err(ErrorCode::Editor),
             Error::Command { .. } => err(ErrorCode::Command),
+            Error::Remote { .. } => err(ErrorCode::Remote),
             Error::DirtyDatabase { .. } => err(ErrorCode::DirtyDatabase),
             Error::SchemaMigrationsDirty { .. } => err(ErrorCode::SchemaMigrationsDirty),
             Error::SchemaMigrationsMissingVersion { .. } => err(ErrorCode::SchemaMigrationsMissing),
@@ -1375,6 +1379,7 @@ fn is_diagnostic(e: &Error) -> bool {
         | Error::MigrationImport { .. }
         | Error::Directive { .. }
         | Error::Command { .. }
+        | Error::Remote { .. }
         | Error::Migrate(_)
         | Error::Checksum(_)
         | Error::CheckpointStale { .. }

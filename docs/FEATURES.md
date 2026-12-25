@@ -111,7 +111,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | MIG-17 | Pre-migration assertions in a file (`-- pgmig:assert` followed by a boolean `SELECT`), all or one-of, evaluated before the migration runs. | M5 |
 | MIG-18 | Session hooks: SQL run after `BEGIN` and before `COMMIT` (for example `SET lock_timeout`). | M2 |
 | MIG-19 | Read other directory layouts (up/down pairs, prefixed versions) and `migrate import` to convert them. | M6 |
-| MIG-20 | Migration directory from a remote URL (git ref, tarball or OCI artifact). | M7 |
+| MIG-20 | Migration directory from a remote URL (git ref, tarball or OCI artifact). Done: `git+<url>#<ref>:<dir>`, `https://...tar.gz#<dir>` and `oci://<registry>/<repository>:<tag>#<dir>` wherever a migration directory is read. | M7 |
 | MIG-21 | Fan-out across many databases or tenants, with staged rollout. Done: `migrate apply --rollout` runs the environments of `[[rollout.stages]]` and stops at the first failing stage. | M7 |
 | MIG-22 | Machine-readable apply report (JSON): pending, applied, per-statement timings, errors. | M2 |
 

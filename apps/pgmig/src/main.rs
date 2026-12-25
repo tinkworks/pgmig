@@ -24,6 +24,9 @@ A state (--from, --to, SOURCE) is a database when it is a postgres:// URL or a k
 connection string, a migration directory when it is a directory holding pgmig.sum (checked
 against it, then replayed in version order), and otherwise a SQL file or directory of SQL files.
 
+A migration directory that is only read can be remote: `git+https://host/repo.git#REF:DIR` (also
+git+ssh, git+file), `https://host/archive.tar.gz#DIR` or `oci://registry/repository:TAG#DIR`.
+
 With `--format json`, a command prints one JSON document on stdout, and nothing on stderr. A
 failure prints the error object ({\"code\", \"message\", \"sqlstate\", \"file\", \"line\", \"col\",
 \"apply\"}) on stdout and exits 1, or 2 when its code is \"usage\". Bad flags are reported by the
@@ -608,7 +611,7 @@ fn parse_duration(s: &str) -> Result<u64, String> {
 
 #[derive(clap::Args)]
 struct DirArg {
-    /// The migration directory (config: `[migrations] dir`).
+    /// The migration directory, or a remote one for commands that only read it (config: `[migrations] dir`).
     #[arg(long)]
     dir: Option<PathBuf>,
 }
@@ -1727,8 +1730,12 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             let dir = need(path.or(d.dir), s.migrations_dir.clone().map(PathBuf::from), "DIR", "migrations.dir")?;
             let shadow = shadow.shadow.or_else(|| s.shadow.clone()).unwrap_or_else(|| "pgmem".to_owned());
             let options = pgmig_lint::Options { last, git_base };
-            let report =
-                pgmig_lint::lint_dir(&dir, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options).map_err(lint_error)?;
+            let migrations = pgmig::open_migrations(&dir)?;
+            if options.git_base.is_some() && !dir.exists() {
+                anyhow::bail!(pgmig::Error::Options("--git-base needs a migration directory on disk, in a git work tree".into()));
+            }
+            let report = pgmig_lint::lint_migrations(&migrations, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options)
+                .map_err(lint_error)?;
             match lint_format {
                 LintFormat::Text => print!("{}", report.to_text()),
                 LintFormat::Github => print!("{}", report.to_github()),

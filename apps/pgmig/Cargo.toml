@@ -19,7 +19,7 @@ doctest = false
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-pgmig = { workspace = true, features = ["shadow"] }
+pgmig = { workspace = true, features = ["remote", "shadow"] }
 pgmig-lint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -28,7 +28,10 @@ serde_json = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+flate2 = { workspace = true }
 pgmem = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 
 # `cargo binstall pgmig-cli`: the archives attached to each GitHub release by .github/workflows/release.yml.
 [package.metadata.binstall]

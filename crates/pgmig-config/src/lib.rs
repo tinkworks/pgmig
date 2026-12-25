@@ -188,7 +188,7 @@ impl fmt::Debug for Settings {
             .field("exclude", &self.exclude)
             .field("schema", &self.schema)
             .field("format", &self.format)
-            .field("migrations_dir", &self.migrations_dir)
+            .field("migrations_dir", &self.migrations_dir.as_deref().map(redact_dir))
             .field("migrations_revisions_schema", &self.migrations_revisions_schema)
             .field("migrations_tx_mode", &self.migrations_tx_mode)
             .field("migrations_exec_order", &self.migrations_exec_order)
@@ -1242,7 +1242,23 @@ pub fn redact(target: &str) -> String {
 
 /// [`redact`] for a value of `from` or `to`: a command's arguments may be anything, so none is shown.
 fn redact_source(source: &str) -> String {
-    if source.starts_with("exec:") { "exec:***".to_owned() } else { redact(source) }
+    if source.starts_with("exec:") {
+        "exec:***".to_owned()
+    } else if ["git+", "http://", "https://", "oci://"].iter().any(|scheme| source.starts_with(scheme)) {
+        redact_dir(source)
+    } else {
+        redact(source)
+    }
+}
+
+/// A migration directory fit to print. In a remote one's URL a token can be the user or in the query, so
+/// everything up to the last `@` is hidden, and the query whole.
+fn redact_dir(dir: &str) -> String {
+    let Some((scheme, rest)) = dir.split_once("://") else { return dir.to_owned() };
+    let (user, rest) = rest.rsplit_once('@').map_or(("", rest), |(_, rest)| ("***@", rest));
+    let (url, fragment) = rest.find('#').map_or((rest, ""), |at| rest.split_at(at));
+    let (url, query) = url.split_once('?').map_or((url, ""), |(url, _)| (url, "?***"));
+    format!("{scheme}://{user}{url}{query}{fragment}")
 }
 
 fn redact_url(s: &str, start: usize) -> String {
@@ -1883,7 +1899,12 @@ skip = true
         assert_eq!(redact("host=db password='hunter2"), "***");
         let s = Settings {
             url: Some("host=h password=hunter2".into()),
-            to: Some(vec!["postgres://u:hunter2@h/d".into(), "exec:dump --password hunter2".into()]),
+            to: Some(vec![
+                "postgres://u:hunter2@h/d".into(),
+                "exec:dump --password hunter2".into(),
+                "https://hunter2@h/a.tgz?sig=hunter2#m".into(),
+            ]),
+            migrations_dir: Some("git+https://u:hunter2@h/r.git#v1:m".into()),
             ..Settings::default()
         };
         assert!(!format!("{s:?} {:?}", Vars::only([("PW".to_owned(), "hunter2".to_owned())].into())).contains("hunter2"));

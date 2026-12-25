@@ -18,6 +18,7 @@ mod migrate_down;
 mod plan_options;
 mod policy;
 mod policy_rules;
+mod remote;
 mod rename_hints;
 mod rollout;
 mod saved_plan;

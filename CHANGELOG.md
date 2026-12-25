@@ -17,6 +17,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is
   checked. Library: `migrate_rollout`, `api::migrate_rollout`, `Config::rollout` and the
   `migrate_rollout` method of the C ABI.
+- Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
+  (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
+  artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
+  its `pgmig.sum` (and an artifact against its digests), and never written to disk; commands that write
+  to the directory refuse it. Library: the crate feature `remote` (off by default), `open_migrations`,
+  `Error::Remote`, `pgmig_migrate::Dir::in_memory` and `pgmig_lint::lint_migrations`; the new error code
+  is `remote`. A source that starts with `git+...://`, `http://`, `https://` or `oci://` was a path before.
 - `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
   database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
   `api::schema_stats` and the `schema_stats` method of the C ABI.

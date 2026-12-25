@@ -167,11 +167,22 @@ pub struct Options {
 /// owns the checksum. A statement that fails in the shadow database aborts the run with
 /// [`Error::Load`], whether it was being linted or only replayed.
 pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow: &str, options: &Options) -> Result<Report> {
+    lint_migrations(&pgmig_migrate::Dir::open(dir)?, config, rules, shadow, options)
+}
+
+/// [`lint_dir`] for a directory already read. With [`Options::git_base`] its path must be in a git
+/// work tree.
+pub fn lint_migrations(
+    dir: &pgmig_migrate::Dir,
+    config: &LintConfig,
+    rules: &[Box<dyn Rule>],
+    shadow: &str,
+    options: &Options,
+) -> Result<Report> {
     let defined = config.statement_rules();
     let rules: Vec<&dyn Rule> = rules.iter().map(AsRef::as_ref).chain(defined.iter().map(|r| r as &dyn Rule)).collect();
     let rules = rules.as_slice();
     config.validate(rules)?;
-    let dir = pgmig_migrate::Dir::open(dir)?;
     let start = match options.last {
         Some(n) => dir.files().len().saturating_sub(n),
         None => 0,
@@ -182,7 +193,7 @@ pub fn lint_dir(dir: &Path, config: &LintConfig, rules: &[Box<dyn Rule>], shadow
     };
     let statuses = git.as_ref().map(|g| g.statuses(dir.files()));
     let linted: Vec<bool> = (0..dir.files().len()).map(|i| i >= start && statuses.as_ref().is_none_or(|s| s[i].new)).collect();
-    let history_findings = file_findings(&dir, git.as_ref(), statuses.as_deref(), config, rules)?;
+    let history_findings = file_findings(dir, git.as_ref(), statuses.as_deref(), config, rules)?;
     if !linted.iter().any(|&l| l) {
         return Ok(Report::new(history_findings));
     }

@@ -5,13 +5,20 @@
 //! then failed, and no later stage starts. Nothing is undone: a database that was migrated stays so,
 //! and running the rollout again after a fix finds nothing to do there.
 //!
+//! A migration directory is opened once, however many databases use it: a git branch or a tag that moves
+//! while the rollout runs does not give a later stage other migrations than the first one had.
+//!
 //! A stage of dry runs changes nothing, so a failure in it does not stop the ones after it: a dry run
 //! of a rollout reports on every database.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
-use crate::MigrateApplyReport;
-use crate::api::{self, ApiError, MigrateApplyRequest};
+use crate::api::{ApiError, MigrateApplyRequest};
+use crate::migrate_apply::{apply_dir, check_options};
+use crate::{MigrateApplyReport, MigrationDir, Result};
 
 /// Databases migrated before the next stage starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +91,7 @@ pub enum RolloutEvent<'a> {
 pub fn migrate_rollout(stages: &[RolloutStage], on_event: &mut dyn FnMut(RolloutEvent<'_>)) -> MigrateRollout {
     let mut reports = Vec::with_capacity(stages.len());
     let mut stopped = false;
+    let mut dirs = BTreeMap::new();
     for stage in stages {
         let mut status = if stopped { StageStatus::NotRun } else { StageStatus::Succeeded };
         let mut databases = Vec::with_capacity(stage.databases.len());
@@ -91,10 +99,10 @@ pub fn migrate_rollout(stages: &[RolloutStage], on_event: &mut dyn FnMut(Rollout
             let mut report = DatabaseReport::not_run(db);
             if !stopped {
                 on_event(RolloutEvent::Started { stage, database: db });
-                match api::migrate_apply(&db.apply) {
+                match apply(&db.apply, &mut dirs) {
                     Ok(r) => report.report = Some(r),
                     Err(e) => {
-                        report.error = Some(e);
+                        report.error = Some(e.into());
                         status = StageStatus::Failed;
                     }
                 }
@@ -107,4 +115,13 @@ pub fn migrate_rollout(stages: &[RolloutStage], on_event: &mut dyn FnMut(Rollout
         reports.push(StageReport { name: stage.name.clone(), status, databases });
     }
     MigrateRollout { succeeded: reports.iter().all(|s| s.status == StageStatus::Succeeded), stages: reports }
+}
+
+/// [`crate::migrate_apply`] with the directory from `dirs`, the ones already open, by path.
+fn apply<'a>(req: &'a MigrateApplyRequest, dirs: &mut BTreeMap<&'a Path, MigrationDir>) -> Result<MigrateApplyReport> {
+    check_options(&req.options)?;
+    if !dirs.contains_key(req.dir.as_path()) {
+        dirs.insert(&req.dir, crate::open_migrations(&req.dir)?);
+    }
+    apply_dir(&req.target, &dirs[req.dir.as_path()], &req.options)
 }
