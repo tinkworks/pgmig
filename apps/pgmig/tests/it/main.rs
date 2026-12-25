@@ -19,6 +19,7 @@ mod plan_options;
 mod policy;
 mod policy_rules;
 mod rename_hints;
+mod rollout;
 mod saved_plan;
 mod schema_views;
 #[cfg(unix)]

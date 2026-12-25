@@ -12,6 +12,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
+  `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
+  tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is
+  checked. Library: `migrate_rollout`, `api::migrate_rollout`, `Config::rollout` and the
+  `migrate_rollout` method of the C ABI.
 - `pgmig schema stats [SOURCE ...]` (INS-7, #85) prints the number of objects of each kind and, for a
   database, the size of each table and index, in OpenMetrics format. Library: `schema_stats`,
   `api::schema_stats` and the `schema_stats` method of the C ABI.
