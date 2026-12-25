@@ -610,6 +610,12 @@ variables need not be set. Errors name keys and variables, never values (URLs ho
 The file is `--config <path>`, or `pgmig.toml` in the current directory; parent directories are not
 searched. `pgmig config validate` checks it.
 
+`[[rollout.stages]]` lists the stages of `migrate apply --rollout`: each a `name` and `envs`. Stages name
+environments rather than URLs, so that each database keeps its own settings and a name to report. An
+environment there must set its own `url`: with the top level's, a forgotten one would migrate some other
+database. A failing stage is finished before the rollout stops, so that one run shows every database
+with the problem; put databases that must not be tried after a failure in a later stage.
+
 Later sections, rejected as unknown keys until they exist:
 
 ```toml

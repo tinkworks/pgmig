@@ -15,6 +15,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `pgmig drift check --webhook <url>` (DRF-4, #88; config: `[drift] webhook`) posts the JSON report to a URL
   when the database drifted. A report that cannot be delivered is still printed, and the exit code is then
   `1`. Library: `DriftWebhook` (crate feature `remote`); the new error code is `webhook`.
+- `pgmig migrate apply --rollout` (MIG-21, #87) applies the migrations to many databases in stages:
+  `[[rollout.stages]]` in `pgmig.toml` lists each stage's `name` and `envs`. Every database of a stage is
+  tried, and the rollout stops at the first stage where one failed. With `--dry-run` every stage is
+  checked. Library: `migrate_rollout`, `api::migrate_rollout`, `Config::rollout` and the
+  `migrate_rollout` method of the C ABI.
 - Remote migration directories (MIG-20, #86): wherever a migration directory is read, it can be a git ref
   (`git+https://host/repo.git#<ref>:<dir>`), a tar archive (`https://host/app.tar.gz#<dir>`) or an OCI
   artifact (`oci://registry/repository:<tag>#<dir>`). It is fetched once per command, checked against
