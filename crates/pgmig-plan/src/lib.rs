@@ -200,6 +200,11 @@
 //! [`PlanOptions::matview_no_data`] is set, and `WITH DATA` otherwise. Comments wait for the
 //! view or materialized view to exist.
 //!
+//! A view, materialized view or routine in the way of another change (a column type change, a
+//! recreated enum) is a drop and a create in the changes (see `pgmig_diff`, "Dependent objects").
+//! The drop runs before that change and the create after it ([`graph::Object::OldColumn`],
+//! [`graph::Object::NewColumn`]).
+//!
 //! # Functions and procedures
 //!
 //! Functions and procedures are created after the schemas and user-defined types their signatures
@@ -1375,10 +1380,14 @@ fn object_deps(change: &Change) -> Deps {
         Change::RecreateEnum { name, columns, constraints, indexes, .. } => {
             let mut alters = Vec::new();
             let mut requires = vec![Object::Schema(name.schema.clone())];
+            let mut creates = vec![Object::Type(name.clone()), Object::NewValues(name.clone())];
+            let mut drops = vec![Object::Type(name.clone()), Object::OldValues(name.clone())];
             for col in columns {
                 alters.push(column(&col.table, &col.column));
                 alters.push(Object::ColumnType(col.table.clone(), col.column.clone()));
                 requires.push(in_table(&col.table));
+                creates.push(Object::NewColumn(col.table.clone(), col.column.clone()));
+                drops.push(Object::OldColumn(col.table.clone(), col.column.clone()));
             }
             for c in constraints {
                 alters.push(constraint(&c.table, &c.constraint.name));
@@ -1388,13 +1397,7 @@ fn object_deps(change: &Change) -> Deps {
                 alters.push(index_object(&i.table, &i.index.name));
                 requires.push(in_table(&i.table));
             }
-            Deps {
-                creates: vec![Object::Type(name.clone()), Object::NewValues(name.clone())],
-                drops: vec![Object::Type(name.clone()), Object::OldValues(name.clone())],
-                alters,
-                requires,
-                ..Deps::default()
-            }
+            Deps { creates, drops, alters, requires, ..Deps::default() }
         }
         Change::UnsupportedEnumChange { .. }
         | Change::UnsupportedDomainChange { .. }
@@ -1484,13 +1487,11 @@ fn object_deps(change: &Change) -> Deps {
             // Postgres refuses the change while a table column uses the composite type, directly
             // or through what holds it: the uses that end go first, the ones that start after.
             let held = std::iter::once(composite).chain(holders);
-            Deps {
-                creates: held.clone().map(|t| Object::NewValues(t.clone())).collect(),
-                drops: held.map(|t| Object::OldValues(t.clone())).collect(),
-                alters: vec![Object::Type(composite.clone()), column(composite, attribute)],
-                requires,
-                releases,
-            }
+            let mut creates: Vec<Object> = held.clone().map(|t| Object::NewValues(t.clone())).collect();
+            creates.push(Object::NewColumn(composite.clone(), attribute.clone()));
+            let mut drops: Vec<Object> = held.map(|t| Object::OldValues(t.clone())).collect();
+            drops.push(Object::OldColumn(composite.clone(), attribute.clone()));
+            Deps { creates, drops, alters: vec![Object::Type(composite.clone()), column(composite, attribute)], requires, releases }
         }
         Change::AddColumn { table, column: c } => {
             let mut requires = vec![in_table(table)];
@@ -1521,7 +1522,13 @@ fn object_deps(change: &Change) -> Deps {
                 releases.extend(types([old_type_ref]));
                 releases.extend(old_values([old_type_ref]));
             }
-            Deps { alters: vec![column(table, c), Object::ColumnType(table.clone(), c.clone())], requires, releases, ..Deps::default() }
+            Deps {
+                creates: vec![Object::NewColumn(table.clone(), c.clone())],
+                drops: vec![Object::OldColumn(table.clone(), c.clone())],
+                alters: vec![column(table, c), Object::ColumnType(table.clone(), c.clone())],
+                requires,
+                releases,
+            }
         }
         Change::AddConstraint { table, constraint: c } => {
             let columns: Vec<Object> = c.columns.iter().map(|col| column(table, col)).collect();
@@ -1687,12 +1694,17 @@ fn routine_requires(routine: &Routine) -> Vec<Object> {
     out.extend(types(routine.args.iter().map(|a| &a.type_ref)));
     out.extend(types([&routine.result_ref]));
     out.extend(dependency_objects(&routine.dependencies));
+    out.extend(new_columns(&routine.dependencies));
+    out.extend(routine_objects(&routine.routine_dependencies));
     out
 }
 
-/// What a routine releases when it stops existing: the same as what it requires.
+/// What a routine releases when it stops existing: what it requires, as it was.
 fn routine_releases(routine: &Routine) -> Vec<Object> {
-    routine_requires(routine)
+    let mut out = routine_requires(routine);
+    out.retain(|o| !matches!(o, Object::NewColumn(..)));
+    out.extend(old_columns(&routine.dependencies));
+    out
 }
 
 fn routine_create_deps(r: &Routine) -> Deps {
@@ -1704,7 +1716,31 @@ fn routine_drop_deps(r: &Routine) -> Deps {
 }
 
 fn routine_replace_deps(from: &Routine, to: &Routine) -> Deps {
-    Deps { alters: vec![Object::Routine(to.id())], requires: routine_requires(to), releases: routine_releases(from), ..Deps::default() }
+    let requires = routine_requires(to);
+    let releases = released_by_replace(routine_releases(from), &requires);
+    Deps { alters: vec![Object::Routine(to.id())], requires, releases, ..Deps::default() }
+}
+
+/// What a replaced view or routine `releases`, without the old side of what it `requires` the new
+/// side of. One in the way of a change is dropped and created again instead (`pgmig_diff`,
+/// "Dependent objects"), so one that is replaced only has to follow the change.
+fn released_by_replace(mut releases: Vec<Object>, requires: &[Object]) -> Vec<Object> {
+    releases.retain(|o| match o {
+        Object::OldValues(t) => !requires.contains(&Object::NewValues(t.clone())),
+        Object::OldColumn(t, c) => !requires.contains(&Object::NewColumn(t.clone(), c.clone())),
+        _ => true,
+    });
+    releases
+}
+
+/// The columns of `dependencies` before a change of their type.
+fn old_columns(dependencies: &[Dependency]) -> impl Iterator<Item = Object> {
+    dependencies.iter().flat_map(|d| d.columns.iter().map(|c| Object::OldColumn(d.name.clone(), c.clone())))
+}
+
+/// The columns of `dependencies` after a change of their type.
+fn new_columns(dependencies: &[Dependency]) -> impl Iterator<Item = Object> {
+    dependencies.iter().flat_map(|d| d.columns.iter().map(|c| Object::NewColumn(d.name.clone(), c.clone())))
 }
 
 /// The column objects of a view or materialized view.
@@ -1746,6 +1782,7 @@ fn view_requires(
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
     out.extend(casts.into_iter().map(Object::NewValues));
+    out.extend(new_columns(dependencies));
     out
 }
 
@@ -1764,6 +1801,7 @@ fn view_releases(
     let casts = cast_targets(definition, &view.schema);
     out.extend(casts.iter().cloned().map(Object::Type));
     out.extend(casts.into_iter().map(Object::OldValues));
+    out.extend(old_columns(dependencies));
     out
 }
 
@@ -1787,6 +1825,7 @@ fn view_replace_deps(from: &View, to: &View) -> Deps {
     let creates = view_column_objects(&to.name, &to.columns);
     let requires = view_requires(&to.name, &to.columns, &to.definition, &to.dependencies, &to.routine_dependencies);
     let releases = view_releases(&from.name, &from.columns, &from.definition, &from.dependencies, &from.routine_dependencies);
+    let releases = released_by_replace(releases, &requires);
     Deps { creates, alters: vec![Object::View(to.name.clone())], requires, releases, ..Deps::default() }
 }
 

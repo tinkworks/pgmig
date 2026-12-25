@@ -977,6 +977,36 @@ mod tests {
         assert_eq!(skipped.len(), 2);
     }
 
+    /// Neither half of a recreation is left without the change it makes way for, nor that change
+    /// without it.
+    #[test]
+    fn a_type_change_and_the_recreation_of_a_view_that_reads_the_column_are_skipped_together() {
+        let v = test_view("v", &[("t", &["id"])]);
+        let changes = vec![
+            Change::AlterColumnType {
+                table: QualName::new("public", "t"),
+                column: "id".into(),
+                type_name: "bigint".into(),
+                type_ref: None,
+                old_type_ref: None,
+                using: None,
+                collation: None,
+            },
+            Change::DropView(v.clone()),
+            Change::CreateView(v),
+        ];
+        let order = crate::plan(&changes).expect("plan").statements;
+        assert!(
+            order[0].starts_with("DROP VIEW") && order[1].starts_with("ALTER TABLE") && order[2].starts_with("CREATE VIEW"),
+            "{order:?}"
+        );
+        for kind in [ChangeKind::AlterColumnType, ChangeKind::DropView, ChangeKind::CreateView] {
+            let (kept, skipped) = skip(&changes, &kinds(&[kind]), &PlanOptions::default());
+            assert!(kept.is_empty(), "{kind}: {kept:?}");
+            assert_eq!(skipped.len(), 3, "{kind}");
+        }
+    }
+
     #[test]
     fn a_skipped_materialized_view_drop_skips_its_recreation_and_indexes() {
         let old = test_matview("mv");

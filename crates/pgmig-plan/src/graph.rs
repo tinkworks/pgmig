@@ -42,6 +42,13 @@ pub enum Object {
     /// over the column (on either side) alter it, so those keys go before the change and come
     /// back after, without being ordered against the column's other constraints.
     ColumnType(QualName, String),
+    /// A column (or composite type attribute) as it is before its type changes: the change drops it,
+    /// and a view or routine that uses the column and goes before the change releases it. Postgres
+    /// refuses the change while one uses the column. Nothing creates it.
+    OldColumn(QualName, String),
+    /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
+    /// using the column requires it, so it is created after the change. Nothing drops it.
+    NewColumn(QualName, String),
     /// A sequence, standalone or (by its implicit name) an identity column's.
     Sequence(QualName),
     /// A table constraint by its table and name. A foreign key requires the constraint whose

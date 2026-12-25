@@ -309,6 +309,42 @@ fn aggregates_are_not_modeled_as_functions() {
     assert!(sql.contains("DROP FUNCTION public.agg_sfunc(integer, integer)"), "{sql}");
 }
 
+/// Real Postgres only: pgmem keeps a `BEGIN ATOMIC` body as a string, with no record of what it uses
+/// (tinkworks/pgmem#387).
+#[test]
+fn a_function_whose_sql_body_uses_a_changed_column_is_recreated_with_what_calls_it() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
+        return;
+    }
+    let schema = |ty: &str| {
+        format!(
+            "CREATE TYPE public.pair AS (a {ty}, b text); \
+             CREATE TABLE public.t (id {ty}, name text); \
+             CREATE FUNCTION public.make() RETURNS public.pair LANGUAGE sql AS 'SELECT NULL::public.pair'; \
+             CREATE VIEW public.part AS SELECT (public.make()).a IS NULL AS missing; \
+             CREATE FUNCTION public.named(n text) RETURNS bigint LANGUAGE sql \
+               BEGIN ATOMIC SELECT count(*) FROM public.t WHERE id > 0 AND name = n; END; \
+             CREATE FUNCTION public.calls() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT public.named('x'); END; \
+             CREATE FUNCTION public.beside() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(name) FROM public.t; END; \
+             CREATE VIEW public.v AS SELECT public.calls() AS n;"
+        )
+    };
+    let db = target(&schema("integer"));
+    let to = schema("bigint");
+    let desired = SqlFile::new(&to);
+    let (shadow, _shadow_db) = shadow_spec();
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    let sql = plan.to_sql();
+    for name in ["FUNCTION public.named(", "FUNCTION public.calls(", "VIEW public.v", "VIEW public.part"] {
+        assert!(sql.contains(&format!("DROP {name}")) && sql.contains(&format!("CREATE {name}")), "{name}: {sql}");
+    }
+    assert!(!sql.contains("public.beside") && !sql.contains("public.make() RETURNS"), "{sql}");
+    apply(&db.conninfo, &plan).expect("apply");
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}
+
 #[test]
 fn sql_body_functions_and_procedures_round_trip() {
     let db = target(

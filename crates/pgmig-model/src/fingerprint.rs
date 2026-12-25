@@ -362,6 +362,8 @@ fn write_routines(w: &mut Writer, tag: &str, routines: &std::collections::BTreeM
             comment,
             // Read from the signature types and pg_depend; the signature says what they are.
             dependencies: _,
+            // Read from pg_depend; the body says what they are.
+            routine_dependencies: _,
         } = r;
         w.tag(tag).name(name).str(language).raw(volatility_name(*volatility)).bool(*strict).bool(*security_definer);
         w.bool(*leakproof).raw(parallel_name(*parallel_safety)).str(cost).str(rows);
@@ -1037,6 +1039,7 @@ sequence "
             sql_body: false,
             comment: Some("a routine".into()),
             dependencies: vec![Dependency { name: t(), columns: vec![] }],
+            routine_dependencies: vec![],
         }
     }
 
