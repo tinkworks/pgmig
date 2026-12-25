@@ -325,6 +325,11 @@ it back). Otherwise `schema apply` against a migrated database would drop the ta
    pooler.
 4. Emit a structured report (`MIG-22`).
 
+A statement marked `-- pgmig:sensitive` (`SRC-11`) is shown as `<sensitive statement>` everywhere, the
+revisions row included, and the server's message about it is withheld (it can quote the text). It runs
+through `Conn::run_sensitive`, the extended protocol without a named statement, because the driver logs
+the text of the others (`Conn::query_sensitive` for an assertion, whose rows matter). The splitter refuses a mark that marks nothing, so every reader of SQL files does.
+
 ### Existing databases, status and set
 
 `migrate baseline <name> --url <db>` adopts a database that predates pgmig: it writes `schema

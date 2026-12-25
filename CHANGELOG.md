@@ -43,6 +43,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `--from` and the `SOURCE` argument can be repeated, and `to` and `from` in `pgmig.toml` can be
   arrays, to merge SQL files, migration directories and commands, in order, into one state. Library:
   `Source::Command`, `Source::Merged`, `Source::parse_all`, `Error::Command`.
+- `-- pgmig:sensitive` above or inside a statement of a migration or desired-state file (SRC-11, #64)
+  keeps its text out of errors, JSON reports, `migrate show`, `migrate down`, the driver's log and the
+  revisions table: `<sensitive statement>` stands for it, and when it fails the SQLSTATE and position
+  are reported without the server's message. A mark that applies to no statement, has arguments or
+  is not in lower case is an error.
 - Library: `Migrator::set(version, &SetOptions)` runs `migrate set` (`--force`, `--dry-run`, and a
   step back to an earlier version) on the caller's connection, under the same advisory lock as
   `apply`, so a service that embeds its migrations can apply, read status and fix its history over

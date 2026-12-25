@@ -38,6 +38,7 @@ mod same_views;
 mod saved_plan;
 mod schema_migrations;
 mod search_path;
+mod sensitive;
 #[cfg(unix)]
 mod sources;
 mod support;

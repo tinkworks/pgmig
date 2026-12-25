@@ -173,6 +173,31 @@ database (`migrate diff`, drift checks, `--verify`, fingerprints) and `--dry-run
 the per-file modes; with `--tx-mode all` they run inside the run's transaction, after the run's
 hook, in a read-only savepoint that is rolled back.
 
+Sensitive statements: a `-- pgmig:sensitive` line directly above a statement (or inside it), in a
+migration or a desired-state file, keeps its text out of what pgmig prints, reports, logs and
+records:
+
+```sql
+-- pgmig:sensitive
+ALTER ROLE app PASSWORD '...';
+```
+
+`<sensitive statement>` stands for it in errors, JSON, `migrate show`, `migrate down` and the revisions
+table. When it fails you get the SQLSTATE and the position, not the server's message, which can quote
+the statement. A mark that would apply to no statement (a blank line after it, or on the same line
+after a `;`), that has arguments or that is not in lower case is an error before anything runs; a block
+comment (`/* pgmig:sensitive */`) is no mark. A marked statement that returns a column of a type without
+binary output (`aclitem`) fails with SQLSTATE 42883: cast the column to text. A marked assertion that
+fails and returns an enum, a domain or another type of the database's own can be reported without its
+SQLSTATE. It does not hide what the
+statement leaves in the catalog, which pgmig reads back: a function body or a default it creates is in
+`schema inspect` and in plans. The revisions table and the report keep the unsalted SHA-256 of the
+statement, and the server's own log follows the server's settings (`log_statement`,
+`log_min_error_statement`). Two things matter only to a program that embeds the library: with its own
+connection, the notices the statement raises go to its own notice callback; and the embedded shadow
+database's SQL parser logs what it parses at debug level (`sqlparser` target of the `log` crate), so
+leave that target off.
+
 `--format json` (on `inspect`, `diff`, `validate` and `apply`) prints the command's response as one
 pretty-printed JSON document on stdout and nothing on stderr; a failure prints the error object
 (`code`, `message`, `sqlstate`, `file`, `line`, `col`, `apply`) on stdout instead. Bad flags are
