@@ -33,6 +33,8 @@
 
 use std::path::{Path, PathBuf};
 
+use pgmig_model::{quote_ident, quote_literal};
+
 use crate::{
     Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect, plan_with,
 };
@@ -125,9 +127,12 @@ fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Uni
 
 fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
     let sh = copy(current, shadow)?;
-    if let Current::Migrations(_) = current {
-        return verify_units_in(sh, units, to, renames, shadow, opts);
-    }
+    let from = match current {
+        Current::Migrations(_) => return verify_units_in(sh, units, to, renames, shadow, opts),
+        Current::Model(from) => from,
+    };
+    // The copy's server may name `NOT NULL` constraints that the target's does not.
+    let to = &pgmig_diff::with_reachable_names(from, to);
     // The copy has no rows: changing them there could only fail for want of the others.
     let schema_only: Vec<Unit> = units
         .iter()
@@ -214,6 +219,39 @@ pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
                 let _ = conn.batch("ROLLBACK");
             }
             return Err(setup(statement, e));
+        }
+    }
+    name_attached(conn, from)
+}
+
+/// Gives the `NOT NULL` constraints of partitions the names they have in `from` where those are not their
+/// parent's ([`pgmig_model::Inherited::not_null`]): each such partition is detached, renamed and attached
+/// again, parents first, as Postgres renames none of them on a partition. Nothing on a server that does not
+/// name them.
+fn name_attached(conn: &mut Conn, from: &Model) -> Result<()> {
+    let mut tables: Vec<&pgmig_model::Table> = from.tables.values().filter(|t| !t.inherited.not_null.is_empty()).collect();
+    tables.sort_by_key(|t| from.partition_ancestors(&t.name).len());
+    for t in tables {
+        let Some(p) = &t.partition_of else { continue };
+        let rows = conn.query(&format!(
+            "SELECT a.attname, x.conname FROM pg_constraint x JOIN pg_attribute a ON a.attrelid = x.conrelid AND a.attnum = x.conkey[1] \
+             WHERE x.contype = 'n' AND x.conrelid = {}::regclass",
+            quote_literal(&t.name.to_string())
+        ))?;
+        let mut statements = Vec::new();
+        for row in rows {
+            let [Some(column), Some(name)] = row.as_slice() else { continue };
+            if let Some(wanted) = t.inherited.not_null.get(column).filter(|wanted| *wanted != name) {
+                statements.push(format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", t.name, quote_ident(name), quote_ident(wanted)));
+            }
+        }
+        if statements.is_empty() {
+            continue;
+        }
+        statements.insert(0, format!("ALTER TABLE {} DETACH PARTITION {}", p.parent, t.name));
+        statements.push(format!("ALTER TABLE {} ATTACH PARTITION {} {}", p.parent, t.name, p.bound));
+        for s in statements {
+            conn.batch(&s).map_err(|source| Error::VerifySetup { statement: s.clone(), source })?;
         }
     }
     Ok(())

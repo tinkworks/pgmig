@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use pgmig::api::{self, DiffRequest, ErrorCode, PlanApplyRequest};
 use pgmig::{ChangeKind, Error, Filter, Options, ShadowSpec, Source, apply};
 
-use crate::support::{TestDb, postgres_dsn};
+use crate::support::{TestDb, postgres_dsn, without_not_null_names};
 
 /// A temporary directory, removed on drop.
 struct Tmp(PathBuf);
@@ -79,7 +79,7 @@ fn a_column_hint_plans_rename_column_and_keeps_the_data() {
     let (shadow, _keep) = shadow();
 
     let plan = pgmig::schema_plan_apply(&db.conninfo, &desired, &shadow, &Options::default()).expect("plan");
-    assert_eq!(plan.statements, ["ALTER TABLE public.users RENAME COLUMN name TO full_name"]);
+    assert_eq!(without_not_null_names(&plan.statements), ["ALTER TABLE public.users RENAME COLUMN name TO full_name"]);
     pgmig::schema_plan_apply(&db.conninfo, &desired, &shadow, &Options::default()).expect("planning again works");
     apply(&db.conninfo, &plan).expect("apply");
 
@@ -128,7 +128,7 @@ fn a_table_hint_with_a_type_change_renames_then_alters_and_verifies() {
     })
     .expect("plan, verified");
     assert_eq!(
-        res.plan.statements,
+        without_not_null_names(&res.plan.statements),
         [
             "ALTER TABLE public.users RENAME TO accounts",
             "ALTER TABLE public.accounts RENAME COLUMN score TO points",
@@ -269,7 +269,7 @@ fn skipping_a_rename_kind_leaves_out_the_rename_and_what_depends_on_it() {
     assert_eq!(res.plan.statements, ["ALTER TABLE public.users ADD COLUMN extra text"]);
     let skipped: Vec<String> = res.skipped.iter().map(ToString::to_string).collect();
     assert_eq!(
-        skipped,
+        without_not_null_names(&skipped),
         [
             "rename_column public.users.score (policy)",
             "alter_column_type public.users.points (because rename_column public.users.score is skipped)",
@@ -364,7 +364,7 @@ fn migrate_diff_writes_the_renames_and_reports_the_hints() {
     );
     let (shadow, _keep) = shadow();
     let res = pgmig::migrate_diff(&dir, "rename_name", &desired, &shadow, &Options::default()).expect("migrate diff");
-    assert_eq!(res.sql, "ALTER TABLE public.users RENAME COLUMN name TO full_name;\n");
+    assert_eq!(without_not_null_names(&res.plan.statements), ["ALTER TABLE public.users RENAME COLUMN name TO full_name"]);
     assert_eq!(res.written.len(), 1);
     let written = std::fs::read_to_string(&res.written[0].path).expect("read");
     assert_eq!(written, res.sql);
@@ -409,7 +409,7 @@ fn a_table_hint_renames_its_serial_sequence_so_the_next_value_carries_on() {
     })
     .expect("plan, verified");
     assert_eq!(
-        res.plan.statements,
+        without_not_null_names(&res.plan.statements),
         [
             "ALTER TABLE public.users RENAME TO accounts",
             "ALTER SEQUENCE public.users_id_seq RENAME TO accounts_id_seq",
@@ -509,7 +509,7 @@ fn a_skipped_table_rename_skips_the_rename_of_its_sequence() {
     assert!(res.plan.statements.iter().all(|s| !s.contains("SEQUENCE") && !s.contains("accounts")), "{}", res.sql);
     let skipped: Vec<String> = res.skipped.iter().map(ToString::to_string).collect();
     assert_eq!(
-        skipped,
+        without_not_null_names(&skipped),
         [
             "rename_table public.users (policy)",
             "rename_sequence public.users_id_seq (because rename_table public.users is skipped)",
@@ -563,7 +563,7 @@ fn a_column_hint_renames_its_serial_sequence_so_the_next_value_carries_on() {
     })
     .expect("plan, verified");
     assert_eq!(
-        res.plan.statements,
+        without_not_null_names(&res.plan.statements),
         ["ALTER SEQUENCE public.users_id_seq RENAME TO users_user_id_seq", "ALTER TABLE public.users RENAME COLUMN id TO user_id"]
     );
     apply(&db.conninfo, &res.plan).expect("apply");

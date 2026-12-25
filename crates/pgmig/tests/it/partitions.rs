@@ -3,7 +3,7 @@
 use pgmig::{Filter, Model, Options, apply, diff, filter_model, inspect, plan, schema_plan_clean};
 use pgmig_model::{ConstraintKind, PartitionOf, QualName};
 
-use crate::support::{TestDb, shadow};
+use crate::support::{TestDb, shadow, without_not_null_names};
 
 fn q(name: &str) -> QualName {
     QualName::new("public", name)
@@ -200,7 +200,7 @@ fn a_partition_detached_from_a_keyed_parent_keeps_its_rows_and_takes_the_desired
     let to = inspect(sh.conn()).expect("inspect");
     let p = plan(&diff(&from, &to)).expect("plan");
     assert_eq!(
-        p.statements,
+        without_not_null_names(&p.statements),
         [
             "ALTER TABLE public.t DETACH PARTITION public.t_2",
             "ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_id",
@@ -237,7 +237,7 @@ fn a_partition_of_a_parent_without_keys_is_detached_and_attached_as_before() {
     .expect("load");
     let to = inspect(sh.conn()).expect("inspect");
     assert_eq!(
-        plan(&diff(&from, &to)).expect("plan").statements,
+        without_not_null_names(&plan(&diff(&from, &to)).expect("plan").statements),
         [
             "ALTER TABLE public.t DETACH PARTITION public.t_2",
             "ALTER TABLE public.t DETACH PARTITION public.t_1",
@@ -271,7 +271,10 @@ fn a_partition_is_detached_without_its_copies_over_an_excluded_column() {
     let copies = &from.tables[&q("t_2")].inherited.indexes;
     assert_eq!(copies.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["t_2_id_idx"]);
     let p = plan(&diff(&from, &to)).expect("plan");
-    assert_eq!(p.statements, ["ALTER TABLE public.t DETACH PARTITION public.t_2", "ALTER INDEX public.t_2_id_idx RENAME TO t_2_by_id"]);
+    assert_eq!(
+        without_not_null_names(&p.statements),
+        ["ALTER TABLE public.t DETACH PARTITION public.t_2", "ALTER INDEX public.t_2_id_idx RENAME TO t_2_by_id"]
+    );
     apply(&db.conninfo, &p).expect("apply");
     let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
     assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
@@ -306,7 +309,7 @@ fn a_partition_detaches_when_only_its_own_name_excludes_a_parent_index_column() 
     assert_eq!(from.tables[&q("t")].indexes.len(), 2, "the parent keeps both indexes");
     let p = plan(&diff(&from, &to)).expect("plan");
     assert_eq!(
-        p.statements,
+        without_not_null_names(&p.statements),
         [
             "ALTER TABLE public.t DETACH PARTITION public.t_2",
             "DROP INDEX public.t_2_legacy_idx",
@@ -352,7 +355,7 @@ fn a_leaf_partition_detaches_when_only_its_parent_excludes_a_root_index_column()
     assert_eq!(leaf, ["t_1_a_id_idx", "t_1_a_legacy_idx"]);
     let p = plan(&diff(&from, &to)).expect("plan");
     assert_eq!(
-        p.statements,
+        without_not_null_names(&p.statements),
         [
             "ALTER TABLE public.t_1 DETACH PARTITION public.t_1_a",
             "ALTER INDEX public.t_1_a_id_idx RENAME TO t_1_a_by_id",

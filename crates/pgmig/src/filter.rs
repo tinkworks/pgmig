@@ -358,6 +358,7 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
         t.columns.retain(|c| !gone.contains(&c.name));
         t.constraints.retain(|c| !uses(&c.columns));
         t.indexes.retain(|i| !uses(&i.columns));
+        t.inherited.not_null.retain(|column, _| !gone.contains(column));
         let keep = &inherited_indexes[&t.name];
         t.inherited.indexes = std::mem::take(&mut t.inherited.indexes)
             .into_iter()
@@ -752,6 +753,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -996,6 +998,7 @@ mod tests {
             inherited: Inherited {
                 constraints: vec![],
                 indexes: vec![index("t_2", "t_2_id_idx", "id"), index("t_2", "t_2_legacy_idx", "legacy")],
+                ..Inherited::default()
             },
 
             reloptions: Vec::new(),
@@ -1094,6 +1097,7 @@ mod tests {
             Inherited {
                 constraints: vec![unique("t_1_legacy_key", &["legacy"])],
                 indexes: vec![index("t_1", "t_1_id_idx", &["id"]), index("t_1", "t_1_legacy_idx", &["legacy"])],
+                ..Inherited::default()
             },
         );
         m.tables.insert(sub.name.clone(), sub);
@@ -1110,6 +1114,7 @@ mod tests {
                     index("t_1_a", "t_1_a_legacy_idx", &["legacy"]),
                     index("t_1_a", "t_1_a_legacy_id_idx", &["legacy", "id"]),
                 ],
+                ..Inherited::default()
             },
         );
         m.tables.insert(leaf.name.clone(), leaf);

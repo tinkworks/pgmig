@@ -1,0 +1,211 @@
+//! The names of `NOT NULL` constraints (see the crate doc, "Names of `NOT NULL` constraints").
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pgmig_model::{Column, Model, QualName, Table, default_not_null_name};
+
+use crate::Change;
+use crate::partitions::Prepared;
+
+/// The name the `NOT NULL` constraint of `column` has while the plan gives its own name to another
+/// column's: that of a column that goes, or of two that trade names.
+pub fn temporary_not_null_name(column: &str) -> String {
+    format!("pgmig_not_null_{column}")
+}
+
+/// The columns of a table with the name of their `NOT NULL` constraint; `None` for one that can be null.
+type Names = BTreeMap<String, Option<String>>;
+
+/// Adds the renames to `changes`, the rest of the diff of `a` and `b`, and writes out the names of new
+/// columns' constraints that the server would not give because something in `a` has them. `prepared` is
+/// `a` and `b` with the tables that are attached or detached as they are while they stand alone.
+pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Vec<Change>) {
+    if !a.names_not_null || !b.names_not_null {
+        return;
+    }
+    let taken = constraint_names(a);
+    let is_taken = |table: &QualName, name: &str| taken.contains(&(table.schema.clone(), name.to_owned()));
+    for change in changes.iter_mut() {
+        let (table, columns) = match change {
+            Change::CreateTable(t) => (t.name.clone(), t.columns.as_mut_slice()),
+            Change::AddColumn { table, column } => (table.clone(), std::slice::from_mut(column)),
+            _ => continue,
+        };
+        for c in columns.iter_mut().filter(|c| c.not_null && c.not_null_name.is_none()) {
+            c.not_null_name = Some(default_not_null_name(&table.name, &c.name)).filter(|name| is_taken(&table, name));
+        }
+    }
+    for table in b.tables.keys() {
+        let Some((old, new)) = compared(a, b, prepared, table) else { continue };
+        for (column, from, to) in table_renames(a, b, table, &old, &new, &|name| is_taken(table, name)) {
+            changes.push(Change::RenameNotNull { table: table.clone(), column, from, to });
+        }
+    }
+}
+
+/// Every name a table's constraint has in `m`, by schema: the server gives no `NOT NULL` one of them.
+fn constraint_names(m: &Model) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for t in m.tables.values() {
+        let schema = &t.name.schema;
+        out.extend(t.constraints.iter().chain(&t.inherited.constraints).map(|c| (schema.clone(), c.name.clone())));
+        out.extend(own_or_all(m, t).into_values().flatten().map(|name| (schema.clone(), name)));
+    }
+    out
+}
+
+/// The columns of `t` in `m`, with the names as the database has them.
+fn own_or_all(m: &Model, t: &Table) -> Names {
+    m.table_columns(&t.name)
+        .unwrap_or_else(|| t.columns.clone())
+        .iter()
+        .map(|c| (c.name.clone(), m.not_null_constraint(&t.name, &c.name)))
+        .collect()
+}
+
+/// The names `table` has and is to have, where they are the table's to change; `None` for a new table that
+/// is made with them.
+fn compared(a: &Model, b: &Model, prepared: &Prepared, table: &QualName) -> Option<(Names, Names)> {
+    let new = &b.tables[table];
+    let old = a.tables.get(table);
+    if new.partition_of.is_some() && old.is_none_or(|t| t.partition_of.is_some()) {
+        // A new partition starts with its parent's columns, so its own `NOT NULL` is set on it.
+        return Some((
+            old.map_or_else(|| partitions_own(b, table, true), |_| partitions_own(a, table, false)),
+            partitions_own(b, table, false),
+        ));
+    }
+    let standing = |t: &Table| -> Names {
+        let name = |c: &Column| c.not_null.then(|| c.not_null_name.clone().unwrap_or_else(|| default_not_null_name(&table.name, &c.name)));
+        t.columns.iter().map(|c| (c.name.clone(), name(c))).collect()
+    };
+    old?;
+    Some((standing(&prepared.a.tables[table]), standing(&prepared.b.tables[table])))
+}
+
+/// The columns of partition `table` whose parent's can be null, so that a `NOT NULL` is the partition's;
+/// with `unset`, as they are before the partition is given any.
+fn partitions_own(m: &Model, table: &QualName, unset: bool) -> Names {
+    let parent = m.tables[table].partition_of.as_ref().and_then(|p| m.table_columns(&p.parent)).unwrap_or_default();
+    let name = |c: &Column| if unset { None } else { m.not_null_constraint(table, &c.name) };
+    parent.iter().filter(|c| !c.not_null).map(|c| (c.name.clone(), name(c))).collect()
+}
+
+/// The renames that give the `NOT NULL` constraints of `table` their names in `new`: `(column, from, to)`.
+fn table_renames(
+    a: &Model,
+    b: &Model,
+    table: &QualName,
+    old: &Names,
+    new: &Names,
+    is_taken: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    // The names of added columns' constraints, which `ADD COLUMN` writes.
+    let mut added = Vec::new();
+    for (column, to) in new {
+        let Some(to) = to else { continue };
+        let given = default_not_null_name(&table.name, column);
+        match old.get(column) {
+            Some(Some(from)) if from != to && !parents_name_is_fixed(a, b, table, column) => {
+                out.push((column.clone(), from.clone(), to.clone()));
+            }
+            // `SET NOT NULL` gives the server's name, or one that cannot be told when that is taken.
+            Some(None) if *to != given && !is_taken(&given) => out.push((column.clone(), given, to.clone())),
+            Some(_) => {}
+            None => added.push(to.clone()),
+        }
+    }
+    // A name one of the table's constraints still has goes to another column: when the one that has it
+    // goes too, with its column or its `NOT NULL`, it is renamed out of the way first.
+    let wanted: Vec<String> = out.iter().map(|(_, _, to)| to.clone()).chain(added).collect();
+    for (column, name) in old {
+        let Some(name) = name else { continue };
+        if wanted.contains(name) && !matches!(new.get(column), Some(Some(_))) {
+            out.push((column.clone(), name.clone(), temporary_not_null_name(column)));
+        }
+    }
+    break_cycles(&mut out);
+    out
+}
+
+/// Whether the `NOT NULL` of `column` of partitioned `table` cannot be renamed: Postgres renames it on the
+/// partitions too, and fails when one that stays has it under another name.
+fn parents_name_is_fixed(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
+    a.tables.values().any(|t| {
+        t.inherited.not_null.contains_key(column)
+            && b.tables.get(&t.name).is_none_or(|t| t.partition_of.is_some())
+            && a.partition_ancestors(&t.name).iter().any(|p| p.name == *table)
+    })
+}
+
+/// Constraints that trade names: one of each round takes its temporary name first.
+fn break_cycles(renames: &mut Vec<(String, String, String)>) {
+    let mut temporaries = BTreeSet::new();
+    for start in 0..renames.len() {
+        let (column, from, to) = renames[start].clone();
+        let mut at = to.clone();
+        for _ in 0..renames.len() {
+            if at == from {
+                let temporary = temporary_not_null_name(&column);
+                renames[start].2.clone_from(&temporary);
+                temporaries.insert(temporary.clone());
+                renames.push((column, temporary, to));
+                break;
+            }
+            let Some(next) = renames.iter().find(|(_, held, _)| *held == at && !temporaries.contains(held)) else { break };
+            at.clone_from(&next.2);
+        }
+    }
+}
+
+/// `b` with the names of `NOT NULL` constraints that a database like `a` has once `diff(a, b)` ran on it:
+/// `a`'s where they are not planned, because one of the two servers does not name them or because
+/// Postgres cannot rename them.
+pub fn with_reachable_names(a: &Model, b: &Model) -> Model {
+    let mut out = b.clone();
+    out.names_not_null = a.names_not_null && b.names_not_null;
+    for t in out.tables.values_mut() {
+        let table = t.name.clone();
+        for c in t.columns.iter_mut().filter(|c| c.not_null) {
+            if !a.names_not_null {
+                c.not_null_name = None;
+            } else if !b.names_not_null || parents_name_is_fixed(a, b, &table, &c.name) {
+                let kept = a.not_null_constraint(&table, &c.name);
+                c.not_null_name = kept.filter(|name| *name != default_not_null_name(&table.name, &c.name));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renames(list: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        list.iter().map(|(c, from, to)| ((*c).to_owned(), (*from).to_owned(), (*to).to_owned())).collect()
+    }
+
+    #[test]
+    fn names_that_go_round_are_broken_once_and_chains_not_at_all() {
+        let mut chain = renames(&[("a", "x", "y"), ("b", "y", "z")]);
+        break_cycles(&mut chain);
+        assert_eq!(chain, renames(&[("a", "x", "y"), ("b", "y", "z")]));
+
+        let mut rounds = renames(&[("a", "x", "y"), ("b", "y", "z"), ("c", "z", "x"), ("d", "v", "w"), ("e", "w", "v")]);
+        break_cycles(&mut rounds);
+        assert_eq!(
+            rounds,
+            renames(&[
+                ("a", "x", "pgmig_not_null_a"),
+                ("b", "y", "z"),
+                ("c", "z", "x"),
+                ("d", "v", "pgmig_not_null_d"),
+                ("e", "w", "v"),
+                ("a", "pgmig_not_null_a", "y"),
+                ("d", "pgmig_not_null_d", "w"),
+            ])
+        );
+    }
+}

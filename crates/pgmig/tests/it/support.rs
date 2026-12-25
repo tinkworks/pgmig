@@ -9,6 +9,13 @@ pub fn postgres_dsn() -> Option<String> {
     std::env::var("PGMIG_TEST_DSN").ok().filter(|s| !s.is_empty())
 }
 
+/// Plan statements, or changes as skipped ones print, without the renames of `NOT NULL` constraints: whether
+/// they are there depends on the server's version. The corpus and `not_null_names` test them.
+pub fn without_not_null_names(lines: &[String]) -> Vec<&str> {
+    let renames = |s: &str| s.starts_with("rename_not_null ") || (s.contains(" RENAME CONSTRAINT ") && s.ends_with("_not_null"));
+    lines.iter().map(String::as_str).filter(|s| !renames(s)).collect()
+}
+
 pub fn backend_name() -> &'static str {
     if postgres_dsn().is_some() { "postgres" } else { "pgmem" }
 }

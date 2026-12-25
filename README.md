@@ -297,6 +297,15 @@ ones are lower-cased, `"Mixed Case"` keeps its case. The new name is bare or qua
 same schema: a rename never moves an object to another schema. A constraint renamed with the same
 definition is already planned as `RENAME CONSTRAINT`; a schema cannot be renamed with a hint.
 
+Postgres 18 names `NOT NULL` constraints after the table and column (`users_id_not_null`), and a rename leaves
+those names behind. When both the current state and the shadow database have such names, the plan ends with
+`ALTER TABLE public.accounts RENAME CONSTRAINT users_id_not_null TO accounts_id_not_null;`, as it does for any
+name that differs (`CONSTRAINT id_required NOT NULL`). `migrate diff` does not know the server its files will
+run on and pgmem has the names, so **if your databases are older than Postgres 18**, where that statement
+fails, use a Postgres shadow of their version or `--skip rename_not_null`. `schema diff` and `schema apply`
+ask the database. The names of a partitioned table's constraints stay as they are while a partition attached
+with a name of its own keeps Postgres from renaming them.
+
 What else differs between the renamed object and its desired state is planned as usual, after the
 rename. A hint applies when the old object exists in the current state, the new one in the desired
 state, the new name is free in the current one and the old name is gone from the desired one.

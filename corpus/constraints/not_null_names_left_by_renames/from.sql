@@ -1,0 +1,6 @@
+CREATE TABLE users (id int PRIMARY KEY, name text NOT NULL);
+INSERT INTO users VALUES (1, 'a');
+ALTER TABLE users RENAME TO accounts;
+ALTER TABLE accounts RENAME COLUMN name TO full_name;
+CREATE TABLE t (a int NOT NULL);
+ALTER TABLE t RENAME COLUMN a TO b;

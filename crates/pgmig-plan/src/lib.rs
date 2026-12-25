@@ -278,7 +278,7 @@ pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, V
 use std::collections::{BTreeMap, BTreeSet};
 
 use graph::{Deps, Node, Object};
-use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
+use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex, temporary_not_null_name};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
     OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId, Sequence, SequenceOptions, View, ViewColumn, ViewOptions,
@@ -463,11 +463,6 @@ pub struct PlanOptions {
     /// it when wanted. Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub matview_no_data: bool,
-    /// Names of `NOT NULL` constraints, by table and column, that `CREATE TABLE` writes out
-    /// (`CONSTRAINT x NOT NULL`); any other column gets the server's own name. The model does not hold
-    /// these names (Postgres 18 has them, an older one ignores a written one). Never in the JSON.
-    #[serde(skip)]
-    pub not_null_names: BTreeMap<(QualName, String), String>,
 }
 
 impl PlanOptions {
@@ -832,6 +827,8 @@ impl<'a> Partitions<'a> {
     /// or alters, if it does.
     fn copy_of(&self, change: &Change) -> Option<&'a QualName> {
         let (table, name, index) = match change {
+            // On a detached partition, any `NOT NULL` may be one it has from its parent.
+            Change::RenameNotNull { table, .. } => return self.copies.get_key_value(table).map(|(&t, _)| t),
             Change::DropIndex { table, index } => (table, &index.name, true),
             Change::RenameIndex { table, from, .. } => (table, from, true),
             Change::DropConstraint { table, constraint } => (table, &constraint.name, false),
@@ -1099,11 +1096,6 @@ fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option
     ])
 }
 
-/// The name of the temporary check [`set_not_null_via_check`] proves a column not-null with.
-fn temp_not_null_name(column: &str) -> String {
-    format!("pgmig_not_null_{column}")
-}
-
 /// `SET NOT NULL` on a column of a table that exists before the plan, as four steps (see the
 /// module doc): add the temporary check `NOT VALID`, validate it, set the column `NOT NULL`, and
 /// drop the check. `None` when the plain statement stands: a table the plan creates or drops,
@@ -1115,7 +1107,7 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     if !ancestors.is_empty() || tables.whole.contains(table) {
         return None;
     }
-    let check = quote_ident(&temp_not_null_name(column));
+    let check = quote_ident(&temporary_not_null_name(column));
     let column = quote_ident(column);
     let on = opts.name(table);
     let ie = if opts.if_exists { " IF EXISTS" } else { "" };
@@ -1301,6 +1293,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::SetSequenceOwner { .. }
         | Change::AddConstraint { .. }
         | Change::RenameConstraint { .. }
+        | Change::RenameNotNull { .. }
         | Change::AlterConstraint { .. }
         | Change::CreateIndex { .. }
         | Change::AddDomainConstraint { .. }
@@ -1405,6 +1398,7 @@ fn inherited_by_partitions(change: &Change) -> Option<&QualName> {
         | Change::AddConstraint { table, .. }
         | Change::DropConstraint { table, .. }
         | Change::RenameConstraint { table, .. }
+        | Change::RenameNotNull { table, .. }
         | Change::AlterConstraint { table, .. }
         | Change::CreateIndex { table, .. }
         | Change::DropIndex { table, .. } => Some(table),
@@ -1711,6 +1705,7 @@ fn object_deps(change: &Change) -> Deps {
             requires.extend(routine_objects(&c.default_functions));
             requires.extend(new_values([&c.type_ref]));
             let mut creates = vec![column(table, &c.name)];
+            creates.extend(c.not_null_name.iter().map(|name| constraint(table, name)));
             if let Some(identity) = &c.identity {
                 creates.push(identity_sequence(table, &c.name, identity));
             }
@@ -1721,7 +1716,7 @@ fn object_deps(change: &Change) -> Deps {
             releases.extend(old_values([type_ref]));
             releases.extend(sequences(used));
             // Postgres drops the sequences the column owns with it.
-            let drops = [vec![column(table, c)], sequences(owned_sequences)].concat();
+            let drops = [vec![column(table, c), constraint(table, &temporary_not_null_name(c))], sequences(owned_sequences)].concat();
             Deps { drops, requires: vec![in_table(table)], releases, ..Deps::default() }
         }
         Change::AlterColumnType { table, column: c, type_ref, old_type_ref, .. } => {
@@ -1767,6 +1762,22 @@ fn object_deps(change: &Change) -> Deps {
             // The constraint's index is renamed with it.
             drops: [vec![constraint(table, from)], constraint_index(table, to, from)].concat(),
             creates: [vec![constraint(table, &to.name)], constraint_index(table, to, &to.name)].concat(),
+            requires: vec![in_table(table)],
+            ..Deps::default()
+        },
+        // Out of the way of the constraint that takes its name, before the column goes or can be null,
+        // or before it is given the name it is to have.
+        Change::RenameNotNull { table, column: c, from, to } if *to == temporary_not_null_name(c) => Deps {
+            drops: vec![constraint(table, from)],
+            requires: vec![in_table(table)],
+            releases: vec![constraint(table, to)],
+            ..Deps::default()
+        },
+        // After `SET NOT NULL`, which makes the constraint.
+        Change::RenameNotNull { table, column: c, from, to } => Deps {
+            drops: vec![constraint(table, from)],
+            creates: vec![constraint(table, to)],
+            alters: vec![column(table, c)],
             requires: vec![in_table(table)],
             ..Deps::default()
         },
@@ -1873,6 +1884,12 @@ fn object_deps(change: &Change) -> Deps {
             ..Deps::default()
         },
         Change::SetNotNull { table, column: c, ancestors } | Change::DropNotNull { table, column: c, ancestors } => Deps {
+            // See `RenameNotNull` to a temporary name.
+            drops: if matches!(change, Change::DropNotNull { .. }) {
+                vec![constraint(table, &temporary_not_null_name(c))]
+            } else {
+                Vec::new()
+            },
             alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
             ..Deps::default()
@@ -2869,11 +2886,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         Change::CreateSchema(name) => format!("CREATE SCHEMA{ine} {}", quote_ident(name)),
         Change::DropSchema(name) => drop("SCHEMA", quote_ident(name)),
         Change::CreateTable(t) => {
-            let mut cols: Vec<String> = t
-                .columns
-                .iter()
-                .map(|c| format!("    {}", column_def(c, opts.not_null_names.get(&(t.name.clone(), c.name.clone())))))
-                .collect();
+            let mut cols: Vec<String> = t.columns.iter().map(|c| format!("    {}", column_def(c))).collect();
             cols.extend(t.constraints.iter().map(|c| format!("    {}", constraint_def(c))));
             let body = if cols.is_empty() { String::new() } else { format!("(\n{}\n)", cols.join(",\n")) };
             let unlogged = if t.unlogged { "UNLOGGED " } else { "" };
@@ -3055,7 +3068,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let collate = collation.as_ref().map(|c| format!(" COLLATE {c}")).unwrap_or_default();
             format!("ALTER TYPE {} ALTER ATTRIBUTE {} TYPE {type_name}{collate}", n(composite), quote_ident(attribute))
         }
-        Change::AddColumn { table, column } => format!("ALTER TABLE {} ADD COLUMN{ine} {}", n(table), column_def(column, None)),
+        Change::AddColumn { table, column } => format!("ALTER TABLE {} ADD COLUMN{ine} {}", n(table), column_def(column)),
         Change::DropColumn { table, column, .. } => format!("ALTER TABLE {} DROP COLUMN{ie} {}{cascade}", n(table), quote_ident(column)),
         Change::AlterColumnType { table, column, type_name, using, collation, .. } => {
             let collate = collation.as_ref().map(|c| format!(" COLLATE {c}")).unwrap_or_default();
@@ -3080,6 +3093,9 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         }
         Change::RenameConstraint { table, from, to } => {
             format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", n(table), quote_ident(from), quote_ident(&to.name))
+        }
+        Change::RenameNotNull { table, from, to, .. } => {
+            format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", n(table), quote_ident(from), quote_ident(to))
         }
         Change::AlterConstraint { table, to } => {
             let timing = match (to.deferrable, to.deferred) {
@@ -3159,8 +3175,9 @@ fn constraint_def(c: &Constraint) -> String {
     format!("CONSTRAINT {} {}", quote_ident(&c.name), c.definition)
 }
 
-/// A column as `CREATE TABLE` and `ADD COLUMN` write it, its `NOT NULL` constraint named `not_null` if given.
-fn column_def(c: &Column, not_null: Option<&String>) -> String {
+/// A column as `CREATE TABLE` and `ADD COLUMN` write it, its `NOT NULL` constraint named when the server
+/// would give another name (Postgres before 18 accepts one and ignores it).
+fn column_def(c: &Column) -> String {
     let mut s = format!("{} {}", quote_ident(&c.name), c.type_name);
     if let Some(collation) = &c.collation {
         s.push_str(&format!(" COLLATE {collation}"));
@@ -3181,7 +3198,7 @@ fn column_def(c: &Column, not_null: Option<&String>) -> String {
         s.push_str(d);
     }
     if c.not_null {
-        if let Some(name) = not_null {
+        if let Some(name) = &c.not_null_name {
             s.push_str(&format!(" CONSTRAINT {}", quote_ident(name)));
         }
         s.push_str(" NOT NULL");
@@ -3218,6 +3235,7 @@ mod tests {
             type_name,
             type_ref,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),

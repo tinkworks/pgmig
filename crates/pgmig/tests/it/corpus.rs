@@ -19,6 +19,10 @@
 //! `-- pgmig:data` in `to.sql` declares rows as it does for `schema diff`: the plan gives the target the
 //! rows `to.sql` leaves in the shadow, and once applied no row is left to change either.
 //!
+//! Postgres before 18 does not name `NOT NULL` constraints, so a plan that renames one is another there:
+//! `plan.before-18.sql` holds it, and is there only when it differs from `plan.sql`. A run on a server that
+//! names them checks (and blesses) both.
+//!
 //! `options.toml` sets the case's plan options; a missing file is the defaults, and an unknown key
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
 //! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
@@ -121,11 +125,15 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     let same = same_as(&a, &b)?;
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
+    let changes_of_rows = rows.clone();
     changes.extend(rows);
     let opts = case_options(dir)?;
     let planned = plan_with(&changes, &opts).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
+    // A server that names no `NOT NULL` constraint has a plan of its own, if the case has one.
+    let unnamed_file = dir.join("plan.before-18.sql");
+    let plan_file = if !a.names_not_null && unnamed_file.exists() { unnamed_file.clone() } else { plan_file };
     let write = bless() && should_write_plan(postgres_dsn().is_some(), name, known);
     if bless() && !write {
         println!("bless: skipped {name} (known pgmem failure; its plan.sql is hand-written from Postgres)");
@@ -137,6 +145,15 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
         if expected != sql {
             return Err(format!("plan differs from plan.sql (PGMIG_BLESS=1 to update)\n--- expected\n{expected}--- actual\n{sql}"));
         }
+    }
+
+    if a.names_not_null {
+        let unnamed = Model { names_not_null: false, ..a.clone() };
+        // Such a shadow has none of the names that `to.sql` writes either.
+        let mut changes = changes_with_hints(&unnamed, &pgmig::with_reachable_names(&unnamed, &same), &to_sql, &mut sh)?;
+        changes.extend(changes_of_rows);
+        let unnamed = plan_with(&changes, &opts).map_err(|e| format!("planning for a server before 18: {e}"))?.to_sql();
+        check_unnamed_plan(&unnamed_file, (unnamed != sql).then_some(unnamed), write)?;
     }
 
     if postgres_dsn().is_some() {
@@ -160,6 +177,25 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
         return Err("diff of the desired state with itself is not empty".into());
     }
     conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+}
+
+/// The case has `plan.before-18.sql` only when the plan for a server without names of `NOT NULL`
+/// constraints is another (`unnamed`), and it holds that plan; with `write` it is made so.
+fn check_unnamed_plan(file: &Path, unnamed: Option<String>, write: bool) -> Result<(), String> {
+    let found = file.exists().then(|| read_opt(file));
+    if found == unnamed {
+        return Ok(());
+    }
+    let done = match (&unnamed, write) {
+        (Some(sql), true) => fs::write(file, sql),
+        (None, true) => fs::remove_file(file),
+        (_, false) => {
+            let (expected, actual) =
+                (found.unwrap_or_default(), unnamed.unwrap_or_else(|| "(the same as plan.sql: remove the file)".into()));
+            return Err(format!("plan.before-18.sql differs (PGMIG_BLESS=1 to update)\n--- expected\n{expected}--- actual\n{actual}"));
+        }
+    };
+    done.map_err(|e| format!("updating plan.before-18.sql: {e}"))
 }
 
 /// `to_sql` rewritten by `schema fmt` still describes `b`, the schema it described before.

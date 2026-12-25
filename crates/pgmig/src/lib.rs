@@ -76,7 +76,7 @@ pub use pgmig_conn::postgres;
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
     Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    resolve, suggest, with_reachable_names,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -690,10 +690,13 @@ impl Options {
     /// [`filter_model`], then [`scope_model`] in schema mode. Applied to both sides of a diff.
     pub fn managed(&self, model: &Model) -> Model {
         let m = filter_model(&without_schema(model, &self.revisions_schema), &self.filter);
-        match &self.schema {
+        let mut m = match &self.schema {
             Some(s) => scope_model(&m, s),
             None => m,
-        }
+        };
+        // As inspection says it of a database that has only these.
+        m.names_not_null &= !m.tables.is_empty();
+        m
     }
 
     /// How printed plans name objects under these options.
@@ -706,7 +709,6 @@ impl Options {
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
             matview_no_data: false,
-            ..PlanOptions::default()
         }
     }
 
@@ -1250,9 +1252,9 @@ fn migrate_diff_at(
     if verify && statements > 0 {
         let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &found.desired, &renames, shadow, opts)?;
         } else {
-            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &found.desired, &renames, shadow, opts)?;
         }
     }
     let written =
@@ -1677,7 +1679,7 @@ fn diff_opened(
         skipped,
         plan,
         current,
-        to: b,
+        to: found.desired,
         from_fingerprint,
         to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,

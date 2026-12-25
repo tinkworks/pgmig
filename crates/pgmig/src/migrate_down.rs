@@ -643,6 +643,7 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::AddConstraint { .. }
             | Change::DropConstraint { .. }
             | Change::RenameConstraint { .. }
+            | Change::RenameNotNull { .. }
             | Change::AlterConstraint { .. }
             | Change::CreateIndex { .. }
             | Change::DropIndex { .. }
@@ -1185,6 +1186,7 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::AddConstraint { .. }
             | Change::DropConstraint { .. }
             | Change::RenameConstraint { .. }
+            | Change::RenameNotNull { .. }
             | Change::AlterConstraint { .. }
             | Change::CreateIndex { .. }
             | Change::DropIndex { .. }

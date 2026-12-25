@@ -99,8 +99,12 @@ pub(crate) struct Hinted {
     /// Tables whose desired column order differs (not planned).
     pub warnings: Vec<ColumnOrderWarning>,
     /// The desired state the diff was made with: `b` with the views the current state already has
-    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's.
+    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's, and with the names of
+    /// `NOT NULL` constraints the plan can give ([`pgmig_diff::with_reachable_names`]).
     pub to: Model,
+    /// The desired state as its own server prints it, with the names of [`Hinted::to`]: what the plan
+    /// makes in another database of that server (`--verify`).
+    pub desired: Model,
     /// Views planned as changed because they could not be compared.
     pub uncompared: Vec<crate::UncomparedView>,
 }
@@ -134,6 +138,7 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
         a = renamed_full.as_ref().map_or(a, |m| desired.opts.managed(m));
     }
     let from = renamed_full.as_ref().unwrap_or(current);
+    let printed = b;
     let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
     let b = &same.to;
     let mut reopen_failed = None;
@@ -165,7 +170,9 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
             UnusedHint { directive: h.rename.directive(), file: h.path.clone(), line: h.pos.line, column: h.pos.col, reason }
         })
         .collect();
-    Ok(Hinted { changes, suggestions, unused, warnings, to: same.to, uncompared: same.uncompared })
+    let to = pgmig_diff::with_reachable_names(&a, b);
+    let desired = pgmig_diff::with_reachable_names(&a, printed);
+    Ok(Hinted { changes, suggestions, unused, warnings, to, desired, uncompared: same.uncompared })
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that
@@ -180,7 +187,10 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
     for statement in plan(renames)?.statements {
         sh.conn().batch(&statement).map_err(|source| setup(&statement, source))?;
     }
-    Ok(inspect(sh.conn())?)
+    let mut renamed = inspect(sh.conn())?;
+    // The copy's server may name `NOT NULL` constraints that the target's does not.
+    renamed.names_not_null &= current.names_not_null;
+    Ok(renamed)
 }
 
 /// What the hints say about `after` (a model of the current state), compared with `to`: the

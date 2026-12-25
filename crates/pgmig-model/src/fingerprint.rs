@@ -85,8 +85,21 @@ pub fn fingerprint(model: &Model) -> String {
 /// Every struct is destructured with all its fields named (no `..`), so a field added to the model
 /// does not compile here until it is either written or listed as excluded with the reason.
 pub fn canonical(model: &Model) -> String {
-    let Model { schemas, tables, enums, sequences, domains, composites, extensions, views, materialized_views, functions, procedures } =
-        model;
+    let Model {
+        schemas,
+        tables,
+        enums,
+        sequences,
+        domains,
+        composites,
+        extensions,
+        views,
+        materialized_views,
+        functions,
+        procedures,
+        // About the server, not the schema.
+        names_not_null: _,
+    } = model;
     let mut w = Writer(format!("{FORMAT}\n"));
     // Only written when there are extensions, so a model without them keeps its fingerprint.
     for e in extensions.values() {
@@ -192,55 +205,7 @@ pub fn canonical(model: &Model) -> String {
         let mut columns: Vec<_> = columns.iter().collect();
         columns.sort_by(|a, b| a.name.cmp(&b.name));
         for c in columns {
-            let Column {
-                name,
-                type_name,
-                // Derived from the type name.
-                type_ref: _,
-                not_null,
-                default,
-                comment,
-                // Derived from the default expression.
-                default_sequences: _,
-                default_functions: _,
-                identity,
-                collation,
-                generated: generated_column,
-                storage,
-                compression,
-            } = c;
-            w.tag("column").str(name).str(type_name).bool(*not_null).opt(default).opt(comment);
-            match identity {
-                Some(Identity {
-                    generated: how,
-                    options,
-                    // Whatever name Postgres picked.
-                    sequence: _,
-                }) => w.raw("+").raw(generated(*how)).options(options),
-                None => w.raw("-"),
-            };
-            // Written only when present, so a column without them keeps its record.
-            if collation.is_some() || generated_column.is_some() || storage.is_some() || compression.is_some() {
-                w.opt_name(collation);
-                match generated_column {
-                    Some(GeneratedColumn { expression, kind }) => w.raw("+").str(expression).raw(match kind {
-                        GeneratedKind::Stored => "stored",
-                        GeneratedKind::Virtual => "virtual",
-                    }),
-                    None => w.raw("-"),
-                };
-                match storage {
-                    // The type default is derived from `type_name`.
-                    Some(ColumnStorage { mode, type_default: _ }) => w.raw("+").raw(storage_name(*mode)),
-                    None => w.raw("-"),
-                };
-                match compression {
-                    Some(ColumnCompression::Pglz) => w.raw("+pglz"),
-                    Some(ColumnCompression::Lz4) => w.raw("+lz4"),
-                    None => w.raw("-"),
-                };
-            }
-            w.end();
+            write_column(&mut w, c);
         }
         let mut constraints: Vec<_> = constraints.iter().collect();
         constraints.sort_by(|a, b| a.name.cmp(&b.name));
@@ -412,6 +377,64 @@ fn generated(g: Generated) -> &'static str {
     }
 }
 
+/// A column's record, and after it that of its `NOT NULL` constraint's name.
+fn write_column(w: &mut Writer, c: &Column) {
+    let Column {
+        name,
+        type_name,
+        // Derived from the type name.
+        type_ref: _,
+        not_null,
+        not_null_name,
+        default,
+        comment,
+        // Derived from the default expression.
+        default_sequences: _,
+        default_functions: _,
+        identity,
+        collation,
+        generated: generated_column,
+        storage,
+        compression,
+    } = c;
+    w.tag("column").str(name).str(type_name).bool(*not_null).opt(default).opt(comment);
+    match identity {
+        Some(Identity {
+            generated: how,
+            options,
+            // Whatever name Postgres picked.
+            sequence: _,
+        }) => w.raw("+").raw(generated(*how)).options(options),
+        None => w.raw("-"),
+    };
+    // Written only when present, so a column without them keeps its record.
+    if collation.is_some() || generated_column.is_some() || storage.is_some() || compression.is_some() {
+        w.opt_name(collation);
+        match generated_column {
+            Some(GeneratedColumn { expression, kind }) => w.raw("+").str(expression).raw(match kind {
+                GeneratedKind::Stored => "stored",
+                GeneratedKind::Virtual => "virtual",
+            }),
+            None => w.raw("-"),
+        };
+        match storage {
+            // The type default is derived from `type_name`.
+            Some(ColumnStorage { mode, type_default: _ }) => w.raw("+").raw(storage_name(*mode)),
+            None => w.raw("-"),
+        };
+        match compression {
+            Some(ColumnCompression::Pglz) => w.raw("+pglz"),
+            Some(ColumnCompression::Lz4) => w.raw("+lz4"),
+            None => w.raw("-"),
+        };
+    }
+    w.end();
+    // Written only when it is not the server's own, which the names of the table and column say.
+    if let Some(constraint) = not_null_name {
+        w.tag("not_null_name").str(name).str(constraint).end();
+    }
+}
+
 fn storage_name(mode: StorageMode) -> &'static str {
     match mode {
         StorageMode::Plain => "plain",
@@ -508,6 +531,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -742,6 +766,7 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
             ("column renamed", |m| col(m, "team").name = "squad".into()),
             ("column type", |m| col(m, "team").type_name = "bigint".into()),
             ("column not null", |m| col(m, "team").not_null = true),
+            ("not null constraint name", |m| col(m, "id").not_null_name = Some("id_required".into())),
             ("column default", |m| col(m, "team").default = Some("0".into())),
             ("column default text", |m| col(m, "n").default = Some("nextval('app.users_n_seq')".into())),
             ("column comment", |m| col(m, "team").comment = Some("".into())),

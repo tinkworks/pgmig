@@ -239,7 +239,7 @@ Every object kind below is in scope. "Model" is when pgmig can inspect and diff 
 | Schemas | create, drop, owner, comment | M1 |
 | Tables | `UNLOGGED`, storage parameters, row-level security enable/force, replica identity | M1 |
 | Columns | type, collation, default, nullability, identity and its sequence options, serial, stored and virtual generated columns, storage and compression. Column order can't be altered; pgmig warns. | M1 |
-| Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX` | M1 |
+| Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX`; the names of `NOT NULL` constraints (Postgres 18) | M1 |
 | Indexes | every method, expressions, partial, `INCLUDE`, operator classes, collation, ordering, storage parameters | M1 |
 | Sequences | type and options, `OWNED BY`; current value is never diffed; `serial` to identity and back keeps it | M1 |
 | Enums | add, position, rename values | M1 |

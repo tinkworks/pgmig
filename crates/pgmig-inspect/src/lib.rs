@@ -10,8 +10,8 @@ use pgmig_model::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, Object,
     OwnedBy, ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
-    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
-    quote_ident, quote_literal,
+    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, default_not_null_name, inherited_constraint, inherited_index,
+    partition_column_differs, quote_ident, quote_literal,
 };
 
 mod identity;
@@ -105,7 +105,7 @@ const INSPECTION_PATH: &str = "pg_catalog";
 pub fn inspect(conn: &mut Conn) -> Result<Model> {
     let mut guard = SearchPath::set(conn, INSPECTION_PATH)?;
     let session_path = guard.saved.clone().unwrap_or_default();
-    let model = inspect_catalog(guard.conn, &session_path);
+    let model = inspect_catalog(guard.conn, &session_path, guard.names_not_null);
     let restored = guard.restore();
     let model = model?;
     restored?;
@@ -158,14 +158,18 @@ pub fn object_names(conn: &mut Conn) -> Result<Vec<Object>> {
 struct SearchPath<'a> {
     conn: &'a mut Conn,
     saved: Option<String>,
+    /// The server names `NOT NULL` constraints ([`Model::names_not_null`]).
+    names_not_null: bool,
 }
 
 impl<'a> SearchPath<'a> {
     fn set(conn: &'a mut Conn, value: &str) -> Result<SearchPath<'a>> {
-        let rows = run(conn, "search path", "SELECT current_setting('search_path')")?;
+        let sql = "SELECT current_setting('search_path'), current_setting('server_version_num')::int >= 180000";
+        let rows = run(conn, "search path", sql)?;
         let saved = rows.first().map(|row| text(row, 0, "search path")).transpose()?.unwrap_or_default();
+        let names_not_null = rows.first().map(|row| text(row, 1, "search path")).transpose()?.as_deref() == Some("t");
         set_search_path(conn, value)?;
-        Ok(SearchPath { conn, saved: Some(saved) })
+        Ok(SearchPath { conn, saved: Some(saved), names_not_null })
     }
 
     fn restore(&mut self) -> Result<()> {
@@ -231,8 +235,8 @@ fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
 /// A query that only adds to objects already read is not run when there are none: most databases have no
 /// domains, composite types, views or routines, and planning a catalog join that finds nothing costs as much as
 /// one that finds something.
-fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
-    let mut model = Model::default();
+fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) -> Result<Model> {
+    let mut model = Model { names_not_null, ..Model::default() };
 
     // `plpgsql` is installed in every database (Postgres and pgmem alike) and is not managed:
     // admitting it would plan its creation from an empty model onto a database that has it.
@@ -428,6 +432,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             name,
             type_name: text(&row, 3, "columns")?,
             not_null: text(&row, 4, "columns")? == "t",
+            not_null_name: None,
             default,
             type_ref: type_ref(&row),
             comment: row.get(8).cloned().flatten(),
@@ -446,7 +451,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
 
     // A constraint's schema is its table's: Postgres always puts a table's constraints in its
     // schema, so it is taken from the table rather than `connamespace`.
-    // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; inherited ones are the parent's.
+    // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; [`not_null_names`] reads their names.
     // A partition's copies of its parent's primary key, unique and exclusion constraints are read
     // too, into [`Table::inherited`]; its copies of checks and foreign keys have the parent's names.
     let constraints = format!(
@@ -514,10 +519,13 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         t.inherited.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     }
 
+    not_null_names(conn, &mut model, &attnames)?;
     inspect_views(conn, &mut model, &mut attnames, session_path)?;
     inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
     keep_partitions_own(&mut model, &marked);
+    // Said only of a schema with something to name, so that an empty one is the same on every server.
+    model.names_not_null &= !model.tables.is_empty();
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
     let bare: Vec<String> = model.schemas.keys().filter(|s| *s != "public" && !has_objects_in_schema(&model, s)).cloned().collect();
@@ -529,6 +537,43 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     }
 
     Ok(model)
+}
+
+/// The names of the tables' `NOT NULL` constraints, where the server has them: those a table has of its
+/// own that the server would not have given ([`Column::not_null_name`]), and those of partitions that
+/// are their parent's under another name ([`pgmig_model::Inherited::not_null`]). What a table has through
+/// `INHERITS` is left alone: Postgres renames it with the parent's only.
+///
+/// Runs before the partitions' columns are cut down to their own.
+fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
+    if !model.names_not_null || !model.tables.values().any(|t| t.columns.iter().any(|c| c.not_null)) {
+        return Ok(());
+    }
+    let what = "NOT NULL constraints";
+    let sql = format!(
+        "SELECT n.nspname, c.relname, co.conkey, co.conname, co.coninhcount > 0 FROM pg_constraint co \
+         JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE co.contype = 'n' AND c.relkind IN ('r', 'p') AND {USER_SCHEMA}"
+    );
+    let mut names: BTreeMap<(QualName, String), (String, bool)> = BTreeMap::new();
+    for row in run(conn, what, &sql)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let Some(column) = int_array(&text(&row, 2, what)?).find_map(|n| attnames.get(&(table.clone(), n))) else { continue };
+        names.insert((table, column.clone()), (text(&row, 3, what)?, text(&row, 4, what)? == "t"));
+    }
+    for t in model.tables.values_mut() {
+        for c in &mut t.columns {
+            let Some((name, inherited)) = names.get(&(t.name.clone(), c.name.clone())) else { continue };
+            if !inherited {
+                c.not_null_name = Some(name).filter(|n| **n != default_not_null_name(&t.name.name, &c.name)).cloned();
+            } else if let Some(p) = &t.partition_of
+                && names.get(&(p.parent.clone(), c.name.clone())).is_some_and(|(parents, _)| parents != name)
+            {
+                t.inherited.not_null.insert(c.name.clone(), name.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `model` holds any object (other than the schema itself) in `schema`.

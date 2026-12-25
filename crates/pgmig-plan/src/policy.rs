@@ -534,6 +534,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | AlterIdentity { table, .. }
         | DropIdentity { table, .. }
         | RenameConstraint { table, .. }
+        | RenameNotNull { table, .. }
         | CreateIndex { table, .. }
         | DropIndex { table, .. }
         | RenameColumn { table, .. }
@@ -646,6 +647,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
