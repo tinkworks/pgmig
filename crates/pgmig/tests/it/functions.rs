@@ -1214,14 +1214,19 @@ fn partitions_that_come_or_go_with_a_recompute_can_be_published() {
     if postgres_dsn().is_none() {
         return;
     }
-    let (create, attach) = (pgmig::ChangeKind::CreateTable, pgmig::ChangeKind::AttachPartition);
+    let (create, attach, detach) = (pgmig::ChangeKind::CreateTable, pgmig::ChangeKind::AttachPartition, pgmig::ChangeKind::DetachPartition);
     let cases = [
         ("generated_column_with_dropped_partition_in_view", vec![]),
         ("generated_column_with_new_partitions", vec![]),
         ("generated_column_with_attached_partitions", vec![]),
+        ("generated_column_with_attached_partitions_to_alter", vec![]),
+        ("generated_column_with_attached_partition_and_rows", vec![]),
+        ("generated_column_with_detached_partitions", vec![]),
         // One that the policy leaves out is given no identity.
         ("generated_column_with_new_partitions", vec![create]),
         ("generated_column_with_attached_partitions", vec![attach]),
+        // Its partitions are still there for the `UPDATE` of their parent.
+        ("generated_column_with_detached_partitions", vec![detach]),
     ];
     for (case, skip) in cases {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions").join(case);

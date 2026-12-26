@@ -107,17 +107,21 @@ pub enum Object {
     /// A partitioned table without the partitions the plan drops: settled by their drops, and waited for by
     /// the step that updates every row. Only in [`Deps::settles`] and [`Deps::after`].
     WithoutDropped(QualName),
-    /// A table the plan attaches, once the `UPDATE` of the table it becomes a partition of is done: its replica
-    /// identity then changes from the one that `UPDATE` finds. Only in [`Deps::settles`] and [`Deps::after`].
-    UpdatedAttached(QualName),
+    /// A table the plan attaches or detaches, once the `UPDATE` of the table it becomes or was a partition of is
+    /// done: its replica identity then changes from the one that `UPDATE` finds. Only in [`Deps::settles`] and
+    /// [`Deps::after`].
+    UpdatedMoved(QualName),
     /// A column of a partitioned table, by the column's name alone (a partition does not say which tables
     /// its parent is a partition of): settled by the steps that add it or change its type or expression,
     /// and waited for by a new partition whose own generated expression is, or uses, that column. Only in
     /// [`Deps::settles`] and [`Deps::after`].
     InheritedColumn(String),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
-    /// it for the materialized views the plan creates.
+    /// it for the materialized views the plan creates, as do the steps that compute generated columns again.
     AllRows,
+    /// Every declared row, before generated columns are computed again: settled by the steps changing rows.
+    /// Only in [`Deps::settles`] and [`Deps::after`].
+    DeclaredRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those
     /// uses by phase (see `pgmig_plan`), not by this object, whose edges only tie an

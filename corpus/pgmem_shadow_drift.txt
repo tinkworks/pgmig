@@ -27,4 +27,9 @@ functions/generated_column_with_dropped_partition_of_referenced  # tinkworks/pgm
 functions/generated_column_with_dropped_partition_in_view  # tinkworks/pgmem#282
 functions/generated_column_with_new_partitions  # tinkworks/pgmem#282
 functions/generated_column_with_attached_partitions  # tinkworks/pgmem#282
+functions/generated_column_with_attached_partitions_to_alter  # tinkworks/pgmem#282
+functions/generated_column_with_attached_partition_and_rows  # tinkworks/pgmem#282
+functions/generated_column_with_detached_partitions  # tinkworks/pgmem#282
+functions/generated_column_of_partition_with_own_expression  # tinkworks/pgmem#282
+functions/generated_column_with_new_expression  # tinkworks/pgmem#282
 columns/generated_expression_function  # tinkworks/pgmem#413
