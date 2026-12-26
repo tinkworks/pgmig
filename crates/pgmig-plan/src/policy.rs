@@ -32,10 +32,12 @@
 //!   guarded. An index and the constraint that has the same index count as one. It is also skipped when a skipped add
 //!   of the same kind there has another definition and both use something dropped and created again (a function, a
 //!   generated column that calls it): the server can print the definition differently for the function's new return
-//!   type. This can keep one that was to go for good, which is reported. A skipped drop does not hold back an add
-//!   under another name;
+//!   type. And it is skipped when the skipped add calls a function whose create is skipped while the function the old
+//!   one calls goes (one given another argument type or name). This can keep one that was to go for good, which is
+//!   reported. A skipped drop does not hold back an add under another name, but for a primary key: a table has one;
 //! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
-//!   again is skipped when the one that sets it to the index again is: the table keeps its replica identity;
+//!   again (or one of another name) is skipped when the one that sets it to that index is: the table keeps its
+//!   replica identity;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -206,12 +208,19 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         }
     }
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
-    while let Some(s) = work.pop() {
-        for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade) {
-                skipped[c] = Some(Some(cause(s)));
-                work.push(c);
+    while !work.is_empty() {
+        while let Some(s) = work.pop() {
+            for c in 0..changes.len() {
+                if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade) {
+                    skipped[c] = Some(Some(cause(s)));
+                    work.push(c);
+                }
             }
+        }
+        let is_skipped: Vec<bool> = skipped.iter().map(Option::is_some).collect();
+        for (c, s) in kept_for_functions(changes, &deps, &is_skipped) {
+            skipped[c] = Some(Some(cause(s)));
+            work.push(c);
         }
     }
     let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
@@ -389,6 +398,32 @@ fn remade(changes: &[Change], deps: &[Deps]) -> BTreeSet<Object> {
     dropped.intersection(&created).map(|o| (*o).clone()).collect()
 }
 
+/// The kept drops, each with a skipped add of the same kind ([`same_kind`]), where the add calls a function whose
+/// create is skipped and the drop's goes in the same plan: a function given another argument type or name.
+fn kept_for_functions(changes: &[Change], deps: &[Deps], skipped: &[bool]) -> Vec<(usize, usize)> {
+    use Change::*;
+    let (mut created, mut dropped) = (BTreeSet::new(), BTreeSet::new());
+    for ((change, d), skipped) in changes.iter().zip(deps).zip(skipped) {
+        match change {
+            CreateFunction(_) | CreateProcedure(_) if *skipped => created.extend(d.creates.iter().cloned()),
+            DropFunction(_) | DropProcedure(_) => dropped.extend(d.drops.iter().cloned()),
+            _ => {}
+        }
+    }
+    if created.is_empty() || dropped.is_empty() {
+        return Vec::new();
+    }
+    let adds: Vec<usize> = (0..changes.len()).filter(|&s| skipped[s] && uses_any(&deps[s].requires, &created)).collect();
+    let drops = (0..changes.len()).filter(|&c| !skipped[c] && uses_any(&deps[c].releases, &dropped));
+    drops.filter_map(|c| Some((c, *adds.iter().find(|&&s| same_kind(&changes[s], &changes[c]))?))).collect()
+}
+
+/// Whether `s` drops and `c` adds a primary key of one table, which can have only one.
+fn second_primary_key(c: &Change, s: &Change) -> bool {
+    matches!((c, s), (Change::AddConstraint { table, constraint: new }, Change::DropConstraint { table: t, constraint: old })
+        if table == t && new.kind == ConstraintKind::PrimaryKey && old.kind == ConstraintKind::PrimaryKey)
+}
+
 /// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`. `remade` is what the
 /// changes drop and create again ([`remade`]).
 fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps, remade: &BTreeSet<Object>) -> bool {
@@ -399,6 +434,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         || meets(&cd.requires, &sd.creates)
         || meets(&cd.alters, &sd.creates)
         || adds_again(s, c)
+        || second_primary_key(c, s)
         || (same_kind(s, c) && uses_any(&sd.requires, remade) && uses_any(&cd.releases, remade))
     {
         return true;
@@ -431,8 +467,9 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         {
             return true;
         }
-        // A replica identity not set to its index again: it is not reset before the index goes.
-        Change::AlterReplicaIdentity { table, from: ReplicaIdentity::Default, to: again @ ReplicaIdentity::Index(_) } if matches!(c, Change::AlterReplicaIdentity { table: t, from, to: ReplicaIdentity::Default } if t == table && from == again) =>
+        // A replica identity not set to its index again, or to the one that replaces it: it is not reset before the
+        // index goes.
+        Change::AlterReplicaIdentity { table, from: ReplicaIdentity::Default, to: ReplicaIdentity::Index(_) } if matches!(c, Change::AlterReplicaIdentity { table: t, from: ReplicaIdentity::Index(_), to: ReplicaIdentity::Default } if t == table) =>
         {
             return true;
         }

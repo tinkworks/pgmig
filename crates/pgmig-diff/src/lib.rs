@@ -207,7 +207,8 @@
 //! again after it when the desired state has it: column and domain defaults, checks, exclusion constraints,
 //! indexes and generated columns. A generated column takes with it the views, indexes and constraints that use it, and the
 //! foreign keys to those. Its values are computed again, it becomes the table's last column, and grants on
-//! it are lost. One whose expression changes too stays refused ([`Change::UnsupportedGeneratedChange`]), and a
+//! it are lost. One whose expression changes too is dropped and added again when the new expression also calls a
+//! function that goes and comes back; otherwise its expression is changed in place ([`Change::SetExpression`]). A
 //! partition key that calls the function is not modeled: Postgres refuses the drop.
 //!
 //! A dropped table's defaults, checks and indexes go with it, except one that calls a dropped function which uses other
@@ -2490,15 +2491,24 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion));
         t.indexes.iter().chain(&t.inherited.indexes).any(|i| i.name == name) || keys.into_iter().any(|c| c.name == name)
     };
-    if a.replica_identity != b.replica_identity {
+    // Not there: dropped for a function it calls ([`Dropped::take_from`]).
+    let taken = |index: &str| !has_index(a, index);
+    if let (ReplicaIdentity::Index(old), ReplicaIdentity::Index(new)) = (&a.replica_identity, &b.replica_identity)
+        && old != new
+        && taken(old)
+    {
+        // The new index can need what comes back only after the old one goes: reset in between.
+        for (from, to) in [(&a.replica_identity, &ReplicaIdentity::Default), (&ReplicaIdentity::Default, &b.replica_identity)] {
+            changes.push(Change::AlterReplicaIdentity { table: table.clone(), from: from.clone(), to: to.clone() });
+        }
+    } else if a.replica_identity != b.replica_identity {
         changes.push(Change::AlterReplicaIdentity {
             table: table.clone(),
             from: a.replica_identity.clone(),
             to: b.replica_identity.clone(),
         });
     } else if let ReplicaIdentity::Index(index) = &a.replica_identity
-        // Not there: dropped for a function it calls ([`Dropped::take_from`]).
-        && (replaced_indexes.contains(index.as_str()) || !has_index(a, index) && has_index(b, index))
+        && (replaced_indexes.contains(index.as_str()) || taken(index) && has_index(b, index))
     {
         // The index the identity uses is dropped and created again: reset first, set it after.
         changes.push(Change::AlterReplicaIdentity {

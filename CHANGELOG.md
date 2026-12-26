@@ -199,7 +199,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A plan that drops a function, also to create it again with another return type, failed with `2BP01` when a check, column
   default, index, exclusion constraint, generated column, domain check or domain default called it (#246). Those now go
   before the function and come back after it. A generated column is dropped and added again, with the views, indexes, constraints and foreign
-  keys that need it: its values are computed again, it becomes the table's last column, and grants on it are lost.
+  keys that need it: its values are computed again, it becomes the table's last column, and grants on it are lost. One
+  whose expression changes too is dropped and added again when the new expression also calls a recreated function.
   `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
   function is now created after the function. The model has the functions that checks, indexes and domain
   defaults call (`functions`, `default_functions`).
@@ -207,7 +208,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   and not set again. It is now left alone.
 - With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
   index, constraint or domain check that is dropped and added again under another name was dropped only. It now stays
-  under its old name, also when its definition changes and it calls a function that is dropped and created again.
+  under its old name, also when its definition changes and it calls a function that is dropped and created again, or
+  one replaced by a function with another name or other argument types that is not created.
+- With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
+  one to the table failed with `42P16`. The new key is now skipped too.
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its
