@@ -122,7 +122,8 @@
 //! that while a foreign key references a table it is a partition of (it keeps a copy of the key for
 //! each partition), so when such a key stays or is added, a [`Change::DetachPartition`] goes first,
 //! which fails while a referencing row needs the partition. A key that goes is dropped before the
-//! partition, whatever its rows hold. A comment on a partition's column is the partition's own: it
+//! partition, whatever its rows hold. A detach goes first too when a kept view or routine moves from the
+//! dropped partition to a new or re-bound one of the same parent, which may take its bounds. A comment on a partition's column is the partition's own: it
 //! is set with [`Change::SetComment`].
 //!
 //! A partition's own default and `NOT NULL` (those that differ from its parent's) are

@@ -176,8 +176,10 @@
 //! constraints and indexes (which would reach it); `ATTACH PARTITION` runs after the table and its
 //! parent exist, the parent's changes are made, and the table's columns and checks are those of
 //! its parent. A re-bound partition (detached and attached again with a new bound) is detached
-//! after its parent's changes, which reach it while it is attached, and attached right after
-//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). One detached to be dropped goes
+//! after its parent's changes, which reach it while it is attached, and attached after
+//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). Partitions that are detached or
+//! dropped leave before others are created or attached under the same parent, which may take their
+//! bounds ([`graph::Object::Bound`]), unless the plan has no such order. One detached to be dropped goes
 //! after them too, and after the foreign keys the plan drops: the detach fails while a row needs
 //! the partition through a key that is still there. An index on a partitioned table,
 //! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
@@ -785,6 +787,9 @@ pub(crate) struct Partitions<'a> {
     rebound: BTreeSet<&'a QualName>,
     /// Partitions detached only to be dropped.
     detached_to_drop: BTreeSet<&'a QualName>,
+    /// The partitions that give up their bounds, detached or dropped, by parent (see
+    /// [`graph::Object::Bound`]).
+    leaving: BTreeMap<&'a QualName, BTreeSet<&'a QualName>>,
     /// The detached partitions' indexes and constraints from their parents, by table (see
     /// [`Change::DetachPartition`]).
     copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
@@ -801,10 +806,12 @@ impl<'a> Partitions<'a> {
         let (mut detached, mut attached, mut parents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let (mut attached_or_dropped, mut dropped) = (BTreeSet::new(), BTreeSet::new());
         let mut copies = BTreeMap::new();
+        let mut leaving: BTreeMap<&QualName, BTreeSet<&QualName>> = BTreeMap::new();
         for c in changes {
             match c {
                 Change::DetachPartition { table, parent, inherited_indexes, inherited_constraints, .. } => {
                     detached.insert(table);
+                    leaving.entry(parent).or_default().insert(table);
                     parents.insert(parent);
                     copies.insert(table, (inherited_indexes.as_slice(), inherited_constraints.as_slice()));
                 }
@@ -817,6 +824,7 @@ impl<'a> Partitions<'a> {
                     dropped.insert(&table.name);
                     if let Some(p) = &table.partition_of {
                         parents.insert(&p.parent);
+                        leaving.entry(&p.parent).or_default().insert(&table.name);
                         attached_or_dropped.insert(&p.parent);
                     }
                 }
@@ -828,13 +836,42 @@ impl<'a> Partitions<'a> {
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
         let changed_columns = changes.iter().filter_map(changed_column).collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach, changed_columns }
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, leaving, copies, rows_before_attach, changed_columns }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
     /// standing alone that they must not reach.
     fn detached_late(&self, table: &QualName) -> bool {
         self.rebound.contains(table) || self.detached_to_drop.contains(table)
+    }
+
+    /// A partition's bounds are free once it is detached or dropped, and a partition is created or
+    /// attached after all that leave its parent: bounds are only text here, so which of them
+    /// overlap is not known.
+    fn bound_deps(&self, change: &Change, d: &mut Deps) {
+        let parent = match change {
+            Change::DetachPartition { table, .. } => {
+                d.settles.push(Object::Bound(table.clone()));
+                return;
+            }
+            // One detached first has left already.
+            Change::DropTable { table, .. } if table.partition_of.is_some() && !self.detached_to_drop.contains(&table.name) => {
+                d.settles.push(Object::Bound(table.name.clone()));
+                return;
+            }
+            Change::CreateTable(t) => t.partition_of.as_ref().map(|p| &p.parent),
+            Change::AttachPartition { partition_of, .. } => Some(&partition_of.parent),
+            // The plain statement (see [`partitioned_index_steps`]) names no partition, and one created
+            // later gets the index from its parent: waiting for it would hold back the detach of a
+            // re-bound partition, which follows the index and frees the bounds the new one takes.
+            Change::CreateIndex { table, partitions, .. } if self.attached_or_dropped.contains(table) => {
+                d.requires.retain(|o| !partitions.iter().any(|p| *o == Object::Table(p.table.clone())));
+                return;
+            }
+            _ => None,
+        };
+        let leaving = parent.and_then(|p| self.leaving.get(p)).into_iter().flatten();
+        d.after.extend(leaving.map(|t| Object::Bound((*t).clone())));
     }
 
     /// The detached partition whose index or constraint from its parent `change` drops, renames
@@ -1170,7 +1207,7 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
         match graph::sort(&nodes) {
             Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
             Err(graph::Cycle(steps)) => {
-                if !release_generated(changes, &mut nodes, &steps) {
+                if !release_generated(changes, &mut nodes, &steps) && !release_bound(&mut nodes, &steps) {
                     return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
                 }
             }
@@ -1193,6 +1230,23 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
             let before = releases.len();
             releases.retain(|o| *o != Object::Routine(id.clone()));
             return releases.len() < before;
+        }
+    }
+    false
+}
+
+/// Lets a partition be created or attached before another leaves their parent, when that order is part of
+/// `cycle`: the bounds may not overlap, and when they do, the server refuses the statement. Whether it
+/// changed `nodes`: each time it takes away one such order, so sorting again comes to an end.
+fn release_bound(nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&leaves, &takes) in cycle.iter().zip(next) {
+        let left: Vec<Object> = nodes[leaves].deps.settles.iter().filter(|o| matches!(o, Object::Bound(_))).cloned().collect();
+        let after = &mut nodes[takes].deps.after;
+        let before = after.len();
+        after.retain(|o| !left.contains(o));
+        if after.len() < before {
+            return true;
         }
     }
     false
@@ -1383,6 +1437,7 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.requires.push(Object::Detached(t.clone()));
     }
     continued.deps(change, &mut d);
+    partitions.bound_deps(change, &mut d);
     d.settles.extend(changed_column(change).map(|c| Object::InheritedColumn(c.to_owned())));
     if let Change::CreateTable(t) = change {
         d.after.extend(partitions.generated_from(t));
@@ -5620,6 +5675,70 @@ mod tests {
         let (kept, skipped) = skip(&changes, &kinds, &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(skipped.len(), 2);
+    }
+
+    fn rebind(name: &str, bound: &str) -> [Change; 2] {
+        let (table, parent, columns) = (QualName::new("public", name), QualName::new("public", "p"), vec!["id".to_owned()]);
+        let partition_of = PartitionOf { parent: parent.clone(), bound: bound.into() };
+        [
+            Change::AttachPartition { table: table.clone(), partition_of, columns: columns.clone() },
+            Change::DetachPartition { table, parent, columns, inherited_indexes: vec![], inherited_constraints: vec![] },
+        ]
+    }
+
+    #[test]
+    fn partitions_leave_their_bounds_before_others_take_them() {
+        let [attach_a, detach_a] = rebind("a", "FOR VALUES FROM (10) TO (20)");
+        let [attach_b, detach_b] = rebind("b", "FOR VALUES FROM (0) TO (10)");
+        let new = partition("n", "p", "FOR VALUES FROM (20) TO (30)");
+        let old = partition("o", "p", "FOR VALUES FROM (20) TO (30)");
+        // Another parent's partitions are not waited for.
+        let other = partition("x", "q", "DEFAULT");
+        let changes = [Change::CreateTable(new), attach_a, detach_a, attach_b, detach_b, drop_table(old), Change::CreateTable(other)];
+        assert_eq!(
+            sql(&changes),
+            [
+                "CREATE TABLE public.x PARTITION OF public.q DEFAULT",
+                "ALTER TABLE public.p DETACH PARTITION public.a",
+                "ALTER TABLE public.p DETACH PARTITION public.b",
+                "DROP TABLE public.o",
+                "CREATE TABLE public.n PARTITION OF public.p FOR VALUES FROM (20) TO (30)",
+                "ALTER TABLE public.p ATTACH PARTITION public.a FOR VALUES FROM (10) TO (20)",
+                "ALTER TABLE public.p ATTACH PARTITION public.b FOR VALUES FROM (0) TO (10)",
+            ]
+        );
+    }
+
+    /// The new partition's declared rows go before the parent's new constraint, which goes before the detach:
+    /// the partition cannot also wait for that. Its bounds are free here, so the plan is right without it.
+    #[test]
+    fn a_partition_does_not_wait_for_bounds_when_that_is_a_cycle() {
+        let [attach, detach] = rebind("a", "FOR VALUES FROM (0) TO (20)");
+        let changes = [
+            Change::CreateTable(partition("n", "p", "FOR VALUES FROM (20) TO (30)")),
+            attach,
+            detach,
+            Change::InsertRows {
+                table: QualName::new("public", "p"),
+                columns: vec!["id".into()],
+                rows: vec![vec![Some("25".into())]],
+                overriding: false,
+            },
+            Change::AddConstraint {
+                table: QualName::new("public", "p"),
+                constraint: constraint("p_id", ConstraintKind::Check, "CHECK ((id > 0))", &["id"]),
+            },
+        ];
+        assert_eq!(
+            sql(&changes),
+            [
+                "CREATE TABLE public.n PARTITION OF public.p FOR VALUES FROM (20) TO (30)",
+                "INSERT INTO public.p (id) VALUES\n    ('25')",
+                "ALTER TABLE public.p ADD CONSTRAINT p_id CHECK ((id > 0))",
+                "ALTER TABLE public.p DETACH PARTITION public.a",
+                "ALTER TABLE public.p ATTACH PARTITION public.a FOR VALUES FROM (0) TO (20)",
+            ]
+        );
     }
 
     #[test]

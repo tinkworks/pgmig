@@ -183,6 +183,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
+  or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
+  now leave before others are created or attached under the same parent (#252). When a view or function moves from a
+  dropped partition to one that comes in, the dropped one is detached first.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
