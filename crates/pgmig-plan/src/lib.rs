@@ -128,8 +128,10 @@
 //! also when it moves between a partition and its parent or between a domain and a column. A
 //! change planned between the two, on any table, keeps its plain statement: a `VALIDATE` there would
 //! commit the first half, so writes would do without it (an insert without its default fails) during the
-//! scan, and for good when the scan fails. Other objects dropped and created again, such as a view, are not held together like this:
-//! they are missing during the scan, and after a failed one until the next plan is applied.
+//! scan, and for good when the scan fails. A default, identity or expression and the `NOT NULL` or check of its
+//! column are held together too, as a column that is `NOT NULL` with nothing to fill it refuses such an insert:
+//! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. Other
+//! objects dropped and created again, such as a view, are not held together like this: they are missing during the scan, and after a failed one until the next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
 //! the desired state keeps its plain add (nobody validates it), as do primary keys, uniques and
@@ -1202,9 +1204,11 @@ enum Guard<'a> {
     Values(&'a str),
     /// The checks and `NOT NULL` of a domain.
     Domain(&'a QualName),
-    /// The value of a column a write leaves out: its default or identity.
+    /// The value of a column a write leaves out: its default, identity or expression.
     Default(&'a str),
     DomainDefault(&'a QualName),
+    /// That a write can leave a column out: its default, or that it is not `NOT NULL`, or gone.
+    Optional(&'a str),
     /// What goes from any domain (or composite type) to any column: the changes to a type do not say which
     /// columns have it.
     FromDomain(Held),
@@ -1228,6 +1232,7 @@ enum Guard<'a> {
 enum Held {
     Values,
     Default,
+    Optional,
 }
 
 impl<'a> Guard<'a> {
@@ -1265,21 +1270,42 @@ impl<'a> Guard<'a> {
             }
             Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::FromDomain(Held::Values)],
             Change::DropDomainNotNull { name } => vec![Guard::Domain(name), Guard::FromDomain(Held::Values)],
-            // A new default reaches the table's partitions, and replaces the one a partition has of its own.
-            Change::DropDefault { column, .. } | Change::SetDefault { column, .. } | Change::DropIdentity { column, .. } => {
-                vec![Guard::Default(column)]
+            Change::DropDefault { column, .. } | Change::DropIdentity { column, .. } => {
+                vec![Guard::Default(column), Guard::Optional(column)]
             }
-            Change::DropDomainDefault { name } => vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default)],
+            // A new default reaches the table's partitions, and replaces the one a partition has of its own.
+            Change::SetDefault { column, .. } => vec![Guard::Default(column)],
+            Change::DropDomainDefault { name } => {
+                vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default), Guard::FromDomain(Held::Optional)]
+            }
             Change::DropNotNull { column, .. } => vec![Guard::Values(column)],
+            // What refuses nulls, or the old default, before the new default is set.
+            Change::SetNotNull { column, .. } => vec![Guard::Default(column)],
+            Change::AddConstraint { constraint: c, .. } if matches!(c.kind, ConstraintKind::Check | ConstraintKind::ForeignKey) => {
+                c.columns.iter().map(|column| Guard::Default(column)).collect()
+            }
+            Change::SetDomainNotNull { name } | Change::AddDomainConstraint { domain: name, .. } => {
+                vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default)]
+            }
             // The type can be a domain, with a default of its own. The type or the collation can make more
             // values equal, for a unique constraint that stays.
-            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            Change::AlterColumnType { column, old_type_ref, .. } => {
+                let mut guards = vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)];
+                guards.extend(old_type_ref.is_some().then_some(Guard::Optional(column)));
+                guards
+            }
+            // An expression fills the column, and decides its values.
+            Change::SetExpression { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            Change::DropExpression { column, .. } => {
+                vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column), Guard::Optional(column)]
+            }
             // A default that changes is dropped with the old type, and set by a change of its own.
             Change::RecreateEnum { columns, .. } => columns
                 .iter()
                 .flat_map(|c| {
-                    let default = (c.default.is_some() && !c.preserve_default).then_some(Guard::Default(&c.column));
-                    std::iter::once(Guard::Values(&c.column)).chain(default)
+                    let default = [Guard::Default(&c.column), Guard::Optional(&c.column)];
+                    let dropped = c.default.is_some() && !c.preserve_default;
+                    std::iter::once(Guard::Values(&c.column)).chain(default.into_iter().filter(move |_| dropped))
                 })
                 .collect(),
             // With what is dropped with it, when the plan adds the column again.
@@ -1316,7 +1342,16 @@ impl<'a> Guard<'a> {
             Change::SetDefault { column, .. } | Change::AddIdentity { column, .. } => vec![Guard::Default(column)],
             Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Default)],
             Change::SetNotNull { column, .. } => vec![Guard::Values(column)],
-            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            // Without its default, a column has to be written until it is not `NOT NULL` either, or gone.
+            Change::DropNotNull { column, .. } | Change::DropColumn { column, .. } => vec![Guard::Optional(column)],
+            Change::DropDomainNotNull { name } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Optional)],
+            // Away from a domain that is `NOT NULL`, too.
+            Change::AlterColumnType { column, old_type_ref, .. } => {
+                let mut guards = vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)];
+                guards.extend(old_type_ref.is_some().then_some(Guard::Optional(column)));
+                guards
+            }
+            Change::SetExpression { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
             // An enum without a value refuses it, as a check did.
             Change::RecreateEnum { columns, .. } => columns.iter().map(|c| Guard::Values(&c.column)).collect(),
             Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
@@ -1338,6 +1373,7 @@ impl<'a> Guard<'a> {
         for (held, of_column) in [
             (Held::Values, guards.iter().any(|g| matches!(g, Guard::Values(_)))),
             (Held::Default, guards.iter().any(|g| matches!(g, Guard::Default(_)))),
+            (Held::Optional, guards.iter().any(|g| matches!(g, Guard::Optional(_)))),
         ] {
             if of_column {
                 guards.push(across(held));
@@ -1395,7 +1431,8 @@ impl<'a> Parents<'a> {
 
 /// For each of `ordered`, whether it runs between the drop of a [`Guard`] and the change that adds its
 /// replacement. A commit there would leave the table without it during a scan, and for good when the
-/// scan fails (see the module doc).
+/// scan fails (see the module doc). A `SET NOT NULL`, check or foreign key that comes before the new default
+/// of its column is held too: added `NOT VALID`, it already refuses the writes that leave the column out.
 fn replacing(ordered: &[&Change]) -> Vec<bool> {
     let parents = Parents::new(ordered);
     let mut last_add = BTreeMap::new();
@@ -1406,10 +1443,11 @@ fn replacing(ordered: &[&Change]) -> Vec<bool> {
     let mut until = 0;
     let mut out = Vec::with_capacity(ordered.len());
     for (i, c) in ordered.iter().enumerate() {
-        out.push(i < until);
+        let between = i < until;
         for add in Parents::routed(&parents.before, Guard::dropped(c)).iter().filter_map(|guard| last_add.get(guard)) {
             until = until.max(*add);
         }
+        out.push(between || (i < until && matches!(c, Change::SetNotNull { .. } | Change::AddConstraint { .. })));
     }
     out
 }
@@ -5847,6 +5885,36 @@ mod tests {
         };
         assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("y")]), [false, true, false]);
         assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("z")]), [false, false, false]);
+        // A default or identity that goes with the `NOT NULL` of its column, or before the column does.
+        let drop_default =
+            Change::DropDefault { table: q("u"), column: "y".into(), sequences: vec![], functions: vec![], ancestors: vec![] };
+        let nullable = Change::DropNotNull { table: q("u"), column: "y".into(), ancestors: vec![] };
+        assert_eq!(validates(&[drop_default.clone(), set_not_null(), nullable.clone()]), 0);
+        assert_eq!(validates(&[drop_default.clone(), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), nullable.clone()]), 1);
+        // The same for a domain, and between a domain and a column.
+        let domain_default = || Change::DropDomainDefault { name: q("d") };
+        let domain_nullable = || Change::DropDomainNotNull { name: q("d") };
+        assert_eq!(validates(&[domain_default(), set_not_null(), domain_nullable()]), 0);
+        assert_eq!(validates(&[domain_default(), set_not_null(), nullable]), 0);
+        assert_eq!(validates(&[drop_default, set_not_null(), domain_nullable()]), 0);
+        // A column that gets its `NOT NULL` or check before its default: its own scan is held too, because the
+        // `NOT VALID` check already refuses a write that leaves the column out. Not for another column.
+        let default_of = |column: &str| Change::SetDefault {
+            table: q("u"),
+            column: column.into(),
+            default: "1".into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            functions: vec![],
+            ancestors: vec![],
+        };
+        assert_eq!(order(&[not_null("y"), set_not_null(), default_of("y")]), [true, true, false]);
+        assert_eq!(order(&[not_null("y"), set_not_null(), default_of("z")]), [false, false, false]);
+        assert_eq!(order(&[add_constraint("u", over(&["y"])), default_of("y")]), [true, false]);
+        assert_eq!(order(&[default_of("y"), not_null("y")]), [false, false]);
+        // The same column's name in tables that each set it `NOT NULL`.
+        assert_eq!(order(&[not_null("x"), set_not_null(), not_null("x")]), [false, false, false]);
         // The replica identity goes back to the default before it gets another index.
         let through_default =
             [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];

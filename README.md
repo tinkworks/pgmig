@@ -137,7 +137,10 @@ unique index, default, identity, `NOT NULL`, column, column type, replica identi
 its plain statement, so the replacement stays in one transaction. The new one can have another name, be
 of another kind (a `CHECK` for a `NOT NULL`, a foreign key, the limit of a `varchar(n)`, the bound of a
 partition or a value removed from an enum; a unique index for a case-insensitive type or collation), or
-be on the partition, parent or domain instead. pgmig matches columns by name here, also across tables, so
+be on the partition, parent or domain instead. The same goes for a default, identity or generated expression
+and the `NOT NULL` or check of its column, so no committed state refuses an insert that leaves the column out
+when the old and the new schema both accept it: a column that becomes an identity, for example, gets a plain
+`SET NOT NULL`. pgmig matches columns by name here, also across tables, so
 a plan can keep a plain statement that did not need it. Other objects the plan drops and creates again,
 such as a view, are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is
 applied.
