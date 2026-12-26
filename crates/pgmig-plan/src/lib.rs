@@ -1400,7 +1400,7 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
     if let Some(t) = inherited_by_partitions(change)
         && partitions.parents.contains(t)
     {
-        d.alters.push(Object::Inherited(t.clone()));
+        d.reaches.push(Object::Inherited(t.clone()));
     }
     if let Some(t) = partitions.copy_of(change) {
         d.requires.push(Object::Detached(t.clone()));
@@ -1863,6 +1863,8 @@ fn object_deps(change: &Change) -> Deps {
             drops: vec![constraint(table, from)],
             requires: vec![in_table(table)],
             releases: vec![constraint(table, to)],
+            // When `SET NOT NULL` makes it.
+            after: vec![column(table, c)],
             ..Deps::default()
         },
         // After `SET NOT NULL`, which makes the constraint.
@@ -1984,6 +1986,7 @@ fn object_deps(change: &Change) -> Deps {
             },
             alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
+            settles: if matches!(change, Change::SetNotNull { .. }) { vec![column(table, c)] } else { vec![] },
             ..Deps::default()
         },
         Change::SetExpression { table, column: c, old_columns, columns, old_functions, functions, ancestors, .. } => {

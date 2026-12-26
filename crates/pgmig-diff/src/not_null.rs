@@ -242,7 +242,7 @@ fn table_renames(
         let from = match old.get(column) {
             Some(Some(from)) if from != to => Some(from.clone()),
             // `SET NOT NULL` gives the server's name, or one that cannot be told when that is taken.
-            Some(None) if *to != given && !is_taken(&given) => Some(given),
+            Some(None) if *to != given && (!is_taken(&given) || moves_on(a, b, table, column, &given)) => Some(given),
             Some(_) => continue,
             None => None,
         };
@@ -273,13 +273,20 @@ fn table_renames(
 /// that is `NOT NULL` before its parent is.
 fn is_kept(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     keeps(a, b, table, column) || {
-        // Or the name it is to have stays with another column, or with one that goes too late.
+        // Or the name it is to have stays with another column, or with one that goes too late, or `SET NOT NULL`
+        // gives it to one that does not pass it on.
         let mut seen = BTreeSet::from([column.to_owned()]);
         let mut at = column.to_owned();
         loop {
             let Some(to) = b.not_null_constraint(table, &at) else { return false };
             let holds = |c: &Column| c.name != at && a.not_null_constraint(table, &c.name).as_ref() == Some(&to);
-            let Some(next) = a.table_columns(table).into_iter().flatten().find(holds).map(|c| c.name) else { return false };
+            let is_given = |c: &Column| c.name != at && is_set(a, b, table, &c.name) && default_not_null_name(&table.name, &c.name) == to;
+            let columns = a.table_columns(table).unwrap_or_default();
+            let Some(next) = columns.iter().find(|c| holds(c)).or_else(|| columns.iter().find(|c| is_given(c))) else { return false };
+            if is_given(next) && !moves_on(a, b, table, &next.name, &to) {
+                return true;
+            }
+            let next = next.name.clone();
             // One that only loses its `NOT NULL` does so before the renames; a column is dropped after them.
             let stays = || b.not_null_constraint(table, &next).is_some() || !has_column(b, table, &next);
             if keeps(a, b, table, &next) && stays() {
@@ -291,6 +298,32 @@ fn is_kept(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
             at = next;
         }
     }
+}
+
+/// Whether the plan sets `column` of `table` `NOT NULL`.
+fn is_set(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
+    has_column(a, table, column) && a.not_null_constraint(table, column).is_none() && b.not_null_constraint(table, column).is_some()
+}
+
+/// Whether `SET NOT NULL` gives the constraint of `column` the name `given`, which another column of `table` is to
+/// have, and a rename can pass it on in between. Not where something else has or may get the name first, so that
+/// the server may give another one: a new column of the table with it, or a constraint elsewhere in the schema.
+fn moves_on(a: &Model, b: &Model, table: &QualName, column: &str, given: &str) -> bool {
+    let Some(new) = b.tables.get(table).filter(|t| t.partition_of.is_none()) else { return false };
+    let elsewhere = || {
+        let is_named = |t: &Table| {
+            t.constraints.iter().any(|c| c.name == given)
+                || (t.name != *table && t.columns.iter().any(|c| c.not_null_name.as_deref() == Some(given)))
+        };
+        let name = (table.schema.clone(), given.to_owned());
+        constraint_names(a).contains(&name)
+            || domain_names(b).contains(&name)
+            || b.tables.values().any(|t| t.name.schema == table.schema && is_named(t))
+    };
+    let is_added = |c: &Column| !has_column(a, table, &c.name);
+    let is_given_too =
+        |c: &Column| c.name != column && default_not_null_name(&table.name, &c.name) == given && is_set(a, b, table, &c.name);
+    !new.columns.iter().any(|c| is_added(c) || is_given_too(c)) && !elsewhere()
 }
 
 fn has_column(m: &Model, table: &QualName, column: &str) -> bool {
@@ -355,6 +388,8 @@ fn meets_another(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     };
     b.tables.get(table).is_some_and(|t| t.partition_of.is_some()) && on_partition(table, false)
         || b.tables.values().any(|t| b.partition_ancestors(&t.name).iter().any(|p| p.name == *table) && on_partition(&t.name, true))
+        // One that is dropped goes after its parent's changes, which reach it.
+        || reached(a, table).any(|t| !b.tables.contains_key(&t.name) && on_partition(&t.name, true))
 }
 
 /// Constraints that trade names: one of each round takes its temporary name first.

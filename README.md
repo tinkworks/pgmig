@@ -318,7 +318,9 @@ which the next diff plans (and `--verify` reports). A new column whose name for 
 the table, of a partition or of a child gets the next free one, written out
 (`ADD COLUMN name text CONSTRAINT users_name_not_null1 NOT NULL`). A column that replaces a dropped one of a
 partitioned table keeps its own name for it while the dropped one's cannot be renamed out of the way; the next
-diff plans the rename.
+diff plans the rename. So does a column whose new name `SET NOT NULL` gives to another column in the same plan, when
+that one cannot be renamed first: on a partitioned table or a partition, when the plan also adds a column to the
+table, or when another constraint in the schema has the name or is to have it.
 
 `migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
 that was written or left by a rename, one that another constraint in the schema has too, and those its partitions

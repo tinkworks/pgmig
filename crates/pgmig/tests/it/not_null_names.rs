@@ -899,6 +899,108 @@ fn a_name_is_taken_from_a_check_of_a_partition_or_child_that_goes() {
     }
 }
 
+/// A column that is added takes the name a renamed one has, while the same plan detaches, attaches or drops a
+/// partition of the table: the rename still comes first.
+#[test]
+fn a_name_is_freed_for_a_new_column_while_partitions_come_and_go() {
+    let table = |columns: &str| format!("CREATE TABLE p (id int{columns}) PARTITION BY RANGE (id);\n");
+    let c1 = "CREATE TABLE c1 PARTITION OF p FOR VALUES FROM (1) TO (10);\n";
+    let c2 = "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20);\n";
+    let moved = c2.replace("(10) TO (20)", "(20) TO (30)");
+    let rename = "ALTER TABLE p RENAME COLUMN name TO full_name;\n";
+    let old = table(", name text NOT NULL");
+    let new = table(", full_name text NOT NULL, name text NOT NULL");
+    let alone = "CREATE TABLE c2 (id int, full_name text CONSTRAINT p_full_name_not_null NOT NULL);\n";
+    let both = format!("{old}{c1}{c2}{rename}");
+    for (name, from, to) in [
+        ("dropped", both.clone(), format!("{new}{c1}")),
+        ("detached", both.clone(), format!("{new}{c1}{alone}")),
+        ("attached", format!("{old}{c1}{rename}{alone}"), format!("{new}{c1}{c2}")),
+        ("bound again", both, format!("{new}{c1}{moved}")),
+    ] {
+        println!("{name}");
+        let dir = Migrations::new(&[("1_first.sql", &from)]);
+        let (copy, _keep) = shadow();
+        let (server, to) = (names(&TestDb::new(), "%").0, File::new(&to));
+        let res = pgmig::migrate_diff_with(&dir.0, "next", &to.source(), &copy, &renaming(), None, true).expect("migrate diff");
+        if server {
+            let statements = &res.plan.statements;
+            let at =
+                |sql: &str| statements.iter().position(|s| s.starts_with(sql)).unwrap_or_else(|| panic!("{name}: {sql}: {statements:?}"));
+            let renamed = at("ALTER TABLE public.p RENAME CONSTRAINT p_name_not_null TO p_full_name_not_null");
+            assert!(renamed < at("ALTER TABLE public.p ADD COLUMN name text"), "{name}: {statements:?}");
+        }
+        // A target on pgmem would still have the old name on the partitions (tinkworks/pgmem#528).
+        if postgres_dsn().is_none() {
+            continue;
+        }
+        dir.apply(&TestDb::new());
+        let db = target(&from);
+        let (copy, _keep) = shadow();
+        assert_eq!(save_and_apply(&db, &to, &copy), res.plan.statements);
+    }
+}
+
+/// A column is to have the name that `SET NOT NULL` gives another one: it goes to that one first, and from there
+/// to the name it is to have, or the column waits for the next plan.
+#[test]
+fn a_name_that_set_not_null_gives_is_passed_on() {
+    let (a, b) = (" CONSTRAINT x NOT NULL", " CONSTRAINT t_a_not_null NOT NULL");
+    let t = |a: &str, b: &str| format!("CREATE TABLE t (a int{a}, b int{b});\n");
+    let traded = t(" CONSTRAINT t_b_not_null NOT NULL", b);
+    let by = "PARTITION BY RANGE (id)";
+    let c = "CREATE TABLE c PARTITION OF t FOR VALUES FROM (1) TO (10);\n";
+    let parts = |a: &str, b: &str| format!("CREATE TABLE t (id int, a int{a}, b int{b}) {by};\n{c}");
+    // A partition's own, which its parent's columns do not have.
+    let own = |set: &str| {
+        format!("CREATE TABLE p (id int, a int, b int) {by};\nCREATE TABLE t PARTITION OF p FOR VALUES FROM (1) TO (10);\n{set}")
+    };
+    let other = "CREATE TABLE a (n int CONSTRAINT t_a_not_null NOT NULL);\n";
+    // The state, the desired one, and whether one plan is enough.
+    for (name, from, to, once) in [
+        ("one is set", t("", " NOT NULL"), t(a, b), true),
+        ("both are set", t("", ""), t(a, b), true),
+        ("they trade", t("", " NOT NULL"), traded.clone(), true),
+        ("both are set and trade", t("", ""), traded, true),
+        ("a partitioned table's", parts("", " NOT NULL"), parts(a, b), false),
+        (
+            "a partition's own",
+            own("ALTER TABLE t ALTER b SET NOT NULL;\n"),
+            own("ALTER TABLE t ADD CONSTRAINT x NOT NULL a;\nALTER TABLE t ADD CONSTRAINT t_a_not_null NOT NULL b;\n"),
+            false,
+        ),
+        ("another table is given it", t("", " NOT NULL"), format!("{other}{}", t(a, b)), false),
+        ("another table has it", format!("{other}{}", t("", " NOT NULL")), format!("{other}{}", t(a, b)), false),
+        (
+            "with a new column",
+            t("", " NOT NULL"),
+            "CREATE TABLE t (a int CONSTRAINT x NOT NULL, b int CONSTRAINT t_a_not_null NOT NULL, d int CONSTRAINT t_b_not_null NOT NULL);\n"
+                .to_owned(),
+            false,
+        ),
+    ] {
+        println!("{name}");
+        // Only Postgres 18 takes a `NOT NULL` as a table constraint.
+        if to.contains("ADD CONSTRAINT") && !names(&TestDb::new(), "%").0 {
+            continue;
+        }
+        let (db, to) = (target(&from), File::new(&to));
+        if once {
+            let (copy, _keep) = shadow();
+            save_and_apply(&db, &to, &copy);
+            continue;
+        }
+        for _ in 0..2 {
+            let (copy, _keep) = shadow();
+            let plan = diff(&db, &to, &copy, Options::default()).plan;
+            pgmig::apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: {e}\n{plan:?}"));
+        }
+        let (copy, _keep) = shadow();
+        let left = diff(&db, &to, &copy, Options::default()).changes;
+        assert!(left.is_empty(), "{name}: {left:?}");
+    }
+}
+
 /// `migrate diff` without the renames writes no name either that the same file gives to a partition's check.
 #[test]
 fn a_migration_does_not_give_a_name_twice() {
@@ -1040,13 +1142,67 @@ fn added_columns_get_a_name_that_is_free() {
         for (seed, sql, db) in random_trees(false) {
             let (made, columns) = random_columns(seed)[variant];
             // Made apart, as a tree under other names.
-            let wanted = format!("{}{columns}", random_tree(seed + 2000, false));
+            // Every other time the plan also detaches or drops a partition, or attaches one.
+            let (before, after) = match seed % 8 {
+                1 => ("", "ALTER TABLE p DETACH PARTITION c1;\n"),
+                3 => ("", "DROP TABLE c1;\n"),
+                5 => ("ALTER TABLE p DETACH PARTITION c1;\n", ""),
+                7 => ("", "ALTER TABLE c1 DETACH PARTITION g1;\nDROP TABLE c0;\n"),
+                _ => ("", ""),
+            };
+            let made = format!("{made}{before}");
+            let wanted = format!("{}{columns}{after}", random_tree(seed + 2000, false));
             // A partition can have the name that a column added first would be given.
-            if TestDb::new().connect().batch(&wanted).is_err() || db.connect().batch(made).is_err() {
+            if TestDb::new().connect().batch(&wanted).is_err() || db.connect().batch(&made).is_err() {
                 continue;
             }
             plans_converge(seed, &format!("{sql}{made}"), &wanted, &db);
         }
+    }
+}
+
+/// A table with three columns, `NOT NULL` or not, each with the server's name or one that can be another's, and in
+/// some a table that has one of those names too.
+fn random_table(seed: u64) -> String {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut pick = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % n as u64).expect("small")
+    };
+    let mut names = vec!["t_a_not_null", "t_b_not_null", "t_c_not_null", "t_d_not_null", "n1"];
+    let mut columns = vec!["a", "b", "c", "d"];
+    columns.remove(if pick(2) == 0 { 3 } else { pick(4) });
+    let mut sql = Vec::new();
+    for column in columns {
+        sql.push(match pick(4) {
+            0 => format!("{column} int"),
+            1 => format!("{column} int NOT NULL"),
+            _ => format!("{column} int CONSTRAINT {} NOT NULL", names.remove(pick(names.len()))),
+        });
+    }
+    let other = match pick(6) {
+        0 => "CREATE TABLE a (n int CONSTRAINT t_a_not_null NOT NULL);\n",
+        1 => "CREATE TABLE z (n int CONSTRAINT t_b_not_null NOT NULL);\n",
+        _ => "",
+    };
+    format!("CREATE TABLE t ({});\n{other}", sql.join(", "))
+}
+
+/// `SET NOT NULL`, new columns and renames give each other's names: every statement runs.
+#[test]
+fn the_names_of_a_table_trade_places() {
+    let count = std::env::var("PGMIG_NAMES_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
+    // The last one found a bug.
+    for seed in (1..=count).chain([31]) {
+        let (from, wanted) = (random_table(seed), random_table(seed + 100_000));
+        let (db, desired) = (TestDb::new(), TestDb::new());
+        // A name the server picks can be one that is written later.
+        if db.connect().batch(&from).is_err() || desired.connect().batch(&wanted).is_err() {
+            continue;
+        }
+        plans_converge(seed, &from, &wanted, &db);
     }
 }
 
@@ -1060,7 +1216,7 @@ fn plans_converge(seed: u64, sql: &str, wanted: &str, db: &TestDb) {
             SchemaPlanRequest { target: db.conninfo.clone(), desired: to.source(), shadow, options: Options::default(), verify: false };
         let plan = match api::schema_plan(&request) {
             Ok(plan) => plan,
-            Err(e) if plans.is_empty() => {
+            Err(e) if plans.is_empty() && !e.message.contains("cycle") => {
                 println!("seed {seed} is not planned: {e:?}");
                 break;
             }
@@ -1078,8 +1234,8 @@ fn plans_converge(seed: u64, sql: &str, wanted: &str, db: &TestDb) {
 /// The trees the random tests use, and a database with each: those that Postgres can make.
 fn random_trees(keys: bool) -> impl Iterator<Item = (u64, String, TestDb)> {
     let count = std::env::var("PGMIG_NAMES_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
-    // The last three found bugs.
-    (1..=count).chain([14, 30, 86]).filter_map(move |seed| {
+    // The last four found bugs.
+    (1..=count).chain([14, 30, 86, 115]).filter_map(move |seed| {
         let (sql, db) = (random_tree(seed, keys), TestDb::new());
         // Postgres refuses a few whose names meet when they are attached.
         db.connect().batch(&sql).ok()?;
