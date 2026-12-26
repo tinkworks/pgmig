@@ -1,0 +1,3 @@
+CREATE TABLE a (id int PRIMARY KEY, k text NOT NULL);
+INSERT INTO a VALUES (1, 'x');
+CREATE TABLE b (id int PRIMARY KEY, k text NOT NULL);

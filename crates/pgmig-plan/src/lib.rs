@@ -91,8 +91,9 @@
 //! no other session sees the table without a key or the foreign keys to it. The columns' `SET NOT
 //! NULL` is committed before the build. When the index can only be built once the old key is gone,
 //! the plain statements stay: a column of both keys changes type, or declared rows of the table
-//! change (see [Reference data](#reference-data)). They also stay on a partition the plan attaches
-//! or detaches.
+//! change (see [Reference data](#reference-data)), or a column of the new key changes type and is in a
+//! foreign key to another key that goes. They also stay on a partition the plan attaches or detaches.
+//! Keys replaced with the plain statements go and come back in that transaction too, after the builds.
 //!
 //! The plain `ADD CONSTRAINT` stays for a constraint on a table the plan creates or drops, for a key in a
 //! tablespace (`pg_get_indexdef` leaves the tablespace out), on a partitioned table (Postgres allows neither
@@ -1102,16 +1103,15 @@ fn key_by_index(change: &Change, index_name: &str, opts: &PlanOptions, tables: &
 /// The keys of tables that lose a primary key or unique constraint in the plan, whose indexes are
 /// built `CONCURRENTLY` under temporary names before the old keys go (see the module doc). Each
 /// build is a node of its own in the graph, after those of the changes.
-struct Replaced<'a> {
-    tables: BTreeSet<&'a QualName>,
+struct Replaced {
     /// The index in the changes of each added key, with its build and the step that attaches it.
     keys: Vec<(usize, [Step; 2])>,
 }
 
-impl<'a> Replaced<'a> {
+impl Replaced {
     /// `plain`: tables whose keys keep the plain statements. `nodes`: those of `changes`.
-    fn of(changes: &[&'a Change], nodes: &[Node], opts: &PlanOptions, tables: &Tables<'a>, plain: &BTreeSet<&QualName>) -> Replaced<'a> {
-        let mut out = Replaced { tables: BTreeSet::new(), keys: Vec::new() };
+    fn of(changes: &[&Change], nodes: &[Node], opts: &PlanOptions, tables: &Tables, plain: &BTreeSet<&QualName>) -> Replaced {
+        let mut out = Replaced { keys: Vec::new() };
         if !opts.concurrent_indexes {
             return out;
         }
@@ -1132,7 +1132,6 @@ impl<'a> Replaced<'a> {
             }
             let name = temporary_name(&index, "_pgmig_new", &mut taken);
             if let Some(pair) = key_by_index(change, &name.name, opts, tables) {
-                out.tables.insert(table);
                 out.keys.push((i, pair));
             }
         }
@@ -1140,19 +1139,21 @@ impl<'a> Replaced<'a> {
     }
 
     /// Orders `nodes` so that the builds run first and nothing outside a transaction comes between
-    /// the drop of an old key (or of a foreign key to it) and the new key, and adds the builds.
-    fn order(&self, changes: &[&Change], nodes: &mut Vec<Node>) {
-        if self.keys.is_empty() {
+    /// the drop of an old key (or of a foreign key to it) and the new key, and adds the builds. That
+    /// holds for every table that loses a key, also one whose new key keeps the plain statements: it
+    /// must not go without a key while the key of another table builds.
+    fn order(&self, changes: &[&Change], nodes: &mut Vec<Node>, opts: &PlanOptions, tables: &Tables) {
+        if !opts.concurrent_indexes {
             return;
         }
         let is_key = |c: &Constraint| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique);
         let (mut dropped, mut created) = (BTreeSet::new(), BTreeSet::new());
         for (change, node) in changes.iter().zip(nodes.iter()) {
             match change {
-                Change::DropConstraint { table, constraint } if is_key(constraint) && self.tables.contains(table) => {
+                Change::DropConstraint { table, constraint } if is_key(constraint) && tables.rekeyed.contains(table) => {
                     dropped.extend(node.deps.drops.iter().cloned());
                 }
-                Change::AddConstraint { table, constraint } if is_key(constraint) && self.tables.contains(table) => {
+                Change::AddConstraint { table, constraint } if is_key(constraint) && tables.rekeyed.contains(table) => {
                     created.extend(node.deps.creates.iter().cloned());
                 }
                 _ => {}
@@ -1184,11 +1185,16 @@ impl<'a> Replaced<'a> {
                 Change::AlterReplicaIdentity { .. } if uses(&node.deps.releases, &dropped) => {
                     node.deps.after.push(Object::KeysBuilt);
                 }
-                Change::DropNotNull { table, .. } if self.tables.contains(table) => {
+                Change::DropNotNull { table, .. } if tables.rekeyed.contains(table) => {
                     node.deps.after.push(Object::KeysGone(table.clone()));
                 }
-                Change::AddConstraint { .. } if uses(&node.deps.creates, &created) || uses(&node.deps.requires, &created) => {
+                Change::AddConstraint { table, constraint }
+                    if uses(&node.deps.creates, &created) || uses(&node.deps.requires, &created) =>
+                {
                     node.rank = Rank::Swap;
+                    if is_key(constraint) && tables.rekeyed.contains(table) {
+                        node.deps.after.push(Object::KeysGone(table.clone()));
+                    }
                 }
                 _ => {}
             }
@@ -1200,7 +1206,7 @@ impl<'a> Replaced<'a> {
                 requires.push(Object::Column(table.clone(), column.clone()));
                 requires.push(Object::NewColumn(table.clone(), column.clone()));
             }
-            nodes[*i].deps.after.extend([Object::KeysBuilt, Object::KeysGone(table.clone())]);
+            nodes[*i].deps.after.push(Object::KeysBuilt);
             let after = vec![Object::Rows(table.clone())];
             let deps = Deps { requires, after, settles: vec![Object::KeysBuilt], ..Deps::default() };
             nodes.push(Node { phase: KEY_PHASE, rank: Rank::Build, deps });
@@ -1208,7 +1214,7 @@ impl<'a> Replaced<'a> {
     }
 
     /// The tables whose keys are built in a step of `cycle`, the changes being `changes` long.
-    fn on_cycle(&self, cycle: &[usize], changes: &[&'a Change]) -> Vec<&'a QualName> {
+    fn on_cycle<'a>(&self, cycle: &[usize], changes: &[&'a Change]) -> Vec<&'a QualName> {
         let builds = cycle.iter().filter_map(|i| self.keys.get(i.checked_sub(changes.len())?));
         builds.filter_map(|(i, _)| if let Change::AddConstraint { table, .. } = changes[*i] { Some(table) } else { None }).collect()
     }
@@ -1283,7 +1289,7 @@ fn sorted<'a>(changes: &[&'a Change], opts: &PlanOptions, tables: &Tables<'a>) -
     loop {
         let replaced = Replaced::of(changes, &own, opts, tables, &plain);
         let mut nodes = own.clone();
-        replaced.order(changes, &mut nodes);
+        replaced.order(changes, &mut nodes, opts, tables);
         match graph::sort(&nodes) {
             Ok(order) => return Ok(in_order(&order, changes, replaced, opts, tables)),
             Err(graph::Cycle(cycle)) => {

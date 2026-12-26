@@ -1024,9 +1024,10 @@ struct PolicyArg {
     /// transaction then drops the old key and adds the new one. Indexes and keys on tables the plan
     /// creates or drops, and on partitioned tables, keep the plain statement. So do these changes of
     /// a key, which build its index with reads and writes blocked: a column of both the old and the
-    /// new key changes type, declared rows of the table change (`-- pgmig:data`), the table is
-    /// a partition the plan attaches or detaches, or the new key is in a tablespace (USING INDEX
-    /// TABLESPACE) or WITHOUT OVERLAPS (config: `[diff] concurrent_indexes`).
+    /// new key changes type, a column of the new key changes type and is in a foreign key to another
+    /// replaced key, declared rows of the table change (`-- pgmig:data`), the table is a partition the
+    /// plan attaches or detaches, or the new key is in a tablespace (USING INDEX TABLESPACE) or
+    /// WITHOUT OVERLAPS (config: `[diff] concurrent_indexes`).
     #[arg(long, overrides_with = "no_concurrent_indexes")]
     concurrent_indexes: bool,
     /// Plain CREATE INDEX and DROP INDEX, whatever `[diff] concurrent_indexes` says.

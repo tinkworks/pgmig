@@ -715,6 +715,22 @@ fn a_failed_build_of_a_replacing_key_leaves_the_old_key_and_the_next_plan_goes_o
 }
 
 #[test]
+fn a_failed_build_of_a_replacing_key_leaves_the_key_another_table_replaces_plainly() {
+    let from = "CREATE TABLE a (id int PRIMARY KEY, k text NOT NULL); CREATE TABLE b (x int CONSTRAINT b_key UNIQUE, y int);";
+    let db = target(&format!("{from} INSERT INTO a VALUES (1, 'k'); INSERT INTO b VALUES (1, 7), (2, 7);"));
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE a (id bigint, k text NOT NULL, PRIMARY KEY (id, k)); CREATE TABLE b (x int, y int, CONSTRAINT b_key UNIQUE (y));",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    let err = apply(&db.conninfo, &plan).expect_err("duplicates").to_string();
+    assert!(err.contains("23505") && err.contains("DROP INDEX CONCURRENTLY public.b_key_pgmig_new"), "{err}");
+    let refused = db.connect().batch("INSERT INTO a VALUES (1, 'other')").expect_err("the old key of a holds");
+    assert_eq!(refused.code.as_deref(), Some("23505"), "{refused}");
+}
+
+#[test]
 fn a_failed_key_build_says_how_to_remove_the_invalid_index_and_leaves_the_constraint_out() {
     let db = target("CREATE TABLE t (id int, a int); INSERT INTO t VALUES (1, 7), (2, 7);");
     let t = Tmp::new();
