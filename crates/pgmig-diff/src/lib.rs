@@ -107,7 +107,8 @@
 //! A partitioned table carries its partition key ([`Table::partition_key`]) and a partition its
 //! parent and bound ([`Table::partition_of`]); a partition's model holds only what is its own,
 //! not the columns, constraints and indexes it has from its parent. A new partitioned table or
-//! partition is [`Change::CreateTable`] with them. A partition whose bound changes is detached
+//! partition is [`Change::CreateTable`] with them; a new partition's columns are those with a generated
+//! expression of their own. A partition whose bound changes is detached
 //! and attached again with the new bound ([`Change::DetachPartition`], [`Change::AttachPartition`]).
 //! A partition that becomes a standalone table is detached, and then compared as the table it is
 //! once detached: its parent's columns, checks and foreign keys are its own then, and so are its
@@ -248,12 +249,17 @@
 //! and [`Change::SetColumnCompression`]; only non-default values are stored in the model, so an
 //! unset storage mode plans `SET STORAGE` with the column type's default (the syntax portable to
 //! Postgres 15, which has no `SET STORAGE DEFAULT`), and an unset compression plans
-//! `SET COMPRESSION default`. A change to a column's generated expression or kind is
-//! [`Change::UnsupportedGeneratedChange`], which the planner refuses: Postgres 17 added
-//! `SET EXPRESSION` and `DROP EXPRESSION`, earlier versions cannot change a generated expression
-//! without dropping the column, and the catalog does not record which server version the plan
-//! runs against. Virtual generated columns (Postgres 18) are modeled, but pgmem records them as
-//! stored.
+//! `SET COMPRESSION default`.
+//!
+//! A stored generated column that becomes a plain one keeps its values
+//! ([`Change::DropExpression`]). A new expression of the same kind is [`Change::SetExpression`],
+//! which the planner refuses for a server without it (Postgres 17 has it for stored columns, 18
+//! for virtual ones). Both name the columns the expressions use, so they are ordered against
+//! changes to those. Postgres can make none of the other changes in place, and they are
+//! [`Change::UnsupportedGeneratedChange`]: a plain column that becomes generated, a change between
+//! `STORED` and `VIRTUAL`, a virtual column that becomes a plain one, and a new expression along
+//! with a new type of the column or of a column both expressions use. Virtual generated columns
+//! (Postgres 18) are modeled, but pgmem records them as stored.
 //!
 //! Column order cannot be altered by Postgres: a diff never plans a rewrite. The tables whose
 //! desired order differs from the order the target would have are reported by
@@ -281,11 +287,13 @@ use pgmig_model::{
 };
 
 mod dropped_defaults;
+mod generated;
 mod partitions;
 mod recreate;
 pub mod rename;
 pub mod rows;
 
+pub use generated::expression_names;
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
 pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
 
@@ -538,8 +546,36 @@ pub enum Change {
         column: String,
         compression: Option<ColumnCompression>,
     },
-    /// The column's generated expression or kind changed (see the module doc); the planner
-    /// reports it as an error.
+    /// `ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION AS (...)`: a generated column of the same
+    /// kind with another expression. Postgres 17 has it for stored columns (it computes every value
+    /// again) and 18 for virtual ones; the planner refuses it for an older or unknown version.
+    SetExpression {
+        table: QualName,
+        column: String,
+        from: GeneratedColumn,
+        to: GeneratedColumn,
+        /// The table's columns the old expression uses, and those the new one does.
+        old_columns: Vec<String>,
+        columns: Vec<String>,
+        /// The functions they call ([`Column::default_functions`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        old_functions: Vec<RoutineId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
+    },
+    /// `ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION`: a stored generated column becomes a plain
+    /// one and keeps its values. `columns` and `functions` are those the expression uses.
+    DropExpression {
+        table: QualName,
+        column: String,
+        columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
+    },
+    /// A change of a generated column that Postgres cannot make in place (see the module doc); the
+    /// planner reports it as an error.
     UnsupportedGeneratedChange {
         table: QualName,
         column: String,
@@ -944,6 +980,8 @@ change_kinds! {
     DropDefault => "drop_default",
     SetColumnStorage => "set_column_storage",
     SetColumnCompression => "set_column_compression",
+    SetExpression => "set_expression",
+    DropExpression => "drop_expression",
     UnsupportedGeneratedChange => "unsupported_generated_change",
     SetTablePersistence => "set_table_persistence",
     AlterTableOptions => "alter_table_options",
@@ -1058,6 +1096,8 @@ impl Change {
             | Change::DropDefault { table, column, .. }
             | Change::SetColumnStorage { table, column, .. }
             | Change::SetColumnCompression { table, column, .. }
+            | Change::SetExpression { table, column, .. }
+            | Change::DropExpression { table, column, .. }
             | Change::UnsupportedGeneratedChange { table, column, .. }
             | Change::AddIdentity { table, column, .. }
             | Change::AlterIdentity { table, column, .. }
@@ -2431,14 +2471,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 collation: col.collation.clone(),
             });
         }
-        if old.generated != col.generated {
-            changes.push(Change::UnsupportedGeneratedChange {
-                table: table.clone(),
-                column: column(),
-                from: old.generated.clone(),
-                to: col.generated.clone(),
-            });
-        }
+        let mut generated = generated::change(table, (old, &a.columns), (col, &b.columns), &[]);
         let type_changed = old.type_name != col.type_name;
         if type_changed {
             // ALTER COLUMN TYPE resets storage and compression to the new type's defaults, so an
@@ -2509,11 +2542,17 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             _ => {}
         }
         set_comment(CommentTarget::Column { table: table.clone(), column: column() }, old.comment.as_ref(), col.comment.as_ref(), changes);
+        // The values of a new expression may be null only where the column can be, and `SET NOT NULL`
+        // is for the new values: the planner keeps the order of these.
+        if !old.not_null {
+            changes.extend(generated.take());
+        }
         match (old.not_null, col.not_null) {
             (false, true) => changes.push(Change::SetNotNull { table: table.clone(), column: column(), ancestors: vec![] }),
             (true, false) => changes.push(Change::DropNotNull { table: table.clone(), column: column(), ancestors: vec![] }),
             _ => {}
         }
+        changes.extend(generated);
     }
     for old in a.columns.iter().filter(|c| b.column(&c.name).is_none()) {
         changes.push(Change::DropColumn {
@@ -2617,7 +2656,7 @@ mod tests {
         );
     }
 
-    fn col(name: &str, type_name: &str) -> Column {
+    pub(crate) fn col(name: &str, type_name: &str) -> Column {
         Column {
             name: name.into(),
             type_name: type_name.into(),
@@ -4065,6 +4104,23 @@ mod tests {
                 from: Some(GeneratedColumn { expression: "(a + 1)".into(), kind: pgmig_model::GeneratedKind::Stored }),
                 to: Some(GeneratedColumn { expression: "(a + 2)".into(), kind: pgmig_model::GeneratedKind::Stored }),
             },
+            Change::SetExpression {
+                table: QualName::new("public", "t"),
+                column: "c".into(),
+                from: GeneratedColumn { expression: "(a + 1)".into(), kind: pgmig_model::GeneratedKind::Stored },
+                to: GeneratedColumn { expression: "(b + 1)".into(), kind: pgmig_model::GeneratedKind::Stored },
+                old_columns: vec!["a".into()],
+                columns: vec!["b".into()],
+                old_functions: vec![],
+                functions: vec![],
+                ancestors: vec![],
+            },
+            Change::DropExpression {
+                table: QualName::new("public", "t"),
+                column: "c".into(),
+                columns: vec!["a".into()],
+                functions: vec![],
+            },
             Change::SetTablePersistence { table: QualName::new("public", "t"), unlogged: true },
             Change::AlterTableOptions {
                 table: QualName::new("public", "t"),
@@ -4242,6 +4298,8 @@ mod tests {
             Change::SetColumnStorage { .. } => 60,
             Change::SetColumnCompression { .. } => 61,
             Change::UnsupportedGeneratedChange { .. } => 62,
+            Change::SetExpression { .. } => 81,
+            Change::DropExpression { .. } => 82,
             Change::SetTablePersistence { .. } => 63,
             Change::AlterTableOptions { .. } => 64,
             Change::AlterReplicaIdentity { .. } => 65,
@@ -4267,7 +4325,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..81).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..83).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4901,6 +4959,27 @@ mod tests {
     }
 
     #[test]
+    fn a_partitions_own_expression_is_created_with_a_new_partition_and_set_on_a_kept_one() {
+        let generated = |e: &str| Column {
+            generated: Some(pgmig_model::GeneratedColumn { expression: e.into(), kind: pgmig_model::GeneratedKind::Stored }),
+            ..col("g", "integer")
+        };
+        let mut to = partitioned(vec![], &[("c", LOW)]);
+        to.tables.get_mut(&QualName::new("public", "p")).expect("p").columns.push(generated("(id * 2)"));
+        to.tables.get_mut(&QualName::new("public", "c")).expect("c").columns = vec![generated("(id * 5)")];
+
+        let mut parent_only = to.clone();
+        parent_only.tables.remove(&QualName::new("public", "c"));
+        let changes = diff(&parent_only, &to);
+        let [Change::CreateTable(t)] = &changes[..] else { panic!("{changes:?}") };
+        assert_eq!(t.columns, [generated("(id * 5)")]);
+        // The parent's new column reaches a partition that is there already.
+        let changes = diff(&partitioned(vec![], &[("c", LOW)]), &to);
+        let [Change::AddColumn { .. }, Change::SetExpression { table, from, to, .. }] = &changes[..] else { panic!("{changes:?}") };
+        assert_eq!((table.name.as_str(), from.expression.as_str(), to.expression.as_str()), ("c", "(id * 2)", "(id * 5)"));
+    }
+
+    #[test]
     fn a_partitions_column_of_another_type_or_nullable_under_a_not_null_parent_is_unsupported() {
         let c = QualName::new("public", "c");
         let own = |column: Column| {
@@ -5030,7 +5109,8 @@ mod tests {
         assert!(matches!(&diff(&plain, &generated)[..], [Change::UnsupportedGeneratedChange { from: None, to: Some(_), .. }]));
         let regen =
             with(&|c| c.generated = Some(GeneratedColumn { expression: "(id + 2)".into(), kind: pgmig_model::GeneratedKind::Stored }));
-        assert!(matches!(&diff(&generated, &regen)[..], [Change::UnsupportedGeneratedChange { from: Some(_), to: Some(_), .. }]));
+        assert!(matches!(&diff(&generated, &regen)[..], [Change::SetExpression { .. }]));
+        assert!(matches!(&diff(&generated, &plain)[..], [Change::DropExpression { .. }]));
 
         let stored = with(&|c| c.storage = Some(ColumnStorage { mode: StorageMode::External, type_default: StorageMode::Extended }));
         assert_eq!(
