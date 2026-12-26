@@ -543,3 +543,53 @@ fn a_kept_sequence_leaves_a_recreation_something_else_needs() {
     let changed = at("ALTER TABLE public.t ALTER COLUMN n");
     assert!(at("DROP VIEW public.v") < changed && changed < at("CREATE VIEW public.v"), "{:?}", res.plan.statements);
 }
+
+/// What makes way for a function dropped and created again stays when the function does, and the function stays
+/// when one of them does.
+#[test]
+fn what_calls_a_recreated_function_is_kept_or_dropped_with_it() {
+    let schema = |result: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int CONSTRAINT t_check CHECK (f(n) > 0), m int DEFAULT f(1), g int GENERATED ALWAYS AS (f(n)) STORED); \
+             CREATE INDEX t_f ON t (f(n)); \
+             CREATE INDEX t_g ON t (g);"
+        )
+    };
+    for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+        let out = diff(&schema("int"), &schema("bigint"), &[kind]);
+        assert!(out.plan.to_sql().is_empty(), "{kind} skipped:\n{}", out.plan.to_sql());
+    }
+    let kinds = [ChangeKind::DropConstraint, ChangeKind::DropDefault, ChangeKind::DropIndex, ChangeKind::DropColumn];
+    for kind in kinds.into_iter().chain([ChangeKind::SetDefault, ChangeKind::AddColumn, ChangeKind::AddConstraint]) {
+        let t = Tmp::new();
+        let db = TestDb::new();
+        db.connect().batch(&schema("int")).expect("load target");
+        let (shadow, _keep) = shadow();
+        let req = PlanApplyRequest {
+            target: db.conninfo.clone(),
+            desired: t.sql("to.sql", &schema("bigint")),
+            shadow,
+            options: skipping(&[kind]),
+            verify: false,
+        };
+        let out = api::schema_plan_apply(&req).expect("plan");
+        let sql = out.plan.to_sql();
+        assert!(!sql.contains("FUNCTION"), "{kind} skipped:\n{sql}");
+        pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{kind} skipped: {e}\n{sql}"));
+    }
+}
+
+/// A check, default and index of a dropped table that go before it stay with it.
+#[test]
+fn a_kept_table_keeps_what_calls_a_dropped_function() {
+    let from = "CREATE TYPE pair AS (a int, b int); \
+                CREATE FUNCTION h(x pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; \
+                CREATE TABLE gone (a pair CONSTRAINT gone_check CHECK (h(a) > 0)); \
+                CREATE INDEX gone_h ON gone (h(a));";
+    let out = diff(from, "", &[ChangeKind::DropTable]);
+    assert!(out.plan.to_sql().is_empty(), "{}", out.plan.to_sql());
+    // They go with the table, whatever their kind.
+    let out = diff(from, "", &[ChangeKind::DropConstraint, ChangeKind::DropIndex]);
+    assert!(shown(&out.skipped).is_empty(), "{:?}", shown(&out.skipped));
+}

@@ -786,6 +786,9 @@ pub(crate) struct Partitions<'a> {
     /// Partitioned tables with a change their partitions have too that waits for declared rows (a new
     /// index, constraint or `SET NOT NULL`). An attach follows it, so the rows cannot wait for the attach.
     rows_before_attach: BTreeSet<&'a QualName>,
+    /// The columns dropped and added again, by table and name, with the partitions whose copies go and come back
+    /// with them (see [`Change::DropColumn`]).
+    remade: BTreeMap<(&'a QualName, &'a str), &'a [QualName]>,
 }
 
 impl<'a> Partitions<'a> {
@@ -819,7 +822,16 @@ impl<'a> Partitions<'a> {
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach }
+        let added =
+            |c: &Change| if let Change::AddColumn { table, column } = c { Some((table.clone(), column.name.clone())) } else { None };
+        let added: BTreeSet<(QualName, String)> = changes.iter().filter_map(added).collect();
+        let remade = changes.iter().filter_map(|c| match c {
+            Change::DropColumn { table, column, partitions, .. } if added.contains(&(table.clone(), column.clone())) => {
+                Some(((table, column.as_str()), partitions.as_slice()))
+            }
+            _ => None,
+        });
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach, remade: remade.collect() }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -1229,6 +1241,12 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         // After the changes to its parent, which reach it while it is attached, and after the
         // foreign keys that go: the detach checks the rows of those still there.
         Change::DetachPartition { table, .. } if partitions.detached_late(table) => 12,
+        // A column dropped and added again: with what uses it, and what it uses, going before it and coming
+        // back after it, also where the steps of one table keep their phase order ([`Object::Inherited`]).
+        Change::DropColumn { table, column, .. } if partitions.remade.contains_key(&(table, column)) => 5,
+        Change::AddColumn { table, column } if partitions.remade.contains_key(&(table, &column.name)) => 7,
+        // One that calls a dropped function, whatever its ancestors' changes set later.
+        Change::DropDefault { functions, .. } if !functions.is_empty() => 5,
         // A partition's own default and NOT NULL: after its ancestors' changes to the column, which
         // reach it (see `of_ancestors`), and before its constraints are added.
         Change::SetDefault { ancestors, .. }
@@ -1326,6 +1344,15 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
     }
     if let Some(t) = partitions.copy_of(change) {
         d.requires.push(Object::Detached(t.clone()));
+    }
+    let copies = |table, column: &str| {
+        let on = partitions.remade.get(&(table, column)).copied().unwrap_or_default();
+        on.iter().map(|p| Object::Column(p.clone(), column.to_owned())).collect::<Vec<_>>()
+    };
+    match change {
+        Change::DropColumn { table, column, .. } => d.drops.extend(copies(table, column)),
+        Change::AddColumn { table, column } => d.creates.extend(copies(table, &column.name)),
+        _ => {}
     }
     continued.deps(change, &mut d);
     if !matches!(change, Change::AttachPartition { partition_of, .. } if partitions.rows_before_attach.contains(&partition_of.parent)) {
@@ -1488,6 +1515,7 @@ fn object_deps(change: &Change) -> Deps {
             drops.extend(mv.indexes.iter().map(|i| index_object(&mv.name, &i.name)));
             let mut releases = vec![Object::Schema(mv.name.schema.clone())];
             releases.extend(view_releases(&mv.name, &mv.columns, &mv.definition, &mv.dependencies, &mv.routine_dependencies));
+            releases.extend(routine_objects(mv.indexes.iter().flat_map(|i| &i.functions)));
             Deps { drops, releases, ..Deps::default() }
         }
         Change::CreateFunction(r) | Change::CreateProcedure(r) => routine_create_deps(r),
@@ -1498,6 +1526,7 @@ fn object_deps(change: &Change) -> Deps {
             requires.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             requires.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
             requires.extend(routine_objects(t.columns.iter().flat_map(|c| &c.default_functions)));
+            requires.extend(routine_objects(t.constraints.iter().flat_map(|c| &c.functions)));
             requires.extend(new_values(t.columns.iter().map(|c| &c.type_ref)));
             let mut creates = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
             creates.extend(t.columns.iter().filter_map(|c| Some(identity_sequence(&t.name, &c.name, c.identity.as_ref()?))));
@@ -1514,6 +1543,8 @@ fn object_deps(change: &Change) -> Deps {
             releases.extend(types(t.columns.iter().map(|c| &c.type_ref)));
             releases.extend(sequences(t.columns.iter().flat_map(|c| &c.default_sequences)));
             releases.extend(routine_objects(t.columns.iter().flat_map(|c| &c.default_functions)));
+            releases.extend(routine_objects(t.constraints.iter().flat_map(|c| &c.functions)));
+            releases.extend(routine_objects(t.indexes.iter().flat_map(|i| &i.functions)));
             releases.extend(old_values(t.columns.iter().map(|c| &c.type_ref)));
             // With the table go the sequences its columns own and its identity sequences.
             let mut drops = vec![Object::Table(t.name.clone()), Object::Type(t.name.clone())];
@@ -1614,6 +1645,7 @@ fn object_deps(change: &Change) -> Deps {
             let mut requires = vec![Object::Schema(d.name.schema.clone())];
             requires.extend(types([&d.base_ref]));
             requires.extend(new_values([&d.base_ref]));
+            requires.extend(routine_objects(d.default_functions.iter().chain(d.constraints.iter().flat_map(|c| &c.functions))));
             Deps { creates, requires, ..Deps::default() }
         }
         Change::DropDomain(d) => {
@@ -1622,23 +1654,35 @@ fn object_deps(change: &Change) -> Deps {
             let mut releases = vec![Object::Schema(d.name.schema.clone())];
             releases.extend(types([&d.base_ref]));
             releases.extend(old_values([&d.base_ref]));
+            releases.extend(routine_objects(d.default_functions.iter().chain(d.constraints.iter().flat_map(|c| &c.functions))));
             Deps { drops, releases, ..Deps::default() }
         }
-        Change::SetDomainDefault { name, .. }
-        | Change::DropDomainDefault { name }
-        | Change::SetDomainNotNull { name }
-        | Change::DropDomainNotNull { name } => {
+        Change::SetDomainDefault { name, functions, .. } => Deps {
+            alters: vec![Object::Type(name.clone())],
+            requires: [vec![Object::Type(name.clone())], routine_objects(functions)].concat(),
+            ..Deps::default()
+        },
+        Change::DropDomainDefault { name, functions } => Deps {
+            alters: vec![Object::Type(name.clone())],
+            requires: vec![Object::Type(name.clone())],
+            releases: routine_objects(functions),
+            ..Deps::default()
+        },
+        Change::SetDomainNotNull { name } | Change::DropDomainNotNull { name } => {
             Deps { alters: vec![Object::Type(name.clone())], requires: vec![Object::Type(name.clone())], ..Deps::default() }
         }
         Change::AddDomainConstraint { domain, constraint: c } => Deps {
             creates: vec![constraint(domain, &c.name)],
             alters: vec![Object::Type(domain.clone())],
-            requires: vec![Object::Type(domain.clone())],
+            requires: [vec![Object::Type(domain.clone())], routine_objects(&c.functions)].concat(),
             ..Deps::default()
         },
-        Change::DropDomainConstraint { domain, constraint: c } => {
-            Deps { drops: vec![constraint(domain, &c.name)], alters: vec![Object::Type(domain.clone())], ..Deps::default() }
-        }
+        Change::DropDomainConstraint { domain, constraint: c } => Deps {
+            drops: vec![constraint(domain, &c.name)],
+            alters: vec![Object::Type(domain.clone())],
+            releases: routine_objects(&c.functions),
+            ..Deps::default()
+        },
         Change::ValidateDomainConstraint { domain, name } => Deps {
             alters: vec![Object::Type(domain.clone())],
             requires: vec![Object::Type(domain.clone()), constraint(domain, name)],
@@ -1716,10 +1760,11 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { creates, requires, ..Deps::default() }
         }
-        Change::DropColumn { table, column: c, type_ref, sequences: used, owned_sequences } => {
+        Change::DropColumn { table, column: c, type_ref, sequences: used, owned_sequences, functions, .. } => {
             let mut releases = types([type_ref]);
             releases.extend(old_values([type_ref]));
             releases.extend(sequences(used));
+            releases.extend(routine_objects(functions));
             // Postgres drops the sequences the column owns with it.
             let drops = [vec![column(table, c)], sequences(owned_sequences)].concat();
             Deps { drops, requires: vec![in_table(table)], releases, ..Deps::default() }
@@ -1749,7 +1794,7 @@ fn object_deps(change: &Change) -> Deps {
                 // Added once its columns, and those a foreign key references, have their final type
                 // and nullability.
                 alters: [columns.clone(), referenced_column_types(c)].concat(),
-                requires: [vec![in_table(table)], columns, referenced(c)].concat(),
+                requires: [vec![in_table(table)], columns, referenced(c), routine_objects(&c.functions)].concat(),
                 ..Deps::default()
             }
         }
@@ -1759,7 +1804,7 @@ fn object_deps(change: &Change) -> Deps {
                 drops: [vec![constraint(table, &c.name)], constraint_index(table, c, &c.name)].concat(),
                 // Dropped before the columns it uses, or a foreign key references, change type.
                 alters: [columns.clone(), referenced_column_types(c)].concat(),
-                releases: [vec![in_table(table)], columns, referenced(c)].concat(),
+                releases: [vec![in_table(table)], columns, referenced(c), routine_objects(&c.functions)].concat(),
                 ..Deps::default()
             }
         }
@@ -1783,6 +1828,7 @@ fn object_deps(change: &Change) -> Deps {
             // table and a materialized view cannot share a name, so the other object is inert).
             let mut requires: Vec<Object> =
                 std::iter::once(in_table(table)).chain(std::iter::once(Object::MaterializedView(table.clone()))).chain(columns).collect();
+            requires.extend(routine_objects(&index.functions));
             requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
             let mut creates = vec![index_object(table, &index.name)];
             for p in partitions {
@@ -1799,6 +1845,7 @@ fn object_deps(change: &Change) -> Deps {
                 releases: std::iter::once(in_table(table))
                     .chain(std::iter::once(Object::MaterializedView(table.clone())))
                     .chain(columns)
+                    .chain(routine_objects(&index.functions))
                     .collect(),
                 ..Deps::default()
             }
@@ -3022,8 +3069,8 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             s
         }
         Change::DropDomain(d) => drop("DOMAIN", n(&d.name)),
-        Change::SetDomainDefault { name, default } => format!("ALTER DOMAIN {} SET DEFAULT {default}", n(name)),
-        Change::DropDomainDefault { name } => format!("ALTER DOMAIN {} DROP DEFAULT", n(name)),
+        Change::SetDomainDefault { name, default, .. } => format!("ALTER DOMAIN {} SET DEFAULT {default}", n(name)),
+        Change::DropDomainDefault { name, .. } => format!("ALTER DOMAIN {} DROP DEFAULT", n(name)),
         Change::SetDomainNotNull { name } => format!("ALTER DOMAIN {} SET NOT NULL", n(name)),
         Change::DropDomainNotNull { name } => format!("ALTER DOMAIN {} DROP NOT NULL", n(name)),
         Change::AddDomainConstraint { domain, constraint } => {
@@ -3292,6 +3339,8 @@ mod tests {
             type_ref: row_type("public", "citext"),
             sequences: vec![],
             owned_sequences: vec![],
+            functions: vec![],
+            partitions: vec![],
         };
         let p = plan(&[Change::DropExtension(ext("public", "1.8")), Change::DropSchema("public".into()), drop_column]).expect("plan");
         assert_eq!(p.statements, vec!["ALTER TABLE public.users DROP COLUMN email", "DROP EXTENSION citext", "DROP SCHEMA public"]);
@@ -3345,6 +3394,8 @@ mod tests {
                 type_ref: row_type("public", "aold"),
                 sequences: vec![],
                 owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
             },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -3497,7 +3548,15 @@ mod tests {
             Change::DropSchema("app".into()),
             Change::DropEnum(mood(&["a"])),
             drop_table(users),
-            Change::DropColumn { table: t, column: "m".into(), type_ref: m, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t,
+                column: "m".into(),
+                type_ref: m,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
         ]);
         assert_eq!(dropped, ["ALTER TABLE public.t DROP COLUMN m", "DROP TABLE public.users", "DROP TYPE app.mood", "DROP SCHEMA app"]);
     }
@@ -3668,6 +3727,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::RecreateEnum {
@@ -3745,6 +3805,8 @@ mod tests {
                 type_ref: Some(mood),
                 sequences: vec![],
                 owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
             },
         ];
         let statements = plan(&changes).expect("plan").statements;
@@ -4001,6 +4063,8 @@ mod tests {
             type_ref: None,
             sequences: vec![seq.clone()],
             owned_sequences: vec![seq.clone()],
+            functions: vec![],
+            partitions: vec![],
         };
         assert_eq!(sql(&[drop_id, drop_table(z.clone())]), ["DROP TABLE public.z", "ALTER TABLE public.t DROP COLUMN id"]);
 
@@ -4058,6 +4122,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -4272,6 +4337,7 @@ mod tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -4311,7 +4377,15 @@ mod tests {
         let t = QualName::new("public", "t");
         let changes = [
             Change::CreateIndex { table: t.clone(), index: index("t", "t_idx", "(y)", &["y"]), partitions: Vec::new() },
-            Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t.clone(),
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
             Change::AlterColumnType {
                 table: t.clone(),
                 column: "y".into(),
@@ -4403,6 +4477,7 @@ mod tests {
             base_ref,
             collation: None,
             default: None,
+            default_functions: Vec::new(),
             not_null: false,
             constraints: vec![],
             comment: None,
@@ -4410,7 +4485,7 @@ mod tests {
     }
 
     fn check(name: &str, definition: &str, validated: bool) -> DomainConstraint {
-        DomainConstraint { name: name.into(), definition: definition.into(), validated, comment: None }
+        DomainConstraint { name: name.into(), definition: definition.into(), validated, comment: None, functions: Vec::new() }
     }
 
     #[test]
@@ -4565,6 +4640,8 @@ mod tests {
             type_ref: row_type("public", "pair"),
             sequences: vec![],
             owned_sequences: vec![],
+            functions: vec![],
+            partitions: vec![],
         };
         assert_eq!(sql(&[retype_pair(vec![]), dropped]), ["ALTER TABLE public.t DROP COLUMN p", RETYPE_PAIR]);
     }
@@ -4605,7 +4682,15 @@ mod tests {
             Change::AddColumn { table: t.clone(), column: new },
             Change::AddColumn { table: t.clone(), column: col("o", Some(outer.clone())) },
             Change::AddAttribute { composite: outer.clone(), attribute: held },
-            Change::DropColumn { table: t, column: "old".into(), type_ref: Some(d.clone()), sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t,
+                column: "old".into(),
+                type_ref: Some(d.clone()),
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
             retype_pair(vec![d, outer]),
         ];
         assert_eq!(
@@ -4778,6 +4863,7 @@ mod tests {
                 columns: vec!["x".into()],
                 comment: None,
                 on_partitioned_table: partitioned,
+                functions: Vec::new(),
             },
         }
     }
@@ -4790,6 +4876,7 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: true,
+            functions: Vec::new(),
         };
         Change::CreateIndex { table: QualName::new("public", "p"), index, partitions }
     }
@@ -5554,7 +5641,15 @@ mod tests {
         let parent = [
             Change::AddColumn { table: p.clone(), column: col("w", None) },
             Change::SetNotNull { table: p.clone(), column: "v".into(), ancestors: vec![] },
-            Change::DropColumn { table: p.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: p.clone(),
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
             Change::AddConstraint { table: p.clone(), constraint: constraint("p_v", ConstraintKind::Check, "CHECK ((v > 0))", &["v"]) },
             Change::DropIndex { table: p.clone(), index: index("p", "p_v_idx", "(v)", &["v"]) },
         ];
@@ -5612,8 +5707,15 @@ mod tests {
             inherited_indexes: vec![],
             inherited_constraints: vec![],
         };
-        let drop_parent_column =
-            Change::DropColumn { table: p.clone(), column: "id".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };
+        let drop_parent_column = Change::DropColumn {
+            table: p.clone(),
+            column: "id".into(),
+            type_ref: None,
+            sequences: vec![],
+            owned_sequences: vec![],
+            functions: vec![],
+            partitions: vec![],
+        };
         let drop_parent = drop_table(partitioned("p"));
         assert_eq!(
             sql(&[drop_parent, drop_parent_column, not_null, detach]),
@@ -5638,6 +5740,7 @@ mod tests {
         let i = pgmig_model::Index {
             definition: "CREATE INDEX p_x_idx ON ONLY public.p USING btree (x)".into(),
             on_partitioned_table: true,
+            functions: Vec::new(),
             ..index("p", "p_x_idx", "(x)", &["x"])
         };
         assert_eq!(
@@ -5731,7 +5834,15 @@ mod tests {
                 ["ALTER TABLE public.t ADD COLUMN x integer", "ALTER TABLE public.t ADD COLUMN IF NOT EXISTS x integer", "", ""],
             ),
             (
-                Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+                Change::DropColumn {
+                    table: t.clone(),
+                    column: "x".into(),
+                    type_ref: None,
+                    sequences: vec![],
+                    owned_sequences: vec![],
+                    functions: vec![],
+                    partitions: vec![],
+                },
                 [
                     "ALTER TABLE public.t DROP COLUMN x",
                     "ALTER TABLE public.t DROP COLUMN IF EXISTS x",

@@ -742,6 +742,12 @@ pub struct Index {
     /// Absent from older JSON, and left out of it when false: not partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions its expressions and predicate call, from `pg_depend`, by signature, so the diff
+    /// builds it again when one is dropped and the planner orders it after them. Derived from
+    /// [`Index::definition`]; not compared by the diff or the fingerprint. Absent from older JSON, and
+    /// left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// `pg_constraint.contype`.
@@ -790,6 +796,10 @@ pub struct Constraint {
     /// partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions a check's expression calls, or the expressions and predicate of an exclusion
+    /// constraint's index, as for [`Index::functions`]. Empty for other constraints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// The referenced side of a foreign key.
@@ -846,6 +856,9 @@ pub struct Domain {
     pub collation: Option<QualName>,
     /// `pg_get_expr(typdefaultbin, 0)`.
     pub default: Option<String>,
+    /// The functions the default calls, as for [`Column::default_functions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_functions: Vec<RoutineId>,
     /// `typnotnull`.
     pub not_null: bool,
     /// The domain's check constraints, by name (`NOT NULL` is [`Domain::not_null`]).
@@ -878,6 +891,9 @@ pub struct DomainConstraint {
     pub validated: bool,
     /// `obj_description` of the constraint.
     pub comment: Option<String>,
+    /// The functions its expression calls, as for [`Constraint::functions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 impl DomainConstraint {
@@ -1480,6 +1496,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let base = "FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE";
         assert_eq!(fk(base, false, false).definition_without_deferrability(), base);
@@ -1529,6 +1546,7 @@ mod tests {
             comment: Some("the key".into()),
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fk = Constraint {
             name: "users_team_fkey".into(),
@@ -1546,6 +1564,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let column = |name: &str, type_name: &str| Column {
             name: name.into(),
@@ -1591,6 +1610,7 @@ mod tests {
             columns: vec!["mood".into(), "team".into()],
             comment: Some("lookups".into()),
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1631,12 +1651,14 @@ mod tests {
                 base_ref: Some(QualName::new("app", "mood")),
                 collation: Some(QualName::new("pg_catalog", "C")),
                 default: Some("'ok'::app.mood".into()),
+                default_functions: Vec::new(),
                 not_null: true,
                 constraints: vec![DomainConstraint {
                     name: "code_check".into(),
                     definition: "CHECK ((VALUE <> 'sad'::app.mood)) NOT VALID".into(),
                     validated: false,
                     comment: Some("never sad".into()),
+                    functions: Vec::new(),
                 }],
                 comment: Some("a code".into()),
             },
@@ -1736,6 +1758,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let index = Index {
             name: "t_id_idx".into(),
@@ -1744,6 +1767,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1900,6 +1924,7 @@ mod tests {
                     columns: vec!["id".into()],
                     comment: None,
                     on_partitioned_table: false,
+                    functions: Vec::new(),
                 }],
                 dependencies: vec![],
                 routine_dependencies: Vec::new(),

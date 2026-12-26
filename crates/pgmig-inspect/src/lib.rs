@@ -499,6 +499,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             comment: row.get(13).cloned().flatten(),
             index_definition: row.get(14).cloned().flatten(),
             on_partitioned_table: text(&row, 15, what)? == "t",
+            functions: Vec::new(),
         };
         if let Some(t) = model.tables.get_mut(&table) {
             if text(&row, 16, what)? == "t" {
@@ -515,8 +516,8 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     }
 
     inspect_views(conn, &mut model, &mut attnames, session_path)?;
-    inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
+    inspect_routines(conn, &mut model)?;
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
@@ -863,6 +864,9 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
             col.default_functions.push(id);
         }
     }
+    inspect_index_functions(conn, model, &by_oid)?;
+    inspect_check_functions(conn, model, &by_oid)?;
+    inspect_domain_default_functions(conn, model, &by_oid)?;
     let what = "view routine dependencies";
     let view_routines = format!(
         "SELECT n.nspname, c.relname, d.refobjid::text \
@@ -911,6 +915,101 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
     for m in model.materialized_views.values_mut() {
         m.routine_dependencies.sort();
     }
+    Ok(())
+}
+
+/// The functions of `by_oid` that the indexes of the model call in their expressions and predicates
+/// ([`Index::functions`]), an exclusion constraint's among them ([`Constraint::functions`]). pgmem
+/// records none for an exclusion constraint's (tinkworks/pgmem#527).
+fn inspect_index_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let what = "index functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, t.relname, i.relname, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_index x ON x.indexrelid = d.objid \
+         JOIN pg_class i ON i.oid = x.indexrelid \
+         JOIN pg_class t ON t.oid = x.indrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_proc'::regclass AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let index = text(&row, 2, what)?;
+        let Some(id) = by_oid.get(&text(&row, 3, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some(t) = model.tables.get_mut(&table) {
+            let indexes = t.indexes.iter_mut().chain(&mut t.inherited.indexes).filter(|i| i.name == index);
+            indexes.for_each(|i| i.functions.push(id.clone()));
+            let constraints = t.constraints.iter_mut().chain(&mut t.inherited.constraints);
+            let excluded = constraints.filter(|c| c.kind == ConstraintKind::Exclusion && c.name == index);
+            excluded.for_each(|c| c.functions.push(id.clone()));
+        } else if let Some(m) = model.materialized_views.get_mut(&table) {
+            m.indexes.iter_mut().filter(|i| i.name == index).for_each(|i| i.functions.push(id.clone()));
+        }
+    }
+    let indexes = model.tables.values_mut().flat_map(|t| t.indexes.iter_mut().chain(&mut t.inherited.indexes));
+    indexes.for_each(|i| i.functions.sort());
+    model.materialized_views.values_mut().flat_map(|m| &mut m.indexes).for_each(|i| i.functions.sort());
+    let constraints = model.tables.values_mut().flat_map(|t| t.constraints.iter_mut().chain(&mut t.inherited.constraints));
+    constraints.for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// The functions of `by_oid` that the checks of tables ([`Constraint::functions`]) and domains
+/// ([`DomainConstraint::functions`]) call.
+fn inspect_check_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let checks = model.tables.values().flat_map(|t| &t.constraints).any(|c| c.kind == ConstraintKind::Check);
+    if !checks && model.domains.values().all(|d| d.constraints.is_empty()) {
+        return Ok(());
+    }
+    let what = "check functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, COALESCE(c.relname, t.typname), co.conname, c.oid IS NULL, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_constraint co ON co.oid = d.objid \
+         LEFT JOIN pg_class c ON c.oid = co.conrelid \
+         LEFT JOIN pg_type t ON t.oid = co.contypid \
+         JOIN pg_namespace n ON n.oid = COALESCE(c.relnamespace, t.typnamespace) \
+         WHERE d.classid = 'pg_constraint'::regclass AND d.refclassid = 'pg_proc'::regclass AND co.contype = 'c' AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let of = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let name = text(&row, 2, what)?;
+        let Some(id) = by_oid.get(&text(&row, 4, what)?).map(|(_, r)| r.id()) else { continue };
+        if text(&row, 3, what)? == "t" {
+            let constraints = model.domains.get_mut(&of).into_iter().flat_map(|d| &mut d.constraints);
+            constraints.filter(|c| c.name == name).for_each(|c| c.functions.push(id.clone()));
+        } else {
+            let constraints = model.tables.get_mut(&of).into_iter().flat_map(|t| &mut t.constraints);
+            constraints.filter(|c| c.kind == ConstraintKind::Check && c.name == name).for_each(|c| c.functions.push(id.clone()));
+        }
+    }
+    model.tables.values_mut().flat_map(|t| &mut t.constraints).for_each(|c| c.functions.sort());
+    model.domains.values_mut().flat_map(|d| &mut d.constraints).for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// The functions of `by_oid` that the defaults of domains call ([`Domain::default_functions`]). pgmem records
+/// none (tinkworks/pgmem#536).
+fn inspect_domain_default_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    if model.domains.values().all(|d| d.default.is_none()) {
+        return Ok(());
+    }
+    let what = "domain default functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, t.typname, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_type t ON t.oid = d.objid \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE d.classid = 'pg_type'::regclass AND d.refclassid = 'pg_proc'::regclass AND t.typtype = 'd' AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let domain = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let Some(id) = by_oid.get(&text(&row, 2, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some(d) = model.domains.get_mut(&domain).filter(|d| d.default.is_some()) {
+            d.default_functions.push(id);
+        }
+    }
+    model.domains.values_mut().for_each(|d| d.default_functions.sort());
     Ok(())
 }
 
@@ -1088,6 +1187,7 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             columns,
             comment: row.get(6).cloned().flatten(),
             on_partitioned_table: text(&row, 8, what)? == "t",
+            functions: Vec::new(),
         };
         let oid = text(&row, 7, what)?;
         if let Some(t) = model.tables.get_mut(&table) {
@@ -1168,6 +1268,7 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
             base_ref: user_type(&row, 3, 4),
             collation: qual_name(&row, 5, 6),
             default: row.get(7).cloned().flatten(),
+            default_functions: Vec::new(),
             not_null: text(&row, 8, what)? == "t",
             constraints: Vec::new(),
             comment: row.get(9).cloned().flatten(),
@@ -1195,6 +1296,7 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
             definition: text(&row, 3, what)?,
             validated: text(&row, 4, what)? == "t",
             comment: row.get(5).cloned().flatten(),
+            functions: Vec::new(),
         };
         if let Some(d) = model.domains.get_mut(&domain) {
             d.constraints.push(constraint);

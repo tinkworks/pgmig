@@ -1,0 +1,5 @@
+CREATE TYPE mood AS ENUM ('a','b','c');
+CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+CREATE TABLE t (m mood DEFAULT 'a' CHECK (f(m) > 0), k int DEFAULT f('a'), g int GENERATED ALWAYS AS (f(m)) STORED);
+CREATE INDEX t_f ON t (f(m));
+INSERT INTO t DEFAULT VALUES;

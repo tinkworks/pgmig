@@ -24,7 +24,9 @@
 //!   `drop_constraint` of its foreign keys and the `drop_default` that only cleared the way for the
 //!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults.
 //!   Such a `drop_default` is skipped only with the table, not by its own kind: the default goes with
-//!   the table either way;
+//!   the table either way. So is the `drop_constraint` or `drop_index` of what calls a dropped function;
+//! - a `drop_default` or `drop_domain_default` that only makes way for a function dropped and created again is skipped
+//!   when the default is not set again;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -312,11 +314,16 @@ fn comes_with(c: &Change, drop: &Change) -> bool {
     }
 }
 
-/// Whether `c` drops a default of a table that `changes` drop: the default goes with the table
-/// whether or not `drop_default` is skipped, so it is not skipped by its kind, only with the table.
+/// Whether `c` drops a default of a table that `changes` drop, or a check or index of one that calls a function:
+/// it goes with the table whether or not its kind is skipped, so it is not skipped by its kind, only with the table.
 fn clears_way(c: &Change, changes: &[Change]) -> bool {
-    matches!(c, Change::DropDefault { table, .. }
-        if changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *table)))
+    let of = match c {
+        Change::DropDefault { table, .. } => table,
+        Change::DropConstraint { table, constraint } if !constraint.functions.is_empty() => table,
+        Change::DropIndex { table, index } if !index.functions.is_empty() => table,
+        _ => return false,
+    };
+    changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *of))
 }
 
 /// The sequences Postgres drops with `c` without a `DROP SEQUENCE`: those a dropped column or
@@ -365,7 +372,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
     }
     match s {
         // A table not dropped: what only cleared the way for its drop waits with it.
-        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropIndex { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
         {
             return true;
         }
@@ -385,6 +392,11 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
             if (!matches!(c, Change::DropConstraint { .. }) && uses(&column_type)) || (constraint && uses(&col)) {
                 return true;
             }
+        }
+        // A domain's default not set again after its function is made again: it stays.
+        Change::SetDomainDefault { name, .. } if matches!(c, Change::DropDomainDefault { name: n, functions } if n == name && !functions.is_empty()) =>
+        {
+            return true;
         }
         // An identity not dropped keeps its sequence, whose name the new one may need.
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
@@ -432,6 +444,8 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         // A type change converting USING, with the default dropped before and set after.
         (AlterColumnType { using: Some(_), .. }, DropDefault { .. } | SetDefault { .. }) => true,
         (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
+        // A default that calls a function dropped and created again: with one not set again, it stays.
+        (SetDefault { .. }, DropDefault { functions, .. }) => !functions.is_empty(),
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
         _ => false,
@@ -734,6 +748,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "o_uid_fkey".into(),
@@ -837,6 +852,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
@@ -918,6 +934,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             recreate(),
@@ -962,6 +979,8 @@ mod tests {
                 type_ref: None,
                 sequences: vec![seq.clone()],
                 owned_sequences: vec![seq.clone()],
+                functions: vec![],
+                partitions: vec![],
             },
             Change::DropIdentity {
                 table: t.clone(),
@@ -970,7 +989,15 @@ mod tests {
                 continued_by: None,
             },
             Change::DropNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
-            Change::DropColumn { table: t, column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t,
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropSequence]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
@@ -1039,12 +1066,29 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
             Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
-            Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
-            Change::DropColumn { table: t, column: "y".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t.clone(),
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
+            Change::DropColumn {
+                table: t,
+                column: "y".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropIndex]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
@@ -1071,6 +1115,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "c_pid_fkey".into(),
@@ -1084,6 +1129,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
@@ -1135,6 +1181,7 @@ mod tests {
                 columns: vec!["id".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }],
             dependencies: Vec::new(),
             routine_dependencies: Vec::new(),

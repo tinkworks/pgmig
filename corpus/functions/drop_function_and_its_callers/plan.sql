@@ -1,0 +1,13 @@
+ALTER DOMAIN public.d DROP DEFAULT;
+ALTER DOMAIN public.d DROP CONSTRAINT d_check;
+DROP INDEX public.t_f;
+ALTER TABLE public.t DROP CONSTRAINT t_n_check;
+ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE public.pairs DROP CONSTRAINT pairs_a_check;
+ALTER TABLE public.t ALTER COLUMN id SET DEFAULT 2;
+ALTER TABLE public.t DROP COLUMN g;
+DROP FUNCTION public.h(public.pair);
+DROP TABLE public.gone;
+DROP FUNCTION public.f(integer);
+DROP TABLE public.pairs;
+DROP TYPE public.pair;

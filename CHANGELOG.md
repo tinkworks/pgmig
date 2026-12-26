@@ -186,7 +186,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   created again).
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
-  policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+  policies (#62), which pgmig does not manage yet.
+- A plan that drops a function, also to create it again with another return type, failed with `2BP01` when a check, column
+  default, index, exclusion constraint, generated column, domain check or domain default called it (#246). Those now go
+  before the function and come back after it. A generated column is dropped and added again, with the views, indexes, constraints and foreign
+  keys that need it: its values are computed again, it becomes the table's last column, and grants on it are lost.
+  `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
+  function is now created after the function. The model has the functions that checks, indexes and domain
+  defaults call (`functions`, `default_functions`).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its

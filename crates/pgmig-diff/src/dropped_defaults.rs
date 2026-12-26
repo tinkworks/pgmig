@@ -1,4 +1,4 @@
-//! Column defaults dropped before their tables (see the crate doc, "Dependent objects").
+//! Column defaults, checks and indexes dropped before their tables (see the crate doc, "Dependent objects").
 
 use std::collections::BTreeSet;
 
@@ -9,7 +9,8 @@ use crate::Change;
 /// Adds a [`Change::DropDefault`] for each default of a dropped table that calls a dropped function
 /// which uses anything: the table has to go before the function, and whatever the function uses may
 /// have to go, or change, between the function and the table. Which of them do is not worked out
-/// here: a default dropped without need does no harm.
+/// here: a default dropped without need does no harm. The same goes for a check, an exclusion constraint and
+/// an index that calls one ([`Change::DropConstraint`], [`Change::DropIndex`]).
 ///
 /// A generated column's expression cannot be dropped as a default; the planner orders those.
 pub(crate) fn drop_defaults_first(changes: &mut Vec<Change>) {
@@ -35,6 +36,10 @@ pub(crate) fn drop_defaults_first(changes: &mut Vec<Change>) {
                 ancestors: Vec::new(),
             });
         }
+        let constraints = table.constraints.extract_if(.., |c| calls(&c.functions));
+        first.extend(constraints.map(|constraint| Change::DropConstraint { table: table.name.clone(), constraint }));
+        let indexes = table.indexes.extract_if(.., |i| calls(&i.functions));
+        first.extend(indexes.map(|index| Change::DropIndex { table: table.name.clone(), index }));
     }
     changes.extend(first);
 }
