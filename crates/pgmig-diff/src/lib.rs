@@ -282,7 +282,8 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
-    Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    Sequence, SequenceOptions, StorageMode, Table, UserCast, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index,
+    quote_ident,
 };
 
 mod dropped_defaults;
@@ -1166,6 +1167,9 @@ pub enum CastFrom {
 /// [`Change::SetDefault`] the diff left out because the default did not change). A change that nothing
 /// converts gets `no_cast_from`, which the planner refuses.
 ///
+/// A cast only `a` has ([`Model::casts`]) counts too: the server holding `b` does not know it, since
+/// pgmig does not manage casts, but the plan runs where it is.
+///
 /// A change with an assignment cast from a type `b` lacks has no `USING` either, but its default is
 /// moved the same way: it may name the type, which is dropped after.
 pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
@@ -1179,13 +1183,18 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
         let Change::AlterColumnType { table, column: name, type_name, using, no_cast_from, .. } = change else { continue };
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
         let (from, gone) = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
-        match cast(&from, type_name) {
+        let (old_type, new_type) = ((a, &*old.type_name, old.type_ref.as_ref()), (b, &*new.type_name, new.type_ref.as_ref()));
+        let answer = match cast(&from, type_name) {
+            Cast::None if has_user_cast(old_type, new_type) => Cast::Explicit,
+            answer => answer,
+        };
+        match answer {
             Cast::Assignment if !gone => continue,
             // No `USING`: an explicit cast would cut a value too long for the new type, where the
             // assignment refuses it. A default that names the type about to be dropped still goes first.
             Cast::Assignment => {}
             Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
-            Cast::None if through_text((a, &old.type_name, old.type_ref.as_ref()), (b, &new.type_name, new.type_ref.as_ref())) => {
+            Cast::None if through_text(old_type, new_type) => {
                 *using = Some(format!("{}::text::{type_name}", quote_ident(name)));
             }
             Cast::None => {
@@ -1255,6 +1264,49 @@ fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>)
 
 /// A type as a model has it: the model, the printed name and the user-defined type it uses.
 type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
+
+/// Whether the old model has a user-defined cast that converts `old` to `new`, found as Postgres finds
+/// one: a domain has the casts of its base type, and an array those of its elements.
+fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if a.casts.is_empty() {
+        return false;
+    }
+    let (old_array, new_array) = (old_name.strip_suffix("[]"), new_name.strip_suffix("[]"));
+    if let Some(d) = old_ref.filter(|_| old_array.is_none()).and_then(|r| a.domains.get(r)) {
+        return has_user_cast((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.filter(|_| new_array.is_none()).and_then(|r| b.domains.get(r)) {
+        return has_user_cast(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    if a.casts.contains(&UserCast { source: without_modifier(old_name), target: without_modifier(new_name) }) {
+        return true;
+    }
+    match (old_array, new_array) {
+        (Some(x), Some(y)) => has_user_cast((a, x, old_ref), (b, y, new_ref)),
+        _ => false,
+    }
+}
+
+/// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for
+/// `numeric(10,2)`.
+fn without_modifier(name: &str) -> String {
+    let (element, array) = name.strip_suffix("[]").map_or((name, ""), |e| (e, "[]"));
+    let element = match element {
+        // How the server prints these two when they have no length.
+        "bpchar" => "character".to_owned(),
+        "\"bit\"" => "bit".to_owned(),
+        // `interval day to second(3)`: the fields are part of the modifier.
+        e if e.starts_with("interval ") || e.starts_with("interval(") => "interval".to_owned(),
+        // A quoted name may have parentheses of its own.
+        e if e.contains('"') => e.to_owned(),
+        e => match (e.find('('), e.find(')')) {
+            (Some(open), Some(close)) if open < close => format!("{}{}", &e[..open], &e[close + 1..]),
+            _ => e.to_owned(),
+        },
+    };
+    format!("{element}{array}")
+}
 
 /// Whether the text of a value of type `old` means the same in type `new`: both are enums (a value
 /// `new` lacks fails when applied), or composite types with the same attributes in the same order, or
@@ -2692,6 +2744,23 @@ fn removed_indexes(a: &Model, b: &Model) -> BTreeSet<(QualName, String)> {
 mod tests {
     use super::*;
     use pgmig_model::{ColumnStorage, Inherited};
+
+    #[test]
+    fn a_type_name_without_its_modifier_is_what_a_cast_names() {
+        for (name, bare) in [
+            ("integer", "integer"),
+            ("numeric(10,2)", "numeric"),
+            ("character varying(40)[]", "character varying[]"),
+            ("timestamp(3) with time zone", "timestamp with time zone"),
+            ("interval day to second(3)", "interval"),
+            ("interval(3)[]", "interval[]"),
+            ("bpchar", "character"),
+            ("public.vector(3)", "public.vector"),
+            ("public.\"a(b)\"", "public.\"a(b)\""),
+        ] {
+            assert_eq!(without_modifier(name), bare);
+        }
+    }
 
     /// Kind names are part of pgmig's interface (`skip`): they are the changes' `kind` tags.
     #[test]

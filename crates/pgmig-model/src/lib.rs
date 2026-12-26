@@ -13,7 +13,7 @@
 //! `views`, `materialized_views`, `functions` and `procedures` are left out when empty, so a model
 //! without them keeps the JSON it had; JSON without them reads as empty maps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,18 @@ pub struct Model {
     /// Procedures (`pg_proc.prokind = 'p'`), by signature, as for [`Model::functions`].
     #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
     pub procedures: BTreeMap<RoutineId, Routine>,
+    /// The casts beyond the built-in ones (`CREATE CAST`, and those of extensions). pgmig does not
+    /// manage casts: they only say how a column's type can change, so neither the diff nor the
+    /// fingerprint compares them. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub casts: BTreeSet<UserCast>,
+}
+
+/// A row of `pg_cast`: both types as `format_type(oid, NULL)` prints them, without a type modifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UserCast {
+    pub source: String,
+    pub target: String,
 }
 
 /// A view (`pg_class.relkind = 'v'`).

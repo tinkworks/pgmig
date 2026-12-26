@@ -3,7 +3,7 @@
 use pgmig::Cast::{self, Assignment, Explicit};
 use pgmig::{CastFrom, Error, Options, PlanOptions, Source, diff_with_casts, inspect, plan_with, schema_diff};
 
-use crate::support::{TestDb, postgres_dsn, shadow};
+use crate::support::{TestDb, postgres_dsn, shadow, shadow_spec};
 
 #[test]
 fn the_server_says_how_a_type_change_converts() {
@@ -132,6 +132,60 @@ fn a_change_from_a_dropped_type_does_not_cut_values() {
         conn.batch("INSERT INTO u DEFAULT VALUES").expect("default");
         assert_eq!(conn.query("SELECT DISTINCT c FROM u").expect("query"), [[Some("abc".to_owned())]]);
     }
+}
+
+/// Two enums, a cast between them and one to `integer` that do not keep a value's text, and types over them.
+const CONVERTED: &str = "CREATE TYPE a AS ENUM ('low', 'high', 'top'); CREATE TYPE b AS ENUM ('low', 'mid', 'high');
+     CREATE DOMAIN da AS a; CREATE DOMAIN db AS b;";
+const CASTS: &str = "CREATE FUNCTION a_to_b(a) RETURNS b LANGUAGE sql IMMUTABLE AS
+         $$ SELECT CASE $1 WHEN 'low'::a THEN 'low'::b ELSE 'mid'::b END $$;
+     CREATE CAST (a AS b) WITH FUNCTION a_to_b(a);
+     CREATE FUNCTION a_to_integer(a) RETURNS integer LANGUAGE sql IMMUTABLE AS
+         $$ SELECT CASE $1 WHEN 'low'::a THEN 1 ELSE 7 END $$;
+     CREATE CAST (a AS integer) WITH FUNCTION a_to_integer(a);";
+
+/// pgmig does not manage casts, so a desired state made with `schema inspect` lacks the target's.
+#[test]
+fn a_cast_only_the_target_has_converts_the_column() {
+    for (from, to, value, expected) in [
+        ("a", "b", "high", "mid"),
+        // `b` has no such label: the text would not convert.
+        ("a", "b", "top", "mid"),
+        ("a", "integer", "high", "7"),
+        ("da", "b", "high", "mid"),
+        ("a", "db", "high", "mid"),
+        ("a[]", "b[]", "{low,high}", "{low,mid}"),
+    ] {
+        let table = |ty: &str| format!("CREATE TABLE t (c {ty});");
+        // pgmem finds no user-defined cast to a domain over the cast's type, nor between arrays (42846); Postgres does.
+        if matches!(to, "db" | "b[]") && postgres_dsn().is_none() {
+            continue;
+        }
+        // The desired state keeps the functions: only the casts are not there.
+        let functions: String = CASTS.split_inclusive(';').filter(|s| !s.contains("CREATE CAST")).collect();
+        let current = format!("{CONVERTED} {CASTS} {}", table(from));
+        let sql = plan(&current, &format!("{CONVERTED} {functions} {}", table(to))).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        assert!(sql.contains("USING c::") && !sql.contains("::text"), "{from} -> {to}: {sql}");
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{current} INSERT INTO t VALUES ('{value}')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{from} -> {to}");
+    }
+}
+
+/// The copy that rename hints are run on has no casts either.
+#[test]
+fn a_cast_only_the_target_has_survives_a_rename() {
+    let target = TestDb::new();
+    let mut conn = target.connect();
+    conn.batch(&format!("{CONVERTED} {CASTS}")).expect("load");
+    let a = inspect(&mut conn).expect("inspect");
+    let (spec, _db) = shadow_spec();
+    let renames = [pgmig::Change::RenameEnum { from: pgmig_model::QualName::new("public", "a"), to: "c d".into() }];
+    let copied = pgmig::renamed_copy(&a, &renames, &spec).expect("copy");
+    let casts: Vec<_> = copied.casts.iter().map(|c| (c.source.as_str(), c.target.as_str())).collect();
+    assert_eq!(casts, [("public.\"c d\"", "integer"), ("public.\"c d\"", "public.b")]);
 }
 
 #[test]
