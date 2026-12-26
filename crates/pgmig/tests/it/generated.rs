@@ -1740,8 +1740,6 @@ const KNOWN: &[Known] = &[
                     || (f.stage == "left to change" && f.detail.starts_with("AddConstraint")))
         },
     },
-    // A self-referencing foreign key added or dropped with the primary key it references.
-    Known { issue: "tinkworks/pgmig#251", on: On::Both, matches: |f, pair| cycle(f).is_some_and(|c| self_fk_cycle(c, pair)) },
     // `DROP IDENTITY` on a partitioned table does not reach its partitions.
     Known {
         issue: "tinkworks/pgmem#473",
@@ -1799,26 +1797,6 @@ const KNOWN: &[Known] = &[
 fn owned_by_identity(s: &Schema, sq: &Sequence) -> bool {
     let owner = Render { s, out: String::new() }.sequence_owner(sq);
     owner.and_then(|(t, c)| s.table(t)?.cols.iter().find(|x| &x.name == c)).is_some_and(|c| Render::identity(c).is_some())
-}
-
-/// The statements of the cycle a plan failed with.
-fn cycle(f: &Failure) -> Option<&str> {
-    f.detail.strip_prefix("the changes depend on each other in a cycle: ").filter(|_| f.stage == "plan")
-}
-
-/// Whether a cycle is constraints of one table, all added or all dropped, and the table has a foreign
-/// key to itself (that is among those added).
-fn self_fk_cycle(statements: &str, pair: &(Schema, Schema)) -> bool {
-    let steps: Vec<Vec<&str>> = statements.split("; ").map(|s| s.split_whitespace().take(5).collect()).collect();
-    let [first, others @ ..] = steps.as_slice() else { return false };
-    let ["ALTER", "TABLE", table, what @ ("ADD" | "DROP"), "CONSTRAINT"] = first.as_slice() else { return false };
-    let references_itself = |s: &Schema| {
-        s.objs.iter().any(|(k, o)| matches!(o, Obj::Table(t) if q(t.schema, k) == *table && t.fks.iter().any(|fk| &fk.table == k)))
-    };
-    !others.is_empty()
-        && others.iter().all(|o| o == first)
-        && (*what == "DROP" || statements.contains(&format!(" REFERENCES {table}(")))
-        && (references_itself(&pair.0) || references_itself(&pair.1))
 }
 
 /// The partitions of a schema's tables, with their schema.
@@ -2457,37 +2435,6 @@ mod tests {
         // Without `USING` the planner did not ask for a cast: not this issue.
         let plain = fail("apply", "cannot cast type bigint to timestamp with time zone", "ALTER TABLE t ALTER COLUMN c TYPE timestamptz;");
         assert_eq!(known_issue(&plain, &pair), None);
-        // A cycle without a self-referencing foreign key is not #251.
-        let cycle = fail(
-            "plan",
-            "the changes depend on each other in a cycle: ALTER TABLE public.t1 ADD CONSTRAINT pk1 PRIMARY KEY (c); \
-             ALTER TABLE public.t1 ADD CONSTRAINT fk1 FOREIGN KEY (c) REFERENCES public.t1(c)",
-            "",
-        );
-        assert_eq!(known_issue(&cycle, &pair), None);
-        let mut s = Schema::default();
-        s.objs.insert(
-            "t1".into(),
-            Obj::Table(Table {
-                schema: "public",
-                cols: vec![],
-                pk: None,
-                uniques: vec![],
-                checks: vec![],
-                fks: vec![Fk { id: "fk1".into(), named: false, col: "c".into(), table: "t1".into(), on_delete: 0 }],
-                partition: None,
-                comment: None,
-            }),
-        );
-        let pair = (s, Schema::default());
-        assert_eq!(known_issue(&cycle, &pair), Some("tinkworks/pgmig#251"));
-        // Nor is another cycle in a schema that has one, or a cycle with a view.
-        for other in [
-            "ALTER TABLE public.t2 ADD CONSTRAINT x; ALTER TABLE public.t2 ADD CONSTRAINT y",
-            "CREATE VIEW public.v1 AS SELECT c FROM public.t1",
-        ] {
-            assert_eq!(known_issue(&fail("plan", format!("the changes depend on each other in a cycle: {other}"), ""), &pair), None);
-        }
     }
 
     #[test]

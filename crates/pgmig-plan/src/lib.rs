@@ -1165,7 +1165,7 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
         .map(|c| {
             let mut deps = deps(c, &tables.partitions, &tables.continued);
             tables.defaulted.deps(c, &mut deps);
-            Node { phase: phase(c, &tables.partitions), deps }
+            Node { phase: phase(c, &tables.partitions), rank: rank(c), deps }
         })
         .collect();
     loop {
@@ -1371,6 +1371,16 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::DropSchema(_) => 15,
         // After the object it describes exists and has settled.
         Change::SetComment { .. } => 16,
+    }
+}
+
+/// The order of the steps of one phase that alter the same column (or partitions): a foreign key goes
+/// before the other changes and comes after them, since one of them can be the key it uses.
+fn rank(change: &Change) -> u8 {
+    match change {
+        Change::DropConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => 0,
+        Change::AddConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => 2,
+        _ => 1,
     }
 }
 
@@ -4256,6 +4266,36 @@ mod tests {
         assert_eq!(sql(&[drop_table(parent), drop_table(child)]), ["DROP TABLE public.t", "DROP TABLE public.p"]);
         // A table referencing itself has no cycle.
         assert_eq!(sql(&[drop_table(keyed("p", "up", vec![pkey("p"), fkey("p", "up", "p")]))]), ["DROP TABLE public.p"]);
+    }
+
+    #[test]
+    fn foreign_keys_and_the_keys_they_use_can_share_columns() {
+        use pgmig_model::ConstraintKind::Unique;
+        let add = |t: &str, c: &Constraint| Change::AddConstraint { table: QualName::new("public", t), constraint: c.clone() };
+        let drop = |t: &str, c: &Constraint| Change::DropConstraint { table: QualName::new("public", t), constraint: c.clone() };
+        let position = |statements: &[String], name: &str| {
+            statements.iter().position(|s| s.contains(&format!(" CONSTRAINT {name}"))).unwrap_or_else(|| panic!("{name}: {statements:?}"))
+        };
+        // Each foreign key with the key it uses.
+        let own = [("t", fkey("t", "id", "t")), ("t", pkey("t"))];
+        // Over a third constraint, which shares a column with each of the two.
+        let both = constraint("t_both_key", Unique, "UNIQUE (up, id)", &["up", "id"]);
+        let third = [("t", fkey("t", "up", "t")), ("t", both), ("t", pkey("t"))];
+        // Over two tables whose keys reference each other.
+        let mutual = [("a", fkey("a", "id", "b")), ("a", pkey("a")), ("b", fkey("b", "id", "a")), ("b", pkey("b"))];
+        for constraints in [&own[..], &third, &mutual] {
+            let mut reversed = constraints.to_vec();
+            reversed.reverse();
+            for order in [constraints.to_vec(), reversed] {
+                let added = sql(&order.iter().map(|(t, c)| add(t, c)).collect::<Vec<_>>());
+                let dropped = sql(&order.iter().map(|(t, c)| drop(t, c)).collect::<Vec<_>>());
+                for (_, fk) in &order {
+                    let Some(key) = fk.references.as_ref().and_then(|r| r.constraint.as_deref()) else { continue };
+                    assert!(position(&added, key) < position(&added, &fk.name), "{added:?}");
+                    assert!(position(&dropped, &fk.name) < position(&dropped, key), "{dropped:?}");
+                }
+            }
+        }
     }
 
     #[test]
