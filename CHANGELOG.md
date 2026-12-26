@@ -212,6 +212,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   one replaced by a function with another name or other argument types that is not created.
 - With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
   one to the table failed with `42P16`. The new key is now skipped too.
+- A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table
+  that references itself (`the changes depend on each other in a cycle`). The key is now added first, and the foreign
+  key dropped first (#251).
 - With `if_exists` and `concurrent_indexes`, a new index on a partitioned table was planned with `ALTER INDEX IF EXISTS
   ... ATTACH PARTITION`, which Postgres refuses as a syntax error. The statement is now written without `IF EXISTS` (#253).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
