@@ -49,7 +49,8 @@ pub enum Object {
     /// refuses the change while one uses the column. Nothing creates it.
     OldColumn(QualName, String),
     /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
-    /// using the column requires it, so it is created after the change. Nothing drops it.
+    /// using the column requires it, so it is created after the change. Nothing drops it. A changed
+    /// generated expression settles it, for the keys built or added after it.
     NewColumn(QualName, String),
     /// A sequence, standalone or (by its implicit name) an identity column's.
     Sequence(QualName),

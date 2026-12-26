@@ -233,7 +233,7 @@ fn partition_copies(changes: &[Change]) -> Vec<PartitionCopy> {
         let (table, name, kind) = match c {
             Change::DropIndex { table, index } => (table, &index.name, PartitionCopyKind::Index),
             Change::RenameIndex { table, from, .. } => (table, from, PartitionCopyKind::Index),
-            Change::DropConstraint { table, constraint } => (table, &constraint.name, PartitionCopyKind::Constraint),
+            Change::DropConstraint { table, constraint, .. } => (table, &constraint.name, PartitionCopyKind::Constraint),
             Change::RenameConstraint { table, from, .. } => (table, from, PartitionCopyKind::Constraint),
             Change::AlterConstraint { table, to } => (table, &to.name, PartitionCopyKind::Constraint),
             // A kept copy whose comment changes: `COMMENT ON INDEX`/`CONSTRAINT` names it too,

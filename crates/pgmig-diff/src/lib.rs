@@ -776,10 +776,14 @@ pub enum Change {
         table: QualName,
         constraint: Constraint,
     },
-    /// `ALTER TABLE ... DROP CONSTRAINT`; `constraint` is the constraint as it was.
+    /// `ALTER TABLE ... DROP CONSTRAINT`; `constraint` is the constraint as it was. `ancestors` are the
+    /// partitioned tables `table` was a partition of, whose changes reach it too: some have to wait until
+    /// the constraint is gone. Absent from older JSON, and left out of it when empty.
     DropConstraint {
         table: QualName,
         constraint: Constraint,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `ALTER TABLE ... RENAME CONSTRAINT`; `to` is the renamed constraint.
     RenameConstraint {
@@ -1126,7 +1130,7 @@ impl Change {
                 col(composite, attribute)
             }
             Change::UnsupportedCompositeChange { name, attribute, .. } => col(name, attribute),
-            Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint } => col(table, &constraint.name),
+            Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint, .. } => col(table, &constraint.name),
             Change::RenameConstraint { table, from, .. } => col(table, from),
             Change::AlterConstraint { table, to } => col(table, &to.name),
             Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => {
@@ -1478,12 +1482,12 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         }
     }
     for table in a.tables.values().filter(|t| !b.tables.contains_key(&t.name)) {
+        let ancestors: Vec<QualName> = partitions::ancestor_names(a, &table.name).into_iter().collect();
         for fk in table.constraints.iter().filter(|c| dropped_first.contains(&(table.name.clone(), c.name.clone()))) {
-            changes.push(Change::DropConstraint { table: table.name.clone(), constraint: fk.clone() });
+            changes.push(Change::DropConstraint { table: table.name.clone(), constraint: fk.clone(), ancestors: ancestors.clone() });
         }
         let mut dropped = table.clone();
         dropped.constraints.retain(|c| !dropped_first.contains(&(table.name.clone(), c.name.clone())));
-        let ancestors = partitions::ancestor_names(a, &table.name).into_iter().collect();
         changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
@@ -1929,6 +1933,10 @@ fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
         }
     }
     for (table, steps) in steps {
+        let drop = |c: &Constraint| {
+            let ancestors = partitions::ancestor_names(a, table).into_iter().collect();
+            Change::DropConstraint { table: table.clone(), constraint: c.clone(), ancestors }
+        };
         for step in steps {
             match step {
                 Step::Keep(o, c) => set_comment(target(table, c), o.comment.as_ref(), c.comment.as_ref(), changes),
@@ -1941,11 +1949,11 @@ fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
                     set_comment(target(table, c), o.comment.as_ref(), c.comment.as_ref(), changes);
                 }
                 Step::Replace(o, c) => {
-                    changes.push(Change::DropConstraint { table: table.clone(), constraint: o.clone() });
+                    changes.push(drop(o));
                     changes.push(Change::AddConstraint { table: table.clone(), constraint: c.clone() });
                     set_comment(target(table, c), None, c.comment.as_ref(), changes);
                 }
-                Step::Drop(o) => changes.push(Change::DropConstraint { table: table.clone(), constraint: o.clone() }),
+                Step::Drop(o) => changes.push(drop(o)),
                 Step::Add(c) => {
                     changes.push(Change::AddConstraint { table: table.clone(), constraint: c.clone() });
                     set_comment(target(table, c), None, c.comment.as_ref(), changes);
@@ -3609,7 +3617,7 @@ mod tests {
         assert_eq!(
             diff(&a, &other),
             vec![
-                Change::DropConstraint { table: t("t"), constraint: check("old", "CHECK ((id > 0))") },
+                Change::DropConstraint { table: t("t"), constraint: check("old", "CHECK ((id > 0))"), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: check("new", "CHECK ((id > 1))") },
             ]
         );
@@ -3629,7 +3637,7 @@ mod tests {
         assert_eq!(
             diff(&tables(&[("t", vec![old.clone()])]), &tables(&[("t", vec![new.clone()])])),
             vec![
-                Change::DropConstraint { table: t("t"), constraint: old },
+                Change::DropConstraint { table: t("t"), constraint: old, ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: new },
                 set(CommentTarget::Constraint { table: t("t"), name: "c".into() }, Some("same")),
             ]
@@ -3647,7 +3655,7 @@ mod tests {
             diff(&a, &b),
             vec![
                 Change::AlterConstraint { table: t("t"), to: to_f },
-                Change::DropConstraint { table: t("t"), constraint: fk("g", "p", "p_id_key", " DEFERRABLE") },
+                Change::DropConstraint { table: t("t"), constraint: fk("g", "p", "p_id_key", " DEFERRABLE"), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: to_g },
             ]
         );
@@ -3669,8 +3677,10 @@ mod tests {
 
             collation: None,
         };
-        let fk_changes =
-            [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
+        let fk_changes = [
+            Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
+            Change::AddConstraint { table: t("t"), constraint: f },
+        ];
         // The referenced column, the referencing column, and both: the key is replaced each time,
         // the primary key stays.
         for tables_retyped in [vec!["p"], vec!["t"], vec!["p", "t"]] {
@@ -3692,9 +3702,9 @@ mod tests {
         assert_eq!(
             diff(&a, &b),
             vec![
-                Change::DropConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE (id)") },
+                Change::DropConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE (id)"), ancestors: vec![] },
                 Change::AddConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE NULLS NOT DISTINCT (id)") },
-                Change::DropConstraint { table: t("t"), constraint: f.clone() },
+                Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
         );
@@ -3858,7 +3868,7 @@ mod tests {
             vec![
                 Change::DropIndex { table: t("p"), index: unique_index("(id)") },
                 Change::CreateIndex { table: t("p"), index: unique_index("(id) NULLS NOT DISTINCT"), partitions: Vec::new() },
-                Change::DropConstraint { table: t("t"), constraint: f.clone() },
+                Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
         );
@@ -3987,7 +3997,7 @@ mod tests {
                 comment: Some("c".into()),
             },
             Change::AddConstraint { table: t.clone(), constraint: constraint.clone() },
-            Change::DropConstraint { table: t.clone(), constraint: constraint.clone() },
+            Change::DropConstraint { table: t.clone(), constraint: constraint.clone(), ancestors: vec![] },
             Change::RenameConstraint { table: t.clone(), from: "old".into(), to: constraint.clone() },
             Change::AlterConstraint { table: t.clone(), to: constraint },
             Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new() },
@@ -4797,7 +4807,11 @@ mod tests {
         assert_eq!(
             changes,
             [
-                Change::DropConstraint { table: c.clone(), constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)") },
+                Change::DropConstraint {
+                    table: c.clone(),
+                    constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
+                    ancestors: vec![]
+                },
                 Change::DetachPartition {
                     table: c.clone(),
                     parent: p,

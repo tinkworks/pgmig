@@ -121,7 +121,7 @@ temporary name (`<constraint>_pgmig_new`) while the old key is there; one transa
 and the foreign keys to it, and adds the new key and the foreign keys. A replaced key keeps the plain `DROP
 CONSTRAINT` and `ADD CONSTRAINT`, which block reads and writes while the index is built, when a column of
 both keys changes type or its generated expression, when a column of the new key changes type and is in a foreign key to another replaced
-key, when declared rows of the table change, on a partitioned table, on a partition the plan attaches or detaches, and for a new key `USING INDEX TABLESPACE` or `WITHOUT OVERLAPS`. `schema apply` commits each unit before the next, so a
+key, when declared rows of the table change (for a partition, these changes count on its partitioned table too), on a partitioned table, on a partition the plan attaches or detaches, and for a new key `USING INDEX TABLESPACE` or `WITHOUT OVERLAPS`. `schema apply` commits each unit before the next, so a
 failure leaves the earlier units applied; a failed `CONCURRENTLY` build can leave an `INVALID` index,
 and the error names it and says to remove it with `DROP INDEX CONCURRENTLY`. `migrate diff` writes a
 plan with such statements as one file per unit with consecutive versions (`<name>.sql`,

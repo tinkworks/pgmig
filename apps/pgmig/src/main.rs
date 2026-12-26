@@ -1025,7 +1025,8 @@ struct PolicyArg {
     /// creates or drops, and on partitioned tables, keep the plain statement. So do these changes of
     /// a key, which build its index with reads and writes blocked: a column of both the old and the
     /// new key changes type or its generated expression, a column of the new key changes type and is
-    /// in a foreign key to another replaced key, declared rows of the table change (`-- pgmig:data`), the table is a partition the
+    /// in a foreign key to another replaced key, declared rows of the table change (`-- pgmig:data`; for a partition,
+    /// these changes count on its partitioned table too), the table is a partition the
     /// plan attaches or detaches, or the new key is in a tablespace (USING INDEX TABLESPACE) or
     /// WITHOUT OVERLAPS (config: `[diff] concurrent_indexes`).
     #[arg(long, overrides_with = "no_concurrent_indexes")]

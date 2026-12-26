@@ -11,3 +11,6 @@ data/new_default_for_left_out_column  # tinkworks/pgmem#413
 columns/generated_expression_function  # tinkworks/pgmem#413
 partitions/generated_expression  # tinkworks/pgmem#540
 partitions/generated_to_plain  # tinkworks/pgmem#540
+constraints/concurrent_replaced_key_includes_new_column  # tinkworks/pgmem#413
+constraints/concurrent_replaced_key_with_new_expression  # tinkworks/pgmem#413
+constraints/concurrent_replaced_key_of_a_partition_generated_expression  # tinkworks/pgmem#540
