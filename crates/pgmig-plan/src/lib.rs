@@ -123,6 +123,12 @@
 //! its whole sequence: no constraint is added `NOT VALID` and left unvalidated, and
 //! no temporary check is left behind.
 //!
+//! A constraint or unique index the plan replaces is dropped and added again in one transaction. A
+//! change planned between the two, on any table, keeps its plain statement: a `VALIDATE` there would
+//! commit the drop, so the table would do without the constraint during the scan, and for good when the
+//! scan fails. Other objects dropped and created again, such as a view, are not held together like this:
+//! they are missing during the scan, and after a failed one until the next plan is applied.
+//!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
 //! the desired state keeps its plain add (nobody validates it), as do primary keys, uniques and
 //! exclusions (Postgres allows no `NOT VALID` for them), constraints on a partitioned table, and
@@ -1144,6 +1150,65 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     ])
 }
 
+/// What a change takes away from, or gives back to, the rows a table or domain accepts.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Guard<'a> {
+    /// Uniqueness: a primary key, a unique or exclusion constraint, or a unique index. By table: one with
+    /// another name can take its place.
+    Unique(&'a QualName),
+    /// A check or a foreign key, by its table or domain and name.
+    Named(&'a QualName, &'a str),
+}
+
+impl<'a> Guard<'a> {
+    fn of_constraint(table: &'a QualName, c: &'a Constraint) -> Guard<'a> {
+        match c.kind {
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => Guard::Unique(table),
+            ConstraintKind::Check | ConstraintKind::ForeignKey => Guard::Named(table, &c.name),
+        }
+    }
+
+    fn dropped(change: &'a Change) -> Option<Guard<'a>> {
+        match change {
+            Change::DropConstraint { table, constraint } => Some(Guard::of_constraint(table, constraint)),
+            Change::DropIndex { table, index } if index.unique => Some(Guard::Unique(table)),
+            Change::DropDomainConstraint { domain, constraint } => Some(Guard::Named(domain, &constraint.name)),
+            _ => None,
+        }
+    }
+
+    fn added(change: &'a Change) -> Option<Guard<'a>> {
+        match change {
+            Change::AddConstraint { table, constraint } => Some(Guard::of_constraint(table, constraint)),
+            Change::CreateIndex { table, index, .. } if index.unique => Some(Guard::Unique(table)),
+            Change::AddDomainConstraint { domain, constraint } => Some(Guard::Named(domain, &constraint.name)),
+            _ => None,
+        }
+    }
+}
+
+/// For each of `ordered`, whether it runs between the drop of a [`Guard`] and the change that adds its
+/// replacement. A commit there would leave the table without it during a scan, and for good when the
+/// scan fails (see the module doc).
+fn replacing(ordered: &[&Change]) -> Vec<bool> {
+    let mut last_add = BTreeMap::new();
+    for (i, c) in ordered.iter().enumerate() {
+        if let Some(guard) = Guard::added(c) {
+            last_add.insert(guard, i);
+        }
+    }
+    // Where the last replacement of what was dropped so far is added.
+    let mut until = 0;
+    let mut out = Vec::with_capacity(ordered.len());
+    for (i, c) in ordered.iter().enumerate() {
+        out.push(i < until);
+        if let Some(add) = Guard::dropped(c).and_then(|guard| last_add.get(&guard)) {
+            until = until.max(*add);
+        }
+    }
+    out
+}
+
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
@@ -1155,7 +1220,12 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
         .collect();
     loop {
         match graph::sort(&nodes) {
-            Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
+            Ok(order) => {
+                let ordered: Vec<&Change> = order.into_iter().map(|i| changes[i]).collect();
+                let plain = PlanOptions { not_valid_constraints: false, set_not_null_via_check: false, ..opts.clone() };
+                let replacing = replacing(&ordered);
+                return Ok(ordered.iter().zip(replacing).map(|(c, r)| steps(c, if r { &plain } else { opts }, tables)).collect());
+            }
             Err(graph::Cycle(steps)) => {
                 if !release_generated(changes, &mut nodes, &steps) {
                     return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
@@ -5284,6 +5354,32 @@ mod tests {
         let planned = plan_with(&[attach, set_not_null], &lock_safe()).expect("plan");
         assert_eq!(planned.statements[..4], sequence, "{:?}", planned.statements);
         assert_eq!(planned.statements[4], "ALTER TABLE public.t ATTACH PARTITION public.c FOR VALUES FROM (1) TO (10)");
+    }
+
+    #[test]
+    fn no_validate_commits_between_the_drop_and_the_add_of_what_is_replaced() {
+        let drop = |t: &str, c: Constraint| Change::DropConstraint { table: QualName::new("public", t), constraint: c };
+        let set_not_null = || Change::SetNotNull { table: QualName::new("public", "t"), column: "x".into(), ancestors: vec![] };
+        let validates = |changes: &[Change]| {
+            let planned = plan_with(changes, &lock_safe()).expect("plan");
+            planned.statements.iter().filter(|s| validates_constraint(s)).count()
+        };
+        // A replaced key, of the same table or another, and by a key of another name.
+        assert_eq!(validates(&[drop("t", unique_key("t")), set_not_null(), add_constraint("t", unique_key("t"))]), 0);
+        assert_eq!(validates(&[drop("u", unique_key("u")), set_not_null(), add_constraint("u", unique_key("u"))]), 0);
+        let renamed = Constraint { name: "other_key".into(), ..unique_key("t") };
+        assert_eq!(validates(&[drop("t", unique_key("t")), set_not_null(), add_constraint("t", renamed)]), 0);
+        // A key only dropped, or only added, holds nothing together.
+        assert_eq!(validates(&[drop("u", unique_key("u")), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), add_constraint("u", unique_key("u"))]), 1);
+        // A replaced check is dropped and added in one transaction, then validated.
+        let replaced = [drop("t", check_constraint()), add_constraint("t", check_constraint())];
+        let planned = plan_with(&replaced, &lock_safe()).expect("plan");
+        assert_eq!(planned.units().iter().map(|u| u.statements.clone()).collect::<Vec<_>>(), [0..2, 2..3], "{:?}", planned.statements);
+        // Only the last of two replaced checks can be: validating the first would commit the drop of the second.
+        let second = || Constraint { name: "t_x_check2".into(), ..check_constraint() };
+        let both = [&replaced[..], &[drop("t", second()), add_constraint("t", second())]].concat();
+        assert_eq!(validates(&both), 1);
     }
 
     #[test]

@@ -200,7 +200,7 @@ pub enum Error {
     #[error("{path}: cannot resume after the statements an earlier run applied: {reason}")]
     Resume { path: PathBuf, reason: String },
     /// A migration statement failed; `pos` is where the server located the error.
-    #[error("{path}:{pos}: {source}\n{}{}", migrate_apply::outcome_message(*.outcome, *.applied_files), leftover_index_hint(.statement, .source))]
+    #[error("{path}:{pos}: {source}\n{}{}", migrate_apply::outcome_message(*.outcome, *.applied_files), migration_leftover_hint(.statement, .source, *.outcome))]
     MigrationFailed {
         path: PathBuf,
         pos: pgmig_sql::Pos,
@@ -436,13 +436,24 @@ fn apply_message(
         }
     };
     let leftover = match *outside {
-        true if pgmig_plan::validates_constraint(statement) => {
-            "\nthe constraint stays, NOT VALID, and new rows must satisfy it: mend the rows that do not, then plan again".to_owned()
-        }
+        true if pgmig_plan::validates_constraint(statement) => failed_validate_hint("plan again"),
         true => leftover_index_hint(statement, source),
         false => String::new(),
     };
     format!("{what}: {statement}\n{source}\n{batch}; {committed}{leftover}")
+}
+
+/// What a `VALIDATE CONSTRAINT` that failed outside a transaction leaves, and what to do: `then`.
+fn failed_validate_hint(then: &str) -> String {
+    format!("\nthe constraint stays, NOT VALID, and new rows must satisfy it: mend the rows that do not, then {then}")
+}
+
+/// What a failed statement of a migration file leaves behind, when it ran outside a transaction.
+fn migration_leftover_hint(statement: &str, source: &pgmig_conn::Error, outcome: MigrationOutcome) -> String {
+    if outcome == MigrationOutcome::Partial && pgmig_plan::validates_constraint(statement) {
+        return failed_validate_hint("run apply again");
+    }
+    leftover_index_hint(statement, source)
 }
 
 /// For a `CREATE INDEX CONCURRENTLY` that failed while it ran (not one the server refused in a

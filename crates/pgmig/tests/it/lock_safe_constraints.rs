@@ -106,6 +106,35 @@ fn a_failed_validate_leaves_a_state_the_next_plan_finishes_from() {
     }
 }
 
+#[test]
+fn a_failed_plan_that_replaces_a_key_leaves_the_old_key() {
+    let db = target("CREATE TABLE t (a int, b int, CONSTRAINT t_pkey PRIMARY KEY (a)); INSERT INTO t VALUES (1, NULL);");
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql("CREATE TABLE t (a int, b int, CONSTRAINT t_pkey PRIMARY KEY (a, b));");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in the new key");
+    let err = db.connect().batch("INSERT INTO t VALUES (1, 2)").expect_err("the old key is still there");
+    assert_eq!(err.code.as_deref(), Some("23505"), "{err}");
+}
+
+#[test]
+fn a_failed_validate_file_resumes_once_the_rows_are_mended() {
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    migrate_diff(&t.dir(), "init", &t.sql("CREATE TABLE t (id int, x int);"), &spec, &Options::default()).expect("init");
+    let db = TestDb::new();
+    migrate_apply(&db.conninfo, &t.dir(), &ApplyOptions::default()).expect("init");
+    db.connect().batch("INSERT INTO t VALUES (1, NULL)").expect("row");
+    let to = t.sql("CREATE TABLE t (id int, x int NOT NULL);");
+    migrate_diff(&t.dir(), "safe", &to, &spec, &lock_safe()).expect("diff");
+    let err = migrate_apply(&db.conninfo, &t.dir(), &ApplyOptions::default()).expect_err("a null");
+    assert!(err.to_string().contains("the constraint stays, NOT VALID") && err.to_string().contains("run apply again"), "{err}");
+    db.connect().batch("UPDATE t SET x = 1").expect("mend the row");
+    migrate_apply(&db.conninfo, &t.dir(), &ApplyOptions::default()).expect("resumes");
+    assert!(schema_diff(&Source::Database(db.conninfo.clone()), &to, &spec, &Options::default()).expect("diff").is_empty());
+}
+
 /// An event trigger stops `VALIDATE CONSTRAINT` at its end, while it holds all the locks of its scan and of
 /// its transaction. Another session then writes to both tables.
 #[test]

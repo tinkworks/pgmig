@@ -178,7 +178,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   constraint (#245). `ADD ... NOT VALID` is committed before `VALIDATE CONSTRAINT`, which runs outside a
   transaction as a unit of its own, listed in the plan's `non_transactional`; `migrate diff` writes it as a
   file of its own and refuses `--edit` for such a plan. A failed `VALIDATE` leaves the constraint `NOT VALID`,
-  and the next plan starts from there.
+  and the next plan (or the next `migrate apply`) starts from there. A change planned while a constraint or
+  unique index is being replaced keeps its plain statement, so the replacement stays in one transaction.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
