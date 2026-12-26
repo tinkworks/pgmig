@@ -109,6 +109,19 @@ fn table_and_column_cases() -> Vec<Case> {
         case(DropDefault, "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1", "ALTER TABLE t ALTER COLUMN a DROP DEFAULT"),
         case(SetColumnStorage, "", "ALTER TABLE t ALTER COLUMN v SET STORAGE EXTERNAL"),
         case(SetColumnCompression, "", "ALTER TABLE t ALTER COLUMN v SET COMPRESSION pglz"),
+        case(
+            SetExpression,
+            "ALTER TABLE t ADD x int GENERATED ALWAYS AS (a + 1) STORED",
+            "ALTER TABLE t ALTER COLUMN x SET EXPRESSION AS (a + 2)",
+        )
+        .since(17),
+        case(
+            SetVirtualExpression,
+            "ALTER TABLE t DROP CONSTRAINT n_check; ALTER TABLE t ADD x int GENERATED ALWAYS AS (a + 1) VIRTUAL NOT NULL",
+            "ALTER TABLE t ALTER COLUMN x SET EXPRESSION AS (a + 2)",
+        )
+        .since(18),
+        case(DropExpression, "ALTER TABLE t ADD x int GENERATED ALWAYS AS (a + 1) STORED", "ALTER TABLE t ALTER COLUMN x DROP EXPRESSION"),
         case(SetTablePersistence, "", "ALTER TABLE t SET UNLOGGED"),
         case(SetTablePersistence, "ALTER TABLE t SET UNLOGGED", "ALTER TABLE t SET LOGGED"),
         case(AlterTableOptions, "", "ALTER TABLE t SET (fillfactor=70, autovacuum_enabled=false, toast_tuple_target=256)"),
@@ -263,7 +276,7 @@ fn on_no_table(kind: StepKind) -> bool {
     )
 }
 
-fn major(conn: &mut Conn) -> u32 {
+pub fn major(conn: &mut Conn) -> u32 {
     let version: u32 = value(conn, "SELECT current_setting('server_version_num')").parse().expect("version");
     version / 10000
 }

@@ -316,6 +316,10 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                     s.default = y.default.clone();
                     s.default_sequences = y.default_sequences.clone();
                 }
+                if x.generated != y.generated {
+                    s.generated = y.generated.clone();
+                    s.default_functions = y.default_functions.clone();
+                }
                 if x.not_null != y.not_null {
                     parent_drops_not_null = x.not_null && s.not_null;
                     s.not_null = y.not_null;
@@ -338,6 +342,8 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
             refused.push(format!("its column {} cannot drop NOT NULL: its parent's column is NOT NULL", quote_ident(&d.name)));
             continue;
         }
+        // A partition can compute a stored column its own way.
+        let mut expression = crate::generated::change(name, (&start, &desired), (d, &desired), &ancestors);
         match (&start.default, &d.default) {
             (s, Some(default)) if s.as_ref() != Some(default) => changes.push(Change::SetDefault {
                 table: table.clone(),
@@ -357,6 +363,10 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
             }),
             _ => {}
         }
+        // As for a table's own column (`diff_table`).
+        if !start.not_null {
+            changes.extend(expression.take());
+        }
         match (start.not_null, d.not_null) {
             (false, true) => changes.push(Change::SetNotNull { table, column, ancestors: ancestors.clone() }),
             // Postgres 18 keeps a partition's `NOT NULL` that is its own as well as its parent's
@@ -369,6 +379,7 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
             }
             _ => {}
         }
+        changes.extend(expression);
     }
     if !refused.is_empty() {
         out.changes.push(unsupported(name, refused.join("; ")));

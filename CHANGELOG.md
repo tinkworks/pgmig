@@ -12,6 +12,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Changes to generated columns that Postgres makes in place (#247). A stored generated column that becomes a
+  plain one plans `ALTER COLUMN ... DROP EXPRESSION`, which keeps its values. A new expression plans
+  `ALTER COLUMN ... SET EXPRESSION AS (...)` on Postgres 17 or later (18 for a virtual column), and is refused
+  otherwise with the version it needs and the server's. The version is that of the database compared from, or of
+  the Postgres shadow when there is none; with the embedded shadow alone it is not known, and the change is
+  refused. The new change kinds are `set_expression` and `drop_expression`, which `skip` takes in place of
+  `unsupported_generated_change` for these. A partition's expression of its own is now compared too. Library:
+  `PlanOptions::server_version`.
 - `api::migrate_lint_files` lints migrations held in memory (#228): `(file name, bytes)` pairs, and the base
   branch's pairs in place of `--git-base`. The report is that of `migrate lint`, with no directory, no git and,
   with the crate feature `shadow`, no database server. Library: `api::lint_config` reads the rules' levels from a

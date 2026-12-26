@@ -463,6 +463,11 @@ pub struct PlanOptions {
     /// it when wanted. Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub matview_no_data: bool,
+    /// The major version of the Postgres server the plan is for (`17`), when it is known: a change that
+    /// only a later version can make in place (`SET EXPRESSION`) is refused, and so is one when the
+    /// version is not known. Absent from older JSON, and left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<u32>,
     /// Names of `NOT NULL` constraints, by table and column, that `CREATE TABLE` writes out
     /// (`CONSTRAINT x NOT NULL`); any other column gets the server's own name. The model does not hold
     /// these names (Postgres 18 has them, an older one ignores a written one). Never in the JSON.
@@ -491,7 +496,7 @@ pub fn plan_with(changes: &[Change], opts: &PlanOptions) -> Result<Plan, Error> 
 
 /// [`plan_with`], and the kind of each of [`Plan::statements`].
 pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, Vec<StepKind>), Error> {
-    let unsupported: Vec<String> = changes.iter().filter_map(unsupported).collect();
+    let unsupported: Vec<String> = changes.iter().filter_map(|c| unsupported(c, opts)).collect();
     if !unsupported.is_empty() {
         return Err(Error::Unsupported(unsupported));
     }
@@ -1170,11 +1175,11 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
 }
 
 /// Whether `change` is one the planner refuses ([`Error::Unsupported`]): it has no statement.
-pub(crate) fn is_unsupported(change: &Change) -> bool {
-    unsupported(change).is_some()
+pub(crate) fn is_unsupported(change: &Change, opts: &PlanOptions) -> bool {
+    unsupported(change, opts).is_some()
 }
 
-fn unsupported(change: &Change) -> Option<String> {
+fn unsupported(change: &Change, opts: &PlanOptions) -> Option<String> {
     match change {
         Change::UnsupportedEnumChange { name, from, to, detail } => {
             let list = |labels: &[String]| labels.iter().map(|l| quote_literal(l)).collect::<Vec<_>>().join(", ");
@@ -1197,27 +1202,47 @@ fn unsupported(change: &Change) -> Option<String> {
             if used_by.len() == 1 { "uses" } else { "use" }
         )),
         Change::UnsupportedPartitionChange { name, detail } => Some(format!("table {name}: {detail}")),
-        Change::UnsupportedGeneratedChange { table, column, from, to } => {
-            let describe = |g: &Option<GeneratedColumn>| match g {
-                Some(GeneratedColumn { expression, kind }) => {
-                    let kind = match kind {
-                        GeneratedKind::Stored => "STORED",
-                        GeneratedKind::Virtual => "VIRTUAL",
-                    };
-                    format!("GENERATED ALWAYS AS ({expression}) {kind}")
-                }
-                None => "not generated".to_owned(),
+        Change::SetExpression { table, column, from, to, .. } => {
+            let (since, kind) = match to.kind {
+                GeneratedKind::Stored => (17, "stored"),
+                GeneratedKind::Virtual => (18, "virtual"),
+            };
+            let why = match opts.server_version {
+                Some(version) if version >= since => return None,
+                Some(version) => format!("the server is Postgres {version}; drop the column and add it again"),
+                None => "the version the plan runs on is not known: compare with the database itself, or use a Postgres \
+                         shadow of its version (--shadow <url>)"
+                    .to_owned(),
             };
             Some(format!(
-                "column {}.{}: a generated column's expression or kind cannot change from {} to {}; Postgres 15 and 16 cannot change it without dropping the column, and pgmig does not know which server version the plan runs on",
-                table,
+                "column {table}.{}: the expression cannot change from {} to {}: Postgres {since} is the first that can change a \
+                 {kind} generated column's expression in place, and {why}",
                 quote_ident(column),
-                describe(from),
-                describe(to)
+                generated_clause(from),
+                generated_clause(to)
             ))
+        }
+        Change::UnsupportedGeneratedChange { table, column, from, to } => {
+            let describe = |g: &Option<GeneratedColumn>| g.as_ref().map_or_else(|| "not generated".to_owned(), generated_clause);
+            let why = match (from, to) {
+                (Some(from), Some(to)) if from.kind == to.kind => {
+                    "Postgres cannot change the expression in place while the type of the column, or of a column it uses, changes too"
+                }
+                _ => "Postgres cannot make that change without dropping the column",
+            };
+            Some(format!("column {table}.{}: it cannot change from {} to {}: {why}", quote_ident(column), describe(from), describe(to)))
         }
         _ => None,
     }
+}
+
+/// `GENERATED ALWAYS AS (...) STORED | VIRTUAL`.
+fn generated_clause(g: &GeneratedColumn) -> String {
+    let kind = match g.kind {
+        GeneratedKind::Stored => "STORED",
+        GeneratedKind::Virtual => "VIRTUAL",
+    };
+    format!("GENERATED ALWAYS AS ({}) {kind}", g.expression)
 }
 
 /// The tie-break between statements the graph does not order.
@@ -1235,6 +1260,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::DropDefault { ancestors, .. }
         | Change::SetNotNull { ancestors, .. }
         | Change::DropNotNull { ancestors, .. }
+        | Change::SetExpression { ancestors, .. }
             if !ancestors.is_empty() =>
         {
             9
@@ -1272,6 +1298,9 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::CreateView(_) | Change::ReplaceView { .. } | Change::CreateMaterializedView(_) | Change::AlterViewOptions { .. } => 10,
         // Routines come after their schemas, tables and types too.
         Change::CreateFunction(_) | Change::CreateProcedure(_) | Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => 10,
+        // Before the columns it uses change or go, and before its own column gets a type, default or
+        // identity a generated one cannot have.
+        Change::DropExpression { .. } => 5,
         // A column cannot have a default and an identity at once. A constraint goes before the
         // columns it uses change (a primary key column cannot drop NOT NULL).
         Change::DropIdentity { .. }
@@ -1282,6 +1311,8 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         | Change::DropDomainConstraint { .. } => 5,
         Change::AlterColumnType { .. } | Change::AlterAttributeType { .. } | Change::RecreateEnum { .. } => 6,
         Change::SetDefault { .. } | Change::SetDomainDefault { .. } => 7,
+        // The diff has a `DROP NOT NULL` before the new expression and a `SET NOT NULL` after it.
+        Change::SetExpression { .. } => 8,
         Change::DropNotNull { .. } | Change::SetNotNull { .. } | Change::DropDomainNotNull { .. } | Change::SetDomainNotNull { .. } => 8,
         // After the type, the dropped default and NOT NULL that adding an identity needs, and
         // after added columns exist.
@@ -1361,6 +1392,7 @@ fn settled_for_rows(change: &Change) -> Vec<&QualName> {
         Change::AddColumn { table, .. }
         | Change::AlterColumnType { table, .. }
         | Change::DropNotNull { table, .. }
+        | Change::DropExpression { table, .. }
         | Change::DropIdentity { table, .. }
         | Change::DropColumn { table, .. }
         | Change::AttachPartition { partition_of: PartitionOf { parent: table, .. }, .. } => vec![table],
@@ -1399,6 +1431,8 @@ fn inherited_by_partitions(change: &Change) -> Option<&QualName> {
         | Change::DropDefault { table, .. }
         | Change::SetNotNull { table, .. }
         | Change::DropNotNull { table, .. }
+        | Change::SetExpression { table, .. }
+        | Change::DropExpression { table, .. }
         | Change::AddIdentity { table, .. }
         | Change::AlterIdentity { table, .. }
         | Change::DropIdentity { table, .. }
@@ -1877,6 +1911,35 @@ fn object_deps(change: &Change) -> Deps {
             requires: [vec![in_table(table)], of_ancestors(ancestors, c)].concat(),
             ..Deps::default()
         },
+        Change::SetExpression { table, column: c, old_columns, columns, old_functions, functions, ancestors, .. } => {
+            let used = |names: &[String]| names.iter().map(|x| column(table, x)).collect::<Vec<_>>();
+            Deps {
+                alters: [vec![column(table, c)], of_ancestors(ancestors, c)].concat(),
+                // A column only the new expression uses has its final type first.
+                requires: [
+                    vec![in_table(table)],
+                    used(columns),
+                    columns.iter().map(|x| Object::NewColumn(table.clone(), x.clone())).collect(),
+                    routine_objects(functions),
+                    of_ancestors(ancestors, c),
+                ]
+                .concat(),
+                releases: [used(old_columns), old_columns_of(table, old_columns), routine_objects(old_functions)].concat(),
+                ..Deps::default()
+            }
+        }
+        Change::DropExpression { table, column: c, columns, functions } => Deps {
+            alters: vec![column(table, c)],
+            requires: vec![in_table(table)],
+            releases: [
+                columns.iter().map(|x| column(table, x)).collect(),
+                // Postgres refuses to change the type of a column while an expression uses it.
+                old_columns_of(table, columns),
+                routine_objects(functions),
+            ]
+            .concat(),
+            ..Deps::default()
+        },
         Change::SetColumnStorage { table, column: c, .. } | Change::SetColumnCompression { table, column: c, .. } => {
             Deps { alters: vec![column(table, c)], requires: vec![in_table(table), column(table, c)], ..Deps::default() }
         }
@@ -2066,6 +2129,11 @@ fn view_replace_deps(from: &View, to: &View) -> Deps {
 /// applies to the partition too.
 fn of_ancestors(ancestors: &[QualName], c: &str) -> Vec<Object> {
     ancestors.iter().map(|t| Object::Column(t.clone(), c.to_owned())).collect()
+}
+
+/// The columns of `table` as they are before their types change ([`Object::OldColumn`]).
+fn old_columns_of(table: &QualName, columns: &[String]) -> Vec<Object> {
+    columns.iter().map(|c| Object::OldColumn(table.clone(), c.clone())).collect()
 }
 
 /// A table's or domain's constraint (a domain and a table never share a name: the table's row type
@@ -2812,6 +2880,12 @@ fn attribute_statement(change: &Change, opts: &PlanOptions) -> Option<String> {
             quote_ident(column),
             compression.map_or("default", |c| c.as_sql())
         ),
+        Change::SetExpression { table, column, to, .. } => {
+            format!("ALTER TABLE {} ALTER COLUMN {} SET EXPRESSION AS ({})", n(table), quote_ident(column), to.expression)
+        }
+        Change::DropExpression { table, column, .. } => {
+            format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", n(table), quote_ident(column))
+        }
         Change::UnsupportedGeneratedChange { table, column, .. } => {
             format!("-- unsupported change to generated column {}.{}", n(table), quote_ident(column))
         }
@@ -3070,6 +3144,8 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         Change::DropDefault { table, column, .. } => format!("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT", n(table), quote_ident(column)),
         Change::SetColumnStorage { .. }
         | Change::SetColumnCompression { .. }
+        | Change::SetExpression { .. }
+        | Change::DropExpression { .. }
         | Change::UnsupportedGeneratedChange { .. }
         | Change::SetTablePersistence { .. }
         | Change::AlterTableOptions { .. }
@@ -3166,11 +3242,8 @@ fn column_def(c: &Column, not_null: Option<&String>) -> String {
         s.push_str(&format!(" COLLATE {collation}"));
     }
     if let Some(generated) = &c.generated {
-        let kind = match generated.kind {
-            GeneratedKind::Stored => "STORED",
-            GeneratedKind::Virtual => "VIRTUAL",
-        };
-        s.push_str(&format!(" GENERATED ALWAYS AS ({}) {kind}", generated.expression));
+        s.push(' ');
+        s.push_str(&generated_clause(generated));
     }
     if let Some(identity) = &c.identity {
         s.push(' ');
@@ -5926,17 +5999,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn changing_a_generated_column_is_refused() {
-        let t = QualName::new("public", "t");
-        let change = Change::UnsupportedGeneratedChange {
-            table: t,
+    fn expression_change(kind: GeneratedKind) -> Change {
+        let g = |e: &str| GeneratedColumn { expression: e.into(), kind };
+        Change::SetExpression {
+            table: QualName::new("public", "t"),
             column: "c".into(),
-            from: Some(GeneratedColumn { expression: "(a + 1)".into(), kind: GeneratedKind::Stored }),
-            to: Some(GeneratedColumn { expression: "(a + 2)".into(), kind: GeneratedKind::Stored }),
-        };
-        let err = plan(&[change]).expect_err("unsupported");
-        assert!(err.to_string().contains("generated column's expression or kind cannot change"), "{err}");
+            from: g("(a + 1)"),
+            to: g("(b + 1)"),
+            old_columns: vec!["a".into()],
+            columns: vec!["b".into()],
+            old_functions: vec![],
+            functions: vec![],
+            ancestors: vec![],
+        }
+    }
+
+    #[test]
+    fn a_new_generated_expression_needs_a_version_that_can_change_it() {
+        let on = |kind, version| plan_with(&[expression_change(kind)], &PlanOptions { server_version: version, ..PlanOptions::default() });
+        for (kind, since) in [(GeneratedKind::Stored, 17), (GeneratedKind::Virtual, 18)] {
+            let planned = on(kind, Some(since)).expect("plan");
+            assert_eq!(planned.statements, ["ALTER TABLE public.t ALTER COLUMN c SET EXPRESSION AS ((b + 1))"]);
+            let err = on(kind, Some(since - 1)).expect_err("too old").to_string();
+            assert!(err.contains(&format!("Postgres {since} is the first")), "{err}");
+            assert!(err.contains(&format!("the server is Postgres {}", since - 1)), "{err}");
+            let err = on(kind, None).expect_err("unknown").to_string();
+            assert!(err.contains(&format!("Postgres {since} is the first")) && err.contains("is not known"), "{err}");
+        }
+    }
+
+    #[test]
+    fn other_changes_to_a_generated_column_are_refused() {
+        let g = |kind| Some(GeneratedColumn { expression: "(a + 1)".into(), kind });
+        let (stored, virt) = (g(GeneratedKind::Stored), g(GeneratedKind::Virtual));
+        for (from, to, why) in [
+            (None, stored.clone(), "without dropping the column"),
+            (stored.clone(), virt.clone(), "without dropping the column"),
+            (virt, None, "without dropping the column"),
+            (stored.clone(), stored, "while the type of the column, or of a column it uses, changes too"),
+        ] {
+            let change = Change::UnsupportedGeneratedChange { table: QualName::new("public", "t"), column: "c".into(), from, to };
+            let opts = PlanOptions { server_version: Some(18), ..PlanOptions::default() };
+            let err = plan_with(&[change], &opts).expect_err("unsupported").to_string();
+            assert!(err.contains(why), "{err}");
+        }
     }
 
     #[test]
