@@ -369,9 +369,52 @@ fn migrations_after_a_baseline_find_the_names_of_the_database() {
     }
 }
 
+/// Keys and a replica identity on a partition's own `NOT NULL` columns, which cannot be dropped then: with a
+/// partition under it that has the same name, and with the server's name on another table.
+#[test]
+fn a_partitions_own_key_keeps_its_not_null() {
+    let states = [
+        "CREATE TABLE p (id int, w int) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (w);\n\
+         ALTER TABLE c ADD PRIMARY KEY (w);\n\
+         CREATE TABLE g PARTITION OF c FOR VALUES FROM (1) TO (10);\n",
+        "CREATE TABLE p (id int, w int) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n\
+         ALTER TABLE c ADD CONSTRAINT c_old_pkey PRIMARY KEY (w);\n\
+         ALTER TABLE c RENAME TO c_old;\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (10) TO (20);\n\
+         ALTER TABLE c ADD PRIMARY KEY (w);\n",
+        "CREATE TABLE p (id int, w int) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n\
+         ALTER TABLE c ALTER w SET NOT NULL;\n\
+         CREATE UNIQUE INDEX c_old_w ON c (w);\n\
+         ALTER TABLE c REPLICA IDENTITY USING INDEX c_old_w;\n\
+         ALTER TABLE c RENAME TO c_old;\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (10) TO (20);\n\
+         ALTER TABLE c ALTER w SET NOT NULL;\n\
+         CREATE UNIQUE INDEX c_w ON c (w);\n\
+         ALTER TABLE c REPLICA IDENTITY USING INDEX c_w;\n",
+    ];
+    for (case, state) in states.into_iter().enumerate() {
+        let db = target(&format!("{state}CREATE TABLE users (id int);"));
+        let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-key-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
+        let written = std::fs::read_to_string(&base.path).expect("read");
+        let (replay, _keep) = shadow();
+        let replayed = pgmig::load_model(&Source::Migrations(dir.clone()), &replay).unwrap_or_else(|e| panic!("{case}: {e}\n{written}"));
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+        assert_eq!(replayed, pgmig::inspect(&mut db.connect()).expect("inspect"), "{case}:\n{written}");
+        // The copy that hints and `--verify` use.
+        let (copy, _keep) = shadow();
+        let to = File::new(&format!("{state}-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);\n"));
+        assert_eq!(save_and_apply(&db, &to, &copy), ["ALTER TABLE public.users RENAME TO accounts"], "{case}");
+    }
+}
+
 /// A partitioned table, tables under it and tables under those: each with its columns `NOT NULL` or not, under the
 /// server's name or a written one, and made as a partition or attached. Names are few, so that they collide.
-fn random_tree(seed: u64) -> String {
+fn random_tree(seed: u64, keys: bool) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut pick = |n: u64| {
         state ^= state << 13;
@@ -415,24 +458,43 @@ fn random_tree(seed: u64) -> String {
             sql += &format!("ALTER TABLE p ATTACH PARTITION {child} {bound};\n");
         }
     }
+    if !keys {
+        return sql;
+    }
+    // Keys, which need the `NOT NULL`s: of the whole tree, or of partitions.
+    if pick(4) == 0 {
+        return sql + "ALTER TABLE p ADD PRIMARY KEY (id, a);\n";
+    }
+    for i in 0..2 {
+        match pick(4) {
+            0 => sql += &format!("ALTER TABLE c{i} ADD PRIMARY KEY (id, b);\n"),
+            1 => sql += &format!("ALTER TABLE g{i} ADD PRIMARY KEY (a);\n"),
+            _ => {}
+        }
+    }
     sql
 }
 
 /// The trees the random tests use, and a database with each: those that Postgres can make.
-fn random_trees() -> impl Iterator<Item = (u64, String, TestDb)> {
+fn random_trees(keys: bool) -> impl Iterator<Item = (u64, String, TestDb)> {
     let count = std::env::var("PGMIG_NAMES_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
     // The last three found bugs.
-    (1..=count).chain([14, 30, 86]).filter_map(|seed| {
-        let (sql, db) = (random_tree(seed), TestDb::new());
+    (1..=count).chain([14, 30, 86]).filter_map(move |seed| {
+        let (sql, db) = (random_tree(seed, keys), TestDb::new());
         // Postgres refuses a few whose names meet when they are attached.
-        db.connect().batch(&sql).ok().map(|()| (seed, sql, db))
+        db.connect().batch(&sql).ok()?;
+        // pgmem gives two constraints of a table one name when a key makes the second (tinkworks/pgmem#531).
+        let twice = "SELECT 1 FROM pg_constraint WHERE contype = 'n' AND connamespace = 'public'::regnamespace \
+                     GROUP BY conrelid, conname HAVING count(*) > 1";
+        let skipped = postgres_dsn().is_none() && !db.connect().query(twice).expect("names").is_empty();
+        (!skipped).then_some((seed, sql, db))
     })
 }
 
 #[test]
 fn a_replayed_baseline_has_every_name_of_the_database() {
     let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-random", std::process::id()));
-    for (seed, sql, db) in random_trees() {
+    for (seed, sql, db) in random_trees(true) {
         let _ = std::fs::remove_dir_all(&dir);
         let base = pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
         let written = std::fs::read_to_string(&base.path).expect("read");
@@ -447,7 +509,7 @@ fn a_replayed_baseline_has_every_name_of_the_database() {
 
 #[test]
 fn a_hint_for_another_table_plans_no_names() {
-    for (seed, sql, db) in random_trees() {
+    for (seed, sql, db) in random_trees(true) {
         db.connect().batch("CREATE TABLE users (id int)").expect("users");
         println!("seed {seed}:\n{sql}");
         let (shadow, _keep) = shadow();
@@ -456,11 +518,12 @@ fn a_hint_for_another_table_plans_no_names() {
     }
 }
 
-/// From one tree to another every statement runs, and what the first plan could not name the next ones do.
+/// From one tree to another every statement runs, and what the first plan could not name the next ones do. Without
+/// keys: a parent's `NOT NULL` that goes is refused while a partition's own key needs it.
 #[test]
 fn any_names_become_any_others() {
-    for (seed, sql, db) in random_trees() {
-        let wanted = random_tree(seed + 1000);
+    for (seed, sql, db) in random_trees(false) {
+        let wanted = random_tree(seed + 1000, false);
         if TestDb::new().connect().batch(&wanted).is_err() {
             continue;
         }

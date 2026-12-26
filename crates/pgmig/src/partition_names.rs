@@ -1,11 +1,11 @@
-//! The names of partitions' `NOT NULL` constraints: those a plan from a new database cannot give
+//! The names of partitions' `NOT NULL` constraints: those the diff from a new database leaves out
 //! ([`name_partitions`]), and those pgmem does not change in a shadow database ([`run_in_shadow`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_conn::{Conn, Result};
-use pgmig_diff::temporary_not_null_name;
-use pgmig_model::{Model, QualName, default_not_null_name, quote_ident};
+use pgmig_diff::Change;
+use pgmig_model::{Column, ConstraintKind, Model, QualName, default_not_null_name, quote_ident};
 use pgmig_sql::Statement;
 
 use crate::migrate_apply::run_statement;
@@ -23,63 +23,49 @@ struct Copy {
     parents_name: String,
 }
 
-/// The statements that end the plan from a new database (one said not to name them, so that the plan does not) to
-/// `m`, and give partitions the names of `m`. Until then a partition has its parent's names, but may have been
+/// The table that a constraint is on, and the column of a `NOT NULL`.
+type Holder<'a> = (&'a QualName, Option<String>);
+
+/// Completes `changes`, the diff from a new database (one said not to name them, so that the diff does not) to `m`,
+/// so that partitions have the names of `m`. Without it a partition has its parent's names, but may have been
 /// attached with others ([`pgmig_model::Inherited::not_null`]), and the server's for `NOT NULL`s of its own, as
-/// `SET NOT NULL` writes none. Parents first: renaming theirs renames their partitions'. Only for a server that
-/// names them.
-pub(crate) fn name_partitions(m: &Model) -> Vec<String> {
-    let mut held: BTreeMap<(&str, String), usize> = BTreeMap::new();
+/// `SET NOT NULL` writes none. Only for a server that names them.
+///
+/// `CREATE TABLE ... PARTITION OF` writes them all. Later is too late: a key it writes makes the constraints it
+/// needs, which cannot be made again while it is there, and those the parent has too cannot be renamed.
+pub(crate) fn name_partitions(m: &Model, changes: &mut Vec<Change>) {
+    let mut held: BTreeMap<(&str, String), Vec<Holder>> = BTreeMap::new();
     for t in m.tables.values() {
-        let not_null = m.table_columns(&t.name).unwrap_or_default().into_iter().filter_map(|c| m.not_null_constraint(&t.name, &c.name));
-        let names = t.constraints.iter().chain(&t.inherited.constraints).map(|c| c.name.clone()).chain(not_null);
-        names.for_each(|name| *held.entry((&t.name.schema, name)).or_default() += 1);
+        let constraints = t.constraints.iter().chain(&t.inherited.constraints).map(|c| (c.name.clone(), None));
+        let columns = m.table_columns(&t.name).unwrap_or_default().into_iter();
+        let not_null = columns.filter_map(|c| Some((m.not_null_constraint(&t.name, &c.name)?, Some(c.name))));
+        for (name, column) in constraints.chain(not_null) {
+            held.entry((&t.name.schema, name)).or_default().push((&t.name, column));
+        }
     }
-    let mut tables: Vec<(&pgmig_model::Table, &pgmig_model::PartitionOf)> =
-        m.tables.values().filter_map(|t| Some((t, t.partition_of.as_ref()?))).collect();
-    tables.sort_by_key(|(t, _)| m.partition_ancestors(&t.name).len());
-    let mut out = Vec::new();
-    for (t, p) in tables {
-        // The renames, and the constraints of the partition's own that are made again under their name.
-        let (mut renames, mut again) = (Vec::new(), Vec::new());
+    let mut written = BTreeSet::new();
+    for change in changes.iter_mut() {
+        let Change::CreateTable(t) = change else { continue };
+        let Some(p) = &t.partition_of else { continue };
         for c in m.table_columns(&t.name).unwrap_or_default() {
             let Some(name) = m.not_null_constraint(&t.name, &c.name) else { continue };
-            if let Some(parents) = m.not_null_constraint(&p.parent, &c.name) {
-                renames.extend((parents != name).then_some((c.name, parents, name)));
+            // The parent's, unless a key of the partition's own would give it another.
+            let in_key = t.constraints.iter().any(|k| k.kind == ConstraintKind::PrimaryKey && k.columns.contains(&c.name));
+            if !in_key && m.not_null_constraint(&p.parent, &c.name).as_ref() == Some(&name) {
                 continue;
             }
-            let given = default_not_null_name(&t.name.name, &c.name);
-            // The server picks a name that cannot be told when another constraint of the schema has its first choice.
-            let others = held.get(&(t.name.schema.as_str(), given.clone())).copied().unwrap_or_default() - usize::from(given == name);
-            if others > 0 {
-                again.push((c.name, name));
-            } else if given != name {
-                renames.push((c.name, given, name));
-            }
-        }
-        let alter = |what: String| format!("ALTER TABLE {} {what}", t.name);
-        let rename = |from: &str, to: &str| alter(format!("RENAME CONSTRAINT {} TO {}", quote_ident(from), quote_ident(to)));
-        // Postgres renames none that is the parent's too on a partition.
-        let detach = !t.inherited.not_null.is_empty();
-        if detach {
-            out.push(format!("ALTER TABLE {} DETACH PARTITION {}", p.parent, t.name));
-        }
-        out.extend(again.iter().map(|(column, _)| alter(format!("ALTER COLUMN {} DROP NOT NULL", quote_ident(column)))));
-        // By way of temporary names when one has the name of another.
-        if renames.iter().any(|(_, _, to)| renames.iter().any(|(_, from, _)| from == to)) {
-            out.extend(renames.iter().map(|(column, from, _)| rename(from, &temporary_not_null_name(column))));
-            out.extend(renames.iter().map(|(column, _, to)| rename(&temporary_not_null_name(column), to)));
-        } else {
-            out.extend(renames.iter().map(|(_, from, to)| rename(from, to)));
-        }
-        out.extend(
-            again.iter().map(|(column, name)| alter(format!("ADD CONSTRAINT {} NOT NULL {}", quote_ident(name), quote_ident(column)))),
-        );
-        if detach {
-            out.push(format!("ALTER TABLE {} ATTACH PARTITION {} {}", p.parent, t.name, p.bound));
+            // The server picks another name when a constraint of the schema has its first choice. The partitions of
+            // this one, which are made after it, have this constraint too.
+            let is_same = |(table, column): &Holder| {
+                column.as_ref() == Some(&c.name) && (**table == t.name || m.partition_ancestors(table).iter().any(|a| a.name == t.name))
+            };
+            let is_given = name == default_not_null_name(&t.name.name, &c.name)
+                && held.get(&(t.name.schema.as_str(), name.clone())).is_none_or(|all| all.iter().all(is_same));
+            written.insert((t.name.clone(), c.name.clone()));
+            t.columns.push(Column { not_null_name: (!is_given).then_some(name), ..c });
         }
     }
-    out
+    changes.retain(|c| !matches!(c, Change::SetNotNull { table, column, .. } if written.contains(&(table.clone(), column.clone()))));
 }
 
 /// Whether the server names `NOT NULL` constraints ([`Model::names_not_null`]).

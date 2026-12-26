@@ -118,14 +118,19 @@ fn table_renames(
     for (column, to) in new {
         let Some(to) = to else { continue };
         let given = default_not_null_name(&table.name, column);
-        match old.get(column) {
-            _ if is_kept(a, b, table, column) => {}
-            Some(Some(from)) if from != to => {
-                out.push((column.clone(), from.clone(), to.clone()));
-            }
+        // Most names stay as they are, and `is_kept` looks at other tables.
+        let from = match old.get(column) {
+            Some(Some(from)) if from != to => Some(from.clone()),
             // `SET NOT NULL` gives the server's name, or one that cannot be told when that is taken.
-            Some(None) if *to != given && !is_taken(&given) => out.push((column.clone(), given, to.clone())),
-            Some(_) => {}
+            Some(None) if *to != given && !is_taken(&given) => Some(given),
+            Some(_) => continue,
+            None => None,
+        };
+        if is_kept(a, b, table, column) {
+            continue;
+        }
+        match from {
+            Some(from) => out.push((column.clone(), from, to.clone())),
             None => added.push(to.clone()),
         }
     }
@@ -187,6 +192,10 @@ fn keeps(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
 /// of its way: on a partition, one it has from its parent, or is given while its parents' change; on a partitioned
 /// table, one of a partition's, as the rename reaches it.
 fn meets_another(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
+    // Only the names of partitions and of what they are partitions of can meet.
+    if b.tables.get(table).is_none_or(|t| t.partition_of.is_none() && t.partition_key.is_none()) {
+        return false;
+    }
     let Some(to) = b.not_null_constraint(table, column) else { return false };
     let others = |t: &QualName| {
         let columns = a.table_columns(t).into_iter().chain(b.table_columns(t)).flatten().map(|c| c.name);
@@ -245,9 +254,11 @@ pub fn with_reachable_names(a: &Model, b: &Model) -> Model {
         for c in t.columns.iter_mut().filter(|c| c.not_null) {
             if !a.names_not_null {
                 c.not_null_name = None;
-            } else if !b.names_not_null || is_kept(a, b, &table, &c.name) {
-                let kept = a.not_null_constraint(&table, &c.name);
-                c.not_null_name = kept.filter(|name| *name != default_not_null_name(&table.name, &c.name));
+                continue;
+            }
+            let kept = a.not_null_constraint(&table, &c.name).filter(|name| *name != default_not_null_name(&table.name, &c.name));
+            if c.not_null_name != kept && (!b.names_not_null || is_kept(a, b, &table, &c.name)) {
+                c.not_null_name = kept;
             }
         }
     }

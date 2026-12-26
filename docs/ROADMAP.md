@@ -107,6 +107,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#502](https://github.com/tinkworks/pgmem/issues/502) A view's dependency on an enum used through an uncast literal | M5: checkpoints (test in `checkpoint.rs`) |
 | [tinkworks/pgmem#505](https://github.com/tinkworks/pgmem/issues/505) `CREATE SCHEMA` in a `DO` block | M5: checkpoints (test in `checkpoint.rs`) |
 | [tinkworks/pgmem#528](https://github.com/tinkworks/pgmem/issues/528) Renaming a partitioned table's `NOT NULL` constraint leaves its partitions' | M1: constraint names (worked around in `partition_names.rs`; test in `not_null_names.rs`) |
+| [tinkworks/pgmem#531](https://github.com/tinkworks/pgmem/issues/531) `ADD PRIMARY KEY` gives a `NOT NULL` constraint a name the table already has | M1: constraint names (skipped in the random trees of `not_null_names.rs`) |
 | [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6: event triggers, [#80](https://github.com/tinkworks/pgmig/issues/80); M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) |
 | [tinkworks/pgmem#117](https://github.com/tinkworks/pgmem/issues/117) `CREATE AGGREGATE` | M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) (test in `functions.rs`) |
 | [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |

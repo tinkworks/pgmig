@@ -210,10 +210,11 @@ fn copy(current: Current, shadow: &ShadowSpec) -> Result<Shadow> {
 pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
     let setup = |statement: &str, source| Error::VerifySetup { statement: statement.to_owned(), source };
     let named = from.names_not_null && partition_names::names_not_null(conn)?;
-    let mut plan = plan_with(&diff(&Model::empty_database(), from), &PlanOptions::default())?;
+    let mut changes = diff(&Model::empty_database(), from);
     if named {
-        plan.statements.extend(partition_names::name_partitions(from));
+        partition_names::name_partitions(from, &mut changes);
     }
+    let plan = plan_with(&changes, &PlanOptions::default())?;
     for unit in plan_units(&plan) {
         let transaction = unit.transaction;
         if transaction {

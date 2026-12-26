@@ -1457,11 +1457,12 @@ fn migrate_baseline_at(dir: &Path, name: &str, target: &str, opts: &Options, now
     let mut conn = Conn::connect(target)?;
     let model = opts.managed(&inspect(&mut conn)?);
     drop(conn);
-    let mut plan = plan_with(&diff(&opts.managed(&Model::empty_database()), &model), &PlanOptions::default())?;
+    let mut changes = diff(&opts.managed(&Model::empty_database()), &model);
     // The file does not run on this database, so a later migration finds the names that are here.
     if model.names_not_null {
-        plan.statements.extend(partition_names::name_partitions(&model));
+        partition_names::name_partitions(&model, &mut changes);
     }
+    let plan = plan_with(&changes, &PlanOptions::default())?;
     write_migration(dir, lock, existing, &description, plan.to_sql(), now)
 }
 

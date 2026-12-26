@@ -2886,11 +2886,12 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         Change::CreateSchema(name) => format!("CREATE SCHEMA{ine} {}", quote_ident(name)),
         Change::DropSchema(name) => drop("SCHEMA", quote_ident(name)),
         Change::CreateTable(t) => {
-            let mut cols: Vec<String> = t.columns.iter().map(|c| format!("    {}", column_def(c))).collect();
+            let column = |c: &Column| if t.partition_of.is_some() { partition_column_def(c) } else { column_def(c) };
+            let mut cols: Vec<String> = t.columns.iter().map(|c| format!("    {}", column(c))).collect();
             cols.extend(t.constraints.iter().map(|c| format!("    {}", constraint_def(c))));
             let body = if cols.is_empty() { String::new() } else { format!("(\n{}\n)", cols.join(",\n")) };
             let unlogged = if t.unlogged { "UNLOGGED " } else { "" };
-            // A partition has its parent's columns: only its own constraints are written.
+            // A partition has its parent's columns: only its own constraints are written, `NOT NULL`s among them.
             let mut s = match &t.partition_of {
                 Some(p) if body.is_empty() => {
                     format!("CREATE {unlogged}TABLE{ine} {} PARTITION OF {} {}", n(&t.name), n(&p.parent), p.bound)
@@ -3198,12 +3199,19 @@ fn column_def(c: &Column) -> String {
         s.push_str(d);
     }
     if c.not_null {
-        if let Some(name) = &c.not_null_name {
-            s.push_str(&format!(" CONSTRAINT {}", quote_ident(name)));
-        }
-        s.push_str(" NOT NULL");
+        s.push_str(&not_null_clause(c));
     }
     s
+}
+
+/// A column that `CREATE TABLE ... PARTITION OF` lists for the `NOT NULL` it has on the partition.
+fn partition_column_def(c: &Column) -> String {
+    format!("{}{}", quote_ident(&c.name), not_null_clause(c))
+}
+
+fn not_null_clause(c: &Column) -> String {
+    let name = c.not_null_name.as_ref().map(|name| format!(" CONSTRAINT {}", quote_ident(name)));
+    format!("{} NOT NULL", name.unwrap_or_default())
 }
 
 #[cfg(test)]
