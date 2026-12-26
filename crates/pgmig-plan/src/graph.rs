@@ -105,6 +105,18 @@ pub enum Object {
     /// A table without the keys the plan replaces: settled by their drops, and waited for by what
     /// Postgres refuses while they are there. Only in [`Deps::settles`] and [`Deps::after`].
     KeysGone(QualName),
+    /// A table without the foreign keys, on it or to it, that go with a replaced key: settled by their
+    /// drops, and waited for by `SET LOGGED` and `SET UNLOGGED`, which Postgres refuses when they would
+    /// leave a logged table referencing an unlogged one. Only in [`Deps::settles`] and [`Deps::after`].
+    ForeignKeysGone(QualName),
+    /// Every `SET LOGGED` and `SET UNLOGGED` of the plan, waited for by the new foreign keys. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    Persistence,
+    /// A column of a partitioned table, by the column's name alone (a partition does not say which tables
+    /// its parent is a partition of): settled by the steps that add it or change its type or expression,
+    /// and waited for by a new partition whose own generated expression is, or uses, that column. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    InheritedColumn(String),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

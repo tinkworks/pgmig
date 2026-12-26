@@ -68,7 +68,10 @@ use serde::{Deserialize, Serialize};
 use crate::StatementPolicy;
 use crate::down_statements::{Effect, classify, classify_plan};
 use crate::migrate_status::{IssueKind, status_with_conn};
-use crate::{ApplyReport, Conn, Error, MigrationDir, Options, Plan, Result, ShadowSpec, apply_conn, diff_with_casts, inspect, same_views};
+use crate::{
+    ApplyReport, Conn, Error, MigrationDir, Options, Plan, PlanOptions, Result, ShadowSpec, apply_conn, diff_with_casts, inspect,
+    same_views,
+};
 
 /// How far back a down goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,7 +428,8 @@ fn locked(
         }
     }
 
-    out.plan = pgmig_plan::plan_with(&changes, &opts.qualified_plan_options())?;
+    let plan_options = PlanOptions { server_version: crate::server_version(conn)?, ..opts.qualified_plan_options() };
+    out.plan = pgmig_plan::plan_with(&changes, &plan_options)?;
     out.changes = changes;
     let (irreversible, statements) = irreversible(d, &rolled, &wanted, &live)?;
     out.irreversible = irreversible;
@@ -615,6 +619,8 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::DropDefault { .. }
             | Change::SetColumnStorage { .. }
             | Change::SetColumnCompression { .. }
+            | Change::SetExpression { .. }
+            | Change::DropExpression { .. }
             | Change::UnsupportedGeneratedChange { .. }
             | Change::SetTablePersistence { .. }
             | Change::AlterTableOptions { .. }
@@ -1147,6 +1153,8 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::DropDefault { .. }
             | Change::SetColumnStorage { .. }
             | Change::SetColumnCompression { .. }
+            | Change::SetExpression { .. }
+            | Change::DropExpression { .. }
             | Change::UnsupportedGeneratedChange { .. }
             | Change::SetTablePersistence { .. }
             | Change::AlterTableOptions { .. }

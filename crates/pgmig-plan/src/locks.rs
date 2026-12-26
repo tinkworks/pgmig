@@ -160,6 +160,12 @@ kinds! {
     DropDefault,
     SetColumnStorage,
     SetColumnCompression,
+    /// `SET EXPRESSION` of a stored generated column. Postgres 17 and later.
+    SetExpression,
+    /// `SET EXPRESSION` of a virtual generated column, which reads the rows when the column is `NOT NULL`.
+    /// Postgres 18 and later.
+    SetVirtualExpression,
+    DropExpression,
     /// `SET LOGGED` and `SET UNLOGGED`.
     SetTablePersistence,
     /// `SET` and `RESET` of storage parameters.
@@ -242,7 +248,12 @@ impl StepKind {
     /// answer until the tests run on it.
     pub fn effects(self, major: u32) -> Option<Effects> {
         use TableLock::*;
-        if self == StepKind::AddColumnVirtualGenerated && major < 18 {
+        let since = match self {
+            StepKind::AddColumnVirtualGenerated | StepKind::SetVirtualExpression => 18,
+            StepKind::SetExpression => 17,
+            _ => 0,
+        };
+        if major < since {
             return None;
         }
         Some(match self {
@@ -257,6 +268,7 @@ impl StepKind {
             | StepKind::DropDefault
             | StepKind::SetColumnStorage
             | StepKind::SetColumnCompression
+            | StepKind::DropExpression
             | StepKind::AlterTableCatalogOption
             | StepKind::AlterReplicaIdentity
             | StepKind::AddIdentity
@@ -276,6 +288,7 @@ impl StepKind {
 
             StepKind::AddColumnNotNull
             | StepKind::SetNotNull
+            | StepKind::SetVirtualExpression
             | StepKind::AddPrimaryKey
             | StepKind::AddUnique
             | StepKind::AddExclusion
@@ -286,6 +299,7 @@ impl StepKind {
             | StepKind::AddColumnStoredGenerated
             | StepKind::AddColumnIdentity
             | StepKind::AlterColumnType
+            | StepKind::SetExpression
             | StepKind::SetTablePersistence => Effects::on(AccessExclusive).rewrite(),
 
             StepKind::DropTable | StepKind::DropColumn | StepKind::DropForeignKey | StepKind::DetachPartition => {
@@ -340,6 +354,9 @@ impl StepKind {
             Change::DropDefault { .. } => StepKind::DropDefault,
             Change::SetColumnStorage { .. } => StepKind::SetColumnStorage,
             Change::SetColumnCompression { .. } => StepKind::SetColumnCompression,
+            Change::SetExpression { to, .. } if to.kind == GeneratedKind::Virtual => StepKind::SetVirtualExpression,
+            Change::SetExpression { .. } => StepKind::SetExpression,
+            Change::DropExpression { .. } => StepKind::DropExpression,
             Change::SetTablePersistence { .. } => StepKind::SetTablePersistence,
             Change::AlterTableOptions { set, reset, .. } => {
                 let catalog = set.iter().chain(reset).any(|o| o.split('=').next() == Some("user_catalog_table"));
