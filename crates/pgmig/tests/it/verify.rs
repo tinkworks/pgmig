@@ -348,3 +348,28 @@ fn schema_mode_does_not_copy_unmanaged_objects_it_does_not_need() {
     let res = api::schema_plan_apply(&req).expect("plan and verify");
     assert_eq!(res.plan.statements.len(), 1, "{:?}", res.plan);
 }
+
+/// The desired view is printed as Postgres 15 prints it, so the copy in pgmem has it in other words, and comparing
+/// the two takes the table under it, which the options do not manage.
+#[test]
+fn a_view_over_an_unmanaged_table_is_compared_with_the_table() {
+    let from = "CREATE SCHEMA app; CREATE SCHEMA other; CREATE TABLE other.t (id int); CREATE VIEW app.v AS SELECT id FROM other.t;";
+    let opts = Options { schema: Some("app".into()), ..Options::default() };
+    let load = |sql: &str| {
+        let mut sh = pgmig::Shadow::pgmem().expect("pgmem");
+        sh.load(sql).expect("load");
+        inspect(sh.conn()).expect("inspect")
+    };
+    let current = load(from);
+    let desired = |definition: &str| {
+        let mut to = load(&format!("{from} CREATE TABLE app.added (id int);"));
+        let v = to.views.get_mut(&pgmig_model::QualName::new("app", "v")).expect("the view");
+        v.definition = definition.to_owned();
+        to
+    };
+    let plan = Plan { statements: vec!["CREATE TABLE app.added (id integer)".into()], commit_after: None, non_transactional: vec![] };
+    let verify = |to: &Model| verify_plan(Current::Model(&current), &plan, to, &ShadowSpec::Pgmem, &opts);
+    verify(&desired(" SELECT t.id\n   FROM other.t;")).expect("the view is the same");
+    let err = verify(&desired(" SELECT t.id\n   FROM other.t\n  WHERE t.id > 1;")).expect_err("another view");
+    assert!(matches!(&err, Error::VerifyFailed { remaining } if kinds(remaining) == [ChangeKind::ReplaceView]), "{err}");
+}

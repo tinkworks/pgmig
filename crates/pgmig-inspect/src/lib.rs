@@ -189,7 +189,8 @@ impl Drop for SearchPath<'_> {
 /// view's query on the reading session's `search_path` instead of the view's own, and prints `text`
 /// for a query it cannot resolve. Under inspection's `search_path` that is every view over a user
 /// table, so there the types are read with the session's own path and the user schemas on it, and
-/// only printed under inspection's (#241; pgmem 0.2.3 still does this).
+/// only printed under inspection's (#241; pgmem 0.2.3 still does this). A view that reads a relation or
+/// calls a function whose name several schemas have is read on a path of its own ([`view_path`]).
 fn view_attributes(conn: &mut Conn, model: &Model, session_path: &str) -> Result<String> {
     let what = "view column types";
     let all = || Ok("pg_attribute".to_owned());
@@ -202,13 +203,27 @@ fn view_attributes(conn: &mut Conn, model: &Model, session_path: &str) -> Result
     }
     let session = Some(session_path.to_owned()).filter(|p| !p.trim().is_empty());
     let path: Vec<String> = session.into_iter().chain(model.schemas.keys().map(|s| quote_ident(s))).collect();
-    set_search_path(conn, &path.join(", "))?;
-    let rows = run(
-        conn,
-        what,
-        "SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod, a.attnum FROM pg_attribute a \
-         JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind IN ('v', 'm') AND a.attnum > 0 AND NOT a.attisdropped",
-    )?;
+    let own = view_paths(conn, model)?;
+    let mut paths: BTreeSet<&String> = own.values().collect();
+    let path = path.join(", ");
+    paths.insert(&path);
+    let mut rows = Vec::new();
+    for p in paths {
+        set_search_path(conn, p)?;
+        let read = run(
+            conn,
+            what,
+            "SELECT a.attrelid, a.attname, a.atttypid, a.atttypmod, a.attnum, n.nspname, c.relname FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('v', 'm') AND a.attnum > 0 AND NOT a.attisdropped",
+        )?;
+        for row in read {
+            let view = QualName::new(text(&row, 5, what)?, text(&row, 6, what)?);
+            if own.get(&view).unwrap_or(&path) == p {
+                rows.push(row);
+            }
+        }
+    }
     set_search_path(conn, INSPECTION_PATH)?;
     if rows.is_empty() {
         return all();
@@ -219,6 +234,82 @@ fn view_attributes(conn: &mut Conn, model: &Model, session_path: &str) -> Result
         values.push(format!("({}::oid, {}, {}::oid, {}, {}, false)", n(0)?, quote_literal(&text(row, 1, what)?), n(2)?, n(3)?, n(4)?));
     }
     Ok(format!("(SELECT * FROM (VALUES {}) v (attrelid, attname, atttypid, atttypmod, attnum, attisdropped))", values.join(", ")))
+}
+
+/// A relation (`r`) or a function (`f`), by its name in its schema.
+type Named = (String, QualName);
+
+/// The `search_path` pgmem has to read a view's column types on ([`view_attributes`]), for each view that uses,
+/// itself or through other views, a name that several user schemas have.
+fn view_paths(conn: &mut Conn, model: &Model) -> Result<BTreeMap<QualName, String>> {
+    let what = "view column types";
+    let mut schemas: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let named = "SELECT 'r', n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                 UNION SELECT 'f', n.nspname, p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace";
+    for row in run(conn, what, named)? {
+        let schema = text(&row, 1, what)?;
+        if model.schemas.contains_key(&schema) {
+            schemas.entry((text(&row, 0, what)?, text(&row, 2, what)?)).or_default().insert(schema);
+        }
+    }
+    schemas.retain(|_, s| s.len() > 1);
+    if schemas.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut uses: BTreeMap<QualName, BTreeSet<Named>> = BTreeMap::new();
+    let used = "SELECT n.nspname, c.relname, u.kind, un.nspname, u.name \
+                FROM pg_rewrite r \
+                JOIN pg_class c ON c.oid = r.ev_class \
+                JOIN pg_namespace n ON n.oid = c.relnamespace \
+                JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
+                JOIN (SELECT 'r' AS kind, 'pg_class'::regclass AS class, oid AS id, relnamespace AS schema, relname AS name FROM pg_class \
+                      UNION ALL SELECT 'f', 'pg_proc'::regclass, oid, pronamespace, proname FROM pg_proc) u \
+                  ON u.class = d.refclassid AND u.id = d.refobjid \
+                JOIN pg_namespace un ON un.oid = u.schema \
+                WHERE c.relkind IN ('v', 'm') AND u.id <> c.oid";
+    for row in run(conn, what, used)? {
+        let view = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let name = QualName::new(text(&row, 3, what)?, text(&row, 4, what)?);
+        uses.entry(view).or_default().insert((text(&row, 2, what)?, name));
+    }
+    let all: Vec<&str> = model.schemas.keys().map(String::as_str).collect();
+    Ok(uses.keys().filter_map(|view| Some((view.clone(), view_path(view, &uses, &schemas, &all)?))).collect())
+}
+
+/// The path for `view`, or `None` when no name it uses is in several schemas. For each such name, the schema of
+/// the one it uses comes before the others that have the name, so the name is resolved as when the view was
+/// made. When that has no order (`app.t` beside `public.u`, and both schemas have both) at least one of the names
+/// was written with its schema, and the view's own schema goes first, as the likely one of the others.
+fn view_path(
+    view: &QualName,
+    uses: &BTreeMap<QualName, BTreeSet<Named>>,
+    schemas: &BTreeMap<(String, String), BTreeSet<String>>,
+    all: &[&str],
+) -> Option<String> {
+    let mut before: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let (mut seen, mut open) = (BTreeSet::from([view]), vec![view]);
+    while let Some(v) = open.pop() {
+        for (kind, used) in uses.get(v).into_iter().flatten() {
+            if let Some(having) = schemas.get(&(kind.clone(), used.name.clone())).filter(|having| having.contains(&used.schema)) {
+                before.extend(having.iter().filter(|s| **s != used.schema).map(|s| (used.schema.as_str(), s.as_str())));
+            }
+            if kind == "r" && seen.insert(used) {
+                open.push(used);
+            }
+        }
+    }
+    if before.is_empty() {
+        return None;
+    }
+    let mut left: Vec<&str> = all.to_vec();
+    left.sort_by_key(|s| *s != view.schema);
+    let mut path = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let free = left.iter().position(|s| !before.iter().any(|(first, then)| then == s && left.contains(first)));
+        path.push(quote_ident(left.remove(free.unwrap_or(0))));
+    }
+    Some(path.join(", "))
 }
 
 fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
