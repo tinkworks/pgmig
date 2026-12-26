@@ -533,7 +533,7 @@ fn random_tree(seed: u64, keys: bool) -> String {
         }
     }
     // A table made before `p` in a plan, with the names that are the server's choice for `p`.
-    if seed % 3 != 0 {
+    if !seed.is_multiple_of(3) {
         sql += "CREATE TABLE a (a int CONSTRAINT p_a_not_null NOT NULL, b int CONSTRAINT p_b_not_null NOT NULL);\n";
     }
     if !keys {
