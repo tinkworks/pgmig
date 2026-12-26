@@ -847,6 +847,13 @@ impl<'a> Partitions<'a> {
         self.rebound.contains(table) || self.detached_to_drop.contains(table)
     }
 
+    /// Whether the plan attaches a partition to `table` or drops one of it, or does so to one of its
+    /// `partitions`, at any depth: a new index on `table` is then the plain statement (see
+    /// [`partitioned_index_steps`]).
+    fn attached_or_dropped_below(&self, table: &QualName, partitions: &[PartitionIndex]) -> bool {
+        self.attached_or_dropped.contains(table) || partitions.iter().any(|p| self.attached_or_dropped.contains(&p.table))
+    }
+
     /// A partition's bounds are free once it is detached or dropped, and a partition is created or
     /// attached after all that leave its parent: bounds are only text here, so which of them
     /// overlap is not known.
@@ -866,7 +873,7 @@ impl<'a> Partitions<'a> {
             // The plain statement (see [`partitioned_index_steps`]) names no partition, and one created
             // later gets the index from its parent: waiting for it would hold back the detach of a
             // re-bound partition, which follows the index and frees the bounds the new one takes.
-            Change::CreateIndex { table, partitions, .. } if self.attached_or_dropped.contains(table) => {
+            Change::CreateIndex { table, partitions, .. } if self.attached_or_dropped_below(table, partitions) => {
                 d.requires.retain(|o| !partitions.iter().any(|p| *o == Object::Table(p.table.clone())));
                 return;
             }
@@ -996,13 +1003,14 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
 /// that exists before the plan (plain on one the plan creates), then `ATTACH PARTITION`
 /// bottom-up so each partitioned partition index is valid before it is attached to its parent
 /// (see the module doc). `None` when the plain `CREATE INDEX ... ON <parent>` stands: the parent
-/// or partition is created, attached or dropped by the plan, or the change has no partitions.
+/// is created by the plan, a partition at any depth below it is attached or dropped, or the change
+/// has no partitions.
 fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<Vec<Step>> {
     let Change::CreateIndex { table, index, partitions } = change else { return None };
     if !index.on_partitioned_table
         || partitions.is_empty()
         || tables.whole.contains(table)
-        || tables.partitions.attached_or_dropped.contains(table)
+        || tables.partitions.attached_or_dropped_below(table, partitions)
     {
         return None;
     }

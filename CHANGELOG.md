@@ -187,6 +187,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
   now leave before others are created or attached under the same parent (#252). When a view or function moves from a
   dropped partition to one that comes in, the dropped one is detached first.
+- With `concurrent_indexes`, a new index on a partitioned table is the plain `CREATE INDEX` also when the plan attaches
+  or drops a partition further down, not only one of the table's own (#252).
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
