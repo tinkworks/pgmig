@@ -191,7 +191,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   or drops a partition further down, not only one of the table's own (#252).
 - While partitions of a table are replaced or get new bounds, rows declared on a table further up, SQL functions whose
   string body names a new partition, and new materialized views wait until the partitions are in place (#252).
-  JSON: `detach_partition` has `ancestors`.
+  Rows that a new foreign key on a re-bound partition or its parent waits for go before the partition is detached
+  instead. JSON: `detach_partition` has `ancestors`.
 - A dropped or re-bound partition that a foreign key still references is detached after the declared rows that are
   updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
 - A declared row that an update moves out of a dropped partition is moved before the partition is dropped, and declared

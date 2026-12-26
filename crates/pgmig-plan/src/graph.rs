@@ -15,8 +15,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks four kinds before
-//! giving up (`release_generated`, `release_bound`, `release_named`, `release_leaving`).
+//! joins, so the graph never sees a cycle between tables. The planner breaks five kinds before
+//! giving up (`release_generated`, `release_attach`, `release_bound`, `release_named`, `release_leaving`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};

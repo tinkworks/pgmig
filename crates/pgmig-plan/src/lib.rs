@@ -1341,6 +1341,7 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
             Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
             Err(graph::Cycle(steps)) => {
                 if !release_generated(changes, &mut nodes, &steps)
+                    && !release_attach(changes, &mut nodes, &steps)
                     && !release_bound(&mut nodes, &steps)
                     && !release_named(&mut nodes, &steps)
                     && !release_leaving(changes, &mut nodes, &steps)
@@ -1438,6 +1439,35 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
             releases.retain(|o| *o != Object::Routine(id.clone()));
             return releases.len() < before;
         }
+    }
+    false
+}
+
+/// Lets the declared rows of a table above a re-bound partition's parent change before the partition is
+/// detached, not after it is attached again, when that order is part of `cycle`: a new foreign key on the
+/// parent or the partition goes before the attach, and can need rows that come after those. The rows may fit
+/// the old bounds, and when they do not, the server refuses them. The rows of the parent itself still wait
+/// (see [`settled_for_rows`]). Before [`release_bound`], so an attach still waits for the other partitions
+/// that leave. Whether it changed `nodes`: each time it takes away one such order, so sorting again comes to
+/// an end.
+fn release_attach(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&attach, &rows) in cycle.iter().zip(next) {
+        let Change::AttachPartition { table: partition, partition_of, .. } = changes[attach] else { continue };
+        let Some(table) = rows_of(changes[rows]).filter(|t| **t != partition_of.parent) else { continue };
+        let settles = &mut nodes[attach].deps.settles;
+        let before = settles.len();
+        settles.retain(|o| !matches!(o, Object::ReadyForRows(t) if t == table));
+        if settles.len() == before {
+            continue;
+        }
+        // While it is detached, the server refuses the rows that belong in it.
+        for (change, node) in changes.iter().zip(nodes.iter_mut()) {
+            if matches!(change, Change::DetachPartition { table: t, .. } if t == partition) {
+                node.deps.after.push(Object::Rows(table.clone()));
+            }
+        }
+        return true;
     }
     false
 }
