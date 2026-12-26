@@ -1,0 +1,151 @@
+//! The lock-safe policies (`Options::not_valid_constraints`, `Options::set_not_null_via_check`): each
+//! `VALIDATE CONSTRAINT` runs once the `ADD ... NOT VALID` before it is committed, so its scan does not
+//! hold the lock of the `ADD`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use pgmig::{ApplyOptions, Error, Options, Source, apply, migrate_apply, migrate_diff, schema_diff, schema_plan_apply};
+
+use crate::support::{TestDb, postgres_dsn, shadow_spec};
+
+const FROM: &str = "CREATE TABLE p (id int PRIMARY KEY);\nCREATE TABLE c (id int PRIMARY KEY, p_id int, n int);\n";
+const TO: &str = "CREATE TABLE p (id int PRIMARY KEY);\n\
+                  CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p(id), n int NOT NULL CHECK (n > 0));\n";
+
+/// A temporary directory, removed on drop: desired-state files, and migrations in `migrations/`.
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new() -> Tmp {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("pgmig-lock-safe-it-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Tmp(path)
+    }
+
+    fn sql(&self, sql: &str) -> Source {
+        let path = self.0.join("schema.sql");
+        std::fs::write(&path, sql).expect("write schema.sql");
+        Source::Sql(path)
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.0.join("migrations")
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn target(sql: &str) -> TestDb {
+    let db = TestDb::new();
+    db.connect().batch(sql).expect("load target");
+    db
+}
+
+fn lock_safe() -> Options {
+    Options { not_valid_constraints: true, set_not_null_via_check: true, ..Options::default() }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).expect("read migration")
+}
+
+#[test]
+fn migrate_diff_writes_each_validate_as_a_file_of_its_own() {
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    migrate_diff(&t.dir(), "init", &t.sql(FROM), &spec, &Options::default()).expect("init");
+    let to = t.sql(TO);
+    let res = pgmig::migrate_diff_with(&t.dir(), "safe", &to, &spec, &lock_safe(), None, true).expect("diff");
+
+    let files: Vec<String> = res.written.iter().map(|w| read(&w.path)).collect();
+    let validates: Vec<&String> = files.iter().filter(|f| f.contains("VALIDATE CONSTRAINT")).collect();
+    assert_eq!(validates.len(), 3, "{files:#?}");
+    for f in validates {
+        let header = "-- pgmig:txmode none\n\
+                      -- Runs outside a transaction: the scan must not hold the lock that added the constraint.\n\
+                      ALTER TABLE public.c VALIDATE CONSTRAINT ";
+        assert!(f.starts_with(header) && f.matches(';').count() == 1, "{f}");
+    }
+
+    let db = TestDb::new();
+    let report = migrate_apply(&db.conninfo, &t.dir(), &ApplyOptions::default()).expect("migrate apply");
+    assert_eq!(report.applied, 1 + files.len());
+    assert!(schema_diff(&Source::Database(db.conninfo.clone()), &to, &spec, &Options::default()).expect("diff").is_empty());
+}
+
+#[test]
+fn a_failed_validate_leaves_a_state_the_next_plan_finishes_from() {
+    let cases = [
+        ("CREATE TABLE t (id int, x int);", "CREATE TABLE t (id int, x int CHECK (x > 0));", "(1, 0)"),
+        ("CREATE TABLE t (id int, x int);", "CREATE TABLE t (id int, x int NOT NULL);", "(1, NULL)"),
+    ];
+    for (from, to, row) in cases {
+        let db = target(&format!("{from} INSERT INTO t VALUES {row};"));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(to);
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        let err = apply(&db.conninfo, &plan).expect_err("a row breaks the check");
+        let Error::Apply { statement_index, committed_batches, outside_transaction, .. } = &err else { panic!("{err}") };
+        assert_eq!((*statement_index, *committed_batches, *outside_transaction), (Some(1), 1, true), "{err}");
+        assert!(err.to_string().contains("the constraint stays, NOT VALID"), "{err}");
+
+        db.connect().batch("UPDATE t SET x = 1").expect("mend the row");
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan again");
+        apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{e}\n{}", plan.to_sql()));
+        let left = schema_diff(&Source::Database(db.conninfo.clone()), &desired, &spec, &Options::default()).expect("diff");
+        assert!(left.is_empty(), "{}", left.to_sql());
+    }
+}
+
+/// An event trigger stops `VALIDATE CONSTRAINT` at its end, while it holds all the locks of its scan and of
+/// its transaction. Another session then writes to both tables.
+#[test]
+fn writes_succeed_while_validate_holds_its_locks() {
+    if postgres_dsn().is_none() {
+        eprintln!("skipped: needs event triggers and the lock waits of a real Postgres (PGMIG_TEST_DSN)");
+        return;
+    }
+    const STOP: &str = "CREATE FUNCTION stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF current_query() LIKE '%VALIDATE CONSTRAINT%' THEN PERFORM pg_advisory_xact_lock(245); END IF;
+        END $$;
+        CREATE EVENT TRIGGER stop ON ddl_command_end EXECUTE FUNCTION stop();";
+    const STOPPED: &str = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    for column in ["p_id int, n int CHECK (n > 0)", "p_id int REFERENCES p(id), n int", "p_id int, n int NOT NULL"] {
+        let db = target(&format!("{FROM} INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1, 1);"));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(&format!("CREATE TABLE p (id int PRIMARY KEY);\nCREATE TABLE c (id int PRIMARY KEY, {column});\n"));
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        assert_eq!(plan.to_sql().matches("VALIDATE CONSTRAINT").count(), 1, "{}", plan.to_sql());
+
+        let mut holder = db.connect();
+        holder.batch(STOP).expect("event trigger");
+        holder.batch("SELECT pg_advisory_lock(245)").expect("hold");
+        let mut writer = db.connect();
+        writer.batch("SET lock_timeout = '2s'").expect("lock_timeout");
+        std::thread::scope(|s| {
+            let run = s.spawn(|| apply(&db.conninfo, &plan));
+            let mut stopped = false;
+            while !stopped && !run.is_finished() {
+                stopped = holder.query(STOPPED).expect("pg_locks")[0][0].as_deref() == Some("1");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let wrote = writer.batch("INSERT INTO p VALUES (2); INSERT INTO c VALUES (2, 2, 2); UPDATE c SET n = 3 WHERE id = 1");
+            // Let the plan finish before a failed assertion would wait for its thread.
+            holder.batch("SELECT pg_advisory_unlock(245)").expect("release");
+            run.join().expect("apply thread").expect("apply");
+            assert!(stopped, "{column}: VALIDATE did not stop");
+            wrote.unwrap_or_else(|e| panic!("{column}: the write waited for VALIDATE: {e}\n{}", plan.to_sql()));
+        });
+    }
+}

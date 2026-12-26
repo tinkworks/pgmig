@@ -125,6 +125,14 @@ first). Such a plan cannot be combined with `--edit`. `-- pgmig:notx` belongs to
 (`schema diff` output, `--edit`); a migration file holding it is refused, so save such a plan with
 `migrate diff` rather than from `schema diff`.
 
+`--not-valid-constraints` and `--set-not-null-via-check` (same commands and `schema plan`, off by
+default) keep the scan of an existing table from blocking writes: a `CHECK` or `FOREIGN KEY` is added
+`NOT VALID` and then validated, and `SET NOT NULL` is proven by a temporary check added and validated
+the same way. The `VALIDATE CONSTRAINT` is a unit of its own outside a transaction, as a concurrent
+statement is, so the lock of the `ADD` is released before the scan; `migrate diff` writes it as a file
+of its own, and `--edit` is refused there. When a `VALIDATE` fails, its constraint stays, `NOT VALID`:
+mend the rows and plan again.
+
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`
 override the config) change the statements a plan writes, and are off by default. With

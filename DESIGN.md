@@ -223,8 +223,10 @@ are two databases, which are compared by their text.
    - `CREATE INDEX` → `CREATE INDEX CONCURRENTLY` in its own non-transactional unit (`--concurrent-indexes`;
      indexes on tables the plan creates or drops, constraint-owned indexes and indexes on partitioned
      tables stay plain);
-   - `ADD CONSTRAINT ... CHECK/FOREIGN KEY` → `NOT VALID` then `VALIDATE CONSTRAINT`;
-   - `SET NOT NULL` → validated `CHECK (col IS NOT NULL)`, `SET NOT NULL`, drop the check;
+   - `ADD CONSTRAINT ... CHECK/FOREIGN KEY` → `NOT VALID` then `VALIDATE CONSTRAINT` in a unit of its own, so the
+     scan does not hold the lock of the `ADD`;
+   - `SET NOT NULL` → `CHECK (col IS NOT NULL)` added and validated the same way, `SET NOT NULL`, drop
+     the check;
    - `ADD PRIMARY KEY / UNIQUE` → concurrent unique index, then `ADD CONSTRAINT ... USING INDEX`;
    - index on a partitioned table → `ON ONLY` on the parent, concurrent index per partition,
      `ALTER INDEX ... ATTACH PARTITION`.

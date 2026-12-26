@@ -435,7 +435,13 @@ fn apply_message(
             format!("{} committed and stay{} applied", parts.join(" and "), if *n == 0 && *m == 1 { "s" } else { "" })
         }
     };
-    let leftover = if *outside { leftover_index_hint(statement, source) } else { String::new() };
+    let leftover = match *outside {
+        true if pgmig_plan::validates_constraint(statement) => {
+            "\nthe constraint stays, NOT VALID, and new rows must satisfy it: mend the rows that do not, then plan again".to_owned()
+        }
+        true => leftover_index_hint(statement, source),
+        false => String::new(),
+    };
     format!("{what}: {statement}\n{source}\n{batch}; {committed}{leftover}")
 }
 
@@ -630,7 +636,7 @@ pub struct Options {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to existing tables as `NOT VALID`, then
-    /// `VALIDATE CONSTRAINT` (see [`PlanOptions::not_valid_constraints`]). Applies where `skip`
+    /// `VALIDATE CONSTRAINT` once that is committed (see [`PlanOptions::not_valid_constraints`]). Applies where `skip`
     /// does, and is left out of the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub not_valid_constraints: bool,
@@ -1142,7 +1148,8 @@ pub const EDITED_MIGRATION: &str = "edited migration";
 /// file rehashed. With no changes nothing is written.
 ///
 /// A plan with statements that cannot run in a transaction ([`Plan::non_transactional`], from
-/// [`Options::concurrent_indexes`]) is written as one file per unit ([`Plan::units`]) with
+/// [`Options::concurrent_indexes`], or a `VALIDATE CONSTRAINT` from
+/// [`Options::not_valid_constraints`] and [`Options::set_not_null_via_check`]) is written as one file per unit ([`Plan::units`]) with
 /// consecutive versions, named `<name>.sql`, `<name>_2.sql`, ...: a transactional unit as it is,
 /// a non-transactional statement after `-- pgmig:txmode none`. All are written under one lock and
 /// hashed together. Such a plan cannot be edited ([`migrate_diff_edited`] refuses it): the
@@ -1232,7 +1239,8 @@ fn migrate_diff_at(
     let plan = plan_with(&changes, &names)?;
     if editor.is_some() && !plan.non_transactional.is_empty() {
         return Err(Error::Options(
-            "--edit cannot be combined with concurrent_indexes when the plan has statements outside a transaction: \
+            "--edit cannot be combined with concurrent_indexes, not_valid_constraints or set_not_null_via_check \
+             when the plan has statements outside a transaction: \
              they are written as files of their own, and an edited script cannot be split again; \
              edit the migration files afterwards, or run without --edit"
                 .into(),
@@ -1284,7 +1292,9 @@ fn migration_files(plan: &Plan, description: &str, sql: &str) -> Vec<(String, St
             let name = if i == 0 { description.to_owned() } else { format!("{description}_{}", i + 1) };
             let mut text = plan.unit_sql(unit);
             if !unit.transactional {
-                text = format!("{NO_TRANSACTION_FILE_HEADER}{text}");
+                let validates = pgmig_plan::validates_constraint(&plan.statements[unit.statements.start]);
+                let header = if validates { VALIDATE_FILE_HEADER } else { NO_TRANSACTION_FILE_HEADER };
+                text = format!("{header}{text}");
             }
             (name, text)
         })
@@ -1294,6 +1304,10 @@ fn migration_files(plan: &Plan, description: &str, sql: &str) -> Vec<(String, St
 /// Starts a migration file that holds one statement Postgres refuses inside a transaction.
 const NO_TRANSACTION_FILE_HEADER: &str =
     "-- pgmig:txmode none\n-- Runs outside a transaction: Postgres refuses this statement inside one.\n";
+
+/// Starts a migration file that holds one `VALIDATE CONSTRAINT`.
+const VALIDATE_FILE_HEADER: &str =
+    "-- pgmig:txmode none\n-- Runs outside a transaction: the scan must not hold the lock that added the constraint.\n";
 
 /// `migrate new`: write an empty migration `<version>_<name>.sql` to the directory at `dir` (created
 /// when missing) and rehash the sum file. The directory is checked against its sum file first.
@@ -1905,6 +1919,9 @@ mod tests {
         assert!(both(0, 2).contains("2 earlier statements outside a transaction committed and stay applied"), "{}", both(0, 2));
         assert!(msg.contains("INVALID index") && msg.contains("DROP INDEX CONCURRENTLY public.t_x_idx"), "{msg}");
         assert!(!apply_message(&Some(1), build, &server, &1, &0, &false).contains("INVALID"));
+        let validate = "ALTER TABLE public.t VALIDATE CONSTRAINT t_x_check";
+        assert!(apply_message(&Some(1), validate, &server, &1, &0, &true).contains("the constraint stays, NOT VALID"));
+        assert!(!apply_message(&Some(1), validate, &server, &1, &0, &false).contains("NOT VALID"));
     }
 
     #[test]

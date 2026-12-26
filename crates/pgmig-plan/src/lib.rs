@@ -106,10 +106,14 @@
 //! that check `NOT VALID` (under the generated name `pgmig_not_null_<column>`), validates it,
 //! runs `SET NOT NULL`, and drops the check again. The validated check is the generated pre-check
 //! asserting no NULLs: `VALIDATE` fails, and the `SET NOT NULL` never runs, while a null is
-//! present. Every step of either sequence is transactional, so each stays in one unit with the
-//! rest of the plan (no `CONCURRENTLY`-style statement outside a transaction sneaks in), and a
-//! failure rolls the sequence back rather than stranding a half-applied one. Both policies are
-//! off by default, and with them off the plans are the ones written before they existed.
+//! present. A transaction keeps the locks of all its statements until it ends, so a `VALIDATE` in
+//! the transaction of its `ADD` would scan under the `ADD`'s lock and block writes after all. Each
+//! `VALIDATE` is therefore a unit of its own outside a transaction (see [Units](#units)): what
+//! precedes it, the `ADD` included, commits first. The price is that such a plan is not applied
+//! entirely or not at all: when a `VALIDATE` fails, its constraint (or the temporary check) stays,
+//! `NOT VALID`, which new rows must already satisfy. The next diff drops it and plans the change
+//! again. Both policies are off by default, and with them off the plans are the ones written
+//! before they existed.
 //!
 //! The two steps of a `NOT VALID` add and the four of a `SET NOT NULL` are expanded from the one
 //! change they implement, in that change's place in the order: a validated check or foreign key
@@ -298,7 +302,8 @@ pub struct Plan {
     /// (see the module doc); `None` when the whole plan can run in one transaction.
     pub commit_after: Option<usize>,
     /// The indexes (ascending) of the statements that cannot run in a transaction and run outside
-    /// one, each as a unit of its own (`CREATE INDEX CONCURRENTLY`; see the module doc).
+    /// one, each as a unit of its own (`CREATE INDEX CONCURRENTLY`), and of those that must not share
+    /// one with the statements before them (`VALIDATE CONSTRAINT`; see the module doc).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_transactional: Vec<usize>,
 }
@@ -348,7 +353,7 @@ impl Plan {
 
     /// The plan as a SQL script: one statement per entry, each ending in `;`, with
     /// [`COMMIT_MARKER`] at the commit point, and each non-transactional statement preceded by
-    /// [`NO_TRANSACTION_MARKER`].
+    /// [`NO_TRANSACTION_MARKER`], or [`VALIDATE_MARKER`] when it validates a constraint.
     pub fn to_sql(&self) -> String {
         let mut out = String::new();
         for (i, statement) in self.statements.iter().enumerate() {
@@ -356,7 +361,7 @@ impl Plan {
                 out.push_str(COMMIT_MARKER);
             }
             if self.is_non_transactional(i) {
-                out.push_str(NO_TRANSACTION_MARKER);
+                out.push_str(if validates_constraint(statement) { VALIDATE_MARKER } else { NO_TRANSACTION_MARKER });
             }
             out.push_str(statement);
             out.push_str(";\n");
@@ -409,6 +414,15 @@ pub const COMMIT_MARKER: &str = "-- New enum values cannot be used in the transa
 /// statement outside a transaction as long as the directive stays above it.
 pub const NO_TRANSACTION_MARKER: &str = "-- Runs outside a transaction: Postgres refuses it inside one.\n-- pgmig:notx\n";
 
+/// [`NO_TRANSACTION_MARKER`] for a `VALIDATE CONSTRAINT`, which Postgres allows in a transaction.
+pub const VALIDATE_MARKER: &str =
+    "-- Runs outside a transaction: the scan must not hold the lock that added the constraint.\n-- pgmig:notx\n";
+
+/// Whether `statement`, one of a plan's, is an `ALTER TABLE ... VALIDATE CONSTRAINT`.
+pub fn validates_constraint(statement: &str) -> bool {
+    statement.starts_with("ALTER TABLE ") && statement.contains(" VALIDATE CONSTRAINT ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Statements that each need the next one to run first (and the last needs the first).
@@ -448,14 +462,14 @@ pub struct PlanOptions {
     #[serde(default)]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to a table that exists before the plan as
-    /// `NOT VALID`, then `VALIDATE CONSTRAINT`, so the validation scan runs without blocking
-    /// writes (see the module doc). Absent from older JSON: false.
+    /// `NOT VALID`, then `VALIDATE CONSTRAINT` in a unit of its own once the add is committed, so
+    /// the validation scan runs without blocking writes (see the module doc). Absent from older JSON: false.
     #[serde(default)]
     pub not_valid_constraints: bool,
     /// Set `NOT NULL` on a column of an existing table via a validated temporary check
     /// constraint (`pgmig_not_null_<column>`), so the scan proving there are no nulls runs
-    /// without the exclusive lock `SET NOT NULL` would otherwise hold it under (see the module
-    /// doc). Absent from older JSON: false.
+    /// without the exclusive lock `SET NOT NULL` would otherwise hold it under: the validation is
+    /// a unit of its own, after the check's add is committed (see the module doc). Absent from older JSON: false.
     #[serde(default)]
     pub set_not_null_via_check: bool,
     /// Create materialized views `WITH NO DATA`, whatever their desired populated state says: the
@@ -1073,7 +1087,8 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
 }
 
 /// A `CHECK` or `FOREIGN KEY` constraint added to a table that exists before the plan, as two
-/// steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` (see the module doc).
+/// steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` outside a transaction, so the
+/// add is committed and its lock released before the scan (see the module doc).
 /// `None` when the constraint keeps its plain add: another kind, one that is `NOT VALID` in the
 /// desired state, a partitioned table's, or a table the plan creates or drops.
 fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[Step; 2]> {
@@ -1095,7 +1110,7 @@ fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option
     };
     Some([
         Step::new(add, format!("ALTER TABLE {} ADD CONSTRAINT {name} {} NOT VALID", opts.name(table), c.definition)),
-        Step::new(validate, format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table))),
+        Step::outside(validate, format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table))),
     ])
 }
 
@@ -1105,7 +1120,8 @@ fn temp_not_null_name(column: &str) -> String {
 }
 
 /// `SET NOT NULL` on a column of a table that exists before the plan, as four steps (see the
-/// module doc): add the temporary check `NOT VALID`, validate it, set the column `NOT NULL`, and
+/// module doc): add the temporary check `NOT VALID`, validate it outside a transaction (as in
+/// [`not_valid_add`]), set the column `NOT NULL`, and
 /// drop the check. `None` when the plain statement stands: a table the plan creates or drops,
 /// or a partition's own column (`ancestors`). A partitioned parent takes the sequence too (see
 /// the module doc): nothing in the change says a table is partitioned, so the plan must not
@@ -1122,7 +1138,7 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     let cascade = if opts.cascade { " CASCADE" } else { "" };
     Some(vec![
         Step::new(StepKind::AddCheckNotValid, format!("ALTER TABLE {on} ADD CONSTRAINT {check} CHECK ({column} IS NOT NULL) NOT VALID")),
-        Step::new(StepKind::ValidateCheck, format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
+        Step::outside(StepKind::ValidateCheck, format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
         Step::new(StepKind::SetNotNullProven, format!("ALTER TABLE {on} ALTER COLUMN {column} SET NOT NULL")),
         Step::new(StepKind::DropConstraint, format!("ALTER TABLE {on} DROP CONSTRAINT{ie} {check}{cascade}")),
     ])
@@ -5145,9 +5161,18 @@ mod tests {
                 "ALTER TABLE public.c VALIDATE CONSTRAINT c_pid_fkey",
             ]
         );
-        // NOT VALID, VALIDATE and the plain add are all transactional: one unit, nothing outside.
-        assert!(planned.non_transactional.is_empty());
-        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+        // Each add is committed, and its lock released, before the VALIDATE that scans.
+        assert_eq!(planned.non_transactional, [1, 3]);
+        assert_eq!(
+            planned.units(),
+            [
+                Unit { statements: 0..1, transactional: true },
+                Unit { statements: 1..2, transactional: false },
+                Unit { statements: 2..3, transactional: true },
+                Unit { statements: 3..4, transactional: false },
+            ]
+        );
+        assert!(planned.to_sql().contains(&format!("{VALIDATE_MARKER}ALTER TABLE public.t VALIDATE")), "{}", planned.to_sql());
 
         // A deferrable foreign key keeps its deferrability, with NOT VALID after it.
         fk.definition = "FOREIGN KEY (pid) REFERENCES public.p(id) DEFERRABLE INITIALLY DEFERRED".into();
@@ -5204,8 +5229,16 @@ mod tests {
                 "ALTER TABLE public.t DROP CONSTRAINT pgmig_not_null_x",
             ]
         );
-        assert!(planned.non_transactional.is_empty());
-        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+        // The check is committed before the scan; SET NOT NULL and the drop share a transaction.
+        assert_eq!(planned.non_transactional, [1]);
+        assert_eq!(
+            planned.units(),
+            [
+                Unit { statements: 0..1, transactional: true },
+                Unit { statements: 1..2, transactional: false },
+                Unit { statements: 2..4, transactional: true },
+            ]
+        );
 
         // The sequence keeps the change's place: before the constraints added over the column.
         let changes = [add_constraint("t", check_constraint()), set_not_null];
