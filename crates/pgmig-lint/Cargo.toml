@@ -14,12 +14,17 @@ readme = "README.md"
 # Doctests compile and link one binary per example; unit tests cover the same ground far faster.
 doctest = false
 
+[features]
+default = ["pgmem"]
+# The embedded pgmem shadow; without it only a real Postgres can be the shadow.
+pgmem = ["pgmig-shadow/pgmem"]
+
 [dependencies]
 pgmig-conn = { workspace = true }
 pgmig-inspect = { workspace = true }
 pgmig-migrate = { workspace = true }
 pgmig-model = { workspace = true }
-pgmig-shadow = { workspace = true }
+pgmig-shadow = { workspace = true, default-features = false }
 pgmig-sql = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

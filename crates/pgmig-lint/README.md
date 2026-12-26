@@ -99,4 +99,5 @@ replaces all of it; `"statement/<name>" = "off"` turns it off.
 `history/non-linear` (error by default) runs when `migrate lint --git-base <ref>` is given: only
 migration files not present in that commit are linted statements-wise, new files whose version
 sorts before the newest merged migration are flagged, and edits to already-merged files are
-flagged. Without `--git-base` the rule does nothing.
+flagged. Without `--git-base` the rule does nothing. A library caller can give the base's files in
+memory instead (`lint_against`).

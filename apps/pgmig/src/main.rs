@@ -1882,8 +1882,8 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
             if options.git_base.is_some() && !dir.exists() {
                 anyhow::bail!(pgmig::Error::Options("--git-base needs a migration directory on disk, in a git work tree".into()));
             }
-            let report = pgmig_lint::lint_migrations(&migrations, &lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options)
-                .map_err(lint_error)?;
+            let report = pgmig_lint::lint_migrations(&migrations, &api::lint_config(s)?, &pgmig_lint::default_rules(), &shadow, &options)
+                .map_err(ApiError::from)?;
             return print_report(&report, lf, format);
         }
         // Handled by `run`, which knows where `url` came from.
@@ -1961,108 +1961,11 @@ fn print_report(report: &pgmig_lint::Report, flag: LintFormatArg, format: Format
 /// `schema lint`: load the desired state statement by statement and judge the schema it describes.
 fn schema_lint(source: &Source, shadow: &ShadowSpec, options: &Options, s: &Settings) -> anyhow::Result<pgmig_lint::Report> {
     options.validate().map_err(|e| ApiError::from(&e))?;
-    let (config, rules) = (lint_config(s)?, pgmig_lint::default_schema_rules());
-    let mut lint = pgmig_lint::SchemaLint::new(&config, &rules).map_err(lint_error)?;
+    let (config, rules) = (api::lint_config(s)?, pgmig_lint::default_schema_rules());
+    let mut lint = pgmig_lint::SchemaLint::new(&config, &rules).map_err(ApiError::from)?;
     let model = pgmig::schema_steps(source, shadow, &mut |step| lint.step(step.path, step.file, step.index, step.objects))
         .map_err(|e| ApiError::from(&e))?;
     Ok(lint.finish(&model, &options.managed(&model)))
-}
-
-/// `[lint.rules]` as the lint engine reads it: levels were checked when the config file was
-/// read, so a bad one here is a usage error.
-fn lint_config(s: &Settings) -> anyhow::Result<pgmig_lint::LintConfig> {
-    let mut config = pgmig_lint::LintConfig::default();
-    for (name, entry) in s.lint_rules.iter().flatten() {
-        let level = entry
-            .level
-            .as_deref()
-            .map(str::parse::<pgmig_lint::Level>)
-            .transpose()
-            .map_err(|e| ApiError::usage(format!("lint rule {name:?}: {e}")))?;
-        config.set(name.clone(), pgmig_lint::RuleConfig { level, force: entry.force.unwrap_or(false), pattern: entry.pattern.clone() });
-        let statement = &entry.statement;
-        if *statement != pgmig::config::LintStatementSetting::default() {
-            let patterns = |v: &Option<Vec<String>>| v.clone().unwrap_or_default();
-            let rule = pgmig_lint::StatementRule {
-                deny: patterns(&statement.deny),
-                allow: patterns(&statement.allow),
-                unless_before: patterns(&statement.unless_before),
-                unless_after: patterns(&statement.unless_after),
-                message: statement.message.clone(),
-            };
-            config.define(name.clone(), rule);
-        }
-    }
-    Ok(config)
-}
-
-/// A lint engine failure as the CLI reports it: the same codes the library's own errors get.
-fn lint_error(e: pgmig_lint::Error) -> ApiError {
-    use api::ErrorCode;
-    let mut err = ApiError {
-        code: ErrorCode::Usage,
-        message: e.to_string(),
-        sqlstate: None,
-        file: None,
-        line: None,
-        col: None,
-        apply: None,
-        migration: None,
-        verify: None,
-    };
-    match &e {
-        pgmig_lint::Error::Io { path, .. } | pgmig_lint::Error::Utf8 { path, .. } => {
-            err.code = ErrorCode::Io;
-            err.file = Some(path.clone());
-        }
-        pgmig_lint::Error::Split { path, source } => {
-            err.code = ErrorCode::Split;
-            err.file = Some(path.clone());
-            err.line = Some(source.pos.line);
-            err.col = Some(source.pos.col);
-        }
-        pgmig_lint::Error::Load { path, pos, source } => {
-            err.code = ErrorCode::Load;
-            err.file = Some(path.clone());
-            err.line = Some(pos.line);
-            err.col = Some(pos.col);
-            err.sqlstate = source.code.clone();
-        }
-        pgmig_lint::Error::Migrate(m) => {
-            err.code = match m {
-                pgmig_lint::MigrateDirError::Io { path, .. } => {
-                    err.file = Some(path.clone());
-                    ErrorCode::Io
-                }
-                pgmig_lint::MigrateDirError::Name { path, .. } | pgmig_lint::MigrateDirError::Exists { path } => {
-                    err.file = Some(path.clone());
-                    ErrorCode::MigrationName
-                }
-                pgmig_lint::MigrateDirError::DuplicateVersion { second, .. } => {
-                    err.file = Some(second.clone());
-                    ErrorCode::MigrationName
-                }
-                pgmig_lint::MigrateDirError::NotFound { .. } => ErrorCode::MigrationNotFound,
-                pgmig_lint::MigrateDirError::Ambiguous { .. } => ErrorCode::MigrationAmbiguous,
-                pgmig_lint::MigrateDirError::ImportTargetExists { to, .. } => {
-                    err.file = Some(to.clone());
-                    ErrorCode::MigrationName
-                }
-                pgmig_lint::MigrateDirError::NoImports { .. } => ErrorCode::NoMigrations,
-                pgmig_lint::MigrateDirError::InMemory { .. } => ErrorCode::Usage,
-            };
-        }
-        pgmig_lint::Error::Shadow(_) => err.code = ErrorCode::Shadow,
-        pgmig_lint::Error::Inspect(_) => err.code = ErrorCode::Inspect,
-        pgmig_lint::Error::Json(_)
-        | pgmig_lint::Error::UnknownRule { .. }
-        | pgmig_lint::Error::DuplicateRule { .. }
-        | pgmig_lint::Error::StatementRule { .. }
-        | pgmig_lint::Error::Git { .. } => {
-            err.code = ErrorCode::Usage;
-        }
-    }
-    err
 }
 
 /// `migrate diff`: what was skipped, verified and written on stderr, or the response as JSON.
