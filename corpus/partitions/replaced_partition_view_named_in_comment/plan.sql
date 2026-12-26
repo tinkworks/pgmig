@@ -4,6 +4,5 @@ CREATE FUNCTION public.f()
 AS $function$SELECT 1 /* a column of v */$function$;
 DROP TABLE public.t_1;
 CREATE TABLE public.t_2 PARTITION OF public.t FOR VALUES FROM (0) TO (200);
-CREATE VIEW public.v AS SELECT id,
-    public.f() AS one
+CREATE VIEW public.v AS SELECT public.f() AS one
    FROM public.t_2;
