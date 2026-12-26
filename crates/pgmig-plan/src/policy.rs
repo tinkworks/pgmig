@@ -27,6 +27,9 @@
 //!   the table either way. So is the `drop_constraint` or `drop_index` of what calls a dropped function;
 //! - a `drop_default` or `drop_domain_default` that only makes way for a function dropped and created again is skipped
 //!   when the default is not set again;
+//! - the drop of a constraint, domain check or index is skipped when the add or create of one with the same definition
+//!   on the same table or domain is, whatever its name: the old one stays under its old name, so the rows stay
+//!   guarded. An index and the constraint that has the same index count as one;
 //! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
 //!   again is skipped when the one that sets it to the index again is: the table keeps its replica identity;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
@@ -98,10 +101,11 @@
 //! later diff finds it again and reports it as skipped again: with `drop_table` skipped, a table
 //! removed from the desired state stays in the database and in every report.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
-use pgmig_model::{ConstraintKind, QualName, ReplicaIdentity, quote_ident, quote_literal};
+use pgmig_model::{ConstraintKind, Index, QualName, ReplicaIdentity, inherited_index, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
@@ -369,6 +373,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         || meets(&cd.drops, &sd.creates)
         || meets(&cd.requires, &sd.creates)
         || meets(&cd.alters, &sd.creates)
+        || adds_again(s, c)
     {
         return true;
     }
@@ -456,6 +461,50 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
         _ => false,
+    }
+}
+
+/// Whether `add` makes the constraint, domain check or index that `drop` drops again under any name, or the
+/// index of a constraint on its own (or the reverse). `NOT VALID` and deferrability make no difference: the old
+/// one guards the rows better than none.
+fn adds_again(add: &Change, drop: &Change) -> bool {
+    use Change::*;
+    let valid = |definition: &str| definition.trim_end_matches(" NOT VALID").to_owned();
+    match (add, drop) {
+        (AddDomainConstraint { domain: d, constraint: new }, DropDomainConstraint { domain, constraint: old }) => {
+            d == domain && valid(&new.definition) == valid(&old.definition)
+        }
+        (AddConstraint { table: t, constraint: new }, DropConstraint { table, constraint: old })
+            if t == table
+                && new.kind == old.kind
+                && valid(&new.definition_without_deferrability()) == valid(&old.definition_without_deferrability()) =>
+        {
+            true
+        }
+        _ => match (index_of(add), index_of(drop)) {
+            (Some((t, new)), Some((table, old))) => t == table && inherited_index(t, &new, table, &old),
+            _ => false,
+        },
+    }
+}
+
+/// The index that `c` creates or drops, with its table: a primary key's or unique constraint's included.
+fn index_of(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
+    match c {
+        Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => Some((table, Cow::Borrowed(index))),
+        Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint } => {
+            let index = Index {
+                name: constraint.name.clone(),
+                definition: constraint.index_definition.clone()?,
+                unique: true,
+                columns: constraint.columns.clone(),
+                comment: None,
+                on_partitioned_table: constraint.on_partitioned_table,
+                functions: Vec::new(),
+            };
+            Some((table, Cow::Owned(index)))
+        }
+        _ => None,
     }
 }
 

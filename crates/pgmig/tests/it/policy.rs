@@ -583,6 +583,83 @@ fn what_calls_a_recreated_function_is_kept_or_dropped_with_it() {
     }
 }
 
+/// What calls a recreated function and gets another name stays, under its old name, when it cannot be added again.
+#[test]
+fn what_calls_a_kept_function_is_not_lost_to_a_rename() {
+    let table = "CREATE TABLE t (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED); ";
+    // A name, what the target has besides the function, and what is desired.
+    let cases: &[(&str, String, String)] = &[
+        (
+            "a check",
+            "CREATE TABLE t (n int, CONSTRAINT ck CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "a check to validate",
+            "CREATE TABLE t (n int); ALTER TABLE t ADD CONSTRAINT ck CHECK (f(n) > 0) NOT VALID;".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "a check of a renamed table",
+            "CREATE TABLE t (n int CHECK (f(n) > 0));".into(),
+            "-- pgmig:rename table public.t u\nCREATE TABLE u (n int CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "an index of a renamed table",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX t_i ON t (f(n));".into(),
+            "-- pgmig:rename table public.t u\nCREATE TABLE u (n int); CREATE UNIQUE INDEX u_i ON u (f(n));".into(),
+        ),
+        (
+            "a domain's check",
+            "CREATE DOMAIN d AS int CONSTRAINT ck CHECK (f(VALUE) > 0);".into(),
+            "CREATE DOMAIN d AS int CONSTRAINT ck2 CHECK (f(VALUE) > 0);".into(),
+        ),
+        (
+            "an index",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i ON t (f(n));".into(),
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i2 ON t (f(n));".into(),
+        ),
+        (
+            "an index of a materialized view",
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS n; CREATE UNIQUE INDEX i ON m (f(n));".into(),
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS n; CREATE UNIQUE INDEX i2 ON m (f(n));".into(),
+        ),
+        (
+            "an index of a generated column",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} CREATE UNIQUE INDEX i2 ON t (g);"),
+        ),
+        (
+            "a constraint of a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k2 UNIQUE (g);"),
+        ),
+        (
+            "an index that becomes a constraint",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g);"),
+        ),
+        (
+            "a key and a check that swap names",
+            "CREATE TABLE t (id int CONSTRAINT a PRIMARY KEY, n int CONSTRAINT b CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (id int CONSTRAINT b PRIMARY KEY, n int CONSTRAINT a CHECK (f(n) > 0));".into(),
+        ),
+    ];
+    // pgmem does not see that an exclusion constraint uses the function (tinkworks/pgmem#527).
+    let exclusion = |name: &str| format!("CREATE TABLE t (n int, CONSTRAINT {name} EXCLUDE USING btree (f(n) WITH =));");
+    let exclusion = postgres_dsn().map(|_| ("an exclusion constraint", exclusion("x"), exclusion("x2")));
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    for (name, from, to) in cases.iter().cloned().chain(exclusion) {
+        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+            let out = diff(&[&function("int"), from.as_str()].concat(), &[&function("bigint"), to.as_str()].concat(), &[kind]);
+            let sql = out.plan.to_sql();
+            assert!(!sql.contains("DROP ") && !sql.contains("ADD "), "{name}, {kind} skipped:\n{sql}");
+            // Skipped as this change and not hidden: each is reported.
+            assert!(!out.skipped.is_empty(), "{name}, {kind} skipped");
+        }
+    }
+}
+
 /// A replica identity is reset for its changed index only if it is set again.
 #[test]
 fn a_kept_index_keeps_the_replica_identity() {
