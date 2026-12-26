@@ -22,3 +22,6 @@ functions/generated_column_with_deferred_trigger  # tinkworks/pgmem#282
 functions/generated_column_from_changed_identity  # tinkworks/pgmem#282
 functions/generated_column_with_replica_identity  # tinkworks/pgmem#282
 functions/generated_column_from_new_identity_with_rows  # tinkworks/pgmem#282
+functions/generated_column_with_dropped_partitions  # tinkworks/pgmem#282
+functions/generated_column_with_dropped_partition_of_referenced  # tinkworks/pgmem#282
+functions/generated_column_with_dropped_partition_in_view  # tinkworks/pgmem#282

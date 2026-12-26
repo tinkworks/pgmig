@@ -7,7 +7,7 @@ use pgmig_model::{
     Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, ReplicaIdentity, Routine, RoutineId, Table,
 };
 
-use crate::{Change, Rebuild, Step, constraint_steps, promoted_steps};
+use crate::{Change, Rebuild, Step, constraint_steps, is_key, promoted_steps};
 
 /// The changed functions, and what holds values computed with their old versions.
 #[derive(Debug, Default)]
@@ -106,18 +106,41 @@ impl Stale {
                 .any(|step| matches!(step, Step::Keep(o, _) | Step::Rename(o, _) if is_primary(o) && !o.deferrable))
     }
 
+    /// [`Stale::keeps_primary_key`] of a partition that only `a` has, if it is kept after all.
+    fn dropped_keeps_primary_key(&self, a: &Model, b: &Model, table: &QualName) -> bool {
+        let Some(holder) = primary_key_holder(a, table) else { return false };
+        if b.tables.contains_key(&holder.name) {
+            return self.keeps_primary_key(a, b, &holder.name);
+        }
+        holder.constraints.iter().any(|c| c.kind == ConstraintKind::PrimaryKey && !c.deferrable)
+    }
+
+    /// Whether an `UPDATE` that computes `columns` again can fail on `old`, a partition that the plan drops, if
+    /// it is kept after all: nothing drops its own unique indexes and keys, nor gives it another replica identity
+    /// while its copy of a parent's index is gone.
+    fn refuses_update(&self, old: &Table, columns: &[String]) -> bool {
+        let stale = |used: &[String], functions: &[RoutineId]| used.iter().any(|c| columns.contains(c)) || self.calls(functions, &[]);
+        old.indexes.iter().any(|i| i.unique && stale(&i.columns, &i.functions))
+            || old.constraints.iter().any(|c| is_key(c) && stale(&c.columns, &c.functions))
+            || matches!(&old.replica_identity, ReplicaIdentity::Index(name)
+                if old.index(name).is_none() && old.constraint(name).is_none())
+    }
+
     /// Of the tables `of`, those without a replica identity while their rows are updated, and theirs. One
     /// that uses an index is not here: `diff_replica_identity` gives it another while the index is gone.
     fn without_identity<'a>(&self, a: &Model, b: &Model, of: impl Iterator<Item = &'a QualName>) -> Vec<(QualName, ReplicaIdentity)> {
         let without = |name: &QualName| {
-            let (old, new) = (a.tables.get(name)?, b.tables.get(name)?);
+            let old = a.tables.get(name)?;
+            let new = b.tables.get(name);
             let has = match old.replica_identity {
+                ReplicaIdentity::Default if new.is_none() => self.dropped_keeps_primary_key(a, b, name),
                 ReplicaIdentity::Default => self.keeps_primary_key(a, b, name),
                 ReplicaIdentity::Nothing => false,
                 ReplicaIdentity::Full | ReplicaIdentity::Index(_) => true,
             };
             // Postgres looks at the partitions that hold the rows. One that becomes `FULL` does so before.
-            let updated = new.partition_key.is_none() && new.replica_identity != ReplicaIdentity::Full;
+            let after = new.unwrap_or(old);
+            let updated = after.partition_key.is_none() && after.replica_identity != ReplicaIdentity::Full;
             (updated && !has).then(|| (name.clone(), old.replica_identity.clone()))
         };
         of.filter_map(without).collect()
@@ -200,6 +223,7 @@ impl Stale {
             |c: &Column| a.table_columns(table).is_some_and(|cs| cs.iter().any(|o| o.name == c.name && o.identity.is_some()));
         let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always) && was_identity(c);
         let partition_tree = partition_tree(a, b, table);
+        let dropped = dropped_partitions(a, b, table);
         let mut out = Vec::new();
         let (mut computed, mut through) = (Vec::new(), BTreeSet::new());
         let mut functions: BTreeSet<RoutineId> = BTreeSet::new();
@@ -222,17 +246,21 @@ impl Stale {
                     partition_tree: partition_tree.clone(),
                     rebuilds: Vec::new(),
                     without_identity: Vec::new(),
+                    refused_by: Vec::new(),
                     functions: changed.into_iter().collect(),
                 }),
             }
         }
         if !computed.is_empty() {
+            let refused_by = dropped.iter().filter(|t| self.refuses_update(t, &computed)).map(|t| t.name.clone()).collect();
+            let updated = partition_tree.iter().chain([table]).chain(dropped.iter().map(|t| &t.name));
             out.push(Change::RecomputeGenerated {
                 table: table.clone(),
                 columns: computed,
                 always_identities: through.iter().filter(|(_, always)| *always).map(|(c, _)| c.clone()).collect(),
                 through: through.into_iter().map(|(c, _)| c).collect(),
-                without_identity: self.without_identity(a, b, partition_tree.iter().chain([table])),
+                without_identity: self.without_identity(a, b, updated),
+                refused_by,
                 partition_tree,
                 rebuilds: Vec::new(),
                 functions: functions.into_iter().collect(),
@@ -246,6 +274,12 @@ impl Stale {
 fn primary_key_holder<'a>(model: &'a Model, table: &QualName) -> Option<&'a Table> {
     let has_key = |t: &&Table| t.constraints.iter().any(|c| c.kind == ConstraintKind::PrimaryKey);
     model.tables.get(table).into_iter().chain(model.partition_ancestors(table)).find(has_key)
+}
+
+/// The partitions of `table`, directly or through others, that the plan drops.
+fn dropped_partitions<'a>(a: &'a Model, b: &Model, table: &QualName) -> Vec<&'a Table> {
+    let of_table = |t: &&Table| a.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
+    a.tables.values().filter(|t| !b.tables.contains_key(&t.name)).filter(of_table).collect()
 }
 
 /// The tables `table` is a partition of and those that are partitions of it, directly or through others, in

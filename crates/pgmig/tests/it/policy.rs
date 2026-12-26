@@ -442,6 +442,30 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "kept partition's generated column is computed again too",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); \
+             INSERT INTO p (id, n) SELECT 100 * k + i, i FROM generate_series(0, 1) k, generate_series(0, 19) i;",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);",
+            &[ChangeKind::DropTable],
+            &["drop_table public.p2 (policy)"],
+        ),
+        (
+            "kept partition's own unique index keeps the generated column's values",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); CREATE UNIQUE INDEX p2_g ON p2 (g); \
+             INSERT INTO p (id, n) SELECT 100 * k + i, i FROM generate_series(0, 1) k, generate_series(0, 19) i;",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);",
+            &[ChangeKind::DropTable],
+            &["drop_table public.p2 (policy)", "recompute_generated public.p.g (because drop_table public.p2 is skipped)"],
+        ),
+        (
             "a function kept as it is keeps what stores its results",
             "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
              CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
@@ -512,8 +536,10 @@ fn plans_with_skipped_changes_apply(shard: usize) {
         let again = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{name}: plan again: {e}"));
         assert!(again.plan.is_empty(), "{name}: left to change: {:?}", again.plan.statements);
         // Old values of a generated column are no difference between schemas once the function is the new one.
+        // A table that was not dropped still is one.
         let skipped = |kind| res.skipped.iter().any(|s| s.kind == kind);
-        let forgotten = skipped(ChangeKind::RecomputeGenerated) && !skipped(ChangeKind::ReplaceFunction);
+        let differs = skipped(ChangeKind::ReplaceFunction) || skipped(ChangeKind::DropTable);
+        let forgotten = skipped(ChangeKind::RecomputeGenerated) && !differs;
         assert_eq!(again.skipped.is_empty(), forgotten, "{name}: a skipped difference stays and is reported again: {:?}", again.skipped);
         assert!(again.skipped.iter().all(|s| res.skipped.contains(s)), "{name}: {:?}", again.skipped);
     }

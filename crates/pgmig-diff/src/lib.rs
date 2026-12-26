@@ -927,9 +927,14 @@ pub enum Change {
         rebuilds: Vec<Rebuild>,
         /// The tables whose rows it changes that have no replica identity then (`DEFAULT` without a primary
         /// key, or `NOTHING`), and theirs: `FULL` for the `UPDATE`, which Postgres refuses without one
-        /// when the table is published.
+        /// when the table is published. Partitions the plan drops are among them, for when they are kept: a
+        /// drop goes before the `UPDATE`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         without_identity: Vec<(QualName, ReplicaIdentity)>,
+        /// The partitions the plan drops on which the `UPDATE` could fail if they were kept: for a unique index or
+        /// key of their own, or a replica identity that goes with a parent's index.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refused_by: Vec<QualName>,
         functions: Vec<RoutineId>,
     },
     /// `DELETE` of the rows with these values in `columns`, which no declared row has.
@@ -4134,6 +4139,7 @@ mod tests {
                 partition_tree: vec![QualName::new("public", "p")],
                 rebuilds: vec![Rebuild::Index { table: QualName::new("public", "t"), name: "t_g".into() }],
                 without_identity: vec![(QualName::new("public", "t"), ReplicaIdentity::Default)],
+                refused_by: vec![QualName::new("public", "t_old")],
                 functions: vec![RoutineId { name: QualName::new("public", "f"), args: vec!["integer".into()] }],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },

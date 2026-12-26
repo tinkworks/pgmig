@@ -16,7 +16,7 @@
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
 //! joins, so the graph never sees a cycle between tables. The planner breaks one kind before giving
-//! up (`release_generated`).
+//! up (`release_generated`), and gives up one order it only prefers (`release_dropped`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -104,6 +104,9 @@ pub enum Object {
     /// that store what it returns (an index, a generated column). Only in [`Deps::settles`] and
     /// [`Deps::after`].
     Replaced(RoutineId),
+    /// A partitioned table without the partitions the plan drops: settled by their drops, and waited for by
+    /// the step that updates every row. Only in [`Deps::settles`] and [`Deps::after`].
+    WithoutDropped(QualName),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

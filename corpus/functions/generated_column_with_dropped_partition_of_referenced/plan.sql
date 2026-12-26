@@ -1,0 +1,11 @@
+ALTER TABLE public.p DROP CONSTRAINT p_key;
+CREATE OR REPLACE FUNCTION public.f(x integer)
+ RETURNS integer
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$SELECT x + 2$function$;
+ALTER TABLE public.p DETACH PARTITION public.p2;
+DROP TABLE public.p2;
+SET CONSTRAINTS ALL IMMEDIATE;
+UPDATE public.p SET n = n;
+ALTER TABLE public.p ADD CONSTRAINT p_key UNIQUE (id, g);

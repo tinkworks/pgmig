@@ -1156,12 +1156,7 @@ fn generated_columns_of_published_tables_are_computed_again() {
     let (shadow, _shadow_db) = shadow_spec();
     let db = target(&read("from.sql"));
     let mut conn = db.connect();
-    // Postgres 18 refuses an identity with a generated column that isn't published.
-    conn.batch(
-        "DO $$ BEGIN EXECUTE 'CREATE PUBLICATION pub FOR ALL TABLES' || CASE WHEN current_setting('server_version_num')::int >= 180000 \
-         THEN ' WITH (publish_generated_columns = stored)' ELSE '' END; END $$",
-    )
-    .expect("publish");
+    publish_all(&mut conn);
     let update = |table: &str| format!("UPDATE {table} SET n = n");
     let err = conn.batch(&update("by_nothing")).expect_err("no replica identity").to_string();
     assert!(err.contains("does not have a replica identity"), "{err}");
@@ -1173,4 +1168,58 @@ fn generated_columns_of_published_tables_are_computed_again() {
     for table in ["by_index", "by_index_with_key", "by_index_with_deferrable_key", "by_key", "by_renamed_key", "p", "q", "r"] {
         conn.batch(&update(table)).unwrap_or_else(|e| panic!("{table}: {e}"));
     }
+}
+
+fn publish_all(conn: &mut pgmig::Conn) {
+    // Postgres 18 refuses an identity with a generated column that isn't published.
+    conn.batch(
+        "DO $$ BEGIN EXECUTE 'CREATE PUBLICATION pub FOR ALL TABLES' || CASE WHEN current_setting('server_version_num')::int >= 180000 \
+         THEN ' WITH (publish_generated_columns = stored)' ELSE '' END; END $$",
+    )
+    .expect("publish");
+}
+
+/// Real Postgres only, as above: a partition the plan drops, which has no replica identity, goes before the
+/// `UPDATE`, and has one for it when the policy keeps the partition.
+#[test]
+fn generated_columns_are_computed_again_beside_a_dropped_partition_of_a_published_table() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let to = "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+        CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+        CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);";
+    let from = format!(
+        "{} CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); \
+         INSERT INTO p (id, n) SELECT i, i FROM generate_series(1, 150) i;",
+        to.replace("x + 2", "x + 1")
+    );
+    for (skip, rows) in [(vec![], "99"), (vec![pgmig::ChangeKind::DropTable], "150")] {
+        let (shadow, _shadow_db) = shadow_spec();
+        let db = target(&from);
+        let mut conn = db.connect();
+        publish_all(&mut conn);
+        let options = Options { skip, ..Options::default() };
+        let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(to).source(), &shadow, &options).expect("plan");
+        apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+        let found = conn.query("SELECT count(*), count(*) FILTER (WHERE g = n + 2) FROM p").expect("query");
+        assert_eq!(found, [[Some(rows.to_owned()), Some(rows.to_owned())]], "{}", planned.to_sql());
+    }
+}
+
+/// Real Postgres only, as above: a partition whose drop has to wait for the `UPDATE` has an identity for it.
+#[test]
+fn a_published_partition_that_goes_after_the_update_has_a_replica_identity() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions/generated_column_with_dropped_partition_in_view");
+    let read = |name: &str| std::fs::read_to_string(case.join(name)).expect("read the corpus case");
+    let (shadow, _shadow_db) = shadow_spec();
+    let db = target(&read("from.sql"));
+    let mut conn = db.connect();
+    publish_all(&mut conn);
+    let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(&read("to.sql")).source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+    conn.batch(&read("after.sql")).expect("new values");
 }

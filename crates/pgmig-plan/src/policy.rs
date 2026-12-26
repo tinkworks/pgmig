@@ -64,6 +64,9 @@
 //! - a skipped `drop_index` or `drop_constraint` keeps a unique index, key or exclusion constraint that the `UPDATE` of
 //!   `recompute_generated` could fail on: that is skipped with it. And with `recompute_generated` skipped, what
 //!   would only be dropped and made again to make way for it stays;
+//! - a skipped `drop_table` keeps a partition that `recompute_generated` updates too. The `UPDATE` is skipped with
+//!   it when it could fail there (`refused_by`): on a unique index or key of the partition's own, or a replica
+//!   identity that uses its copy of a parent's index;
 //! - a replica identity that is not set again after its index's drop stays as it was;
 //!
 //! and on one column:
@@ -438,6 +441,11 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         Change::DropIndex { .. } | Change::DropConstraint { .. }
             if matches!(c, Change::RecomputeGenerated { table, columns, partition_tree, .. }
                 if clears_recompute(s, &partition_tree.iter().chain([table]).collect::<Vec<_>>(), columns)) =>
+        {
+            return true;
+        }
+        // A partition not dropped, whose own unique index or replica identity would make the `UPDATE` fail.
+        Change::DropTable { table, .. } if matches!(c, Change::RecomputeGenerated { refused_by, .. } if refused_by.contains(&table.name)) =>
         {
             return true;
         }

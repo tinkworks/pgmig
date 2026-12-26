@@ -139,6 +139,8 @@ is not deferrable has that key meanwhile, so Postgres refuses the `UPDATE` when 
 The `UPDATE` also fails when a row breaks a `NOT VALID` check constraint, as Postgres checks every row it writes: correct
 those rows first, or leave the `UPDATE` out.
 `--skip recompute_generated` leaves it out and keeps the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
+A partition the plan drops goes before the `UPDATE`. With `--skip drop_table` it stays and is updated too, unless a unique index or key of its own,
+or a replica identity that uses its copy of a parent's index, could refuse that: then the `UPDATE` is left out.
 That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
 change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
 A function called by another one is only seen when the caller has a SQL-standard body (`RETURN ...` or `BEGIN ATOMIC`):
