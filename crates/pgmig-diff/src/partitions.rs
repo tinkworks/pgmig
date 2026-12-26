@@ -28,7 +28,7 @@ pub(crate) struct Prepared {
 ///
 /// The comments on a partition's columns are set with `COMMENT ON COLUMN` here, and the default
 /// and `NOT NULL` of a new or kept partition's own columns with [`own_columns`]; the copies leave
-/// those columns out.
+/// those columns out, but for a new partition's with a generated expression of its own.
 pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
     let (sa, comments_a) = split_comments(a);
     let (sb, comments_b) = split_comments(b);
@@ -280,8 +280,9 @@ fn keyed(c: &Constraint) -> bool {
     matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
 }
 
-/// The changes that give partition `new` of `b` the default and `NOT NULL` it has of its own (see
-/// [`partition_column_own`]), from what its columns are once its ancestors' changes have reached
+/// The changes that give partition `new` of `b` the default, `NOT NULL` and generated expression it has
+/// of its own (see [`partition_column_own`]; a new partition's expression stays in its columns, to be
+/// created with it), from what its columns are once its ancestors' changes have reached
 /// it: Postgres applies a change to a parent's column default, `NOT NULL` or type to its
 /// partitions too, and a new partition starts with its parent's columns. A parent's `NOT NULL`
 /// dropped is dropped on a kept partition that is to be without it too: Postgres 18 keeps one the
@@ -299,6 +300,7 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
     let (Some(desired), Some(parents)) = (b.table_columns(name), b.table_columns(parent)) else { return };
     let before = old.and_then(|(a, t)| Some((a.table_columns(&t.name)?, a.table_columns(&t.partition_of.as_ref()?.parent)?)));
     let ancestors: Vec<QualName> = b.partition_ancestors(name).iter().map(|t| t.name.clone()).collect();
+    let mut created = Vec::new();
     let find = |columns: &[Column], c: &str| columns.iter().find(|x| x.name == c).cloned();
     let mut changes = Vec::new();
     let mut refused = Vec::new();
@@ -316,9 +318,9 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                     s.default = y.default.clone();
                     s.default_sequences = y.default_sequences.clone();
                 }
-                if x.generated != y.generated {
-                    s.generated = y.generated.clone();
-                    s.default_functions = y.default_functions.clone();
+                if let Some(last) = old.and_then(|(a, _)| expression_reaching(a, b, name, &d.name)) {
+                    s.generated = last.generated;
+                    s.default_functions = last.default_functions;
                 }
                 if x.not_null != y.not_null {
                     parent_drops_not_null = x.not_null && s.not_null;
@@ -326,7 +328,29 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
                 }
                 s
             }
-            None => y.clone(),
+            None => {
+                let mut s = y.clone();
+                // A new partition is created with an expression of its own: `SET EXPRESSION` needs Postgres 17.
+                if old.is_none()
+                    && let (Some(own), Some(theirs)) = (&d.generated, &y.generated)
+                    && own.kind == theirs.kind
+                    && own != theirs
+                {
+                    created.push(Column {
+                        not_null: false,
+                        default: None,
+                        default_sequences: Vec::new(),
+                        comment: None,
+                        identity: None,
+                        storage: None,
+                        compression: None,
+                        ..d.clone()
+                    });
+                    s.generated = d.generated.clone();
+                    s.default_functions = d.default_functions.clone();
+                }
+                s
+            }
         };
         let (table, column) = (name.clone(), d.name.clone());
         if d.type_name != y.type_name {
@@ -390,6 +414,30 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
             t.columns.clear();
         }
     }
+    if let Some(t) = out.b.tables.get_mut(name) {
+        t.columns.extend(created);
+    }
+}
+
+/// The column as the last change to its expression on an ancestor of partition `table` leaves it: that
+/// change reaches every partition below the ancestor. `None` when no ancestor's changes. An ancestor's own
+/// expression is set again when a change further up reaches it, so the walk goes down from the top.
+fn expression_reaching(a: &Model, b: &Model, table: &QualName, column: &str) -> Option<Column> {
+    let of = |m: &Model, t: &QualName| m.table_columns(t)?.into_iter().find(|c| c.name == column);
+    let parent = |m: &Model, t: &QualName| Some(m.tables.get(t)?.partition_of.as_ref()?.parent.clone());
+    let mut last: Option<Column> = None;
+    for ancestor in b.partition_ancestors(table).into_iter().rev().map(|t| &t.name) {
+        // One attached by the plan is attached after its new parent's changes.
+        if parent(a, ancestor) != parent(b, ancestor) {
+            last = None;
+        }
+        let Some(wanted) = of(b, ancestor) else { continue };
+        let Some(before) = last.clone().or_else(|| of(a, ancestor)) else { continue };
+        if before.generated != wanted.generated {
+            last = Some(wanted);
+        }
+    }
+    last
 }
 
 /// A standalone table of `a` that is a partition in `b`: the table is first made what `ATTACH

@@ -57,7 +57,13 @@ fn retyped(column: &str, old: &[Column], new: &[Column]) -> bool {
 /// that is also in a string or is a function's counts too, which only orders the change after or
 /// before one it does not need.
 fn columns_used(expression: &str, table: &[Column]) -> Vec<String> {
-    table.iter().filter(|c| names(expression, &quote_ident(&c.name))).map(|c| c.name.clone()).collect()
+    table.iter().filter(|c| expression_names(expression, &c.name)).map(|c| c.name.clone()).collect()
+}
+
+/// Whether a generated column's `expression`, as the server prints it, names `column`. Conservative: true
+/// too when the name is only in a string or is a function's.
+pub fn expression_names(expression: &str, column: &str) -> bool {
+    names(expression, &quote_ident(column))
 }
 
 fn names(expression: &str, printed: &str) -> bool {

@@ -170,7 +170,7 @@
 //! # Partitions
 //!
 //! A partitioned table is `CREATE TABLE ... PARTITION BY <key>`; a partition is `CREATE TABLE ...
-//! PARTITION OF <parent> [(<its own constraints>)] <bound>` (and `PARTITION BY` when it is
+//! PARTITION OF <parent> [(<its own generated expressions and constraints>)] <bound>` (and `PARTITION BY` when it is
 //! partitioned in turn), created after its parent and dropped before it. A `DETACH PARTITION` that
 //! leaves the table standing alone runs before the changes to it and to its parent's columns,
 //! constraints and indexes (which would reach it); `ATTACH PARTITION` runs after the table and its
@@ -278,7 +278,7 @@ pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, V
 use std::collections::{BTreeMap, BTreeSet};
 
 use graph::{Deps, Node, Object};
-use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
+use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex, expression_names};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
     OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId, Sequence, SequenceOptions, View, ViewColumn, ViewOptions,
@@ -791,6 +791,9 @@ pub(crate) struct Partitions<'a> {
     /// Partitioned tables with a change their partitions have too that waits for declared rows (a new
     /// index, constraint or `SET NOT NULL`). An attach follows it, so the rows cannot wait for the attach.
     rows_before_attach: BTreeSet<&'a QualName>,
+    /// The names of the columns the plan adds or gives another type or expression (see
+    /// [`graph::Object::InheritedColumn`]).
+    changed_columns: BTreeSet<&'a str>,
 }
 
 impl<'a> Partitions<'a> {
@@ -824,7 +827,8 @@ impl<'a> Partitions<'a> {
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach }
+        let changed_columns = changes.iter().filter_map(changed_column).collect();
+        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach, changed_columns }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -848,9 +852,29 @@ impl<'a> Partitions<'a> {
         if index { indexes } else { constraints }.contains(name).then_some(t)
     }
 
+    /// The changed columns that new partition `t`'s own generated expressions are, or use: a change to its
+    /// ancestors' would overwrite the expression, be refused because of it, or add what it uses.
+    fn generated_from(&self, t: &pgmig_model::Table) -> Vec<Object> {
+        if t.partition_of.is_none() {
+            return Vec::new();
+        }
+        let own: Vec<_> = t.columns.iter().filter_map(|c| Some((&c.name, &c.generated.as_ref()?.expression))).collect();
+        let uses = |name: &str| own.iter().any(|(column, e)| *column == name || expression_names(e, name));
+        self.changed_columns.iter().filter(|c| uses(c)).map(|c| Object::InheritedColumn((*c).to_owned())).collect()
+    }
+
     /// Whether `change` drops, renames or alters what a detached partition has from its parent.
     pub(crate) fn copy_change(&self, change: &Change) -> bool {
         self.copy_of(change).is_some()
+    }
+}
+
+/// The column `change` adds or gives another type or expression.
+fn changed_column(change: &Change) -> Option<&str> {
+    match change {
+        Change::AddColumn { column, .. } => Some(&column.name),
+        Change::AlterColumnType { column, .. } | Change::SetExpression { column, .. } => Some(column),
+        _ => None,
     }
 }
 
@@ -1359,6 +1383,10 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
         d.requires.push(Object::Detached(t.clone()));
     }
     continued.deps(change, &mut d);
+    d.settles.extend(changed_column(change).map(|c| Object::InheritedColumn(c.to_owned())));
+    if let Change::CreateTable(t) = change {
+        d.after.extend(partitions.generated_from(t));
+    }
     if !matches!(change, Change::AttachPartition { partition_of, .. } if partitions.rows_before_attach.contains(&partition_of.parent)) {
         d.settles.extend(settled_for_rows(change).into_iter().cloned().map(Object::ReadyForRows));
     }
@@ -2946,12 +2974,21 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let mut cols: Vec<String> = t
                 .columns
                 .iter()
-                .map(|c| format!("    {}", column_def(c, opts.not_null_names.get(&(t.name.clone(), c.name.clone())))))
+                .map(|c| {
+                    let not_null = opts.not_null_names.get(&(t.name.clone(), c.name.clone()));
+                    // A partition's column has its parent's type, which Postgres does not let it repeat.
+                    let def = if t.partition_of.is_some() {
+                        quote_ident(&c.name) + &column_options(c, not_null)
+                    } else {
+                        column_def(c, not_null)
+                    };
+                    format!("    {def}")
+                })
                 .collect();
             cols.extend(t.constraints.iter().map(|c| format!("    {}", constraint_def(c))));
             let body = if cols.is_empty() { String::new() } else { format!("(\n{}\n)", cols.join(",\n")) };
             let unlogged = if t.unlogged { "UNLOGGED " } else { "" };
-            // A partition has its parent's columns: only its own constraints are written.
+            // A partition has its parent's columns: only its own expressions and constraints are written.
             let mut s = match &t.partition_of {
                 Some(p) if body.is_empty() => {
                     format!("CREATE {unlogged}TABLE{ine} {} PARTITION OF {} {}", n(&t.name), n(&p.parent), p.bound)
@@ -3241,6 +3278,12 @@ fn column_def(c: &Column, not_null: Option<&String>) -> String {
     if let Some(collation) = &c.collation {
         s.push_str(&format!(" COLLATE {collation}"));
     }
+    s + &column_options(c, not_null)
+}
+
+/// What [`column_def`] writes after the column's type.
+fn column_options(c: &Column, not_null: Option<&String>) -> String {
+    let mut s = String::new();
     if let Some(generated) = &c.generated {
         s.push(' ');
         s.push_str(&generated_clause(generated));
@@ -5490,6 +5533,31 @@ mod tests {
 
     fn partitioned(name: &str) -> Table {
         Table { partition_key: Some("RANGE (id)".into()), ..table("public", name, vec![col("id", None)]) }
+    }
+
+    /// `ADD COLUMN` on the parent would give the partition the parent's expression, or add what its own uses
+    /// too late.
+    #[test]
+    fn a_partition_with_its_own_expression_is_created_after_the_columns_it_uses() {
+        let generated = |e: &str| Some(GeneratedColumn { expression: e.into(), kind: GeneratedKind::Stored });
+        let own = Column { generated: generated("(a * 7)"), ..col("b", None) };
+        let create = Change::CreateTable(Table { columns: vec![own], ..partition("p_1", "p", "DEFAULT") });
+        let add = |c: Column| Change::AddColumn { table: QualName::new("public", "p"), column: c };
+        let statements = sql(&[
+            create,
+            add(col("a", None)),
+            add(Column { generated: generated("(a * 2)"), ..col("b", None) }),
+            add(col("unused", None)),
+        ]);
+        assert_eq!(
+            statements,
+            [
+                "ALTER TABLE public.p ADD COLUMN a integer",
+                "ALTER TABLE public.p ADD COLUMN b integer GENERATED ALWAYS AS ((a * 2)) STORED",
+                "CREATE TABLE public.p_1 PARTITION OF public.p (\n    b GENERATED ALWAYS AS ((a * 7)) STORED\n) DEFAULT",
+                "ALTER TABLE public.p ADD COLUMN unused integer",
+            ]
+        );
     }
 
     #[test]

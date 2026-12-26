@@ -107,7 +107,8 @@
 //! A partitioned table carries its partition key ([`Table::partition_key`]) and a partition its
 //! parent and bound ([`Table::partition_of`]); a partition's model holds only what is its own,
 //! not the columns, constraints and indexes it has from its parent. A new partitioned table or
-//! partition is [`Change::CreateTable`] with them. A partition whose bound changes is detached
+//! partition is [`Change::CreateTable`] with them; a new partition's columns are those with a generated
+//! expression of their own. A partition whose bound changes is detached
 //! and attached again with the new bound ([`Change::DetachPartition`], [`Change::AttachPartition`]).
 //! A partition that becomes a standalone table is detached, and then compared as the table it is
 //! once detached: its parent's columns, checks and foreign keys are its own then, and so are its
@@ -292,6 +293,7 @@ mod recreate;
 pub mod rename;
 pub mod rows;
 
+pub use generated::expression_names;
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
 pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
 
@@ -4954,6 +4956,27 @@ mod tests {
             [Change::DropNotNull { table: c.clone(), column: "v".into(), ancestors: vec![p.clone()] }]
         );
         assert!(diff(&with(None, not_null.clone()), &with(None, not_null)).is_empty());
+    }
+
+    #[test]
+    fn a_partitions_own_expression_is_created_with_a_new_partition_and_set_on_a_kept_one() {
+        let generated = |e: &str| Column {
+            generated: Some(pgmig_model::GeneratedColumn { expression: e.into(), kind: pgmig_model::GeneratedKind::Stored }),
+            ..col("g", "integer")
+        };
+        let mut to = partitioned(vec![], &[("c", LOW)]);
+        to.tables.get_mut(&QualName::new("public", "p")).expect("p").columns.push(generated("(id * 2)"));
+        to.tables.get_mut(&QualName::new("public", "c")).expect("c").columns = vec![generated("(id * 5)")];
+
+        let mut parent_only = to.clone();
+        parent_only.tables.remove(&QualName::new("public", "c"));
+        let changes = diff(&parent_only, &to);
+        let [Change::CreateTable(t)] = &changes[..] else { panic!("{changes:?}") };
+        assert_eq!(t.columns, [generated("(id * 5)")]);
+        // The parent's new column reaches a partition that is there already.
+        let changes = diff(&partitioned(vec![], &[("c", LOW)]), &to);
+        let [Change::AddColumn { .. }, Change::SetExpression { table, from, to, .. }] = &changes[..] else { panic!("{changes:?}") };
+        assert_eq!((table.name.as_str(), from.expression.as_str(), to.expression.as_str()), ("c", "(id * 2)", "(id * 5)"));
     }
 
     #[test]
