@@ -191,6 +191,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `AlterColumnType` has a new `no_cast_from` field. `migrate down` checks such a conversion by the values the enum
   has, so moving a type to another schema can be undone. A cast made with `CREATE CAST` that only the target has is
   used (`USING c::public.b`), though the desired state lacks it: `Model` has a new `casts` field, which is not compared.
+  A pgmem shadow lacks most casts of `citext` and `hstore`, so there a change to or from one is planned `USING` a cast.
 - A column that changes from a type the plan drops to a shorter `varchar` no longer has its values cut (`USING
   c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250). The same
   goes for a type pgmig does not manage (left out by a filter, or an extension's) whose schema the desired state lacks.

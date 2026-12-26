@@ -170,6 +170,80 @@ fn a_change_from_an_unmanaged_type_does_not_cut_values() {
     }
 }
 
+/// pgmem denies most casts of an extension's types that Postgres has (tinkworks/pgmem#543): its
+/// answer must not refuse the change. The plans run on Postgres only, since pgmem cannot apply them.
+#[test]
+fn a_change_to_or_from_an_extensions_type_is_planned() {
+    let state = |ty: &str| {
+        format!(
+            "CREATE EXTENSION citext; CREATE EXTENSION hstore; CREATE TYPE mood AS ENUM ('a'); CREATE DOMAIN word AS citext;
+             CREATE DOMAIN words AS citext[]; CREATE TABLE t (c {ty});"
+        )
+    };
+    for (from, to, value, expected) in [
+        ("citext", "integer", "7", "7"),
+        ("integer", "citext", "7", "7"),
+        ("citext", "uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ("date", "citext", "2026-01-02", "2026-01-02"),
+        ("mood", "citext", "a", "a"),
+        ("citext", "mood", "a", "a"),
+        ("hstore", "jsonb", "a=>1", "{\"a\": \"1\"}"),
+        ("text[]", "hstore", "{a,1}", "\"a\"=>\"1\""),
+        ("citext[]", "integer[]", "{7}", "{7}"),
+        ("integer[]", "citext[]", "{7}", "{7}"),
+        ("word", "integer", "7", "7"),
+        ("integer", "word", "7", "7"),
+        ("word[]", "integer[]", "{7}", "{7}"),
+        ("words", "integer[]", "{7}", "{7}"),
+    ] {
+        let sql = plan(&state(from), &state(to)).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        assert!(sql.contains("ALTER COLUMN c TYPE "), "{from} -> {to}: {sql}");
+        if postgres_dsn().is_none() {
+            assert!(sql.contains(" USING c::"), "{from} -> {to}: {sql}");
+            continue;
+        }
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{} INSERT INTO t VALUES ('{value}')", state(from))).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{from} -> {to}");
+    }
+    // An extension in the schema changes nothing for the other types, which pgmem is right about.
+    let reasons = plan(&state("bigint"), &state("timestamptz")).expect_err("bigint -> timestamptz is refused");
+    assert!(reasons[0].contains("cannot change from bigint to timestamp with time zone"), "{reasons:?}");
+}
+
+/// The desired state's domain of the same name says nothing about the old one, which the plan drops.
+#[test]
+fn a_change_from_a_domain_whose_base_type_changes_asks_about_the_old_base_type() {
+    let state = |domain: &str, column: &str| format!("CREATE DOMAIN d AS {domain}; CREATE TABLE t (c {column});");
+    for ((base, column), (new_base, new_column), value, expected) in [
+        (("text", "d"), ("bigint", "date"), "2026-01-02", "2026-01-02"),
+        (("integer", "d"), ("date", "boolean"), "1", "true"),
+        (("text", "d DEFAULT '2026-01-02'"), ("bigint", "date DEFAULT '2026-01-02'"), "2026-01-02", "2026-01-02"),
+        (("text", "d[]"), ("bigint", "date[]"), "{2026-01-02}", "{2026-01-02}"),
+    ] {
+        let (from, to) = (state(base, column), state(new_base, new_column));
+        let sql = plan(&from, &to).unwrap_or_else(|e| panic!("{base} {column} -> {new_column}: {e:?}"));
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{base} {column} -> {new_column}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{sql}");
+    }
+    // The new base type would convert, the old one does not.
+    let reasons = plan(&state("bigint", "d"), &state("text", "timestamptz")).expect_err("bigint -> timestamptz is refused");
+    assert!(reasons[0].contains("cannot change from public.d to timestamp with time zone"), "{reasons:?}");
+    // The old one has an assignment cast: a value too long is refused, not cut.
+    let from = state("varchar(40)", "d");
+    let sql = plan(&from, &state("bytea", "varchar(3)")).expect("planned");
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch(&format!("{from} INSERT INTO t VALUES ('abcdefgh')")).expect("load");
+    let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
+    assert_eq!(err.code.as_deref(), Some("22001"), "{err}");
+}
+
 /// Two enums, a cast between them and one to `integer` that do not keep a value's text, and types over them.
 const CONVERTED: &str = "CREATE TYPE a AS ENUM ('low', 'high', 'top'); CREATE TYPE b AS ENUM ('low', 'mid', 'high');
      CREATE DOMAIN da AS a; CREATE DOMAIN db AS b;";
@@ -193,7 +267,8 @@ fn a_cast_only_the_target_has_converts_the_column() {
         ("a[]", "b[]", "{low,high}", "{low,mid}"),
     ] {
         let table = |ty: &str| format!("CREATE TABLE t (c {ty});");
-        // pgmem finds no user-defined cast to a domain over the cast's type, nor between arrays (42846); Postgres does.
+        // pgmem finds no user-defined cast to a domain over the cast's type, nor between arrays
+        // (42846, tinkworks/pgmem#544); Postgres does.
         if matches!(to, "db" | "b[]") && postgres_dsn().is_none() {
             continue;
         }
@@ -226,7 +301,7 @@ fn a_cast_only_the_target_has_converts_an_unmanaged_domain() {
         let current = state(CASTS, from);
         let sql = plan_managed(&current, &state(&functions, to), &opts).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
         assert!(sql.contains("USING c::") && !sql.contains("::text"), "{from} -> {to}: {sql}");
-        // pgmem does not convert these two, as above.
+        // pgmem does not convert these two, as above (tinkworks/pgmem#544).
         if matches!(to, "x.db" | "b[]") && postgres_dsn().is_none() {
             continue;
         }

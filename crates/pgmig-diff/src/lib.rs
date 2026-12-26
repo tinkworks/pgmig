@@ -1279,8 +1279,9 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
     changes
 }
 
-/// What to ask a server holding `b` about a column of `a` of type `type_name`, and whether `b` lacks
-/// that type. A domain `b` lacks has the casts of its base type.
+/// What to ask a server holding `b` about a column of `a` of type `type_name`, and whether the plan drops
+/// that type: `b` lacks it, or has another domain of its name ([`other_base`]). A domain that goes has the
+/// casts of its base type.
 fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> (CastFrom, bool) {
     let array = type_name.ends_with("[]");
     let named = || CastFrom::Type(type_name.to_owned());
@@ -1292,7 +1293,7 @@ fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>)
         return (CastFrom::GoneComposite { array }, true);
     }
     match a.domains.get(name) {
-        Some(d) if !b.domains.contains_key(name) => match (array, d.base_type.ends_with("[]")) {
+        Some(d) if b.domains.get(name).is_none_or(|new| other_base(d, new)) => match (array, d.base_type.ends_with("[]")) {
             // An array of a domain over an array: no other type has its casts.
             (true, true) => (named(), true),
             (true, false) => (cast_from(a, b, &format!("{}[]", d.base_type), d.base_ref.as_ref()).0, true),
@@ -2334,11 +2335,16 @@ fn domain_constraint_target(domain: &QualName, c: &DomainConstraint) -> CommentT
     CommentTarget::DomainConstraint { domain: domain.clone(), name: c.name.clone() }
 }
 
+/// Whether a domain has to be dropped and created again: `ALTER DOMAIN` changes neither of these.
+fn other_base(old: &Domain, new: &Domain) -> bool {
+    old.base_type != new.base_type || old.collation != new.collation
+}
+
 fn diff_domains(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     for (name, d) in &b.domains {
         match a.domains.get(name) {
             None => create_domain(d, changes),
-            Some(old) if old.base_type != d.base_type || old.collation != d.collation => {
+            Some(old) if other_base(old, d) => {
                 let used_by = kept_users(a, b, name);
                 if used_by.is_empty() {
                     changes.push(Change::DropDomain(old.clone()));

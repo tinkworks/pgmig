@@ -1720,7 +1720,8 @@ pub fn diff_with_casts(a: &Model, b: &Model, conn: &mut Conn) -> Vec<Change> {
 /// `pg_cast`, binary coercion, I/O conversion to string types, arrays and domains), so pgmig keeps no
 /// table of them. A temporary enum or composite type stands in for one `conn` does not have.
 ///
-/// Only the server saying that there is no cast (42846) answers [`Cast::None`]. An old type `conn`
+/// Only the server saying that there is no cast (42846) answers [`Cast::None`], except pgmem about a type
+/// of an extension ([`pgmem_lacks_casts`]): that answers [`Cast::Explicit`]. An old type `conn`
 /// does not have, in a schema it has (42704), answers [`Cast::Explicit`]: a cast may exist where the
 /// plan runs. When the probe cannot start for any other reason (no `TEMP` privilege, a read-only
 /// transaction, or 3F000: the old type's schema is not there either, as when a filter leaves it out),
@@ -1741,7 +1742,7 @@ pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
     let cast = match conn.batch(&format!("BEGIN; {stand_in} CREATE TEMPORARY TABLE pgmig_cast_probe (c {from}); SAVEPOINT pgmig_cast")) {
         Ok(()) if conn.batch(&format!("ALTER TABLE pg_temp.pgmig_cast_probe ALTER COLUMN c TYPE {to}")).is_ok() => Cast::Assignment,
         Ok(()) => match conn.batch(&format!("ROLLBACK TO SAVEPOINT pgmig_cast; SELECT c::{to} FROM pg_temp.pgmig_cast_probe")) {
-            Err(e) if e.code.as_deref() == Some("42846") => Cast::None,
+            Err(e) if e.code.as_deref() == Some("42846") && !pgmem_lacks_casts(conn, to) => Cast::None,
             _ => Cast::Explicit,
         },
         Err(e) if matches!(e.code.as_deref(), Some("42704")) => Cast::Explicit,
@@ -1750,6 +1751,25 @@ pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
     // Also ends the transaction a failed statement left open.
     let _ = conn.batch("ROLLBACK");
     cast
+}
+
+/// Whether `conn` is pgmem and the cast it just denied, in [`cast_between`]'s transaction, is from or to an
+/// extension's type, or an array or domain of one. pgmem lacks most casts of `citext` and `hstore` that Postgres
+/// has, and has no `pg_cast` rows for them (tinkworks/pgmem#543), so its answer does not say that Postgres has none.
+///
+/// pgmem does not record in `pg_depend` which types are an extension's (tinkworks/pgmem#342): they are its
+/// only base types outside `pg_catalog`.
+fn pgmem_lacks_casts(conn: &mut Conn, to: &str) -> bool {
+    let add_new_type = format!("ROLLBACK TO SAVEPOINT pgmig_cast; ALTER TABLE pg_temp.pgmig_cast_probe ADD COLUMN new_type {to}");
+    let of_extension = "WITH RECURSIVE types (oid) AS (
+            SELECT atttypid FROM pg_attribute WHERE attrelid = 'pg_temp.pgmig_cast_probe'::regclass AND attnum > 0
+            UNION
+            SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END FROM types JOIN pg_type t ON t.oid = types.oid
+            WHERE t.typtype = 'd' OR t.typelem <> 0
+        )
+        SELECT 1 FROM types JOIN pg_type t ON t.oid = types.oid JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE t.typtype = 'b' AND t.typelem = 0 AND n.nspname <> 'pg_catalog' AND version() LIKE '%(pgmem)%'";
+    conn.batch(&add_new_type).is_ok() && conn.query(of_extension).is_ok_and(|rows| !rows.is_empty())
 }
 
 /// `schema inspect`: SQL that recreates the objects `opts` manages in a new database.
