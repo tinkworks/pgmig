@@ -113,6 +113,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#342](https://github.com/tinkworks/pgmem/issues/342) No `pg_depend` rows for the members of an extension | M1: column type changes (`pgmem_lacks_casts` in `crates/pgmig/src/lib.rs`) |
 | [tinkworks/pgmem#543](https://github.com/tinkworks/pgmem/issues/543) `citext` and `hstore` lack most of their casts | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (test in `casts.rs`) |
 | [tinkworks/pgmem#544](https://github.com/tinkworks/pgmem/issues/544) User-defined casts to a domain and between arrays | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (tests in `casts.rs`) |
+| [tinkworks/pgmem#547](https://github.com/tinkworks/pgmem/issues/547) Reading and converting an array of a domain over an array | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (test in `casts.rs`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
 [#204](https://github.com/tinkworks/pgmig/issues/204)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and

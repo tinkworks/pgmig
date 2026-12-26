@@ -231,6 +231,27 @@ fn a_change_from_a_domain_whose_base_type_changes_asks_about_the_old_base_type()
         conn.batch(&sql).unwrap_or_else(|e| panic!("{base} {column} -> {new_column}: {e}\n{sql}"));
         assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{sql}");
     }
+    // An array of a domain over an array: no other type has its casts, and the server knows another type by its name.
+    let d2 = "CREATE DOMAIN d2 AS integer[];";
+    // pgmem reads and converts only an empty one (tinkworks/pgmem#547).
+    let value = if postgres_dsn().is_some() { "{\"{1}\"}" } else { "{}" };
+    for (domains, column, new_d) in [
+        ("CREATE DOMAIN d AS integer[];", "d[]", "CREATE DOMAIN d AS bytea;"),
+        ("CREATE DOMAIN d AS integer[];", "d[]", "CREATE TYPE d AS ENUM ('a');"),
+        ("CREATE DOMAIN d AS integer[]; CREATE DOMAIN over AS d[];", "over", "CREATE DOMAIN d AS bytea;"),
+    ] {
+        let from = format!("{domains} {d2} CREATE TABLE t (c {column});");
+        let sql = plan(&from, &format!("{new_d} {d2} CREATE TABLE t (c d2[]);")).unwrap_or_else(|e| panic!("{column} -> {new_d}: {e:?}"));
+        assert!(sql.contains("USING c::public.d2[]"), "{sql}");
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{column} -> {new_d}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]], "{sql}");
+    }
+    // Its assignment cast to a string type stays one, so a value too long is not cut.
+    let sql = plan(&state("integer[]", "d[]"), &state("bytea", "varchar(3)")).expect("planned");
+    assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{sql}");
     // The new base type would convert, the old one does not.
     let reasons = plan(&state("bigint", "d"), &state("text", "timestamptz")).expect_err("bigint -> timestamptz is refused");
     assert!(reasons[0].contains("cannot change from public.d to timestamp with time zone"), "{reasons:?}");

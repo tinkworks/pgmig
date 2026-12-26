@@ -1223,10 +1223,11 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
     for change in &mut changes {
         let Change::AlterColumnType { table, column: name, type_name, using, no_cast_from, .. } = change else { continue };
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
-        let (from, gone) = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
+        let AskedType { from, gone, another } = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
         let (old_type, new_type) = ((a, &*old.type_name, old.type_ref.as_ref()), (b, &*new.type_name, new.type_ref.as_ref()));
         let answer = match cast(&from, type_name) {
-            Cast::None if has_user_cast(old_type, new_type) => Cast::Explicit,
+            // The server denied a cast from another type: there may be one from the old type.
+            Cast::None if another || has_user_cast(old_type, new_type) => Cast::Explicit,
             answer => answer,
         };
         match answer {
@@ -1280,27 +1281,45 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
     changes
 }
 
-/// What to ask a server holding `b` about a column of `a` of type `type_name`, and whether the plan drops
-/// that type: `b` lacks it, or has another domain of its name ([`other_base`]). A domain that goes has the
-/// casts of its base type.
-fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> (CastFrom, bool) {
+/// What [`cast_from`] says about a column's old type.
+struct AskedType {
+    /// The type to ask a server holding the desired state about.
+    from: CastFrom,
+    /// Whether the plan drops the old type.
+    gone: bool,
+    /// Whether the server may know another type by the name in `from`, so that its [`Cast::None`] says nothing
+    /// about the old one. Its [`Cast::Assignment`] still stands: at worst the plan has no `USING` and fails when
+    /// applied, where an explicit cast could cut values.
+    another: bool,
+}
+
+/// What to ask a server holding `b` about a column of `a` of type `type_name`. The plan drops that type when
+/// `b` lacks it, or has another domain of its name ([`other_base`]). A domain that goes has the casts of its
+/// base type.
+fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> AskedType {
     let array = type_name.ends_with("[]");
+    let gone_type = |from| AskedType { from, gone: true, another: false };
     let named = || CastFrom::Type(type_name.to_owned());
-    let Some(name) = type_ref else { return (named(), false) };
+    let kept = || AskedType { from: named(), gone: false, another: false };
+    let Some(name) = type_ref else { return kept() };
     if a.enums.contains_key(name) && !b.enums.contains_key(name) {
-        return (CastFrom::GoneEnum { array }, true);
+        return gone_type(CastFrom::GoneEnum { array });
     }
     if a.composites.contains_key(name) && !b.composites.contains_key(name) {
-        return (CastFrom::GoneComposite { array }, true);
+        return gone_type(CastFrom::GoneComposite { array });
     }
     match a.domains.get(name) {
-        Some(d) if b.domains.get(name).is_none_or(|new| other_base(d, new)) => match (array, d.base_type.ends_with("[]")) {
-            // An array of a domain over an array: no other type has its casts.
-            (true, true) => (named(), true),
-            (true, false) => (cast_from(a, b, &format!("{}[]", d.base_type), d.base_ref.as_ref()).0, true),
-            (false, _) => (cast_from(a, b, &d.base_type, d.base_ref.as_ref()).0, true),
-        },
-        _ => (named(), false),
+        Some(d) if b.domains.get(name).is_none_or(|new| other_base(d, new)) => {
+            let of_base = |base: &str| AskedType { gone: true, ..cast_from(a, b, base, d.base_ref.as_ref()) };
+            match (array, d.base_type.ends_with("[]")) {
+                // An array of a domain over an array: no other type has its casts, and `b` may have another
+                // type of the domain's name.
+                (true, true) => AskedType { from: named(), gone: true, another: true },
+                (true, false) => of_base(&format!("{}[]", d.base_type)),
+                (false, _) => of_base(&d.base_type),
+            }
+        }
+        _ => kept(),
     }
 }
 
