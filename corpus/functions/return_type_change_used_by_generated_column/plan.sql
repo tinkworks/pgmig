@@ -12,9 +12,10 @@ CREATE FUNCTION public.f(x integer)
 AS $function$SELECT x + 1$function$;
 ALTER TABLE public.t ADD COLUMN g integer GENERATED ALWAYS AS (public.f(n)) STORED NOT NULL;
 CREATE INDEX t_g_idx ON public.t USING btree (g, n);
-CREATE VIEW public.v AS SELECT id,
-    g
-   FROM public.t;
+CREATE VIEW public.v AS SELECT t.id,
+    t.g
+   FROM public.t,
+    public.one;
 ALTER TABLE public.t ADD CONSTRAINT t_g_check CHECK ((g > 0));
 ALTER TABLE public.t ADD CONSTRAINT t_g_key UNIQUE (g);
 ALTER TABLE public.r ADD CONSTRAINT r_g_fkey FOREIGN KEY (g) REFERENCES public.t(g);
