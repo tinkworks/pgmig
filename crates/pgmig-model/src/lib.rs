@@ -906,6 +906,15 @@ impl Domain {
         self.constraints.iter().find(|c| c.name == name)
     }
 
+    /// The names its constraints have, or are given when it is made: no `NOT NULL` of a table in the schema is
+    /// given one of them. Postgres 17 and later name a domain's `NOT NULL` too, `<domain>_not_null`.
+    pub fn constraint_names(&self) -> impl Iterator<Item = String> {
+        const SUFFIX: &str = "_not_null";
+        let name = &self.name.name;
+        let not_null = self.not_null.then(|| format!("{}{SUFFIX}", &name[..name.floor_char_boundary(63 - SUFFIX.len())]));
+        self.constraints.iter().map(|c| c.name.clone()).chain(not_null)
+    }
+
     /// The base type as `CREATE DOMAIN ... AS` writes it: [`Domain::base_type`] and its `COLLATE`.
     pub fn base_type_clause(&self) -> String {
         match &self.collation {

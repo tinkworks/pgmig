@@ -309,8 +309,9 @@ different names. When another constraint in the schema already has the name that
 server picks another one: the name is then a difference of its own, which the next diff plans (and `--verify`
 reports).
 
-`migrate baseline` of a Postgres 18 database writes the names that its partitions have and a new one would not give
-them (`CREATE TABLE c PARTITION OF p (id CONSTRAINT c_id_not_null NOT NULL) ...`). Replay such a directory with pgmem
+`migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
+that was written or left by a rename, one that another constraint in the schema has too, and those its partitions
+have (`CREATE TABLE c PARTITION OF p (id CONSTRAINT c_id_not_null NOT NULL) ...`). Replay such a directory with pgmem
 or a Postgres 18 shadow: an older server runs it, but has no names to compare.
 
 What else differs between the renamed object and its desired state is planned as usual, after the

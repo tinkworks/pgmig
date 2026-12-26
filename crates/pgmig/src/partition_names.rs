@@ -1,5 +1,5 @@
-//! The names of partitions' `NOT NULL` constraints: those the diff from a new database leaves out
-//! ([`name_partitions`]), and those pgmem does not change in a shadow database ([`run_in_shadow`]).
+//! The names of `NOT NULL` constraints: those the diff from a new database leaves out ([`name_new`]), and the
+//! partitions' that pgmem does not change in a shadow database ([`run_in_shadow`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,30 +23,51 @@ struct Copy {
     parents_name: String,
 }
 
-/// The table that a constraint is on, and the column of a `NOT NULL`.
-type Holder<'a> = (&'a QualName, Option<String>);
+/// The table that a constraint is on (`None` for a domain's), and the column of a `NOT NULL`.
+type Holder<'a> = (Option<&'a QualName>, Option<String>);
+
+/// Which names [`name_new`] writes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Write {
+    /// All of them, for statements that nobody reads: none is left to what the server picks.
+    All,
+    /// Those the server might not give by itself.
+    Needed,
+}
 
 /// Completes `changes`, the diff from a new database (one said not to name them, so that the diff does not) to `m`,
-/// so that partitions have the names of `m`. Without it a partition has its parent's names, but may have been
-/// attached with others ([`pgmig_model::Inherited::not_null`]), and the server's for `NOT NULL`s of its own, as
-/// `SET NOT NULL` writes none. Only for a server that names them.
+/// so that every `NOT NULL` constraint has the name it has in `m`. Without it a table's gets another one when a
+/// constraint of the schema has the server's first choice already, which the model does not say. A partition has its
+/// parent's names, but may have been attached with others ([`pgmig_model::Inherited::not_null`]), and the server's
+/// for `NOT NULL`s of its own, as `SET NOT NULL` writes none. Only for a server that names them.
 ///
 /// `CREATE TABLE ... PARTITION OF` writes them all. Later is too late: a key it writes makes the constraints it
 /// needs, which cannot be made again while it is there, and those the parent has too cannot be renamed.
-pub(crate) fn name_partitions(m: &Model, changes: &mut Vec<Change>) {
-    let mut held: BTreeMap<(&str, String), Vec<Holder>> = BTreeMap::new();
-    for t in m.tables.values() {
-        let constraints = t.constraints.iter().chain(&t.inherited.constraints).map(|c| (c.name.clone(), None));
-        let columns = m.table_columns(&t.name).unwrap_or_default().into_iter();
-        let not_null = columns.filter_map(|c| Some((m.not_null_constraint(&t.name, &c.name)?, Some(c.name))));
-        for (name, column) in constraints.chain(not_null) {
-            held.entry((&t.name.schema, name)).or_default().push((&t.name, column));
-        }
-    }
+pub(crate) fn name_new(m: &Model, changes: &mut Vec<Change>, write: Write) {
+    let held = held_names(m);
+    // The name to write for a column of `table`; `None` for the server's.
+    let to_write = |table: &QualName, column: &str, name: String| {
+        // The server picks another name when a constraint of the schema has its first choice. The partitions of
+        // this table, which are made after it, have this constraint too.
+        let is_same = |(holder, of): &Holder| {
+            of.as_deref() == Some(column) && holder.is_some_and(|t| t == table || m.partition_ancestors(t).iter().any(|a| a.name == *table))
+        };
+        let is_given = write == Write::Needed
+            && name == default_not_null_name(&table.name, column)
+            && held.get(&(table.schema.as_str(), name.clone())).is_none_or(|all| all.iter().all(is_same));
+        (!is_given).then_some(name)
+    };
     let mut written = BTreeSet::new();
     for change in changes.iter_mut() {
         let Change::CreateTable(t) = change else { continue };
-        let Some(p) = &t.partition_of else { continue };
+        let Some(p) = &t.partition_of else {
+            for c in &mut t.columns {
+                if let Some(name) = m.not_null_constraint(&t.name, &c.name) {
+                    c.not_null_name = to_write(&t.name, &c.name, name);
+                }
+            }
+            continue;
+        };
         for c in m.table_columns(&t.name).unwrap_or_default() {
             let Some(name) = m.not_null_constraint(&t.name, &c.name) else { continue };
             // The parent's, unless a key of the partition's own would give it another.
@@ -54,18 +75,39 @@ pub(crate) fn name_partitions(m: &Model, changes: &mut Vec<Change>) {
             if !in_key && m.not_null_constraint(&p.parent, &c.name).as_ref() == Some(&name) {
                 continue;
             }
-            // The server picks another name when a constraint of the schema has its first choice. The partitions of
-            // this one, which are made after it, have this constraint too.
-            let is_same = |(table, column): &Holder| {
-                column.as_ref() == Some(&c.name) && (**table == t.name || m.partition_ancestors(table).iter().any(|a| a.name == t.name))
-            };
-            let is_given = name == default_not_null_name(&t.name.name, &c.name)
-                && held.get(&(t.name.schema.as_str(), name.clone())).is_none_or(|all| all.iter().all(is_same));
             written.insert((t.name.clone(), c.name.clone()));
-            t.columns.push(Column { not_null_name: (!is_given).then_some(name), ..c });
+            // Only the name and `NOT NULL` are written here, so the table waits for nothing else of the column's.
+            t.columns.push(Column {
+                not_null_name: to_write(&t.name, &c.name, name),
+                default: None,
+                default_sequences: Vec::new(),
+                default_functions: Vec::new(),
+                identity: None,
+                generated: None,
+                ..c
+            });
         }
     }
     changes.retain(|c| !matches!(c, Change::SetNotNull { table, column, .. } if written.contains(&(table.clone(), column.clone()))));
+}
+
+/// What has each constraint name of `m`, by schema.
+fn held_names(m: &Model) -> BTreeMap<(&str, String), Vec<Holder<'_>>> {
+    let mut held: BTreeMap<(&str, String), Vec<Holder>> = BTreeMap::new();
+    for d in m.domains.values() {
+        for name in d.constraint_names() {
+            held.entry((&d.name.schema, name)).or_default().push((None, None));
+        }
+    }
+    for t in m.tables.values() {
+        let constraints = t.constraints.iter().chain(&t.inherited.constraints).map(|c| (c.name.clone(), None));
+        let columns = m.table_columns(&t.name).unwrap_or_default().into_iter();
+        let not_null = columns.filter_map(|c| Some((m.not_null_constraint(&t.name, &c.name)?, Some(c.name))));
+        for (name, column) in constraints.chain(not_null) {
+            held.entry((&t.name.schema, name)).or_default().push((Some(&t.name), column));
+        }
+    }
+    held
 }
 
 /// Whether the server names `NOT NULL` constraints ([`Model::names_not_null`]).

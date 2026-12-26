@@ -17,17 +17,18 @@ pub fn temporary_not_null_name(column: &str) -> String {
 type Names = BTreeMap<String, Option<String>>;
 
 /// Adds the renames to `changes`, the rest of the diff of `a` and `b`, and writes out the names of new
-/// columns' constraints that the server would not give because something in `a` has them. `prepared` is
+/// columns' constraints that the server might not give because something in `a` or `b` has them. `prepared` is
 /// `a` and `b` with the tables that are attached or detached as they are while they stand alone.
 pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Vec<Change>) {
     if !a.names_not_null || !b.names_not_null {
         return;
     }
     let (taken, written) = (constraint_names(a), written_names(b));
-    let is_taken = |table: &QualName, name: &str| taken.contains(&(table.schema.clone(), name.to_owned()));
-    // What `SET NOT NULL` finds: the plan may have made other constraints by then.
-    let is_taken_by_then =
-        |table: &QualName, name: &str| is_taken(table, name) || written.contains(&(table.schema.clone(), name.to_owned()));
+    // The plan may have made other constraints by the time it gets to the table.
+    let is_taken = |table: &QualName, name: &str| {
+        let name = (table.schema.clone(), name.to_owned());
+        taken.contains(&name) || written.contains(&name)
+    };
     for change in changes.iter_mut() {
         let (table, columns) = match change {
             Change::CreateTable(t) => (t.name.clone(), t.columns.as_mut_slice()),
@@ -40,15 +41,15 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
     }
     for table in b.tables.keys() {
         let Some((old, new)) = compared(a, b, prepared, table) else { continue };
-        for (column, from, to) in table_renames(a, b, table, &old, &new, &|name| is_taken_by_then(table, name)) {
+        for (column, from, to) in table_renames(a, b, table, &old, &new, &|name| is_taken(table, name)) {
             changes.push(Change::RenameNotNull { table: table.clone(), column, from, to });
         }
     }
 }
 
-/// Every name a table's constraint has in `m`, by schema: the server gives no `NOT NULL` one of them.
+/// Every name a constraint has in `m`, by schema: the server gives no `NOT NULL` one of them.
 fn constraint_names(m: &Model) -> BTreeSet<(String, String)> {
-    let mut out = BTreeSet::new();
+    let mut out = domain_names(m);
     for t in m.tables.values() {
         let schema = &t.name.schema;
         out.extend(t.constraints.iter().chain(&t.inherited.constraints).map(|c| (schema.clone(), c.name.clone())));
@@ -63,7 +64,11 @@ fn written_names(m: &Model) -> BTreeSet<(String, String)> {
         let not_null = t.columns.iter().filter_map(|c| c.not_null_name.clone());
         t.constraints.iter().map(|c| c.name.clone()).chain(not_null).map(|name| (t.name.schema.clone(), name)).collect::<Vec<_>>()
     };
-    m.tables.values().flat_map(names).collect()
+    m.tables.values().flat_map(names).chain(domain_names(m)).collect()
+}
+
+fn domain_names(m: &Model) -> BTreeSet<(String, String)> {
+    m.domains.values().flat_map(|d| d.constraint_names().map(|name| (d.name.schema.clone(), name))).collect()
 }
 
 /// The columns of `t` in `m`, with the names as the database has them.

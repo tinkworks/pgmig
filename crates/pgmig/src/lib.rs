@@ -1460,7 +1460,7 @@ fn migrate_baseline_at(dir: &Path, name: &str, target: &str, opts: &Options, now
     let mut changes = diff(&opts.managed(&Model::empty_database()), &model);
     // The file does not run on this database, so a later migration finds the names that are here.
     if model.names_not_null {
-        partition_names::name_partitions(&model, &mut changes);
+        partition_names::name_new(&model, &mut changes, partition_names::Write::Needed);
     }
     let plan = plan_with(&changes, &PlanOptions::default())?;
     write_migration(dir, lock, existing, &description, plan.to_sql(), now)

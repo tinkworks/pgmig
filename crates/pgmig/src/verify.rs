@@ -205,14 +205,14 @@ fn copy(current: Current, shadow: &ShadowSpec) -> Result<Shadow> {
     }
 }
 
-/// Make the empty shadow hold `from`: the plan from a new database, and the names its partitions'
-/// `NOT NULL` constraints have there, on a server that names them.
+/// Make the empty shadow hold `from`: the plan from a new database, with every name its
+/// `NOT NULL` constraints have there written out, on a server that names them.
 pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
     let setup = |statement: &str, source| Error::VerifySetup { statement: statement.to_owned(), source };
     let named = from.names_not_null && partition_names::names_not_null(conn)?;
     let mut changes = diff(&Model::empty_database(), from);
     if named {
-        partition_names::name_partitions(from, &mut changes);
+        partition_names::name_new(from, &mut changes, partition_names::Write::All);
     }
     let plan = plan_with(&changes, &PlanOptions::default())?;
     for unit in plan_units(&plan) {

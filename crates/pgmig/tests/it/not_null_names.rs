@@ -412,6 +412,80 @@ fn a_partitions_own_key_keeps_its_not_null() {
     }
 }
 
+/// The server's name for a table's constraint that something else in the schema has too: the copy of the current
+/// state and a baseline make the other one first, and the server would then pick another name for the table's.
+#[test]
+fn a_name_that_two_constraints_have_is_kept_by_both() {
+    let states = [
+        // As left by a table that was renamed without its constraint, and its replacement.
+        "CREATE TABLE accounts (id int CONSTRAINT users_id_not_null NOT NULL);\n\
+         CREATE TABLE users (id int CONSTRAINT users_id_not_null NOT NULL);\n",
+        // The same with a partitioned table, whose constraint cannot be renamed.
+        "CREATE TABLE archived_events (id int CONSTRAINT events_id_not_null NOT NULL) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c (id int NOT NULL);\n\
+         ALTER TABLE archived_events ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n\
+         CREATE TABLE events (id int CONSTRAINT events_id_not_null NOT NULL) PARTITION BY RANGE (id);\n\
+         CREATE TABLE d PARTITION OF events FOR VALUES FROM (1) TO (10);\n",
+        // Another kind of constraint, and another column of the table.
+        "CREATE TABLE accounts (id int CONSTRAINT users_id_not_null CHECK (id > 0));\n\
+         CREATE TABLE users (a int CONSTRAINT users_b_not_null NOT NULL, b int, id int CONSTRAINT users_id_not_null NOT NULL);\n",
+        // A domain's, which Postgres names like a column's.
+        "CREATE TABLE users (id int NOT NULL, n int NOT NULL);\n\
+         CREATE DOMAIN users_id AS int NOT NULL;\n\
+         CREATE DOMAIN positive AS int CONSTRAINT users_n_not_null CHECK (VALUE > 0);\n",
+    ];
+    for (case, state) in states.into_iter().enumerate() {
+        let db = target(&format!("{state}CREATE TABLE posts (id int);"));
+        let here = pgmig::inspect(&mut db.connect()).expect("inspect");
+        let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-shared-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
+        let written = std::fs::read_to_string(&base.path).expect("read");
+        let (replay, _keep) = shadow();
+        let replayed = pgmig::load_model(&Source::Migrations(dir.clone()), &replay).unwrap_or_else(|e| panic!("{case}: {e}\n{written}"));
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+        assert_eq!(replayed, here, "{case}:\n{written}");
+        // The copy that hints and `--verify` use, and `--verify` without a hint.
+        for (posts, expected) in [
+            ("CREATE TABLE posts (id int, n int);", "ALTER TABLE public.posts ADD COLUMN n integer"),
+            ("-- pgmig:rename table public.posts notes\nCREATE TABLE notes (id int, n int);", "ALTER TABLE public.posts RENAME TO notes"),
+        ] {
+            let db = target(&format!("{state}CREATE TABLE posts (id int);"));
+            let (copy, _keep) = shadow();
+            let statements = save_and_apply(&db, &File::new(&format!("{state}{posts}\n")), &copy);
+            assert_eq!(statements[0], expected, "{case}");
+            assert!(!statements.iter().any(|s| s.contains("CONSTRAINT")), "{case}: {statements:?}");
+        }
+        // And the first plan into an empty database has them, but for `c`: a new partition has its parent's.
+        let empty = TestDb::new();
+        let (desired, _keep) = shadow();
+        save_and_apply(&empty, &File::new(&format!("{state}CREATE TABLE posts (id int);\n")), &desired);
+        assert_eq!(names(&empty, "%s"), names(&db, "%s"), "{case}");
+    }
+}
+
+/// A partition's default that calls a function of its row type: the function waits for the table, which must not
+/// wait for the function because it lists the column for its `NOT NULL`.
+#[test]
+fn a_partitions_default_does_not_hold_up_the_table() {
+    let state = "CREATE TABLE p (id int, w int) PARTITION BY RANGE (id);\n\
+                 CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n\
+                 ALTER TABLE c ALTER w SET NOT NULL;\n\
+                 CREATE FUNCTION pick(c) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';\n\
+                 ALTER TABLE c ALTER w SET DEFAULT pick(NULL::c);\n";
+    let db = target(&format!("{state}CREATE TABLE users (id int);"));
+    let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-default", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
+    let (replay, _keep) = shadow();
+    let replayed = pgmig::load_model(&Source::Migrations(dir.clone()), &replay).expect("replay");
+    std::fs::remove_dir_all(&dir).expect("remove dir");
+    assert_eq!(replayed, pgmig::inspect(&mut db.connect()).expect("inspect"));
+    let (copy, _keep) = shadow();
+    let to = File::new(&format!("{state}-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);\n"));
+    assert_eq!(save_and_apply(&db, &to, &copy), ["ALTER TABLE public.users RENAME TO accounts"]);
+}
+
 /// A partitioned table, tables under it and tables under those: each with its columns `NOT NULL` or not, under the
 /// server's name or a written one, and made as a partition or attached. Names are few, so that they collide.
 fn random_tree(seed: u64, keys: bool) -> String {
@@ -457,6 +531,10 @@ fn random_tree(seed: u64, keys: bool) -> String {
         if attached {
             sql += &format!("ALTER TABLE p ATTACH PARTITION {child} {bound};\n");
         }
+    }
+    // A table made before `p` in a plan, with the names that are the server's choice for `p`.
+    if seed % 3 != 0 {
+        sql += "CREATE TABLE a (a int CONSTRAINT p_a_not_null NOT NULL, b int CONSTRAINT p_b_not_null NOT NULL);\n";
     }
     if !keys {
         return sql;
