@@ -22,8 +22,12 @@
 //! `options.toml` sets the case's plan options; a missing file is the defaults, and an unknown key
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
 //! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
-//! and `matview_no_data` (booleans, default false). On pgmem, the failing cases must be exactly those in
-//! `corpus/pgmem_known_failures.txt`; on Postgres, every case must pass.
+//! and `matview_no_data` (booleans, default false). `min_version = 17` is for a plan that needs a statement
+//! of Postgres 17: on an older server the planner must refuse the case and name that version, unless the server
+//! already refuses `from.sql` as a feature it does not have (SQLSTATE 0A000).
+//!
+//! On pgmem, the failing cases must be exactly those in `corpus/pgmem_known_failures.txt`; on Postgres,
+//! every case must pass.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +39,7 @@ use pgmig::{
 };
 
 use crate::fmt::formatted;
-use crate::locks::check_corpus_plan;
+use crate::locks::{check_corpus_plan, major};
 use crate::support::{TestDb, backend_name, postgres_dsn, shadow};
 
 fn root() -> PathBuf {
@@ -68,7 +72,8 @@ fn read_opt(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
-/// The plan options of the case in `dir`: `options.toml`, or the defaults.
+/// The plan options of the case in `dir`: `options.toml`, or the defaults. `server_version` is the case's
+/// `min_version`.
 fn case_options(dir: &Path) -> Result<PlanOptions, String> {
     let text = read_opt(&dir.join("options.toml"));
     let table: toml::Table = text.parse().map_err(|e| format!("options.toml: {e}"))?;
@@ -81,6 +86,10 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
             ("not_valid_constraints", toml::Value::Boolean(b)) => opts.not_valid_constraints = *b,
             ("set_not_null_via_check", toml::Value::Boolean(b)) => opts.set_not_null_via_check = *b,
             ("matview_no_data", toml::Value::Boolean(b)) => opts.matview_no_data = *b,
+            ("min_version", v) => {
+                let major = v.as_integer().and_then(|n| u32::try_from(n).ok());
+                opts.server_version = Some(major.ok_or("options.toml: min_version: expected a Postgres major version")?);
+            }
             (
                 "concurrent_indexes" | "if_exists" | "cascade" | "not_valid_constraints" | "set_not_null_via_check" | "matview_no_data",
                 _,
@@ -90,7 +99,7 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
             _ => {
                 return Err(format!(
                     "options.toml: unknown key `{key}` (expected `concurrent_indexes`, `if_exists`, `cascade`, \
-                     `not_valid_constraints`, `set_not_null_via_check` or `matview_no_data`)"
+                     `not_valid_constraints`, `set_not_null_via_check`, `matview_no_data` or `min_version`)"
                 ));
             }
         }
@@ -102,9 +111,18 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
 fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<(), String> {
     let target = TestDb::new();
     let mut conn = target.connect();
+    let mut opts = case_options(dir)?;
+    let version = major(&mut conn);
+    let too_old_for = opts.server_version.replace(version).filter(|min| version < *min);
     let from = read_opt(&dir.join("from.sql"));
-    if !from.trim().is_empty() {
-        conn.batch(&from).map_err(|e| format!("loading from.sql into the target: {e}"))?;
+    if !from.trim().is_empty()
+        && let Err(e) = conn.batch(&from)
+    {
+        // Such a server cannot hold the schema, so there is no plan to refuse.
+        if too_old_for.is_some() && e.code.as_deref() == Some("0A000") {
+            return Ok(());
+        }
+        return Err(format!("loading from.sql into the target: {e}"));
     }
     let a = inspect(&mut conn).map_err(|e| format!("inspecting the target: {e}"))?;
 
@@ -122,7 +140,12 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
     changes.extend(rows);
-    let opts = case_options(dir)?;
+    if let Some(min_version) = too_old_for {
+        return match plan_with(&changes, &opts) {
+            Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(()),
+            other => Err(format!("Postgres {version} is older than min_version, but the plan is not refused for it: {other:?}")),
+        };
+    }
     let planned = plan_with(&changes, &opts).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
@@ -365,10 +388,11 @@ mod tests {
             (
                 "concurent_indexes = true\n",
                 Err(
-                    "options.toml: unknown key `concurent_indexes` (expected `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check` or `matview_no_data`)",
+                    "options.toml: unknown key `concurent_indexes` (expected `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`, `matview_no_data` or `min_version`)",
                 ),
             ),
             ("if_exists = 1\n", Err("options.toml: if_exists: expected a boolean")),
+            ("min_version = \"17\"\n", Err("options.toml: min_version: expected a Postgres major version")),
             ("cascade = \"yes\"\n", Err("options.toml: cascade: expected a boolean")),
         ] {
             fs::write(dir.join("options.toml"), text).expect("write");

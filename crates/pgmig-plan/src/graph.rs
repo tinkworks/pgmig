@@ -98,6 +98,11 @@ pub enum Object {
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
     Defaults(QualName),
+    /// A column of a partitioned table, by the column's name alone (a partition does not say which tables
+    /// its parent is a partition of): settled by the steps that add it or change its type or expression,
+    /// and waited for by a new partition whose own generated expression is, or uses, that column. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    InheritedColumn(String),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

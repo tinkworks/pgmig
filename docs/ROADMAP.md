@@ -99,7 +99,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#393](https://github.com/tinkworks/pgmem/issues/393) Transition tables of triggers | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
 | [tinkworks/pgmem#394](https://github.com/tinkworks/pgmem/issues/394) Constraint triggers | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
 | [tinkworks/pgmem#395](https://github.com/tinkworks/pgmem/issues/395) Dependencies of a trigger's `WHEN` | M3: triggers, [#43](https://github.com/tinkworks/pgmig/issues/43) and [#45](https://github.com/tinkworks/pgmig/issues/45) |
-| [tinkworks/pgmem#413](https://github.com/tinkworks/pgmem/issues/413) Printed definitions that differ from Postgres | M3: views (known failure `views/view_with_join`) |
+| [tinkworks/pgmem#413](https://github.com/tinkworks/pgmem/issues/413) Printed definitions that differ from Postgres | M3: views (known failure `views/view_with_join`), generated columns (known failure `columns/generated_expression_function`) |
 | [tinkworks/pgmem#464](https://github.com/tinkworks/pgmem/issues/464) Views lose the `numeric(p,s)` and `varchar(n)` of what they read | M3: views (test in `same_views.rs`) |
 | [tinkworks/pgmem#477](https://github.com/tinkworks/pgmem/issues/477) A sequence owned by an identity column is recorded as the identity's own | M3: generated pairs, [#226](https://github.com/tinkworks/pgmig/issues/226) (known failure `sequences/identity_to_serial_used_by_view`) |
 | [tinkworks/pgmem#482](https://github.com/tinkworks/pgmem/issues/482) View definitions lose clauses | M3: views (known failure `enums/remove_value_used_by_view_as_array`) |
@@ -111,6 +111,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#527](https://github.com/tinkworks/pgmem/issues/527) Dependencies on functions of an exclusion constraint's index | M3: functions (known failure `functions/return_type_change_used_by_exclusion`) |
 | [tinkworks/pgmem#536](https://github.com/tinkworks/pgmem/issues/536) Dependencies on functions of a domain's default | M3: functions (known failure `functions/return_type_change_used_by_domain`) |
 | [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |
+| [tinkworks/pgmem#540](https://github.com/tinkworks/pgmem/issues/540) `SET EXPRESSION` and `DROP EXPRESSION` do not reach partitions | M3: generated columns, [#247](https://github.com/tinkworks/pgmig/issues/247) (known failures `partitions/generated_expression`, `partitions/generated_to_plain` and `functions/return_type_change_with_own_expressions`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
 [#204](https://github.com/tinkworks/pgmig/issues/204), and known failures of tables that do, [#246](https://github.com/tinkworks/pgmig/issues/246)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and

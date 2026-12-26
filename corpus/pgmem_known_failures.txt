@@ -17,3 +17,8 @@ functions/return_type_change_used_by_partitions  # tinkworks/pgmem#282
 functions/return_type_change_used_by_table  # tinkworks/pgmem#282
 functions/return_type_change_with_rebound_partition  # tinkworks/pgmem#282
 functions/recreated_enum_argument_used_by_table  # tinkworks/pgmem#282
+functions/return_type_change_with_new_expression  # tinkworks/pgmem#282
+functions/return_type_change_with_own_expressions  # tinkworks/pgmem#282 tinkworks/pgmem#540
+columns/generated_expression_function  # tinkworks/pgmem#413
+partitions/generated_expression  # tinkworks/pgmem#540
+partitions/generated_to_plain  # tinkworks/pgmem#540

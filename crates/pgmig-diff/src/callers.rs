@@ -30,9 +30,11 @@ impl Dropped {
         functions.iter().any(|f| self.routines.contains(f))
     }
 
-    /// Whether a generated column that stays as it is must be dropped and added again.
+    /// Whether a generated column must be dropped and added again: it stays as it is, or its new expression calls
+    /// one of these too, so it could be set neither before the function goes nor after.
     pub(crate) fn remakes(&self, old: &Column, new: &Column) -> bool {
-        old.generated.is_some() && old.generated == new.generated && self.calls(&old.default_functions)
+        let (Some(from), Some(to)) = (&old.generated, &new.generated) else { return false };
+        self.calls(&old.default_functions) && (from == to || (from.kind == to.kind && self.calls(&new.default_functions)))
     }
 
     /// Takes what calls one of these, or uses a generated column that does, out of `a`, and returns the changes
