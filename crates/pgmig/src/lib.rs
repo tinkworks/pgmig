@@ -590,8 +590,8 @@ impl ShadowSpec {
 /// What pgmig manages, how it prints names, and which changes it never plans. Serialized as
 /// `{"filter": {...}, "schema": ..., "revisions_schema": ..., "skip": [...], "concurrent_indexes":
 /// ..., "if_exists": ..., "cascade": ..., "not_valid_constraints": ..., "set_not_null_via_check":
-/// ...}`; each may be left out, `revisions_schema` is left out when it is the default, `skip` when
-/// it is empty and the booleans when they are false.
+/// ..., "rename_not_null": ...}`; each may be left out, `revisions_schema` is left out when it is the
+/// default, `skip` when it is empty and the booleans when they are false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
@@ -640,6 +640,13 @@ pub struct Options {
     /// the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub set_not_null_via_check: bool,
+    /// `migrate diff` plans the renames of `NOT NULL` constraints (`rename_not_null`) too. It names
+    /// them as the replay does, and a database that was upgraded to Postgres 18, or restored from a
+    /// dump of an older server, has others: there such a rename fails. Only for databases that ran
+    /// every migration on Postgres 18 or later. Commands that plan from a database read the names
+    /// there and always plan them. Left out of the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rename_not_null: bool,
 }
 
 impl Default for Options {
@@ -654,6 +661,7 @@ impl Default for Options {
             cascade: false,
             not_valid_constraints: false,
             set_not_null_via_check: false,
+            rename_not_null: false,
         }
     }
 }
@@ -1212,7 +1220,8 @@ fn migrate_diff_at(
     // empty. Verification starts from a fork of the replayed state so it does not replay it again.
     let (current, a, rows, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
-        let full = inspect(sh.conn())?;
+        let mut full = inspect(sh.conn())?;
+        full.names_not_null &= opts.rename_not_null;
         let a = opts.managed(&full);
         let rows = to.current_rows(sh.conn(), &full)?;
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };

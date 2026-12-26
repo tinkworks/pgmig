@@ -109,7 +109,8 @@
 //! differs is changed with [`Change::RenameNotNull`]: one left behind by a renamed table or column, a written
 //! one, and after `SET NOT NULL` the server's. When another column's constraint still has the new name and
 //! goes, or the two trade names, one is given a temporary name first ([`temporary_not_null_name`]). With
-//! either server older than Postgres 18 the names are not compared.
+//! either server older than Postgres 18 the names are not compared; a column added with a name that another
+//! constraint of its table may have is then given the server's.
 //!
 //! A partition's `NOT NULL` that is its parent's too is the parent's to rename, under whatever name. Postgres
 //! renames a parent's together with its partitions', and refuses when one of them has it under another name

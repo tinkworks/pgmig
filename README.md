@@ -300,14 +300,18 @@ definition is already planned as `RENAME CONSTRAINT`; a schema cannot be renamed
 Postgres 18 names `NOT NULL` constraints after the table and column (`users_id_not_null`), and a rename leaves
 those names behind. When both the current state and the shadow database have such names, the plan ends with
 `ALTER TABLE public.accounts RENAME CONSTRAINT users_id_not_null TO accounts_id_not_null;`, as it does for any
-name that differs (`CONSTRAINT id_required NOT NULL`). `migrate diff` does not know the server its files will
-run on and pgmem has the names, so **if your databases are older than Postgres 18**, where that statement
-fails, use a Postgres shadow of their version or `--skip rename_not_null`. `schema diff` and `schema apply`
-ask the database. The names stay as they are where Postgres cannot rename them: on a partitioned table while a
-partition attached with a name of its own stays, and on tables that share a column through `INHERITS` under
-different names. When another constraint in the schema already has the name that `SET NOT NULL` would give, the
-server picks another one: the name is then a difference of its own, which the next diff plans (and `--verify`
-reports).
+name that differs (`CONSTRAINT id_required NOT NULL`). `schema diff`, `schema plan` and `schema apply` read the
+names in the database. `migrate diff` only knows those that replaying the migrations gives, and a database has
+others when it is older than Postgres 18, was upgraded to it (`pg_upgrade`), or was restored from an older
+server's dump: every table and partition then has the default names. The rename would fail there, so **`migrate
+diff` leaves these renames out unless you pass `--rename-not-null`**, which is for databases that ran every
+migration on Postgres 18 or later. Without it a new column whose written name another column's constraint may
+have gets the server's name. `drift check` does not compare the names with a migration directory's, and
+`migrate down` does not take a difference in them for drift. The names stay as they are where Postgres cannot
+rename them: on a partitioned table while a partition attached with a name of its own stays, and on tables that
+share a column through `INHERITS` under different names. When another constraint in the schema already has the
+name that `SET NOT NULL` would give, the server picks another one: the name is then a difference of its own,
+which the next diff plans (and `--verify` reports).
 
 `migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
 that was written or left by a rename, one that another constraint in the schema has too, and those its partitions

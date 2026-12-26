@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pgmig::api::{self, ApplySavedRequest, DiffRequest, SchemaPlanRequest};
-use pgmig::{ChangeKind, Options, ShadowSpec, Source};
+use pgmig::{ApplyOptions, ChangeKind, DownOptions, DownTarget, Expected, Options, ShadowSpec, Source};
 
 use crate::support::{TestDb, postgres_dsn};
 
@@ -48,6 +48,11 @@ fn target(sql: &str) -> TestDb {
     let db = TestDb::new();
     db.connect().batch(sql).expect("load target");
     db
+}
+
+/// `migrate diff` with the renames, for databases that ran every migration on Postgres 18.
+fn renaming() -> Options {
+    Options { rename_not_null: true, ..Options::default() }
 }
 
 /// Whether the server of `db` names the constraints, and their names on the tables like `tables`.
@@ -248,8 +253,7 @@ fn a_migration_after_a_parents_rename_uses_the_partitions_new_names() {
     let mut written = Vec::new();
     for (i, (sql, expected)) in steps.iter().enumerate() {
         let to = File::new(sql);
-        let res =
-            pgmig::migrate_diff(&dir, &format!("step{i}"), &to.source(), &ShadowSpec::Pgmem, &Options::default()).expect("migrate diff");
+        let res = pgmig::migrate_diff(&dir, &format!("step{i}"), &to.source(), &ShadowSpec::Pgmem, &renaming()).expect("migrate diff");
         assert!(res.sql.contains(expected), "step {i}: {}", res.sql);
         written.push(res.sql);
     }
@@ -260,6 +264,128 @@ fn a_migration_after_a_parents_rename_uses_the_partitions_new_names() {
         written.iter().for_each(|sql| db.connect().batch(sql).expect(sql));
         assert_eq!(names(&db, "g").1, ["c_id_not_null"]);
     }
+}
+
+/// A migration directory, removed on drop.
+struct Migrations(PathBuf);
+
+impl Migrations {
+    fn new(files: &[(&str, &str)]) -> Migrations {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("pgmig-not-null-names-it-{}-migrations-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = Migrations(std::env::temp_dir().join(name));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("create dir");
+        for (name, sql) in files {
+            std::fs::write(dir.0.join(name), sql).expect("write migration");
+        }
+        pgmig::migrate_hash(&dir.0).expect("hash");
+        dir
+    }
+
+    fn apply(&self, db: &TestDb) {
+        pgmig::migrate_apply(&db.conninfo, &self.0, &ApplyOptions::default()).expect("migrate apply");
+    }
+}
+
+impl Drop for Migrations {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Migrations that leave names a new database would not give: `users_id_not_null` on `accounts`, and that of `p`
+/// on its partition.
+const HISTORY: [(&str, &str); 2] = [
+    (
+        "1_first.sql",
+        "CREATE TABLE users (id int NOT NULL);\nCREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\n\
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n",
+    ),
+    ("2_second.sql", "ALTER TABLE users RENAME TO accounts;\n"),
+];
+
+/// Gives a database [`HISTORY`] ran on the names it has when that was before Postgres 18 and it was upgraded since:
+/// `pg_upgrade` and a restored dump make every table by itself, with the default names, and attach the partitions.
+fn upgraded(db: &TestDb) {
+    if names(db, "%").0 {
+        db.connect()
+            .batch(
+                "ALTER TABLE accounts RENAME CONSTRAINT users_id_not_null TO accounts_id_not_null;\n\
+                 ALTER TABLE p DETACH PARTITION c;\nALTER TABLE c RENAME CONSTRAINT p_id_not_null TO c_id_not_null;\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);",
+            )
+            .expect("upgrade");
+        assert_eq!(names(db, "c").1, ["c_id_not_null"]);
+    }
+}
+
+/// What `migrate diff` writes runs on a database that was upgraded to Postgres 18 and on one that ran every
+/// migration there, whose names differ: it renames none unless it is told to.
+#[test]
+fn a_migration_runs_on_an_upgraded_database() {
+    let accounts = "CREATE TABLE accounts (id int NOT NULL);\n";
+    let p = "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\n";
+    let c = "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n";
+    // Names the constraint of `id` has in one of the databases, for a new column.
+    let held = "CREATE TABLE accounts (id int CONSTRAINT id_required NOT NULL, a int CONSTRAINT users_id_not_null NOT NULL, \
+                b int CONSTRAINT accounts_id_not_null NOT NULL, n int CONSTRAINT n_required NOT NULL);\n";
+    let held_by_partition = p.replace("NOT NULL)", "NOT NULL, a int CONSTRAINT c_id_not_null NOT NULL)");
+    for (name, desired, plan) in [
+        ("detach", format!("{accounts}{p}CREATE TABLE c (id int NOT NULL);\n"), &["ALTER TABLE public.p DETACH PARTITION public.c"][..]),
+        (
+            "hint",
+            format!("-- pgmig:rename table public.p q\n{accounts}{}{}", p.replace("TABLE p", "TABLE q"), c.replace("OF p", "OF q")),
+            &["ALTER TABLE public.p RENAME TO q"],
+        ),
+        ("written", format!("{}{p}{c}", accounts.replace("int", "int CONSTRAINT id_required")), &[]),
+        (
+            "added",
+            format!("{held}{p}{c}"),
+            &[
+                "ALTER TABLE public.accounts ADD COLUMN a integer NOT NULL",
+                "ALTER TABLE public.accounts ADD COLUMN b integer NOT NULL",
+                "ALTER TABLE public.accounts ADD COLUMN n integer CONSTRAINT n_required NOT NULL",
+            ],
+        ),
+        ("added to a parent", format!("{accounts}{held_by_partition}{c}"), &["ALTER TABLE public.p ADD COLUMN a integer NOT NULL"]),
+    ] {
+        let dir = Migrations::new(&HISTORY);
+        let dbs = [TestDb::new(), TestDb::new()];
+        dbs.iter().for_each(|db| dir.apply(db));
+        upgraded(&dbs[1]);
+        let (shadow, _keep) = shadow();
+        let to = File::new(&desired);
+        let res = pgmig::migrate_diff_with(&dir.0, "next", &to.source(), &shadow, &Options::default(), None, true)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // An older server has no names, so none is held or left out there.
+        if names(&dbs[0], "%").0 {
+            assert_eq!(res.plan.statements, plan, "{name}");
+        }
+        for db in &dbs {
+            pgmig::migrate_apply(&db.conninfo, &dir.0, &ApplyOptions::default()).unwrap_or_else(|e| panic!("{name}: {e}\n{}", res.sql));
+        }
+    }
+}
+
+/// An upgraded database is as its history says, whatever the names: `drift check` finds nothing, and `migrate
+/// down` is not refused. What the plan of the down renames is there.
+#[test]
+fn an_upgraded_database_has_not_drifted_from_its_history() {
+    let dir = Migrations::new(&HISTORY);
+    let db = TestDb::new();
+    dir.apply(&db);
+    upgraded(&db);
+    let (shadow, _keep) = shadow();
+    for expected in [Expected::Applied(dir.0.clone()), Expected::Source(Source::Migrations(dir.0.clone()))] {
+        let found = pgmig::drift_check(&db.conninfo, &expected, &shadow, &Options::default()).expect("drift check");
+        assert!(!found.drifted, "{found:?}");
+    }
+    let down = DownOptions { to: DownTarget::Steps(1), allow_irreversible: true, no_checks: true, ..DownOptions::default() };
+    let done = pgmig::migrate_down(&db.conninfo, &dir.0, &shadow, &Options::default(), &down).expect("migrate down");
+    assert!(done.applied && done.blockers.is_empty(), "{done:?}");
+    // It can go up again.
+    dir.apply(&db);
 }
 
 /// Partitions with names of their own, by every way the copy of the current state has to make them.
@@ -360,7 +486,7 @@ fn migrations_after_a_baseline_find_the_names_of_the_database() {
         pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
         let (shadow, _keep) = shadow();
         let to = File::new(desired);
-        let res = pgmig::migrate_diff(&dir, "next", &to.source(), &shadow, &Options::default()).expect("migrate diff");
+        let res = pgmig::migrate_diff(&dir, "next", &to.source(), &shadow, &renaming()).expect("migrate diff");
         std::fs::remove_dir_all(&dir).expect("remove dir");
         assert_eq!(res.plan.is_empty(), name != "detached", "{name}: {}", res.sql);
         db.connect().batch(&res.sql).unwrap_or_else(|e| panic!("{name}: {e}\n{}", res.sql));

@@ -21,6 +21,7 @@ type Names = BTreeMap<String, Option<String>>;
 /// `a` and `b` with the tables that are attached or detached as they are while they stand alone.
 pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Vec<Change>) {
     if !a.names_not_null || !b.names_not_null {
+        leave_out_held(a, changes);
         return;
     }
     let (taken, written) = (constraint_names(a), written_names(b));
@@ -43,6 +44,26 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
         let Some((old, new)) = compared(a, b, prepared, table) else { continue };
         for (column, from, to) in table_renames(a, b, table, &old, &new, &|name| is_taken(table, name)) {
             changes.push(Change::RenameNotNull { table: table.clone(), column, from, to });
+        }
+    }
+}
+
+/// Where names are not compared, the constraint that has a name keeps it: a column added to its table with that
+/// name would be refused, so it gets the server's. The table may have the names in `a` or, on a server upgraded
+/// to one that names them, the default ones.
+fn leave_out_held(a: &Model, changes: &mut [Change]) {
+    for change in changes {
+        let Change::AddColumn { table, column } = change else { continue };
+        let Some(name) = &column.not_null_name else { continue };
+        let holds = |t: &Table| {
+            let own = t.columns.iter().any(|c| c.not_null && c.not_null_name.as_ref() == Some(name));
+            let default = |c: &Column| c.not_null && default_not_null_name(&t.name.name, &c.name) == *name;
+            own || t.inherited.not_null.values().any(|n| n == name) || a.table_columns(&t.name).into_iter().flatten().any(|c| default(&c))
+        };
+        // The column is added to the partitions too.
+        let reached = |t: &&Table| t.name == *table || a.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
+        if a.tables.values().filter(reached).any(holds) {
+            column.not_null_name = None;
         }
     }
 }

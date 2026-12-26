@@ -177,9 +177,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - The names Postgres 18 gives `NOT NULL` constraints are part of the schema (#244). A name left behind by a renamed
   table or column or a detached partition, and a written one (`CONSTRAINT x NOT NULL`), are planned as `RENAME
   CONSTRAINT`, with the new change kind `rename_not_null`; new tables and columns get the written name. They are
-  compared only when both servers name them. **If your databases are older than Postgres 18 and you use `migrate
-  diff` with the pgmem shadow**, pass `--skip rename_not_null` or use a Postgres shadow of their version: the
-  statement fails there. A saved plan or fingerprint of a schema with such names changes. Library:
+  compared only when both servers name them. **`migrate diff` leaves the renames out unless you pass
+  `--rename-not-null`** (library: `Options::rename_not_null`): a database that is older than Postgres 18, was
+  upgraded to it or was restored from an older server's dump does not have the names a replay gives, and the
+  statement fails there. For the same reason `drift check` and `migrate down` do not take a difference between
+  the names in the database and those of its migrations for drift. A saved plan or fingerprint of a schema with such names changes. Library:
   `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Model::names_not_null` and `with_reachable_names` are new, and
   `PlanOptions::not_null_names` is gone.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
