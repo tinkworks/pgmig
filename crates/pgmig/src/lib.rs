@@ -729,9 +729,9 @@ impl Options {
         pgmig_plan::skip(changes, &self.skip.iter().copied().collect(), names)
     }
 
-    /// What a new database holds, as these options see it.
-    fn empty_database(&self) -> Model {
-        self.managed(&Model::empty_database())
+    /// What a new database holds, as these options see it, on a server like that of `m`.
+    fn empty_database(&self, m: &Model) -> Model {
+        Model { names_not_null: m.names_not_null, ..self.managed(&Model::empty_database()) }
     }
 }
 
@@ -1457,7 +1457,11 @@ fn migrate_baseline_at(dir: &Path, name: &str, target: &str, opts: &Options, now
     let mut conn = Conn::connect(target)?;
     let model = opts.managed(&inspect(&mut conn)?);
     drop(conn);
-    let plan = plan_with(&diff(&opts.empty_database(), &model), &PlanOptions::default())?;
+    let mut plan = plan_with(&diff(&opts.managed(&Model::empty_database()), &model), &PlanOptions::default())?;
+    // The file does not run on this database, so a later migration finds the names that are here.
+    if model.names_not_null {
+        plan.statements.extend(partition_names::name_partitions(&model));
+    }
     write_migration(dir, lock, existing, &description, plan.to_sql(), now)
 }
 
@@ -1731,7 +1735,7 @@ pub fn schema_fingerprint(source: &Source, shadow: &ShadowSpec, opts: &Options) 
 fn inspect_source(source: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<(Model, Plan)> {
     opts.validate()?;
     let m = opts.managed(&load_model(source, shadow)?);
-    let plan = plan_with(&diff(&opts.empty_database(), &m), &opts.plan_options())?;
+    let plan = plan_with(&diff(&opts.empty_database(&m), &m), &opts.plan_options())?;
     Ok((m, plan))
 }
 

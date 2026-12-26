@@ -309,6 +309,9 @@ different names. When another constraint in the schema already has the name that
 server picks another one: the name is then a difference of its own, which the next diff plans (and `--verify`
 reports).
 
+`migrate baseline` of a Postgres 18 database ends with the names that its partitions have and a new one would not
+give them, so replay such a directory with pgmem or a Postgres 18 shadow.
+
 What else differs between the renamed object and its desired state is planned as usual, after the
 rename. A hint applies when the old object exists in the current state, the new one in the desired
 state, the new name is free in the current one and the old name is gone from the desired one.

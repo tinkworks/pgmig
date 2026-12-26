@@ -311,8 +311,7 @@ impl Replay {
     fn start(shadow: &ShadowSpec) -> Result<Replay> {
         let mut sh = shadow.open()?;
         let before = lasting(sh.conn())?;
-        let rows = sh.conn().query("SELECT current_setting('server_version_num')::int >= 180000")?;
-        let names_not_null = rows.first().and_then(|r| r.first()).and_then(Option::as_deref) == Some("t");
+        let names_not_null = crate::partition_names::names_not_null(sh.conn())?;
         // What an earlier run left would look like nothing new.
         if let Some(left) = before.iter().find(|name| !name.starts_with("database ")) {
             return Err(Error::CheckpointUnreadable(format!("the shadow database is not a new one, it has the {left}; drop it")));

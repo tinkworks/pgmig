@@ -96,7 +96,7 @@ pub fn clean_desired(full: &Model, opts: &Options) -> (Model, Vec<Kept>) {
     let managed = opts.managed(full);
     let mut d = full.clone();
     d.schemas.retain(|n, _| !managed.schemas.contains_key(n));
-    for (name, s) in opts.empty_database().schemas {
+    for (name, s) in opts.empty_database(full).schemas {
         d.schemas.insert(name, s);
     }
     d.enums.retain(|n, _| !managed.enums.contains_key(n));

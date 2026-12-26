@@ -317,3 +317,174 @@ fn a_partitions_own_name_is_in_the_first_plan() {
     let (named, names) = names(&db, "c");
     assert_eq!(names, if named { &["w_required"][..] } else { &[] });
 }
+
+/// A sub-partition that has its grandparent's name while its parent has another: renaming the parent's in the copy
+/// renames its partitions' too, and theirs are then to be put back.
+#[test]
+fn a_sub_partitions_name_is_not_lost_with_its_parents_in_the_copy() {
+    let state = "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\n\
+                 CREATE TABLE g PARTITION OF p FOR VALUES FROM (1) TO (5);\n\
+                 ALTER TABLE p DETACH PARTITION g;\n\
+                 CREATE TABLE c (id int NOT NULL) PARTITION BY RANGE (id);\n\
+                 ALTER TABLE c ATTACH PARTITION g FOR VALUES FROM (1) TO (5);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n";
+    let detached = "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\n\
+                    CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (id);\n\
+                    CREATE TABLE g (id int NOT NULL);\n";
+    for (users, desired) in
+        [("", ""), ("CREATE TABLE users (id int);", "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);")]
+    {
+        let db = target(&format!("{state}{users}"));
+        let (shadow, _keep) = shadow();
+        save_and_apply(&db, &File::new(&format!("{detached}{desired}")), &shadow);
+        let (named, names) = names(&db, "g");
+        assert_eq!(names, if named { &["g_id_not_null"][..] } else { &[] });
+    }
+}
+
+/// The baseline of a database makes the names its partitions have, so the migrations after it, which are written
+/// against a replay of it, run on that database.
+#[test]
+fn migrations_after_a_baseline_find_the_names_of_the_database() {
+    let state = "CREATE TABLE p (id int NOT NULL, w int) PARTITION BY RANGE (id);\n\
+                 CREATE TABLE c (id int NOT NULL, w int CONSTRAINT w_required NOT NULL);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n";
+    let detached = "CREATE TABLE p (id int NOT NULL, w int) PARTITION BY RANGE (id);\n\
+                    CREATE TABLE c (id int NOT NULL, w int CONSTRAINT w_required NOT NULL);\n";
+    let written = state.replacen("id int NOT NULL", "id int CONSTRAINT id_required NOT NULL", 1);
+    for (case, desired) in [("detached", detached), ("written", &written), ("same", state)].into_iter().enumerate() {
+        let (name, desired) = desired;
+        let db = target(state);
+        let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-baseline-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
+        let (shadow, _keep) = shadow();
+        let to = File::new(desired);
+        let res = pgmig::migrate_diff(&dir, "next", &to.source(), &shadow, &Options::default()).expect("migrate diff");
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+        assert_eq!(res.plan.is_empty(), name != "detached", "{name}: {}", res.sql);
+        db.connect().batch(&res.sql).unwrap_or_else(|e| panic!("{name}: {e}\n{}", res.sql));
+        let (named, names) = names(&db, "c");
+        assert_eq!(names, if named { &["c_id_not_null", "w_required"][..] } else { &[] }, "{name}");
+    }
+}
+
+/// A partitioned table, tables under it and tables under those: each with its columns `NOT NULL` or not, under the
+/// server's name or a written one, and made as a partition or attached. Names are few, so that they collide.
+fn random_tree(seed: u64) -> String {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut pick = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    // Which columns the parent has `NOT NULL`: an attached table needs them.
+    let mut table = |name: &str, parent: [bool; 2], partitioned: &str| {
+        let mut names = vec!["n1", "n2", "p_a_not_null", "c1_b_not_null"];
+        let mut not_null = parent;
+        let mut columns = String::new();
+        for (i, column) in ["a", "b"].into_iter().enumerate() {
+            not_null[i] |= pick(2) == 0;
+            let written = match pick(2) {
+                0 => format!("CONSTRAINT {} ", names.remove(usize::try_from(pick(names.len() as u64)).expect("small"))),
+                _ => String::new(),
+            };
+            columns += &if not_null[i] { format!(", {column} int {written}NOT NULL") } else { format!(", {column} int") };
+        }
+        (format!("CREATE TABLE {name} (id int{columns}){partitioned};\n"), not_null, pick(3) > 0)
+    };
+    let by = " PARTITION BY RANGE (id)";
+    let (mut sql, root, _) = table("p", [false; 2], by);
+    for i in 0..2 {
+        let (child, bound) = (format!("c{i}"), format!("FOR VALUES FROM ({}) TO ({})", i * 10, i * 10 + 10));
+        let (create, mut own, attached) = table(&child, root, by);
+        if attached {
+            sql += &create;
+        } else {
+            sql += &format!("CREATE TABLE {child} PARTITION OF p {bound}{by};\n");
+            own = root;
+        }
+        let (leaf, _, leaf_attached) = table(&format!("g{i}"), own, "");
+        if leaf_attached {
+            sql += &format!("{leaf}ALTER TABLE {child} ATTACH PARTITION g{i} {bound};\n");
+        } else {
+            sql += &format!("CREATE TABLE g{i} PARTITION OF {child} {bound};\n");
+        }
+        if attached {
+            sql += &format!("ALTER TABLE p ATTACH PARTITION {child} {bound};\n");
+        }
+    }
+    sql
+}
+
+/// The trees the random tests use, and a database with each: those that Postgres can make.
+fn random_trees() -> impl Iterator<Item = (u64, String, TestDb)> {
+    let count = std::env::var("PGMIG_NAMES_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
+    // The last three found bugs.
+    (1..=count).chain([14, 30, 86]).filter_map(|seed| {
+        let (sql, db) = (random_tree(seed), TestDb::new());
+        // Postgres refuses a few whose names meet when they are attached.
+        db.connect().batch(&sql).ok().map(|()| (seed, sql, db))
+    })
+}
+
+#[test]
+fn a_replayed_baseline_has_every_name_of_the_database() {
+    let dir = std::env::temp_dir().join(format!("pgmig-not-null-names-it-{}-random", std::process::id()));
+    for (seed, sql, db) in random_trees() {
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = pgmig::migrate_baseline(&dir, "base", &db.conninfo, &Options::default()).expect("baseline");
+        let written = std::fs::read_to_string(&base.path).expect("read");
+        let (shadow, _keep) = shadow();
+        let replayed =
+            pgmig::load_model(&Source::Migrations(dir.clone()), &shadow).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{sql}\n{written}"));
+        let here = pgmig::inspect(&mut db.connect()).expect("inspect");
+        assert_eq!(replayed, here, "seed {seed}:\n{sql}\n{written}");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove dir");
+}
+
+#[test]
+fn a_hint_for_another_table_plans_no_names() {
+    for (seed, sql, db) in random_trees() {
+        db.connect().batch("CREATE TABLE users (id int)").expect("users");
+        println!("seed {seed}:\n{sql}");
+        let (shadow, _keep) = shadow();
+        let to = File::new(&format!("{sql}-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);\n"));
+        assert_eq!(save_and_apply(&db, &to, &shadow), ["ALTER TABLE public.users RENAME TO accounts"]);
+    }
+}
+
+/// From one tree to another every statement runs, and what the first plan could not name the next ones do.
+#[test]
+fn any_names_become_any_others() {
+    for (seed, sql, db) in random_trees() {
+        let wanted = random_tree(seed + 1000);
+        if TestDb::new().connect().batch(&wanted).is_err() {
+            continue;
+        }
+        let to = File::new(&wanted);
+        let mut plans = Vec::new();
+        for _ in 0..4 {
+            let (shadow, _keep) = shadow();
+            let from = Source::Database(db.conninfo.clone());
+            let plan = match pgmig::schema_diff(&from, &to.source(), &shadow, &Options::default()) {
+                Ok(plan) => plan,
+                // A partition's column that would lose the `NOT NULL` of its parent, say.
+                Err(e) if plans.is_empty() => {
+                    println!("seed {seed} is not planned: {e}");
+                    break;
+                }
+                Err(e) => panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"),
+            };
+            let done = plan.is_empty();
+            plans.push(plan.to_sql());
+            pgmig::apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"));
+            if done {
+                break;
+            }
+        }
+        assert!(plans.last().is_none_or(String::is_empty), "seed {seed}:\n{sql}\n{wanted}\n{plans:#?}");
+    }
+}

@@ -1,9 +1,11 @@
-//! Renaming a partitioned table's `NOT NULL` constraint in a shadow database. Postgres 18 renames the
-//! partitions' with it and pgmem does not (tinkworks/pgmem#528), so a replay on pgmem would go on with names
-//! that no migrated database has, and the next plan would use them.
+//! The names of partitions' `NOT NULL` constraints: those a plan from a new database cannot give
+//! ([`name_partitions`]), and those pgmem does not change in a shadow database ([`run_in_shadow`]).
+
+use std::collections::BTreeMap;
 
 use pgmig_conn::{Conn, Result};
-use pgmig_model::{QualName, quote_ident};
+use pgmig_diff::temporary_not_null_name;
+use pgmig_model::{Model, QualName, default_not_null_name, quote_ident};
 use pgmig_sql::Statement;
 
 use crate::migrate_apply::run_statement;
@@ -21,15 +23,90 @@ struct Copy {
     parents_name: String,
 }
 
+/// The statements that end the plan from a new database (one said not to name them, so that the plan does not) to
+/// `m`, and give partitions the names of `m`. Until then a partition has its parent's names, but may have been
+/// attached with others ([`pgmig_model::Inherited::not_null`]), and the server's for `NOT NULL`s of its own, as
+/// `SET NOT NULL` writes none. Parents first: renaming theirs renames their partitions'. Only for a server that
+/// names them.
+pub(crate) fn name_partitions(m: &Model) -> Vec<String> {
+    let mut held: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    for t in m.tables.values() {
+        let not_null = m.table_columns(&t.name).unwrap_or_default().into_iter().filter_map(|c| m.not_null_constraint(&t.name, &c.name));
+        let names = t.constraints.iter().chain(&t.inherited.constraints).map(|c| c.name.clone()).chain(not_null);
+        names.for_each(|name| *held.entry((&t.name.schema, name)).or_default() += 1);
+    }
+    let mut tables: Vec<(&pgmig_model::Table, &pgmig_model::PartitionOf)> =
+        m.tables.values().filter_map(|t| Some((t, t.partition_of.as_ref()?))).collect();
+    tables.sort_by_key(|(t, _)| m.partition_ancestors(&t.name).len());
+    let mut out = Vec::new();
+    for (t, p) in tables {
+        // The renames, and the constraints of the partition's own that are made again under their name.
+        let (mut renames, mut again) = (Vec::new(), Vec::new());
+        for c in m.table_columns(&t.name).unwrap_or_default() {
+            let Some(name) = m.not_null_constraint(&t.name, &c.name) else { continue };
+            if let Some(parents) = m.not_null_constraint(&p.parent, &c.name) {
+                renames.extend((parents != name).then_some((c.name, parents, name)));
+                continue;
+            }
+            let given = default_not_null_name(&t.name.name, &c.name);
+            // The server picks a name that cannot be told when another constraint of the schema has its first choice.
+            let others = held.get(&(t.name.schema.as_str(), given.clone())).copied().unwrap_or_default() - usize::from(given == name);
+            if others > 0 {
+                again.push((c.name, name));
+            } else if given != name {
+                renames.push((c.name, given, name));
+            }
+        }
+        let alter = |what: String| format!("ALTER TABLE {} {what}", t.name);
+        let rename = |from: &str, to: &str| alter(format!("RENAME CONSTRAINT {} TO {}", quote_ident(from), quote_ident(to)));
+        // Postgres renames none that is the parent's too on a partition.
+        let detach = !t.inherited.not_null.is_empty();
+        if detach {
+            out.push(format!("ALTER TABLE {} DETACH PARTITION {}", p.parent, t.name));
+        }
+        out.extend(again.iter().map(|(column, _)| alter(format!("ALTER COLUMN {} DROP NOT NULL", quote_ident(column)))));
+        // By way of temporary names when one has the name of another.
+        if renames.iter().any(|(_, _, to)| renames.iter().any(|(_, from, _)| from == to)) {
+            out.extend(renames.iter().map(|(column, from, _)| rename(from, &temporary_not_null_name(column))));
+            out.extend(renames.iter().map(|(column, _, to)| rename(&temporary_not_null_name(column), to)));
+        } else {
+            out.extend(renames.iter().map(|(_, from, to)| rename(from, to)));
+        }
+        out.extend(
+            again.iter().map(|(column, name)| alter(format!("ADD CONSTRAINT {} NOT NULL {}", quote_ident(name), quote_ident(column)))),
+        );
+        if detach {
+            out.push(format!("ALTER TABLE {} ATTACH PARTITION {} {}", p.parent, t.name, p.bound));
+        }
+    }
+    out
+}
+
+/// Whether the server names `NOT NULL` constraints ([`Model::names_not_null`]).
+pub(crate) fn names_not_null(conn: &mut Conn) -> Result<bool> {
+    let rows = conn.query("SELECT current_setting('server_version_num')::int >= 180000")?;
+    Ok(rows.first().and_then(|r| r.first()).and_then(Option::as_deref) == Some("t"))
+}
+
 /// Runs a statement of a file in a shadow database: on pgmem a renamed `NOT NULL` constraint has its new name on
-/// the partitions that had its old one, too.
+/// the partitions that had its old one, too. Postgres 18 renames those with it and pgmem does not
+/// (tinkworks/pgmem#528), so a replay there would go on with names that no migrated database has.
 pub(crate) fn run_in_shadow(conn: &mut Conn, s: &Statement) -> Result<()> {
-    let renames = pgmig_sql::tokens(&s.sql).windows(2).any(|t| t[0] == "RENAME" && t[1] == "CONSTRAINT");
+    renaming_partitions(conn, &s.sql, |conn| run_statement(conn, s))
+}
+
+/// [`run_in_shadow`] for a statement of a plan.
+pub(crate) fn run_sql_in_shadow(conn: &mut Conn, sql: &str) -> Result<()> {
+    renaming_partitions(conn, sql, |conn| conn.batch(sql))
+}
+
+fn renaming_partitions(conn: &mut Conn, sql: &str, run: impl FnOnce(&mut Conn) -> Result<()>) -> Result<()> {
+    let renames = pgmig_sql::tokens(sql).windows(2).any(|t| t[0] == "RENAME" && t[1] == "CONSTRAINT");
     if !renames || !is_pgmem(conn)? {
-        return run_statement(conn, s);
+        return run(conn);
     }
     let before: Vec<Copy> = copies(conn)?.into_iter().filter(|c| c.name == c.parents_name).collect();
-    run_statement(conn, s)?;
+    run(conn)?;
     // One level of partitions at a time: renaming one leaves those under it to rename.
     while let Some(c) = copies(conn)?
         .into_iter()

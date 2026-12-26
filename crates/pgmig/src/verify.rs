@@ -33,10 +33,9 @@
 
 use std::path::{Path, PathBuf};
 
-use pgmig_model::{QualName, quote_ident, quote_literal};
-
 use crate::{
-    Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect, plan_with,
+    Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect,
+    partition_names, plan_with,
 };
 
 /// The current state a plan under test starts from, copied into the shadow database.
@@ -206,95 +205,33 @@ fn copy(current: Current, shadow: &ShadowSpec) -> Result<Shadow> {
     }
 }
 
-/// Make the empty shadow hold `from`: the plan from a new database.
+/// Make the empty shadow hold `from`: the plan from a new database, and the names its partitions'
+/// `NOT NULL` constraints have there, on a server that names them.
 pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
     let setup = |statement: &str, source| Error::VerifySetup { statement: statement.to_owned(), source };
-    let plan = plan_with(&diff(&Model::empty_database(), from), &PlanOptions::default())?;
+    let named = from.names_not_null && partition_names::names_not_null(conn)?;
+    let mut plan = plan_with(&diff(&Model::empty_database(), from), &PlanOptions::default())?;
+    if named {
+        plan.statements.extend(partition_names::name_partitions(from));
+    }
     for unit in plan_units(&plan) {
         let transaction = unit.transaction;
-        let mut statements =
-            transaction.then_some("BEGIN").into_iter().chain(unit.statements.iter().map(|s| s.sql)).chain(transaction.then_some("COMMIT"));
-        if let Some((statement, e)) = statements.find_map(|s| conn.batch(s).err().map(|e| (s, e))) {
-            if transaction {
-                let _ = conn.batch("ROLLBACK");
+        if transaction {
+            conn.batch("BEGIN").map_err(|e| setup("BEGIN", e))?;
+        }
+        for s in &unit.statements {
+            if let Err(e) = partition_names::run_sql_in_shadow(conn, s.sql) {
+                if transaction {
+                    let _ = conn.batch("ROLLBACK");
+                }
+                return Err(setup(s.sql, e));
             }
-            return Err(setup(statement, e));
         }
-    }
-    name_partitions(conn, from)
-}
-
-/// Gives the `NOT NULL` constraints of partitions the names they have in `from`, parents first. The plan made them
-/// with the server's: `SET NOT NULL` writes no name, and one that is the parent's too has the parent's, also when
-/// the partition was attached with another. Nothing on a server that does not name them.
-fn name_partitions(conn: &mut Conn, from: &Model) -> Result<()> {
-    if !from.names_not_null || from.tables.values().all(|t| t.partition_of.is_none()) {
-        return Ok(());
-    }
-    let mut wrong: Vec<(&pgmig_model::Table, &pgmig_model::PartitionOf)> =
-        from.tables.values().filter_map(|t| Some((t, t.partition_of.as_ref()?))).collect();
-    let all = partitions_not_null(conn, None)?;
-    wrong.retain(|(t, _)| all.iter().any(|n| n.table == t.name && n.wanted(from).is_some()));
-    wrong.sort_by_key(|(t, _)| from.partition_ancestors(&t.name).len());
-    for (t, p) in wrong {
-        // Read again: Postgres renames a parent's on its partitions too.
-        let renames: Vec<(NotNull, String)> = partitions_not_null(conn, Some(&t.name))?
-            .into_iter()
-            .filter_map(|n| {
-                let wanted = n.wanted(from)?;
-                Some((n, wanted))
-            })
-            .collect();
-        // One that is the parent's too cannot be renamed on a partition.
-        let detach = renames.iter().any(|(n, _)| n.inherited);
-        let rename =
-            |from: &str, to: &str| format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", t.name, quote_ident(from), quote_ident(to));
-        let mut statements = Vec::new();
-        if detach {
-            statements.push(format!("ALTER TABLE {} DETACH PARTITION {}", p.parent, t.name));
-        }
-        // By way of a temporary name, as one may have the name of another.
-        let temporary = |n: &NotNull| pgmig_diff::temporary_not_null_name(&n.column);
-        statements.extend(renames.iter().map(|(n, _)| rename(&n.name, &temporary(n))));
-        statements.extend(renames.iter().map(|(n, wanted)| rename(&temporary(n), wanted)));
-        if detach {
-            statements.push(format!("ALTER TABLE {} ATTACH PARTITION {} {}", p.parent, t.name, p.bound));
-        }
-        for s in statements {
-            conn.batch(&s).map_err(|source| Error::VerifySetup { statement: s.clone(), source })?;
+        if transaction {
+            conn.batch("COMMIT").map_err(|e| setup("COMMIT", e))?;
         }
     }
     Ok(())
-}
-
-/// A partition's `NOT NULL` constraint in the copy.
-struct NotNull {
-    table: QualName,
-    column: String,
-    name: String,
-    inherited: bool,
-}
-
-impl NotNull {
-    /// The name it has in `from`, when that is another.
-    fn wanted(&self, from: &Model) -> Option<String> {
-        from.not_null_constraint(&self.table, &self.column).filter(|name| *name != self.name)
-    }
-}
-
-/// The `NOT NULL` constraints of the partitions, or of one.
-fn partitions_not_null(conn: &mut Conn, of: Option<&QualName>) -> Result<Vec<NotNull>> {
-    let only = of.map_or_else(String::new, |t| format!(" AND c.oid = {}::regclass", quote_literal(&t.to_string())));
-    let rows = conn.query(&format!(
-        "SELECT n.nspname, c.relname, a.attname, x.conname, (x.coninhcount > 0)::text FROM pg_constraint x \
-         JOIN pg_class c ON c.oid = x.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.conkey[1] WHERE x.contype = 'n' AND c.relispartition{only}"
-    ))?;
-    let read = |row: Vec<Option<String>>| {
-        let [schema, table, column, name, inherited] = <[Option<String>; 5]>::try_from(row).ok()?.map(Option::unwrap_or_default);
-        Some(NotNull { table: QualName::new(schema, table), column, name, inherited: inherited == "true" })
-    };
-    Ok(rows.into_iter().filter_map(read).collect())
 }
 
 fn run_unit(conn: &mut Conn, unit: &Unit) -> Result<()> {
