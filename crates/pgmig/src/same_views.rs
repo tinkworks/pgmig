@@ -212,9 +212,12 @@ impl Found<'_> {
         let (Some(from), Some(to), Some(old)) = (view(self.from, name), view(self.to, name), self.old.get(name)) else { return false };
         let wanted = Printed::of(&to);
         // As the desired view was made, or as its text says when read again: pgmem records an enum type only
-        // where the text names it, as in `'a'::mood`. The called functions are those of
-        // the view as it was made, since a call has lost its schema in the text.
-        let uses_differ = old.uses != wanted.uses && self.new.get(name).is_none_or(|new| old.uses != new.uses);
+        // where the text names it, as in `'a'::mood`. So the text can only add to what the view uses: what it lost
+        // is a difference, such as the type of `ROW(id)::s1.t`, which pgmem prints as `ROW(id)`
+        // (tinkworks/pgmem#482). The called functions are those of the view as it was made, since a call has lost
+        // its schema in the text.
+        let as_read_again = |new: &Printed| old.uses == new.uses && wanted.uses.is_subset(&old.uses);
+        let uses_differ = old.uses != wanted.uses && !self.new.get(name).is_some_and(as_read_again);
         if uses_differ || old.routines != wanted.routines {
             return false;
         }

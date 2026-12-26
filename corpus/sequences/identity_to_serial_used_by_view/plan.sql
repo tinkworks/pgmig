@@ -1,3 +1,4 @@
+LOCK TABLE public.u IN ACCESS EXCLUSIVE MODE;
 ALTER SEQUENCE public.u_id_seq RENAME TO u_id_seq_pgmig_old;
 CREATE SEQUENCE public.u_id_seq AS integer;
 SELECT setval('public.u_id_seq', last_value, is_called) FROM public.u_id_seq_pgmig_old;

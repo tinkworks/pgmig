@@ -30,7 +30,8 @@
 //! A column going from `serial` to an identity, or back, gets a new sequence that goes on from the
 //! old one's position. The position is read when the plan runs, not when it is made: the old
 //! sequence is renamed out of the way (which also stops `nextval` on it), the new one is created
-//! under its own name, `setval` copies the position, and the old one is dropped. When the start
+//! under its own name, `setval` copies the position, and the old one is dropped. An identity's table is
+//! locked before its sequence, as an insert locks them: the other way round the two can deadlock. When the start
 //! changes, a position the new start is already past is not copied, so a new `START WITH` holds. A copied
 //! position outside the new sequence's bounds fails to apply. See [`Continued`].
 //!
@@ -591,8 +592,17 @@ pub(crate) struct Continued<'a> {
     /// The name each old sequence has from the creation of the new one until its own drop.
     /// A sequence that several identities go on from, or that the plan keeps, is not renamed.
     renamed: BTreeMap<&'a QualName, QualName>,
-    /// New sequences, the identity's sequence each goes on from, and whether both have the same start.
-    created: BTreeMap<&'a QualName, (&'a QualName, bool)>,
+    /// New sequences, by name, and the identity each goes on from.
+    created: BTreeMap<&'a QualName, FromIdentity<'a>>,
+}
+
+/// The dropped identity a new sequence goes on from.
+#[derive(Clone, Copy)]
+struct FromIdentity<'a> {
+    table: &'a QualName,
+    sequence: &'a QualName,
+    /// Whether both sequences have the same start.
+    same_start: bool,
 }
 
 impl<'a> Continued<'a> {
@@ -610,8 +620,8 @@ impl<'a> Continued<'a> {
                     new.insert(&s.name);
                 }
                 Change::AddIdentity { continues: Some(from), .. } => *added.entry(&from.name).or_default() += 1,
-                Change::DropIdentity { sequence, continued_by: Some(to), .. } => {
-                    created.insert(&to.name, (sequence, to.same_start));
+                Change::DropIdentity { table, sequence, continued_by: Some(to), .. } => {
+                    created.insert(&to.name, FromIdentity { table, sequence, same_start: to.same_start });
                 }
                 _ => {}
             }
@@ -620,7 +630,7 @@ impl<'a> Continued<'a> {
         let once = added.into_iter().filter(|(name, n)| *n == 1 && dropped.contains(name)).map(|(name, _)| name);
         let mut renamed = BTreeMap::new();
         let mut taken = BTreeSet::new();
-        for name in once.chain(created.values().map(|(from, _)| *from)) {
+        for name in once.chain(created.values().map(|from| from.sequence)) {
             let mut n = 1;
             let old = loop {
                 let suffix = if n == 1 { "_pgmig_old".to_owned() } else { format!("_pgmig_old{n}") };
@@ -658,8 +668,8 @@ impl<'a> Continued<'a> {
                 }
             },
             Change::CreateSequence(s) => {
-                if let Some((from, old)) = self.created.get(&s.name).and_then(|(from, _)| Some((from, self.renamed.get(from)?))) {
-                    d.drops.push(sequence(from));
+                if let Some((from, old)) = self.created.get(&s.name).and_then(|from| Some((from, self.renamed.get(from.sequence)?))) {
+                    d.drops.push(sequence(from.sequence));
                     d.releases.push(sequence(old));
                 }
             }
@@ -712,12 +722,14 @@ impl<'a> Continued<'a> {
                 steps
             }
             Change::CreateSequence(s) => {
-                let (from, same_start) = *self.created.get(&s.name)?;
-                let old = self.renamed.get(from)?;
+                let from = *self.created.get(&s.name)?;
+                let old = self.renamed.get(from.sequence)?;
                 vec![
-                    on_sequence(rename(from, old)),
+                    // An insert locks the table and then the sequence.
+                    Step::new(StepKind::LockTable, format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", n(from.table))),
+                    on_sequence(rename(from.sequence, old)),
                     Step::of(change, opts),
-                    on_sequence(copy(quote_literal(&n(&s.name)), &s.options, old, same_start)),
+                    on_sequence(copy(quote_literal(&n(&s.name)), &s.options, old, from.same_start)),
                 ]
             }
             Change::DropSequence(s) => {

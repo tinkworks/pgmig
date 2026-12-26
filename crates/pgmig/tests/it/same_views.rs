@@ -158,6 +158,8 @@ fn a_real_change_is_still_found() {
             "WITH pg_class(n) AS (SELECT 'x'::name) SELECT count(*) AS x FROM pg_catalog.pg_class",
             " WITH pg_class(n) AS (\n         SELECT 'x'::name\n        )\n SELECT count(*) AS x\n   FROM pg_class;",
         ),
+        // pgmem leaves this cast out too: only its record of what the view uses tells the two apart.
+        ("SELECT ROW(id)::s1.t IS NULL AS x FROM t", " SELECT ROW(t.id) IS NULL AS x\n   FROM public.t;"),
         ("SELECT (id + 1) * 2 AS x FROM t", " SELECT id + 1 * 2 AS x\n   FROM public.t;"),
         // pgmem leaves the cast out when it prints this one.
         ("SELECT id AS x FROM t WHERE ROW(id, s) IS NULL", " SELECT id AS x\n   FROM public.t\n  WHERE ROW(id, s)::text IS NULL;"),

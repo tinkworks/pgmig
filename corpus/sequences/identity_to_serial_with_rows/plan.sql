@@ -1,9 +1,12 @@
+LOCK TABLE public.moved IN ACCESS EXCLUSIVE MODE;
 ALTER SEQUENCE public.moved_id_seq RENAME TO moved_id_seq_pgmig_old;
 CREATE SEQUENCE public.moved_id_seq AS integer START WITH 1000;
 SELECT setval('public.moved_id_seq', last_value, is_called) FROM public.moved_id_seq_pgmig_old WHERE last_value >= 1000;
+LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE;
 ALTER SEQUENCE public.t_id_seq RENAME TO t_id_seq_pgmig_old;
 CREATE SEQUENCE public.t_id_seq AS integer;
 SELECT setval('public.t_id_seq', last_value, is_called) FROM public.t_id_seq_pgmig_old;
+LOCK TABLE public.wrapped IN ACCESS EXCLUSIVE MODE;
 ALTER SEQUENCE public.wrapped_id_seq RENAME TO wrapped_id_seq_pgmig_old;
 CREATE SEQUENCE public.wrapped_id_seq AS integer MAXVALUE 10 START WITH 5 CYCLE;
 SELECT setval('public.wrapped_id_seq', last_value, is_called) FROM public.wrapped_id_seq_pgmig_old;
