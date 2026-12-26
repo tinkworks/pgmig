@@ -107,10 +107,14 @@
 //! that check `NOT VALID` (under the generated name `pgmig_not_null_<column>`), validates it,
 //! runs `SET NOT NULL`, and drops the check again. The validated check is the generated pre-check
 //! asserting no NULLs: `VALIDATE` fails, and the `SET NOT NULL` never runs, while a null is
-//! present. Every step of either sequence is transactional, so each stays in one unit with the
-//! rest of the plan (no `CONCURRENTLY`-style statement outside a transaction sneaks in), and a
-//! failure rolls the sequence back rather than stranding a half-applied one. Both policies are
-//! off by default, and with them off the plans are the ones written before they existed.
+//! present. A transaction keeps the locks of all its statements until it ends, so a `VALIDATE` in
+//! the transaction of its `ADD` would scan under the `ADD`'s lock and block writes after all. Each
+//! `VALIDATE` is therefore a unit of its own outside a transaction (see [Units](#units)): what
+//! precedes it, the `ADD` included, commits first. The price is that such a plan is not applied
+//! entirely or not at all: when a `VALIDATE` fails, its constraint (or the temporary check) stays,
+//! `NOT VALID`, which new rows must already satisfy. The next diff drops it and plans the change
+//! again. Both policies are off by default, and with them off the plans are the ones written
+//! before they existed.
 //!
 //! The two steps of a `NOT VALID` add and the four of a `SET NOT NULL` are expanded from the one
 //! change they implement, in that change's place in the order: a validated check or foreign key
@@ -119,6 +123,18 @@
 //! [`skip`] has left changes out, skipping an `add_constraint` or a `set_not_null` leaves out
 //! its whole sequence: no constraint is added `NOT VALID` and left unvalidated, and
 //! no temporary check is left behind.
+//!
+//! What writes rely on is taken away and given back in one transaction when the plan does both: a
+//! constraint, unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition,
+//! also when it moves between a partition and its parent or between a domain and a column. A
+//! change planned between the two, on any table, keeps its plain statement: a `VALIDATE` there would
+//! commit the first half, so writes would do without it (an insert without its default fails) during the
+//! scan, and for good when the scan fails. A default, identity or expression and the `NOT NULL` or check of its
+//! column are held together too, as a column that is `NOT NULL` with nothing to fill it refuses such an insert:
+//! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. So
+//! are a changed default and the declared rows, which a foreign key can look it up in, and a hinted rename and
+//! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. Other
+//! objects dropped and created again, such as a view, are not held together like this: they are missing during the scan, and after a failed one until the next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
 //! the desired state keeps its plain add (nobody validates it), as do primary keys, uniques and
@@ -299,7 +315,8 @@ pub struct Plan {
     /// (see the module doc); `None` when the whole plan can run in one transaction.
     pub commit_after: Option<usize>,
     /// The indexes (ascending) of the statements that cannot run in a transaction and run outside
-    /// one, each as a unit of its own (`CREATE INDEX CONCURRENTLY`; see the module doc).
+    /// one, each as a unit of its own (`CREATE INDEX CONCURRENTLY`), and of those that must not share
+    /// one with the statements before them (`VALIDATE CONSTRAINT`; see the module doc).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_transactional: Vec<usize>,
 }
@@ -349,7 +366,7 @@ impl Plan {
 
     /// The plan as a SQL script: one statement per entry, each ending in `;`, with
     /// [`COMMIT_MARKER`] at the commit point, and each non-transactional statement preceded by
-    /// [`NO_TRANSACTION_MARKER`].
+    /// [`NO_TRANSACTION_MARKER`], or [`VALIDATE_MARKER`] when it validates a constraint.
     pub fn to_sql(&self) -> String {
         let mut out = String::new();
         for (i, statement) in self.statements.iter().enumerate() {
@@ -357,7 +374,7 @@ impl Plan {
                 out.push_str(COMMIT_MARKER);
             }
             if self.is_non_transactional(i) {
-                out.push_str(NO_TRANSACTION_MARKER);
+                out.push_str(if validates_constraint(statement) { VALIDATE_MARKER } else { NO_TRANSACTION_MARKER });
             }
             out.push_str(statement);
             out.push_str(";\n");
@@ -410,6 +427,15 @@ pub const COMMIT_MARKER: &str = "-- New enum values cannot be used in the transa
 /// statement outside a transaction as long as the directive stays above it.
 pub const NO_TRANSACTION_MARKER: &str = "-- Runs outside a transaction: Postgres refuses it inside one.\n-- pgmig:notx\n";
 
+/// [`NO_TRANSACTION_MARKER`] for a `VALIDATE CONSTRAINT`, which Postgres allows in a transaction.
+pub const VALIDATE_MARKER: &str =
+    "-- Runs outside a transaction: the scan must not hold the lock that added the constraint.\n-- pgmig:notx\n";
+
+/// Whether `statement`, one of a plan's, is an `ALTER TABLE ... VALIDATE CONSTRAINT`.
+pub fn validates_constraint(statement: &str) -> bool {
+    statement.starts_with("ALTER TABLE ") && statement.contains(" VALIDATE CONSTRAINT ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Statements that each need the next one to run first (and the last needs the first).
@@ -450,14 +476,14 @@ pub struct PlanOptions {
     #[serde(default)]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to a table that exists before the plan as
-    /// `NOT VALID`, then `VALIDATE CONSTRAINT`, so the validation scan runs without blocking
-    /// writes (see the module doc). Absent from older JSON: false.
+    /// `NOT VALID`, then `VALIDATE CONSTRAINT` in a unit of its own once the add is committed, so
+    /// the validation scan runs without blocking writes (see the module doc). Absent from older JSON: false.
     #[serde(default)]
     pub not_valid_constraints: bool,
     /// Set `NOT NULL` on a column of an existing table via a validated temporary check
     /// constraint (`pgmig_not_null_<column>`), so the scan proving there are no nulls runs
-    /// without the exclusive lock `SET NOT NULL` would otherwise hold it under (see the module
-    /// doc). Absent from older JSON: false.
+    /// without the exclusive lock `SET NOT NULL` would otherwise hold it under: the validation is
+    /// a unit of its own, after the check's add is committed (see the module doc). Absent from older JSON: false.
     #[serde(default)]
     pub set_not_null_via_check: bool,
     /// Create materialized views `WITH NO DATA`, whatever their desired populated state says: the
@@ -544,12 +570,12 @@ pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, 
     plan.statements.extend(renames.iter().map(|c| statement(c, opts)));
     let mut kinds: Vec<StepKind> = renames.iter().map(|c| StepKind::of(c, opts.matview_no_data)).collect();
     let renamed = plan.statements.len();
-    for step in sorted(&adds, opts, &tables)?.into_iter().flatten() {
+    for step in sorted(&adds, &renames, opts, &tables)?.into_iter().flatten() {
         plan.statements.push(step.sql);
         kinds.push(step.kind);
     }
     plan.commit_after = (plan.statements.len() > renamed && !rest.is_empty()).then(|| plan.statements.len() - 1);
-    for step in sorted(&rest, opts, &tables)?.into_iter().flatten() {
+    for step in sorted(&rest, &renames, opts, &tables)?.into_iter().flatten() {
         if step.non_transactional {
             plan.non_transactional.push(plan.statements.len());
         }
@@ -1104,7 +1130,8 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
 }
 
 /// A `CHECK` or `FOREIGN KEY` constraint added to a table that exists before the plan, as two
-/// steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` (see the module doc).
+/// steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` outside a transaction, so the
+/// add is committed and its lock released before the scan (see the module doc).
 /// `None` when the constraint keeps its plain add: another kind, one that is `NOT VALID` in the
 /// desired state, a partitioned table's, or a table the plan creates or drops.
 fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[Step; 2]> {
@@ -1126,7 +1153,7 @@ fn not_valid_add(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option
     };
     Some([
         Step::new(add, format!("ALTER TABLE {} ADD CONSTRAINT {name} {} NOT VALID", opts.name(table), c.definition)),
-        Step::new(validate, format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table))),
+        Step::outside(validate, format!("ALTER TABLE {} VALIDATE CONSTRAINT {name}", opts.name(table))),
     ])
 }
 
@@ -1136,7 +1163,8 @@ fn temp_not_null_name(column: &str) -> String {
 }
 
 /// `SET NOT NULL` on a column of a table that exists before the plan, as four steps (see the
-/// module doc): add the temporary check `NOT VALID`, validate it, set the column `NOT NULL`, and
+/// module doc): add the temporary check `NOT VALID`, validate it outside a transaction (as in
+/// [`not_valid_add`]), set the column `NOT NULL`, and
 /// drop the check. `None` when the plain statement stands: a table the plan creates or drops,
 /// or a partition's own column (`ancestors`). A partitioned parent takes the sequence too (see
 /// the module doc): nothing in the change says a table is partitioned, so the plan must not
@@ -1153,13 +1181,327 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     let cascade = if opts.cascade { " CASCADE" } else { "" };
     Some(vec![
         Step::new(StepKind::AddCheckNotValid, format!("ALTER TABLE {on} ADD CONSTRAINT {check} CHECK ({column} IS NOT NULL) NOT VALID")),
-        Step::new(StepKind::ValidateCheck, format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
+        Step::outside(StepKind::ValidateCheck, format!("ALTER TABLE {on} VALIDATE CONSTRAINT {check}")),
         Step::new(StepKind::SetNotNullProven, format!("ALTER TABLE {on} ALTER COLUMN {column} SET NOT NULL")),
         Step::new(StepKind::DropConstraint, format!("ALTER TABLE {on} DROP CONSTRAINT{ie} {check}{cascade}")),
     ])
 }
 
-fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
+/// What writes to a table rely on, which a plan can take away in one change and give back in another.
+///
+/// What belongs to a column goes by the column's name alone, whatever the table: it can move between a
+/// partition and its parent, where the column has the same name, and the changes do not say which tables
+/// are partitions of which. Two tables that only share a column's name are held together as well, which
+/// costs a scan that lets writes go on, never a constraint.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Guard<'a> {
+    /// Uniqueness: a primary key, a unique or exclusion constraint, or a unique index. By table: one with
+    /// another name or other columns can take its place.
+    Unique(&'a QualName),
+    /// Uniqueness, by each column: also what its type or collation makes equal.
+    UniqueOver(&'a str),
+    /// A check or a foreign key, by its name.
+    Named(&'a QualName, &'a str),
+    /// What the values of a column are checked by: a check or a foreign key over it, its `NOT NULL`, its type
+    /// (the limit of a `varchar(n)`, a domain, the values of an enum), or the bound of a partition. Each can
+    /// take the place of another.
+    Values(&'a str),
+    /// The checks and `NOT NULL` of a domain.
+    Domain(&'a QualName),
+    /// The value of a column a write leaves out: its default, identity or expression.
+    Default(&'a str),
+    DomainDefault(&'a QualName),
+    /// That a write can leave a column out: its default, or that it is not `NOT NULL`, or gone.
+    Optional(&'a str),
+    /// What goes from any domain (or composite type) to any column: the changes to a type do not say which
+    /// columns have it.
+    FromDomain(Held),
+    /// What goes from any column to any domain.
+    ToDomain(Held),
+    /// The column itself.
+    Column(&'a QualName, &'a str),
+    /// What logical replication finds a row by: without one, a published table refuses `UPDATE` and `DELETE`.
+    ReplicaIdentity(&'a QualName),
+    /// The partitions of a table, which writes to it are routed to. By parent: another table can take the
+    /// place of a partition.
+    Partitions(&'a QualName),
+    /// A constraint or unique index of a table, which can come back as its parent's when it is attached.
+    Inherited(&'a QualName),
+    /// The table itself, or a view with its name: writes can go through either.
+    Table(&'a QualName),
+    /// The declared rows a default can refer to. The changes to rows and defaults do not say which refers to
+    /// which, so any of one is held with any of the other.
+    RowsOfDefaults,
+    /// The defaults that can refer to a declared row.
+    DefaultsOfRows,
+    /// The bodies of routines, which name objects in text: a default or check that calls one fails until the
+    /// routine is replaced.
+    Routines,
+}
+
+/// What both a domain and a column can have.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Values,
+    Default,
+    Optional,
+}
+
+/// Whether `change` can give a column that a write leaves out another value, which a foreign key looks up.
+fn changes_default(change: &Change) -> bool {
+    match change {
+        Change::SetDefault { .. }
+        | Change::SetDomainDefault { .. }
+        | Change::SetExpression { .. }
+        // The default of the column's domain is left.
+        | Change::DropDefault { .. }
+        // What a default calls.
+        | Change::ReplaceFunction { .. } => true,
+        // To or from a domain with a default.
+        Change::AlterColumnType { type_ref, old_type_ref, .. } => type_ref.is_some() || old_type_ref.is_some(),
+        _ => false,
+    }
+}
+
+impl<'a> Guard<'a> {
+    fn unique(table: &'a QualName, columns: &'a [String]) -> Vec<Guard<'a>> {
+        std::iter::once(Guard::Unique(table)).chain(columns.iter().map(|c| Guard::UniqueOver(c))).collect()
+    }
+
+    fn of_constraint(table: &'a QualName, c: &'a Constraint) -> Vec<Guard<'a>> {
+        match c.kind {
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => Guard::unique(table, &c.columns),
+            ConstraintKind::Check | ConstraintKind::ForeignKey => {
+                std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| Guard::Values(column))).collect()
+            }
+        }
+    }
+
+    fn of_table(table: &'a pgmig_model::Table) -> Vec<Guard<'a>> {
+        let parent = table.partition_of.iter().map(|p| Guard::Partitions(&p.parent));
+        std::iter::once(Guard::Table(&table.name)).chain(parent).collect()
+    }
+
+    fn dropped(change: &'a Change) -> Vec<Guard<'a>> {
+        let mut guards = match change {
+            Change::DropConstraint { table, constraint } => {
+                let mut guards = Guard::of_constraint(table, constraint);
+                // The replica identity can be this key: the default is the primary key.
+                guards.extend([Guard::Inherited(table), Guard::ReplicaIdentity(table)]);
+                guards
+            }
+            Change::DropIndex { table, index } if index.unique => {
+                let mut guards = Guard::unique(table, &index.columns);
+                // The replica identity can be this key: the default is the primary key.
+                guards.extend([Guard::Inherited(table), Guard::ReplicaIdentity(table)]);
+                guards
+            }
+            Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::FromDomain(Held::Values)],
+            Change::DropDomainNotNull { name } => vec![Guard::Domain(name), Guard::FromDomain(Held::Values)],
+            Change::DropDefault { column, .. } | Change::DropIdentity { column, .. } => {
+                vec![Guard::Default(column), Guard::Optional(column)]
+            }
+            // A new default reaches the table's partitions, and replaces the one a partition has of its own.
+            Change::SetDefault { column, .. } => vec![Guard::Default(column)],
+            Change::DropDomainDefault { name } => {
+                vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default), Guard::FromDomain(Held::Optional)]
+            }
+            Change::DropNotNull { column, .. } => vec![Guard::Values(column)],
+            // What refuses nulls, or the old default, before the new default is set.
+            Change::SetNotNull { column, .. } => vec![Guard::Default(column)],
+            Change::AddConstraint { constraint: c, .. } if matches!(c.kind, ConstraintKind::Check | ConstraintKind::ForeignKey) => {
+                c.columns.iter().map(|column| Guard::Default(column)).collect()
+            }
+            Change::SetDomainNotNull { name } | Change::AddDomainConstraint { domain: name, .. } => {
+                vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default)]
+            }
+            // The type can be a domain, with a default of its own. The type or the collation can make more
+            // values equal, for a unique constraint that stays.
+            Change::AlterColumnType { column, old_type_ref, .. } => {
+                let mut guards = vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)];
+                guards.extend(old_type_ref.is_some().then_some(Guard::Optional(column)));
+                guards
+            }
+            // An expression fills the column, and decides its values.
+            Change::SetExpression { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            Change::DropExpression { column, .. } => {
+                vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column), Guard::Optional(column)]
+            }
+            // A default that changes is dropped with the old type, and set by a change of its own.
+            Change::RecreateEnum { columns, .. } => columns
+                .iter()
+                .flat_map(|c| {
+                    let default = [Guard::Default(&c.column), Guard::Optional(&c.column)];
+                    let dropped = c.default.is_some() && !c.preserve_default;
+                    std::iter::once(Guard::Values(&c.column)).chain(default.into_iter().filter(move |_| dropped))
+                })
+                .collect(),
+            // With what is dropped with it, when the plan adds the column again.
+            Change::DropColumn { table, column, .. } => {
+                vec![Guard::Column(table, column), Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)]
+            }
+            // As a domain's: a check of a column can take the place of the attribute's limit.
+            Change::AlterAttributeType { .. } => vec![Guard::FromDomain(Held::Values)],
+            Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Default, .. } => vec![Guard::ReplicaIdentity(table)],
+            // With its bound, which direct writes to the partition were checked by.
+            Change::DetachPartition { parent, columns, .. } => {
+                std::iter::once(Guard::Partitions(parent)).chain(columns.iter().map(|c| Guard::Values(c))).collect()
+            }
+            Change::DropTable { table, .. } => Guard::of_table(table),
+            Change::DeleteRows { .. } | Change::UpdateRow { .. } => vec![Guard::DefaultsOfRows, Guard::RowsOfDefaults],
+            // The old name, which a view or another table can get.
+            Change::RenameTable { from, .. } => vec![Guard::Table(from), Guard::Routines],
+            Change::RenameColumn { table, from, .. } => vec![Guard::Column(table, from), Guard::Routines],
+            Change::RenameEnum { .. }
+            | Change::RenameDomain { .. }
+            | Change::RenameCompositeType { .. }
+            | Change::RenameSequence { .. }
+            | Change::RenameEnumValue { .. } => vec![Guard::Routines],
+            _ => Vec::new(),
+        };
+        if changes_default(change) {
+            guards.push(Guard::RowsOfDefaults);
+        }
+        Guard::across_domains(&mut guards, Guard::ToDomain);
+        guards
+    }
+
+    /// What `change` gives back.
+    fn added(change: &'a Change) -> Vec<Guard<'a>> {
+        let mut guards = match change {
+            Change::AddConstraint { table, constraint } => {
+                let mut guards = Guard::of_constraint(table, constraint);
+                if constraint.kind == ConstraintKind::PrimaryKey {
+                    guards.push(Guard::ReplicaIdentity(table));
+                }
+                guards
+            }
+            Change::CreateIndex { table, index, .. } if index.unique => Guard::unique(table, &index.columns),
+            Change::AddDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::ToDomain(Held::Values)],
+            Change::SetDomainNotNull { name } => vec![Guard::Domain(name), Guard::ToDomain(Held::Values)],
+            Change::SetDefault { column, .. } | Change::AddIdentity { column, .. } => vec![Guard::Default(column)],
+            Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Default)],
+            Change::SetNotNull { column, .. } => vec![Guard::Values(column)],
+            // Without its default, a column has to be written until it is not `NOT NULL` either, or gone.
+            Change::DropNotNull { column, .. } | Change::DropColumn { column, .. } => vec![Guard::Optional(column)],
+            Change::DropDomainNotNull { name } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Optional)],
+            // Away from a domain that is `NOT NULL`, too.
+            Change::AlterColumnType { column, old_type_ref, .. } => {
+                let mut guards = vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)];
+                guards.extend(old_type_ref.is_some().then_some(Guard::Optional(column)));
+                guards
+            }
+            Change::SetExpression { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            // An enum without a value refuses it, as a check did.
+            Change::RecreateEnum { columns, .. } => columns.iter().map(|c| Guard::Values(&c.column)).collect(),
+            Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
+            Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
+            // With its bound, as in `dropped`.
+            Change::AttachPartition { table, partition_of, columns } => [Guard::Partitions(&partition_of.parent), Guard::Inherited(table)]
+                .into_iter()
+                .chain(columns.iter().map(|c| Guard::Values(c)))
+                .collect(),
+            Change::CreateTable(table) => Guard::of_table(table),
+            Change::CreateView(view) => vec![Guard::Table(&view.name)],
+            Change::CreateMaterializedView(view) => vec![Guard::Table(&view.name)],
+            Change::InsertRows { .. } | Change::UpdateRow { .. } => vec![Guard::RowsOfDefaults],
+            Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => vec![Guard::Routines],
+            _ => Vec::new(),
+        };
+        if changes_default(change) {
+            guards.push(Guard::DefaultsOfRows);
+        }
+        Guard::across_domains(&mut guards, Guard::FromDomain);
+        guards
+    }
+
+    /// Adds to the guards of a column the one that a change to a domain matches.
+    fn across_domains(guards: &mut Vec<Guard<'a>>, across: fn(Held) -> Guard<'a>) {
+        for (held, of_column) in [
+            (Held::Values, guards.iter().any(|g| matches!(g, Guard::Values(_)))),
+            (Held::Default, guards.iter().any(|g| matches!(g, Guard::Default(_)))),
+            (Held::Optional, guards.iter().any(|g| matches!(g, Guard::Optional(_)))),
+        ] {
+            if of_column {
+                guards.push(across(held));
+            }
+        }
+    }
+}
+
+/// The parent of each partition the changes name: before the plan (detached, dropped) and after it
+/// (attached, created).
+#[derive(Default)]
+struct Parents<'a> {
+    before: BTreeMap<&'a QualName, &'a QualName>,
+    after: BTreeMap<&'a QualName, &'a QualName>,
+}
+
+impl<'a> Parents<'a> {
+    fn new(changes: &[&'a Change]) -> Parents<'a> {
+        let mut parents = Parents::default();
+        for change in changes {
+            match change {
+                Change::DetachPartition { table, parent, .. } => {
+                    parents.before.insert(table, parent);
+                }
+                Change::DropTable { table, .. } => {
+                    parents.before.extend(table.partition_of.iter().map(|p| (&table.name, &p.parent)));
+                }
+                Change::AttachPartition { table, partition_of, .. } => {
+                    parents.after.insert(table, &partition_of.parent);
+                }
+                Change::CreateTable(table) => {
+                    parents.after.extend(table.partition_of.iter().map(|p| (&table.name, &p.parent)));
+                }
+                _ => {}
+            }
+        }
+        parents
+    }
+
+    /// `guards`, with [`Guard::Partitions`] of a table also given for the tables it is a partition of in
+    /// `parents`: writes to those are routed through it.
+    fn routed(parents: &BTreeMap<&'a QualName, &'a QualName>, mut guards: Vec<Guard<'a>>) -> Vec<Guard<'a>> {
+        let mut next = guards.iter().find_map(|g| if let Guard::Partitions(t) = g { parents.get(t) } else { None });
+        while let Some(parent) = next {
+            let guard = Guard::Partitions(parent);
+            if guards.contains(&guard) {
+                break;
+            }
+            guards.push(guard);
+            next = parents.get(parent);
+        }
+        guards
+    }
+}
+
+/// For each of `ordered`, whether it runs between the drop of a [`Guard`] and the change that adds its
+/// replacement. A commit there would leave the table without it during a scan, and for good when the
+/// scan fails (see the module doc). A `SET NOT NULL`, check or foreign key that comes before the new default
+/// of its column is held too: added `NOT VALID`, it already refuses the writes that leave the column out.
+/// `renames` are the changes that run before `ordered`, which take away the old names.
+fn replacing(renames: &[&Change], ordered: &[&Change]) -> Vec<bool> {
+    let parents = Parents::new(ordered);
+    let mut last_add = BTreeMap::new();
+    for (i, c) in ordered.iter().enumerate() {
+        last_add.extend(Parents::routed(&parents.after, Guard::added(c)).into_iter().map(|guard| (guard, i)));
+    }
+    // Where the last replacement of what was dropped so far is added.
+    let mut until = renames.iter().flat_map(|c| Guard::dropped(c)).filter_map(|guard| last_add.get(&guard).copied()).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(ordered.len());
+    for (i, c) in ordered.iter().enumerate() {
+        let between = i < until;
+        for add in Parents::routed(&parents.before, Guard::dropped(c)).iter().filter_map(|guard| last_add.get(guard)) {
+            until = until.max(*add);
+        }
+        out.push(between || (i < until && matches!(c, Change::SetNotNull { .. } | Change::AddConstraint { .. })));
+    }
+    out
+}
+
+/// The steps of `changes` in the order they run, after `renames`.
+fn sorted(changes: &[&Change], renames: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
         .map(|c| {
@@ -1170,7 +1512,12 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
         .collect();
     loop {
         match graph::sort(&nodes) {
-            Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
+            Ok(order) => {
+                let ordered: Vec<&Change> = order.into_iter().map(|i| changes[i]).collect();
+                let plain = PlanOptions { not_valid_constraints: false, set_not_null_via_check: false, ..opts.clone() };
+                let replacing = replacing(renames, &ordered);
+                return Ok(ordered.iter().zip(replacing).map(|(c, r)| steps(c, if r { &plain } else { opts }, tables)).collect());
+            }
             Err(graph::Cycle(steps)) => {
                 if !release_generated(changes, &mut nodes, &steps) {
                     return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
@@ -5303,9 +5650,18 @@ mod tests {
                 "ALTER TABLE public.c VALIDATE CONSTRAINT c_pid_fkey",
             ]
         );
-        // NOT VALID, VALIDATE and the plain add are all transactional: one unit, nothing outside.
-        assert!(planned.non_transactional.is_empty());
-        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+        // Each add is committed, and its lock released, before the VALIDATE that scans.
+        assert_eq!(planned.non_transactional, [1, 3]);
+        assert_eq!(
+            planned.units(),
+            [
+                Unit { statements: 0..1, transactional: true },
+                Unit { statements: 1..2, transactional: false },
+                Unit { statements: 2..3, transactional: true },
+                Unit { statements: 3..4, transactional: false },
+            ]
+        );
+        assert!(planned.to_sql().contains(&format!("{VALIDATE_MARKER}ALTER TABLE public.t VALIDATE")), "{}", planned.to_sql());
 
         // A deferrable foreign key keeps its deferrability, with NOT VALID after it.
         fk.definition = "FOREIGN KEY (pid) REFERENCES public.p(id) DEFERRABLE INITIALLY DEFERRED".into();
@@ -5362,8 +5718,16 @@ mod tests {
                 "ALTER TABLE public.t DROP CONSTRAINT pgmig_not_null_x",
             ]
         );
-        assert!(planned.non_transactional.is_empty());
-        assert_eq!(planned.units(), [Unit { statements: 0..4, transactional: true }]);
+        // The check is committed before the scan; SET NOT NULL and the drop share a transaction.
+        assert_eq!(planned.non_transactional, [1]);
+        assert_eq!(
+            planned.units(),
+            [
+                Unit { statements: 0..1, transactional: true },
+                Unit { statements: 1..2, transactional: false },
+                Unit { statements: 2..4, transactional: true },
+            ]
+        );
 
         // The sequence keeps the change's place: before the constraints added over the column.
         let changes = [add_constraint("t", check_constraint()), set_not_null];
@@ -5409,6 +5773,304 @@ mod tests {
         let planned = plan_with(&[attach, set_not_null], &lock_safe()).expect("plan");
         assert_eq!(planned.statements[..4], sequence, "{:?}", planned.statements);
         assert_eq!(planned.statements[4], "ALTER TABLE public.t ATTACH PARTITION public.c FOR VALUES FROM (1) TO (10)");
+    }
+
+    #[test]
+    fn no_validate_commits_between_the_drop_and_the_add_of_what_is_replaced() {
+        let drop = |t: &str, c: Constraint| Change::DropConstraint { table: QualName::new("public", t), constraint: c };
+        let set_not_null = || Change::SetNotNull { table: QualName::new("public", "t"), column: "x".into(), ancestors: vec![] };
+        let validates = |changes: &[Change]| {
+            let planned = plan_with(changes, &lock_safe()).expect("plan");
+            planned.statements.iter().filter(|s| validates_constraint(s)).count()
+        };
+        // A replaced key, of the same table or another, and by a key of another name.
+        assert_eq!(validates(&[drop("t", unique_key("t")), set_not_null(), add_constraint("t", unique_key("t"))]), 0);
+        assert_eq!(validates(&[drop("u", unique_key("u")), set_not_null(), add_constraint("u", unique_key("u"))]), 0);
+        let renamed = Constraint { name: "other_key".into(), ..unique_key("t") };
+        assert_eq!(validates(&[drop("t", unique_key("t")), set_not_null(), add_constraint("t", renamed)]), 0);
+        // A key only dropped, or only added, holds nothing together.
+        assert_eq!(validates(&[drop("u", unique_key("u")), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), add_constraint("u", unique_key("u"))]), 1);
+        // What a parent's change takes from a partition that has its own: a default, NOT NULL.
+        let q = |t: &str| QualName::new("public", t);
+        let default = |ancestors: Vec<QualName>| Change::SetDefault {
+            table: q("c"),
+            column: "y".into(),
+            default: "1".into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            functions: vec![],
+            ancestors,
+        };
+        let drop_default =
+            Change::DropDefault { table: q("p"), column: "y".into(), sequences: vec![], functions: vec![], ancestors: vec![] };
+        assert_eq!(validates(&[drop_default.clone(), set_not_null(), default(vec![q("p")])]), 0);
+        assert_eq!(validates(&[drop_default, set_not_null()]), 1);
+        let drop_not_null = Change::DropNotNull { table: q("p"), column: "y".into(), ancestors: vec![] };
+        let own = Change::SetNotNull { table: q("c"), column: "y".into(), ancestors: vec![q("p")] };
+        assert_eq!(validates(&[drop_not_null, set_not_null(), own]), 0);
+        // A partition detached and another table attached in its place.
+        let detach = Change::DetachPartition {
+            table: q("p_old"),
+            parent: q("p"),
+            columns: vec![],
+            inherited_indexes: vec![],
+            inherited_constraints: vec![],
+        };
+        let attach = |parent: &str| Change::AttachPartition {
+            table: q("p_new"),
+            partition_of: pgmig_model::PartitionOf { parent: q(parent), bound: "FOR VALUES FROM (1) TO (100)".into() },
+            columns: vec![],
+        };
+        assert_eq!(validates(&[detach.clone(), set_not_null(), attach("p")]), 0);
+        assert_eq!(validates(&[detach.clone(), set_not_null(), attach("other")]), 1);
+        // Another table attached to a new partition of `p`, which takes the place.
+        let mut sub = table("public", "p_sub", vec![]);
+        sub.partition_key = Some("RANGE (id)".into());
+        sub.partition_of = Some(pgmig_model::PartitionOf { parent: q("p"), bound: "FOR VALUES FROM (1) TO (100)".into() });
+        assert_eq!(validates(&[detach.clone(), Change::CreateTable(sub), set_not_null(), attach("p_sub")]), 0);
+        // A check of a column replaced by its NOT NULL, whose own VALIDATE stays, and the reverse.
+        let over = |columns: &[&str]| Constraint {
+            name: "u_check".into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            ..check_constraint()
+        };
+        let not_null = |column: &str| Change::SetNotNull { table: q("u"), column: column.into(), ancestors: vec![] };
+        let planned = plan_with(&[drop("u", over(&["y"])), set_not_null(), not_null("y")], &lock_safe()).expect("plan");
+        let validated: Vec<&String> = planned.statements.iter().filter(|s| validates_constraint(s)).collect();
+        assert_eq!(validated, ["ALTER TABLE public.u VALIDATE CONSTRAINT pgmig_not_null_y"]);
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), not_null("z")]), 2);
+        let nullable = Change::DropNotNull { table: q("u"), column: "y".into(), ancestors: vec![] };
+        let planned = plan_with(&[nullable, set_not_null(), add_constraint("u", over(&["y"]))], &lock_safe()).expect("plan");
+        let validated: Vec<&String> = planned.statements.iter().filter(|s| validates_constraint(s)).collect();
+        assert_eq!(validated, ["ALTER TABLE public.u VALIDATE CONSTRAINT u_check"]);
+        // A check replaced by one of another name that shares a column with it.
+        let wider = Constraint { name: "u_check2".into(), ..over(&["y", "z"]) };
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", wider)]), 1);
+        // The same for a domain.
+        let domain_check = Change::DropDomainConstraint {
+            domain: q("d"),
+            constraint: pgmig_model::DomainConstraint {
+                name: "d_check".into(),
+                definition: "CHECK (VALUE IS NOT NULL)".into(),
+                validated: true,
+                comment: None,
+            },
+        };
+        assert_eq!(validates(&[domain_check, set_not_null(), Change::SetDomainNotNull { name: q("d") }]), 0);
+        let using = |i: &str| ReplicaIdentity::Index(i.into());
+        let identity = |from, to| Change::AlterReplicaIdentity { table: q("u"), from, to };
+        // The limit of a type replaced by a check.
+        let alter_type = |type_name: &str| Change::AlterColumnType {
+            table: q("u"),
+            column: "y".into(),
+            type_name: type_name.into(),
+            type_ref: None,
+            old_type_ref: None,
+            using: None,
+            collation: None,
+        };
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["z"]))]), 2);
+        // The uniqueness of a type or collation replaced by an index, and the reverse.
+        let unique_index = |column: &str| pgmig_model::Index {
+            name: "u_y_lower".into(),
+            definition: "CREATE UNIQUE INDEX u_y_lower ON public.u USING btree (lower(y))".into(),
+            unique: true,
+            columns: vec![column.into()],
+            comment: None,
+            on_partitioned_table: false,
+        };
+        let create = |column: &str| Change::CreateIndex { table: q("u"), index: unique_index(column), partitions: vec![] };
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), create("y")]), 0);
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), create("z")]), 1);
+        let drop_index = |column: &str| Change::DropIndex { table: q("u"), index: unique_index(column) };
+        assert_eq!(replacing(&[], &[&drop_index("y"), &set_not_null(), &alter_type("citext")]), [false, true, false]);
+        assert_eq!(replacing(&[], &[&drop_index("z"), &set_not_null(), &alter_type("citext")]), [false, false, false]);
+        // A check replaced by an enum without the value, which waits for a view that goes, and the reverse.
+        let recreate = |column: &str, preserve_default: bool| Change::RecreateEnum {
+            name: q("mood"),
+            from: vec!["a".into(), "c".into()],
+            to: vec!["a".into()],
+            columns: vec![EnumColumnUse {
+                table: q("u"),
+                column: column.into(),
+                array: false,
+                default: Some("'a'::public.mood".into()),
+                preserve_default,
+            }],
+            constraints: vec![],
+            indexes: vec![],
+            comment: None,
+        };
+        let order = |changes: &[Change]| replacing(&[], &changes.iter().collect::<Vec<_>>());
+        assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("y", true)]), [false, true, false]);
+        assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("z", true)]), [false, false, false]);
+        assert_eq!(order(&[recreate("y", true), set_not_null(), add_constraint("u", over(&["y"]))]), [false, true, false]);
+        // A default that changes with the enum: the recreate drops it, a change of its own sets the new one.
+        assert_eq!(order(&[recreate("y", false), set_not_null(), default(vec![])]), [false, true, false]);
+        assert_eq!(order(&[recreate("y", true), set_not_null(), default(vec![])]), [false, false, false]);
+        // A constraint that moves between a partition and its parent: a key up, a check down, a foreign key up.
+        let key = |t: &str, column: &str| Constraint { columns: vec![column.into()], ..unique_key(t) };
+        assert_eq!(validates(&[drop("c", key("c", "id")), set_not_null(), add_constraint("p", key("p", "id"))]), 0);
+        assert_eq!(validates(&[drop("c", key("c", "id")), set_not_null(), add_constraint("p", key("p", "other"))]), 1);
+        assert_eq!(validates(&[drop("p", over(&["y"])), set_not_null(), add_constraint("c", over(&["y"]))]), 1, "the check's own");
+        let up = add_constraint("p", fkey("p", "pid", "r"));
+        assert_eq!(validates(&[drop("c", fkey("c", "pid", "r")), set_not_null(), up]), 1, "the foreign key's own");
+        // A key a table has from its parent once it is attached.
+        assert_eq!(validates(&[drop("p_new", key("p_new", "id")), set_not_null(), attach("p")]), 0);
+        // The primary key is the default replica identity until an index is.
+        let pkey = || Constraint { name: "u_pkey".into(), kind: ConstraintKind::PrimaryKey, ..key("u", "id") };
+        let to_index = identity(ReplicaIdentity::Default, using("b"));
+        assert_eq!(validates(&[drop("u", pkey()), set_not_null(), to_index]), 0);
+        // A check that moves between a domain and a column.
+        let domain_check = |add: bool| {
+            let constraint = pgmig_model::DomainConstraint {
+                name: "d_check".into(),
+                definition: "CHECK (VALUE > 0)".into(),
+                validated: true,
+                comment: None,
+            };
+            if add {
+                Change::AddDomainConstraint { domain: q("d"), constraint }
+            } else {
+                Change::DropDomainConstraint { domain: q("d"), constraint }
+            }
+        };
+        assert_eq!(validates(&[domain_check(false), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), domain_check(true)]), 0);
+        assert_eq!(validates(&[domain_check(false), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), domain_check(true)]), 1);
+        // A foreign key replaced by one of another name over the same column.
+        let old = || drop("u", fkey("u", "pid", "p"));
+        let new = |column: &str| add_constraint("u", Constraint { name: "u_fk2".into(), ..fkey("u", column, "p") });
+        assert_eq!(validates(&[old(), set_not_null(), new("pid")]), 1, "the new key's own");
+        assert_eq!(validates(&[old(), set_not_null(), new("other")]), 2);
+        // A check replaced by a foreign key, and the reverse: also of a domain, a type or an enum.
+        let fk = |column: &str| fkey("u", column, "p");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", fk("y"))]), 1, "the new key's own");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", fk("z"))]), 2);
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), add_constraint("u", over(&["z"]))]), 2);
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), domain_check(true)]), 0);
+        assert_eq!(validates(&[domain_check(false), set_not_null(), add_constraint("u", fk("y"))]), 1, "the new key's own");
+        assert_eq!(order(&[drop("u", fk("y")), set_not_null(), recreate("y", true)]), [false, true, false]);
+        assert_eq!(order(&[drop("u", fk("y")), set_not_null(), alter_type("d")]), [false, true, false]);
+        // The bound of a partition replaced by a check, and a type's limit replaced by the bound.
+        let of = |column: &str| vec![column.to_owned()];
+        let detach_of = |column: &str| Change::DetachPartition {
+            table: q("u"),
+            parent: q("p"),
+            columns: of(column),
+            inherited_indexes: vec![],
+            inherited_constraints: vec![],
+        };
+        assert_eq!(validates(&[detach_of("y"), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[detach_of("z"), set_not_null(), add_constraint("u", over(&["y"]))]), 2);
+        let attach_of = |column: &str| Change::AttachPartition {
+            table: q("u"),
+            partition_of: pgmig_model::PartitionOf { parent: q("p"), bound: "FOR VALUES IN ('a')".into() },
+            columns: of(column),
+        };
+        assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("y")]), [false, true, false]);
+        assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("z")]), [false, false, false]);
+        // A default or identity that goes with the `NOT NULL` of its column, or before the column does.
+        let drop_default =
+            Change::DropDefault { table: q("u"), column: "y".into(), sequences: vec![], functions: vec![], ancestors: vec![] };
+        let nullable = Change::DropNotNull { table: q("u"), column: "y".into(), ancestors: vec![] };
+        assert_eq!(validates(&[drop_default.clone(), set_not_null(), nullable.clone()]), 0);
+        assert_eq!(validates(&[drop_default.clone(), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), nullable.clone()]), 1);
+        // The same for a domain, and between a domain and a column.
+        let domain_default = || Change::DropDomainDefault { name: q("d") };
+        let domain_nullable = || Change::DropDomainNotNull { name: q("d") };
+        assert_eq!(validates(&[domain_default(), set_not_null(), domain_nullable()]), 0);
+        assert_eq!(validates(&[domain_default(), set_not_null(), nullable]), 0);
+        assert_eq!(validates(&[drop_default, set_not_null(), domain_nullable()]), 0);
+        // A column that gets its `NOT NULL` or check before its default: its own scan is held too, because the
+        // `NOT VALID` check already refuses a write that leaves the column out. Not for another column.
+        let default_of = |column: &str| Change::SetDefault {
+            table: q("u"),
+            column: column.into(),
+            default: "1".into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            functions: vec![],
+            ancestors: vec![],
+        };
+        assert_eq!(order(&[not_null("y"), set_not_null(), default_of("y")]), [true, true, false]);
+        assert_eq!(order(&[not_null("y"), set_not_null(), default_of("z")]), [false, false, false]);
+        assert_eq!(order(&[add_constraint("u", over(&["y"])), default_of("y")]), [true, false]);
+        assert_eq!(order(&[default_of("y"), not_null("y")]), [false, false]);
+        // The same column's name in tables that each set it `NOT NULL`.
+        assert_eq!(order(&[not_null("x"), set_not_null(), not_null("x")]), [false, false, false]);
+        // The replica identity goes back to the default before it gets another index.
+        let through_default =
+            [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];
+        assert_eq!(validates(&through_default), 0);
+        // A new default and the declared row it can refer to, and a row that goes before the default that did.
+        let row = || vec![vec![Some("a".to_owned())]];
+        let insert = || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false };
+        let delete = || Change::DeleteRows { table: q("r"), columns: vec!["name".into()], keys: row() };
+        let to_domain = Change::AlterColumnType {
+            table: q("u"),
+            column: "y".into(),
+            type_name: "public.d".into(),
+            type_ref: Some(q("d")),
+            old_type_ref: None,
+            using: None,
+            collation: None,
+        };
+        let new_domain_default = || Change::SetDomainDefault { name: q("d"), default: "1".into() };
+        assert_eq!(validates(&[default_of("y"), set_not_null(), insert()]), 0);
+        assert_eq!(validates(&[new_domain_default(), set_not_null(), insert()]), 0);
+        assert_eq!(order(&[to_domain, set_not_null(), insert()]), [false, true, false]);
+        assert_eq!(order(&[alter_type("text"), set_not_null(), insert()]), [false, false, false]);
+        assert_eq!(order(&[delete(), set_not_null(), default_of("y")]), [false, true, false]);
+        assert_eq!(order(&[default_of("y"), set_not_null(), delete()]), [false, false, false]);
+        assert_eq!(validates(&[set_not_null(), insert()]), 1);
+        // A renamed table and the view that gets its old name, and a routine that names it.
+        let rename = |from: &str| Change::RenameTable { from: q(from), to: "accounts".into() };
+        assert_eq!(validates(&[rename("users"), set_not_null(), Change::CreateView(view_change("users", " SELECT 1 AS id;", &[]))]), 0);
+        assert_eq!(validates(&[rename("other"), set_not_null(), Change::CreateView(view_change("users", " SELECT 1 AS id;", &[]))]), 1);
+        assert_eq!(validates(&[rename("users"), set_not_null()]), 1);
+        let function = || Routine {
+            name: q("f"),
+            args: vec![],
+            result: Some("integer".into()),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: pgmig_model::Volatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: pgmig_model::ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: vec![],
+            body: "SELECT 1".into(),
+            sql_body: false,
+            comment: None,
+            dependencies: vec![],
+            routine_dependencies: vec![],
+        };
+        let replace = || Change::ReplaceFunction { from: function(), to: function() };
+        assert_eq!(validates(&[rename("users"), set_not_null(), replace()]), 0);
+        assert_eq!(validates(&[set_not_null(), replace()]), 1);
+        // A renamed column and the one that gets its old name.
+        let rename_column = Change::RenameColumn { table: q("u"), from: "y".into(), to: "z".into() };
+        let add_column = |column: &str| Change::AddColumn { table: q("u"), column: col(column, None) };
+        let after = |changes: &[Change]| replacing(&[&rename_column], &changes.iter().collect::<Vec<_>>());
+        assert_eq!(after(&[set_not_null(), add_column("y")]), [true, false]);
+        assert_eq!(after(&[set_not_null(), add_column("w")]), [false, false]);
+        // A replaced check is dropped and added in one transaction, then validated.
+        let replaced = [drop("t", check_constraint()), add_constraint("t", check_constraint())];
+        let planned = plan_with(&replaced, &lock_safe()).expect("plan");
+        assert_eq!(planned.units().iter().map(|u| u.statements.clone()).collect::<Vec<_>>(), [0..2, 2..3], "{:?}", planned.statements);
+        // Only the last of two replaced checks can be: validating the first would commit the drop of the second.
+        let second = || Constraint { name: "t_x_check2".into(), ..check_constraint() };
+        let both = [&replaced[..], &[drop("t", second()), add_constraint("t", second())]].concat();
+        assert_eq!(validates(&both), 1);
     }
 
     #[test]

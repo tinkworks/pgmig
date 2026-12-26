@@ -125,6 +125,28 @@ first). Such a plan cannot be combined with `--edit`. `-- pgmig:notx` belongs to
 (`schema diff` output, `--edit`); a migration file holding it is refused, so save such a plan with
 `migrate diff` rather than from `schema diff`.
 
+`--not-valid-constraints` and `--set-not-null-via-check` (same commands and `schema plan`, off by
+default) keep the scan of an existing table from blocking writes: a `CHECK` or `FOREIGN KEY` is added
+`NOT VALID` and then validated, and `SET NOT NULL` is proven by a temporary check added and validated
+the same way. The `VALIDATE CONSTRAINT` is a unit of its own outside a transaction, as a concurrent
+statement is, so the lock of the `ADD` is released before the scan; `migrate diff` writes it as a file
+of its own, and `--edit` is refused there. When a `VALIDATE` fails, its constraint stays, `NOT VALID`:
+mend the rows and plan again or, with migration files, run `migrate apply` again, which resumes at the
+`VALIDATE`. A change planned between the drop and the add of something writes rely on (a constraint,
+unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition) keeps
+its plain statement, so the replacement stays in one transaction. The new one can have another name, be
+of another kind (a `CHECK` for a `NOT NULL`, a foreign key, the limit of a `varchar(n)`, the bound of a
+partition or a value removed from an enum; a unique index for a case-insensitive type or collation), or
+be on the partition, parent or domain instead. The same goes for a default, identity or generated expression
+and the `NOT NULL` or check of its column, so no committed state refuses an insert that leaves the column out
+when the old and the new schema both accept it: a column that becomes an identity, for example, gets a plain
+`SET NOT NULL`. A changed default is held with changes to declared rows, one of which a foreign key can need for
+it, and a renamed table or column with a view, table or column that gets its old name and with replaced
+functions, whose bodies can use it. pgmig matches columns by name here, also across tables, so
+a plan can keep a plain statement that did not need it. Other objects the plan drops and creates again,
+such as a view, are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is
+applied.
+
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`
 override the config) change the statements a plan writes, and are off by default. With
