@@ -130,6 +130,28 @@ fn a_failed_plan_that_makes_a_serial_an_identity_leaves_the_default() {
 }
 
 #[test]
+fn a_failed_plan_that_swaps_a_partition_leaves_the_old_one() {
+    let db = target(
+        "CREATE TABLE p (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE p_old PARTITION OF p FOR VALUES FROM (1) TO (100);
+         CREATE TABLE p_new (id int NOT NULL, v text);
+         CREATE TABLE t (x int);
+         INSERT INTO t VALUES (NULL);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql(
+        "CREATE TABLE p (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE p_old (id int NOT NULL, v text);
+         CREATE TABLE p_new PARTITION OF p FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t (x int NOT NULL);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in x");
+    db.connect().batch("INSERT INTO p VALUES (1, 'a')").expect("p still has its partition");
+}
+
+#[test]
 fn a_failed_validate_file_resumes_once_the_rows_are_mended() {
     let t = Tmp::new();
     let (spec, _keep) = shadow_spec();
