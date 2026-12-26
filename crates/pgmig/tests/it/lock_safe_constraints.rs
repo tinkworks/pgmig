@@ -178,6 +178,41 @@ fn a_failed_plan_that_replaces_a_type_limit_by_a_check_leaves_the_limit() {
     assert_eq!(err.code.as_deref(), Some("22001"), "{err}");
 }
 
+/// The view makes the enum wait until it is dropped, after the `SET NOT NULL` of `x`.
+#[test]
+fn a_failed_plan_that_replaces_a_check_by_an_enum_without_the_value_leaves_the_check() {
+    let db = target(
+        "CREATE TYPE mood AS ENUM ('a', 'b', 'c');
+         CREATE TABLE t (m mood CONSTRAINT t_m_check CHECK (m <> 'c'), x int);
+         CREATE VIEW v AS SELECT m FROM t;
+         INSERT INTO t VALUES ('a', NULL);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql(
+        "CREATE TYPE mood AS ENUM ('a', 'b');
+         CREATE TABLE t (m mood, x int NOT NULL);
+         CREATE VIEW v AS SELECT m FROM t;",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in x");
+    let err = db.connect().batch("INSERT INTO t VALUES ('c', 1)").expect_err(&plan.to_sql());
+    assert_eq!(err.code.as_deref(), Some("23514"), "{err}");
+}
+
+/// `char(n)` ignores trailing spaces and `text` does not, so the unique constraint, which stays, allows more.
+#[test]
+fn a_failed_plan_that_replaces_the_uniqueness_of_a_type_by_an_index_leaves_the_type() {
+    let db = target("CREATE TABLE t (v char(5) UNIQUE, x int); INSERT INTO t VALUES ('a', NULL);");
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql("CREATE TABLE t (v text UNIQUE, x int NOT NULL); CREATE UNIQUE INDEX t_v_trimmed ON t (rtrim(v));");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in x");
+    let err = db.connect().batch("INSERT INTO t VALUES ('a ', 1)").expect_err(&plan.to_sql());
+    assert_eq!(err.code.as_deref(), Some("23505"), "{err}");
+}
+
 /// The plan names only the table that has the constraint before and the one that has it after, not that one
 /// is a partition of the other.
 #[test]

@@ -1163,12 +1163,12 @@ enum Guard<'a> {
     /// Uniqueness: a primary key, a unique or exclusion constraint, or a unique index. By table: one with
     /// another name or other columns can take its place.
     Unique(&'a QualName),
-    /// Uniqueness, by each column.
+    /// Uniqueness, by each column: also what its type or collation makes equal.
     UniqueOver(&'a str),
     /// A check or a foreign key, by its name.
     Named(&'a QualName, &'a str),
     /// What the values of a column are checked by: a check over it, its `NOT NULL`, or its type (the limit of
-    /// a `varchar(n)`, a domain). Each can take the place of another.
+    /// a `varchar(n)`, a domain, the values of an enum). Each can take the place of another.
     Values(&'a str),
     /// A foreign key, by each of its columns: one with another name can take its place.
     ForeignKey(&'a str),
@@ -1243,8 +1243,17 @@ impl<'a> Guard<'a> {
             }
             Change::DropDomainDefault { name } => vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default)],
             Change::DropNotNull { column, .. } => vec![Guard::Values(column)],
-            // The type can be a domain, with a default of its own.
-            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column)],
+            // The type can be a domain, with a default of its own. The type or the collation can make more
+            // values equal, for a unique constraint that stays.
+            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            // A default that changes is dropped with the old type, and set by a change of its own.
+            Change::RecreateEnum { columns, .. } => columns
+                .iter()
+                .flat_map(|c| {
+                    let default = (c.default.is_some() && !c.preserve_default).then_some(Guard::Default(&c.column));
+                    std::iter::once(Guard::Values(&c.column)).chain(default)
+                })
+                .collect(),
             // With what is dropped with it, when the plan adds the column again.
             Change::DropColumn { table, column, .. } => vec![
                 Guard::Column(table, column),
@@ -1280,7 +1289,9 @@ impl<'a> Guard<'a> {
             Change::SetDefault { column, .. } | Change::AddIdentity { column, .. } => vec![Guard::Default(column)],
             Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Default)],
             Change::SetNotNull { column, .. } => vec![Guard::Values(column)],
-            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column)],
+            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)],
+            // An enum without a value refuses it, as a check did.
+            Change::RecreateEnum { columns, .. } => columns.iter().map(|c| Guard::Values(&c.column)).collect(),
             Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
             Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
             Change::AttachPartition { table, partition_of, .. } => {
@@ -5618,6 +5629,44 @@ mod tests {
         };
         assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
         assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["z"]))]), 2);
+        // The uniqueness of a type or collation replaced by an index, and the reverse.
+        let unique_index = |column: &str| pgmig_model::Index {
+            name: "u_y_lower".into(),
+            definition: "CREATE UNIQUE INDEX u_y_lower ON public.u USING btree (lower(y))".into(),
+            unique: true,
+            columns: vec![column.into()],
+            comment: None,
+            on_partitioned_table: false,
+        };
+        let create = |column: &str| Change::CreateIndex { table: q("u"), index: unique_index(column), partitions: vec![] };
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), create("y")]), 0);
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), create("z")]), 1);
+        let drop_index = |column: &str| Change::DropIndex { table: q("u"), index: unique_index(column) };
+        assert_eq!(replacing(&[&drop_index("y"), &set_not_null(), &alter_type("citext")]), [false, true, false]);
+        assert_eq!(replacing(&[&drop_index("z"), &set_not_null(), &alter_type("citext")]), [false, false, false]);
+        // A check replaced by an enum without the value, which waits for a view that goes, and the reverse.
+        let recreate = |column: &str, preserve_default: bool| Change::RecreateEnum {
+            name: q("mood"),
+            from: vec!["a".into(), "c".into()],
+            to: vec!["a".into()],
+            columns: vec![EnumColumnUse {
+                table: q("u"),
+                column: column.into(),
+                array: false,
+                default: Some("'a'::public.mood".into()),
+                preserve_default,
+            }],
+            constraints: vec![],
+            indexes: vec![],
+            comment: None,
+        };
+        let order = |changes: &[Change]| replacing(&changes.iter().collect::<Vec<_>>());
+        assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("y", true)]), [false, true, false]);
+        assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("z", true)]), [false, false, false]);
+        assert_eq!(order(&[recreate("y", true), set_not_null(), add_constraint("u", over(&["y"]))]), [false, true, false]);
+        // A default that changes with the enum: the recreate drops it, a change of its own sets the new one.
+        assert_eq!(order(&[recreate("y", false), set_not_null(), default(vec![])]), [false, true, false]);
+        assert_eq!(order(&[recreate("y", true), set_not_null(), default(vec![])]), [false, false, false]);
         // A constraint that moves between a partition and its parent: a key up, a check down, a foreign key up.
         let key = |t: &str, column: &str| Constraint { columns: vec![column.into()], ..unique_key(t) };
         assert_eq!(validates(&[drop("c", key("c", "id")), set_not_null(), add_constraint("p", key("p", "id"))]), 0);

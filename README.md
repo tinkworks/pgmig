@@ -135,7 +135,8 @@ mend the rows and plan again or, with migration files, run `migrate apply` again
 `VALIDATE`. A change planned between the drop and the add of something writes rely on (a constraint,
 unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition) keeps
 its plain statement, so the replacement stays in one transaction. The new one can have another name, be
-of another kind (a `CHECK` for a `NOT NULL` or the limit of a `varchar(n)`), or be on the partition,
+of another kind (a `CHECK` for a `NOT NULL`, the limit of a `varchar(n)` or a value removed from an enum; a
+unique index for a case-insensitive type or collation), or be on the partition,
 parent or domain instead. pgmig matches columns by name here, also across tables, so a plan can keep a plain
 statement that did not need it. Other objects the plan drops and creates again, such as a view,
 are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is applied.
