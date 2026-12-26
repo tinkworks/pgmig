@@ -130,7 +130,11 @@ neither when the function changes. When a plan changes what a function does, it 
 (and exclusion constraints) that call it, and computes stored generated columns again with an
 `UPDATE` of every row that sets a column to itself (`UPDATE t SET n = n`), which takes time on a large table and fires its `UPDATE` triggers.
 Unique indexes and keys over such a column are dropped before that and made again after it, and `SET CONSTRAINTS ALL IMMEDIATE`
-makes deferred checks and triggers run at once for the rest of the transaction.
+makes deferred checks and triggers run at once for the rest of the transaction. With `--tx-mode all` that includes the later
+migrations of the run: one whose rows reference each other through `INITIALLY DEFERRED` keys then fails, so run it on its own.
+A table without a replica identity (no primary key, or its index is dropped for the `UPDATE`) has `REPLICA IDENTITY FULL`
+meanwhile, since Postgres refuses to update a published table that has none. Postgres also refuses `FULL` when the publication lists
+columns, or on Postgres 18 leaves out stored generated columns.
 `--skip recompute_generated` leaves the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
 That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
 change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.

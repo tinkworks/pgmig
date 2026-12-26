@@ -47,7 +47,7 @@ pub enum Object {
     /// A column (or composite type attribute) as it is before its type changes: the change drops it,
     /// and a view or routine that uses the column and goes before the change releases it. Postgres
     /// refuses the change while one uses the column. Nothing creates it. In [`Deps::settles`] and
-    /// [`Deps::after`]: a column before it becomes an identity.
+    /// [`Deps::after`]: a column before it becomes an identity, when no declared row waits for that.
     OldColumn(QualName, String),
     /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
     /// using the column requires it, so it is created after the change. Nothing drops it. In

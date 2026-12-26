@@ -265,8 +265,10 @@
 //! column computes nothing), after the declared rows and the drop of the unique indexes over
 //! it, before indexes and constraints are made. `SET CONSTRAINTS ALL IMMEDIATE` goes first: Postgres
 //! refuses to alter or index a table while checks or triggers the `UPDATE` deferred wait for the commit. A `GENERATED ALWAYS` identity is `BY
-//! DEFAULT` around it. An expression that uses no column cannot be computed again:
-//! [`Error::Unsupported`].
+//! DEFAULT` around it, and a column that becomes an identity does so after it, unless declared rows need the
+//! identity. A table without a replica identity (no primary key, or one that is dropped for the `UPDATE`) has
+//! `REPLICA IDENTITY FULL` around it, because Postgres refuses to update a published table without one. An
+//! expression that uses no column cannot be computed again: [`Error::Unsupported`].
 //!
 //! # Locks
 //!
@@ -739,7 +741,7 @@ impl<'a> Continued<'a> {
 struct Defaulted<'a> {
     columns: BTreeSet<(&'a QualName, &'a str)>,
     /// Those that become an identity.
-    identities: BTreeSet<(&'a QualName, &'a str)>,
+    identities: BTreeMap<(&'a QualName, &'a str), Generated>,
     /// The changed functions of the generated columns a plan computes again, by table: declared rows of it
     /// are written once these are replaced, so that they are checked with the new values.
     computed: BTreeMap<&'a QualName, Vec<&'a RoutineId>>,
@@ -753,13 +755,13 @@ impl<'a> Defaulted<'a> {
                 inserts.insert(table, columns);
             }
         }
-        let (mut columns, mut identities) = (BTreeSet::new(), BTreeSet::new());
+        let (mut columns, mut identities) = (BTreeSet::new(), BTreeMap::new());
         for c in changes {
             let (Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }) = c else { continue };
             if inserts.get(table).is_some_and(|listed| !listed.contains(column)) {
                 columns.insert((table, column.as_str()));
-                if matches!(c, Change::AddIdentity { .. }) {
-                    identities.insert((table, column.as_str()));
+                if let Change::AddIdentity { identity, .. } = c {
+                    identities.insert((table, column.as_str()), identity.generated);
                 }
             }
         }
@@ -772,7 +774,21 @@ impl<'a> Defaulted<'a> {
     }
 
     fn deps(&self, change: &Change, d: &mut Deps) {
+        // A generated column is computed again before a column it uses becomes an identity, unless the rows,
+        // which go before that, need the identity.
+        if let Change::AddIdentity { table, column, .. } = change
+            && self.identities.contains_key(&(table, column.as_str()))
+        {
+            d.after.retain(|o| *o != Object::OldColumn(table.clone(), column.clone()));
+            d.settles.push(Object::NewColumn(table.clone(), column.clone()));
+        }
         match change {
+            Change::RecomputeGenerated { table, through, .. } => {
+                let identity = |c: &&String| self.identities.contains_key(&(table, c.as_str()));
+                for c in through.iter().filter(identity) {
+                    d.settles.retain(|o| *o != Object::OldColumn(table.clone(), c.clone()));
+                }
+            }
             Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }
                 if self.columns.contains(&(table, column.as_str())) =>
             {
@@ -783,7 +799,7 @@ impl<'a> Defaulted<'a> {
                 d.after.extend(functions.map(|f| Object::Replaced((*f).clone())));
             }
             // An identity needs its column to be NOT NULL first, and the rows need the identity.
-            Change::SetNotNull { table, column, .. } if self.identities.contains(&(table, column.as_str())) => {
+            Change::SetNotNull { table, column, .. } if self.identities.contains_key(&(table, column.as_str())) => {
                 d.after.retain(|o| *o != Object::Rows(table.clone()));
             }
             _ => {}
@@ -916,13 +932,8 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
     if let Some(steps) = tables.continued.steps(change, opts) {
         return steps;
     }
-    if let Change::RecomputeGenerated { table, always_identities, .. } = change {
-        let set = |generated: &str| {
-            let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(table), quote_ident(c));
-            always_identities.iter().map(|c| Step::new(StepKind::AlterIdentity, sql(c))).collect::<Vec<_>>()
-        };
-        let checks = Step::new(StepKind::NoTable, "SET CONSTRAINTS ALL IMMEDIATE".to_owned());
-        return [checks].into_iter().chain(set("BY DEFAULT")).chain([Step::of(change, opts)]).chain(set("ALWAYS")).collect();
+    if matches!(change, Change::RecomputeGenerated { .. }) {
+        return recompute_steps(change, opts, &tables.defaulted);
     }
     let whole = &tables.whole;
     if opts.not_valid_constraints
@@ -1160,6 +1171,32 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     ])
 }
 
+/// A [`Change::RecomputeGenerated`]: the `UPDATE`, and around it what lets it run (see the module doc,
+/// "Functions and stored values").
+fn recompute_steps(change: &Change, opts: &PlanOptions, defaulted: &Defaulted) -> Vec<Step> {
+    let Change::RecomputeGenerated { table, through, always_identities, without_identity, .. } = change else { return Vec::new() };
+    let becomes_always = |c: &String| defaulted.identities.get(&(table, c.as_str())) == Some(&Generated::Always);
+    let always: Vec<&String> = through.iter().filter(|c| always_identities.contains(c) || becomes_always(c)).collect();
+    let set = |generated: &str| {
+        let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(table), quote_ident(c));
+        always.iter().map(|c| Step::new(StepKind::AlterIdentity, sql(c))).collect::<Vec<_>>()
+    };
+    let identity = |full: bool| {
+        let alter = |(table, own): &(QualName, ReplicaIdentity)| {
+            let (from, to) = if full { (own.clone(), ReplicaIdentity::Full) } else { (ReplicaIdentity::Full, own.clone()) };
+            Step::of(&Change::AlterReplicaIdentity { table: table.clone(), from, to }, opts)
+        };
+        without_identity.iter().map(alter).collect::<Vec<_>>()
+    };
+    let mut steps = vec![Step::new(StepKind::NoTable, "SET CONSTRAINTS ALL IMMEDIATE".to_owned())];
+    steps.extend(identity(true));
+    steps.extend(set("BY DEFAULT"));
+    steps.push(Step::of(change, opts));
+    steps.extend(set("ALWAYS"));
+    steps.extend(identity(false));
+    steps
+}
+
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
@@ -1334,7 +1371,10 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::RecomputeGenerated { .. } => 10,
         // Resetting the replica identity releases its old index, so it runs before a new one is
         // set (and before the index is dropped or replaced).
-        Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
+        Change::AlterReplicaIdentity { from: ReplicaIdentity::Index(_), to: ReplicaIdentity::Default | ReplicaIdentity::Full, .. }
+        | Change::AlterReplicaIdentity { to: ReplicaIdentity::Default, .. } => 5,
+        // After every index, as a partition's may come with its parent's.
+        Change::AlterReplicaIdentity { from: ReplicaIdentity::Default | ReplicaIdentity::Full, to: ReplicaIdentity::Index(_), .. } => 11,
         Change::AlterReplicaIdentity { .. } => 9,
         // After the columns they use have settled.
         Change::SetSequenceOwner { .. }
@@ -1959,7 +1999,17 @@ fn object_deps(change: &Change) -> Deps {
             if let Some(old) = index(from) {
                 releases.push(old);
             }
-            Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
+            // Rows are updated with an identity: a new `FULL`, or the primary key that takes over from an index, is
+            // there first, and one that isn't an index stays until after.
+            let (mut settles, mut after) = (Vec::new(), Vec::new());
+            match (from, to) {
+                (_, ReplicaIdentity::Full) | (ReplicaIdentity::Index(_), ReplicaIdentity::Default) => {
+                    settles.push(Object::ReadyForRows(table.clone()));
+                }
+                (ReplicaIdentity::Index(_), _) => {}
+                _ => after.push(Object::Rows(table.clone())),
+            }
+            Deps { alters: vec![in_table(table)], requires, releases, settles, after, ..Deps::default() }
         }
         Change::InsertRows { table, columns, .. } => {
             let mut d = rows_deps(table, columns.iter().map(String::as_str));

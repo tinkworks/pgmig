@@ -1119,3 +1119,34 @@ fn a_stored_generated_column_that_no_update_computes_again_is_refused() {
     let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &skip).expect("plan");
     apply(&db.conninfo, &planned).expect("apply");
 }
+
+/// Real Postgres only, as pgmem has no publications: Postgres refuses to update a published table that has no
+/// replica identity, so the corpus case must also apply when its tables are published.
+#[test]
+fn generated_columns_of_published_tables_are_computed_again() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions/generated_column_with_replica_identity");
+    let read = |name: &str| std::fs::read_to_string(case.join(name)).expect("read the corpus case");
+    let (shadow, _shadow_db) = shadow_spec();
+    let db = target(&read("from.sql"));
+    let mut conn = db.connect();
+    // Postgres 18 refuses an identity with a generated column that isn't published.
+    conn.batch(
+        "DO $$ BEGIN EXECUTE 'CREATE PUBLICATION pub FOR ALL TABLES' || CASE WHEN current_setting('server_version_num')::int >= 180000 \
+         THEN ' WITH (publish_generated_columns = stored)' ELSE '' END; END $$",
+    )
+    .expect("publish");
+    let update = |table: &str| format!("UPDATE {table} SET n = n");
+    let err = conn.batch(&update("by_nothing")).expect_err("no replica identity").to_string();
+    assert!(err.contains("does not have a replica identity"), "{err}");
+    let desired = SqlFile::new(&read("to.sql"));
+    let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+    conn.batch(&read("after.sql")).expect("new values");
+    // Each has its own identity again.
+    for table in ["by_index", "by_index_with_key", "by_key", "p", "q"] {
+        conn.batch(&update(table)).unwrap_or_else(|e| panic!("{table}: {e}"));
+    }
+}

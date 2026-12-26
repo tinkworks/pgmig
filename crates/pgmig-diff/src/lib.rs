@@ -256,8 +256,8 @@
 //! option order is not a difference) and replica identity (`DEFAULT`, `NOTHING`, `FULL` or
 //! `USING INDEX`). A replica identity using an index is ordered after the index's creation and
 //! before its drop ([`Change::AlterReplicaIdentity`]); when the index changes definition and stays
-//! the replica identity, the identity is reset before the index is dropped and set again after it
-//! is created.
+//! the replica identity, the identity is `FULL` (`DEFAULT` with a primary key that stays) from before
+//! the index is dropped until it is created: Postgres refuses to update a published table without one.
 //!
 //! Columns compare collation (`COLLATE`), generated expressions, storage and compression. Changing
 //! a column's collation is an `ALTER COLUMN ... TYPE <type> [COLLATE ...]` (folded into
@@ -925,6 +925,11 @@ pub enum Change {
         /// What the plan drops and makes again only to make way for the `UPDATE`: without it, they stay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rebuilds: Vec<Rebuild>,
+        /// The tables whose rows it changes that have no replica identity then (`DEFAULT` without a primary
+        /// key, or `NOTHING`), and theirs: `FULL` for the `UPDATE`, which Postgres refuses without one
+        /// when the table is published.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        without_identity: Vec<(QualName, ReplicaIdentity)>,
         functions: Vec<RoutineId>,
     },
     /// `DELETE` of the rows with these values in `columns`, which no declared row has.
@@ -2441,41 +2446,10 @@ fn diff_table(a: &Table, b: &Table, stale: &Stale, owned: &dyn Fn(&str) -> Vec<Q
     replaced_indexes.extend(
         a.constraints
             .iter()
-            .filter(|c| {
-                matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
-                    && b.constraint(&c.name).is_none_or(|n| n.definition != c.definition || stale.constraint(table, c, n))
-            })
+            .filter(|c| is_key(c) && b.constraint(&c.name).is_none_or(|n| n.definition != c.definition || stale.constraint(table, c, n)))
             .map(|c| c.name.as_str()),
     );
-    let has_replica_index = |name: &str| {
-        b.index(name).is_some()
-            || b.constraints.iter().any(|c| {
-                matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion) && c.name == name
-            })
-    };
-    if a.replica_identity != b.replica_identity {
-        changes.push(Change::AlterReplicaIdentity {
-            table: table.clone(),
-            from: a.replica_identity.clone(),
-            to: b.replica_identity.clone(),
-        });
-    } else if let ReplicaIdentity::Index(index) = &a.replica_identity
-        && replaced_indexes.contains(index.as_str())
-    {
-        // The index the identity uses is dropped and created again: reset first, set it after.
-        changes.push(Change::AlterReplicaIdentity {
-            table: table.clone(),
-            from: ReplicaIdentity::Index(index.clone()),
-            to: ReplicaIdentity::Default,
-        });
-        if has_replica_index(index) {
-            changes.push(Change::AlterReplicaIdentity {
-                table: table.clone(),
-                from: ReplicaIdentity::Default,
-                to: ReplicaIdentity::Index(index.clone()),
-            });
-        }
-    }
+    diff_replica_identity(a, b, stale, &replaced_indexes, changes);
     for col in &b.columns {
         let Some(old) = a.column(&col.name) else {
             changes.push(Change::AddColumn { table: table.clone(), column: col.clone() });
@@ -2636,6 +2610,41 @@ fn reloptions_diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>)
 
 fn index_target(table: &QualName, i: &Index) -> CommentTarget {
     CommentTarget::Index { table: table.clone(), name: i.name.clone() }
+}
+
+/// The changes to a table's replica identity. While the index it uses is gone (`replaced`: the table's own
+/// indexes that the diff drops), and until a generated column is computed again, the table has another one:
+/// Postgres refuses to update a published table that has none.
+fn diff_replica_identity(a: &Table, b: &Table, stale: &Stale, replaced: &BTreeSet<&str>, changes: &mut Vec<Change>) {
+    let (old, new) = (&a.replica_identity, &b.replica_identity);
+    let mut alter = |from: &ReplicaIdentity, to: &ReplicaIdentity| {
+        if from != to {
+            changes.push(Change::AlterReplicaIdentity { table: b.name.clone(), from: from.clone(), to: to.clone() });
+        }
+    };
+    let ReplicaIdentity::Index(index) = old else { return alter(old, new) };
+    let updated = stale.updates(&b.name);
+    let gone = replaced.contains(index.as_str()) || updated && stale.rebuilds_inherited(a, b, index);
+    let another = matches!(new, ReplicaIdentity::Index(_));
+    if !(gone && (old == new || updated) || updated && !another) {
+        return alter(old, new);
+    }
+    // `FULL` is refused where a publication lists columns, so only without a primary key to use.
+    let meanwhile = if stale.keeps_primary_key(a, b) { ReplicaIdentity::Default } else { ReplicaIdentity::Full };
+    alter(old, &meanwhile);
+    let exists = |name: &str| {
+        let keys = b.constraints.iter().chain(&b.inherited.constraints);
+        b.index(name).is_some() || b.inherited.indexes.iter().any(|i| i.name == name) || keys.filter(|c| is_key(c)).any(|c| c.name == name)
+    };
+    match new {
+        ReplicaIdentity::Index(name) if !exists(name) => {}
+        _ => alter(&meanwhile, new),
+    }
+}
+
+/// Whether a constraint has an index, of its name.
+fn is_key(c: &Constraint) -> bool {
+    matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
 }
 
 /// The indexes of tables both models have that stop existing under their name: dropped, or
@@ -4109,6 +4118,7 @@ mod tests {
                 always_identities: vec!["id".into()],
                 partition_tree: vec![QualName::new("public", "p")],
                 rebuilds: vec![Rebuild::Index { table: QualName::new("public", "t"), name: "t_g".into() }],
+                without_identity: vec![(QualName::new("public", "t"), ReplicaIdentity::Default)],
                 functions: vec![RoutineId { name: QualName::new("public", "f"), args: vec!["integer".into()] }],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },
@@ -5194,14 +5204,14 @@ mod tests {
         assert!(
             changes.iter().any(|c| matches!(
                 c,
-                Change::AlterReplicaIdentity { from: ReplicaIdentity::Index(i), to: ReplicaIdentity::Default, .. } if i == "t_id_idx"
+                Change::AlterReplicaIdentity { from: ReplicaIdentity::Index(i), to: ReplicaIdentity::Full, .. } if i == "t_id_idx"
             )),
             "{changes:?}"
         );
         assert!(
             changes.iter().any(|c| matches!(
                 c,
-                Change::AlterReplicaIdentity { from: ReplicaIdentity::Default, to: ReplicaIdentity::Index(i), .. } if i == "t_id_idx"
+                Change::AlterReplicaIdentity { from: ReplicaIdentity::Full, to: ReplicaIdentity::Index(i), .. } if i == "t_id_idx"
             )),
             "{changes:?}"
         );

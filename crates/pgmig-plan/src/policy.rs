@@ -64,7 +64,7 @@
 //! - a skipped `drop_index` or `drop_constraint` keeps a unique index, key or exclusion constraint that the `UPDATE` of
 //!   `recompute_generated` could fail on: that is skipped with it. And with `recompute_generated` skipped, what
 //!   would only be dropped and made again to make way for it stays;
-//! - a replica identity that is not set to its index again is not reset either;
+//! - a replica identity that is not set again after its index's drop stays as it was;
 //!
 //! and on one column:
 //!
@@ -441,10 +441,10 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         {
             return true;
         }
-        // A replica identity not set to an index again: it was only reset for the index's drop.
-        Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Index(index), .. }
-            if matches!(c, Change::AlterReplicaIdentity { table: of, from: ReplicaIdentity::Index(old), to: ReplicaIdentity::Default }
-                if of == table && old == index) =>
+        // A replica identity not set after an index's drop: the one the table has meanwhile is not set either.
+        Change::AlterReplicaIdentity { table, from: meanwhile @ (ReplicaIdentity::Default | ReplicaIdentity::Full), .. }
+            if matches!(c, Change::AlterReplicaIdentity { table: of, from: ReplicaIdentity::Index(_), to }
+                if of == table && to == meanwhile) =>
         {
             return true;
         }

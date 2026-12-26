@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_model::{Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, Routine, RoutineId};
+use pgmig_model::{
+    Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, ReplicaIdentity, Routine, RoutineId, Table,
+};
 
 use crate::{Change, Rebuild, Step, promoted_steps};
 
@@ -72,6 +74,48 @@ impl Stale {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => self.recomputes(table, &new.columns),
             ConstraintKind::Check | ConstraintKind::ForeignKey => false,
         }
+    }
+
+    /// Whether computing stale columns again updates rows of `table`.
+    pub(crate) fn updates(&self, table: &QualName) -> bool {
+        self.changing.contains_key(table)
+    }
+
+    /// Whether the partition's copy of a parent's index or key goes with it, to be made again.
+    pub(crate) fn rebuilds_inherited(&self, a: &Table, b: &Table, name: &str) -> bool {
+        let (old, new) = (&a.inherited, &b.inherited);
+        let index = old.indexes.iter().find(|i| i.name == name);
+        let key = old.constraints.iter().find(|c| c.name == name);
+        index.is_some_and(|o| {
+            new.indexes.iter().find(|i| i.name == name).is_none_or(|i| i.definition != o.definition || self.index(&b.name, o, i))
+        }) || key.is_some_and(|o| {
+            let new = new.constraints.iter().find(|c| c.name == name);
+            new.is_none_or(|c| c.definition != o.definition || self.constraint(&b.name, o, c))
+        })
+    }
+
+    /// Whether the table has a primary key, its own or its parent's, that stays in place.
+    pub(crate) fn keeps_primary_key(&self, a: &Table, b: &Table) -> bool {
+        let key = |t: &Table| t.constraints.iter().chain(&t.inherited.constraints).find(|c| c.kind == ConstraintKind::PrimaryKey).cloned();
+        let (Some(old), Some(new)) = (key(a), key(b)) else { return false };
+        old.definition == new.definition && !self.constraint(&b.name, &old, &new)
+    }
+
+    /// Of the tables `of`, those without a replica identity while their rows are updated, and theirs. One
+    /// that uses an index is not here: `diff_replica_identity` gives it another while the index is gone.
+    fn without_identity<'a>(&self, a: &Model, b: &Model, of: impl Iterator<Item = &'a QualName>) -> Vec<(QualName, ReplicaIdentity)> {
+        let without = |name: &QualName| {
+            let (old, new) = (a.tables.get(name)?, b.tables.get(name)?);
+            let has = match old.replica_identity {
+                ReplicaIdentity::Default => self.keeps_primary_key(old, new),
+                ReplicaIdentity::Nothing => false,
+                ReplicaIdentity::Full | ReplicaIdentity::Index(_) => true,
+            };
+            // Postgres looks at the partitions that hold the rows. One that becomes `FULL` does so before.
+            let updated = new.partition_key.is_none() && new.replica_identity != ReplicaIdentity::Full;
+            (updated && !has).then(|| (name.clone(), old.replica_identity.clone()))
+        };
+        of.filter_map(without).collect()
     }
 
     /// The changed functions that `functions` reach.
@@ -172,6 +216,7 @@ impl Stale {
                     always_identities: Vec::new(),
                     partition_tree: partition_tree.clone(),
                     rebuilds: Vec::new(),
+                    without_identity: Vec::new(),
                     functions: changed.into_iter().collect(),
                 }),
             }
@@ -182,6 +227,7 @@ impl Stale {
                 columns: computed,
                 always_identities: through.iter().filter(|(_, always)| *always).map(|(c, _)| c.clone()).collect(),
                 through: through.into_iter().map(|(c, _)| c).collect(),
+                without_identity: self.without_identity(a, b, partition_tree.iter().chain([table])),
                 partition_tree,
                 rebuilds: Vec::new(),
                 functions: functions.into_iter().collect(),

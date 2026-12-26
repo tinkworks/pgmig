@@ -423,6 +423,25 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "replica identity not moved to another index stays",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_n ON t (n); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_n;",
+            &[ChangeKind::CreateIndex, ChangeKind::ReplaceFunction],
+            &[
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_n is skipped)",
+                "create_index public.t_n (policy)",
+                "drop_index public.t_g (because alter_replica_identity public.t is skipped)",
+                "recompute_generated public.t.g (because replace_function public.f(integer) is skipped)",
+                "replace_function public.f(integer) (policy)",
+            ],
+        ),
+        (
             "a function kept as it is keeps what stores its results",
             "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
              CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
