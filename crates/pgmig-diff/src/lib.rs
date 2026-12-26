@@ -1307,6 +1307,9 @@ type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
 
 /// Whether the old model has a user-defined cast that converts `old` to `new`, found as Postgres finds
 /// one: a domain has the casts of its base type, and an array those of its elements.
+///
+/// A type its model lacks (a filter left it out) can be a domain over any type, so any cast that fits the
+/// other type counts: the change is planned, and fails when applied if the cast is not for it.
 fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
     let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
     if a.casts.is_empty() {
@@ -1322,10 +1325,24 @@ fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
     if a.casts.contains(&UserCast { source: without_modifier(old_name), target: without_modifier(new_name) }) {
         return true;
     }
-    match (old_array, new_array) {
-        (Some(x), Some(y)) => has_user_cast((a, x, old_ref), (b, y, new_ref)),
-        _ => false,
+    if let (Some(x), Some(y)) = (old_array, new_array) {
+        return has_user_cast((a, x, old_ref), (b, y, new_ref));
     }
+    let (any_old, any_new) = (is_unmanaged(a, old_ref), is_unmanaged(b, new_ref));
+    // The type left out can be a domain over an array.
+    let element = |name: &str| without_modifier(name.strip_suffix("[]").unwrap_or(name));
+    (any_old || any_new)
+        && a.casts
+            .iter()
+            .any(|c| (any_old || element(&c.source) == element(old_name)) && (any_new || element(&c.target) == element(new_name)))
+}
+
+/// Whether `name` is a user-defined type that `m` does not have: one a filter left out, or of a kind
+/// pgmig does not model.
+fn is_unmanaged(m: &Model, name: Option<&QualName>) -> bool {
+    name.is_some_and(|n| {
+        !(m.enums.contains_key(n) || m.domains.contains_key(n) || m.composites.contains_key(n) || m.tables.contains_key(n))
+    })
 }
 
 /// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for

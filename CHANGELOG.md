@@ -192,7 +192,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   has, so moving a type to another schema can be undone. A cast made with `CREATE CAST` that only the target has is
   used (`USING c::public.b`), though the desired state lacks it: `Model` has a new `casts` field, which is not compared.
 - A column that changes from a type the plan drops to a shorter `varchar` no longer has its values cut (`USING
-  c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250).
+  c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250). The same
+  goes for a type pgmig does not manage (left out by a filter, or an extension's) whose schema the desired state lacks.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now

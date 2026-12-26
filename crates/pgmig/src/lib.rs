@@ -1721,11 +1721,12 @@ pub fn diff_with_casts(a: &Model, b: &Model, conn: &mut Conn) -> Vec<Change> {
 /// table of them. A temporary enum or composite type stands in for one `conn` does not have.
 ///
 /// Only the server saying that there is no cast (42846) answers [`Cast::None`]. An old type `conn`
-/// does not have (42704, or 3F000 when its schema is gone too) answers [`Cast::Explicit`]: a cast
-/// may exist where the plan runs. When the probe cannot start for any other reason (no `TEMP`
-/// privilege, a read-only transaction), the answer is [`Cast::Assignment`]: the plan then has no
-/// `USING`, and an impossible change fails loudly when applied instead of an explicit cast silently
-/// truncating values (`varchar(40)` to `varchar(10)`).
+/// does not have, in a schema it has (42704), answers [`Cast::Explicit`]: a cast may exist where the
+/// plan runs. When the probe cannot start for any other reason (no `TEMP` privilege, a read-only
+/// transaction, or 3F000: the old type's schema is not there either, as when a filter leaves it out),
+/// the answer is [`Cast::Assignment`]: the plan then has no `USING`, and an impossible change fails
+/// loudly when applied instead of an explicit cast silently truncating values (`varchar(40)` to
+/// `varchar(10)`).
 pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
     let suffix = |array: bool| if array { "[]" } else { "" };
     let (stand_in, from) = match from {
@@ -1743,7 +1744,7 @@ pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
             Err(e) if e.code.as_deref() == Some("42846") => Cast::None,
             _ => Cast::Explicit,
         },
-        Err(e) if matches!(e.code.as_deref(), Some("42704" | "3F000")) => Cast::Explicit,
+        Err(e) if matches!(e.code.as_deref(), Some("42704")) => Cast::Explicit,
         Err(_) => Cast::Assignment,
     };
     // Also ends the transaction a failed statement left open.

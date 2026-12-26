@@ -37,9 +37,10 @@ fn the_server_says_how_a_type_change_converts() {
         (named("boolean"), "public.pair", Cast::None),
         (named("public.other"), "public.mood", Cast::None),
         (named("public.other[]"), "public.mood[]", Cast::None),
-        // A type the server does not have, or whose schema it does not have: there may be a cast.
+        // A type the server does not have: there may be a cast.
         (named("public.gone"), "integer", Explicit),
-        (named("gone.gone"), "integer", Explicit),
+        // Its schema is not there either: an explicit cast could cut values.
+        (named("gone.gone"), "integer", Assignment),
         // Unless what it was is known.
         (gone_enum.clone(), "text", Assignment),
         (gone_enum.clone(), "public.word", Assignment),
@@ -64,13 +65,18 @@ fn the_server_says_how_a_type_change_converts() {
 
 /// The plan from `from` to `to`, or the reasons it is refused for.
 fn plan(from: &str, to: &str) -> Result<String, Vec<String>> {
+    plan_managed(from, to, &Options::default())
+}
+
+/// [`plan`] of the objects `opts` manages.
+fn plan_managed(from: &str, to: &str, opts: &Options) -> Result<String, Vec<String>> {
     let target = TestDb::new();
     let mut conn = target.connect();
     conn.batch(from).expect("load from");
-    let a = inspect(&mut conn).expect("inspect from");
+    let a = opts.managed(&inspect(&mut conn).expect("inspect from"));
     let (mut sh, _db) = shadow();
     sh.load(to).expect("load to");
-    let b = inspect(sh.conn()).expect("inspect to");
+    let b = opts.managed(&inspect(sh.conn()).expect("inspect to"));
     match plan_with(&diff_with_casts(&a, &b, sh.conn()), &PlanOptions::default()) {
         Ok(plan) => Ok(plan.to_sql()),
         Err(pgmig_plan::Error::Unsupported(reasons)) => Err(reasons),
@@ -134,6 +140,36 @@ fn a_change_from_a_dropped_type_does_not_cut_values() {
     }
 }
 
+/// Neither does one from a type pgmig does not manage, when the desired state lacks its schema.
+#[test]
+fn a_change_from_an_unmanaged_type_does_not_cut_values() {
+    let exclude = || Options { filter: pgmig::Filter::parse::<&str, _>(&[], &["x"]).expect("filter"), ..Options::default() };
+    let one_schema = || Options { schema: Some("public".into()), ..Options::default() };
+    let varchar = "CREATE SCHEMA x; CREATE DOMAIN x.d AS varchar(40); CREATE TABLE t (c x.d);";
+    for (from, opts, value) in [
+        (varchar, exclude(), "abcdefgh"),
+        (varchar, one_schema(), "abcdefgh"),
+        ("CREATE SCHEMA x; CREATE DOMAIN x.d AS bigint; CREATE TABLE t (c x.d);", exclude(), "123456"),
+        ("CREATE SCHEMA x; CREATE TYPE x.e AS ENUM ('teal'); CREATE TABLE t (c x.e);", exclude(), "teal"),
+        // A type of an extension is not in the model.
+        ("CREATE SCHEMA x; CREATE EXTENSION citext SCHEMA x; CREATE TABLE t (c x.citext);", Options::default(), "abcdefgh"),
+    ] {
+        // pgmem leaves an extension's types out of the schema it is created in (tinkworks/pgmem#341).
+        if from.contains("EXTENSION") && postgres_dsn().is_none() {
+            continue;
+        }
+        let sql = plan_managed(from, "CREATE TABLE t (c varchar(3));", &opts).unwrap_or_else(|e| panic!("{from}: {e:?}"));
+        assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{from}: {sql}");
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+        let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
+        assert_eq!(err.code.as_deref(), Some("22001"), "{from}: {err}");
+        conn.batch("ROLLBACK").expect("rollback");
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]]);
+    }
+}
+
 /// Two enums, a cast between them and one to `integer` that do not keep a value's text, and types over them.
 const CONVERTED: &str = "CREATE TYPE a AS ENUM ('low', 'high', 'top'); CREATE TYPE b AS ENUM ('low', 'mid', 'high');
      CREATE DOMAIN da AS a; CREATE DOMAIN db AS b;";
@@ -172,6 +208,37 @@ fn a_cast_only_the_target_has_converts_the_column() {
         conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
         assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{from} -> {to}");
     }
+}
+
+/// A domain a filter leaves out is not in the model, but its base type's casts still convert it.
+#[test]
+fn a_cast_only_the_target_has_converts_an_unmanaged_domain() {
+    let opts = Options { filter: pgmig::Filter::parse::<&str, _>(&[], &["domain:x.*"]).expect("filter"), ..Options::default() };
+    let functions: String = CASTS.split_inclusive(';').filter(|s| !s.contains("CREATE CAST")).collect();
+    let domains = "CREATE SCHEMA x; CREATE DOMAIN x.da AS a; CREATE DOMAIN x.db AS b; CREATE DOMAIN x.das AS a[];";
+    let state = |casts: &str, ty: &str| format!("{CONVERTED} {casts} {domains} CREATE TABLE t (c {ty});");
+    for (from, to, value, expected) in [
+        ("x.da", "b", "high", "mid"),
+        ("x.da", "integer", "high", "7"),
+        ("a", "x.db", "high", "mid"),
+        ("x.das", "b[]", "{low,high}", "{low,mid}"),
+    ] {
+        let current = state(CASTS, from);
+        let sql = plan_managed(&current, &state(&functions, to), &opts).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        assert!(sql.contains("USING c::") && !sql.contains("::text"), "{from} -> {to}: {sql}");
+        // pgmem does not convert these two, as above.
+        if matches!(to, "x.db" | "b[]") && postgres_dsn().is_none() {
+            continue;
+        }
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{current} INSERT INTO t VALUES ('{value}')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{from} -> {to}");
+    }
+    // No cast is to this type, whatever the domain is over.
+    let reasons = plan_managed(&state(CASTS, "x.da"), &state(&functions, "date"), &opts).expect_err("x.da -> date is refused");
+    assert!(reasons[0].contains("cannot change from x.da to date"), "{reasons:?}");
 }
 
 /// The copy that rename hints are run on has no casts either.
