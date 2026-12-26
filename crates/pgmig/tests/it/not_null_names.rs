@@ -377,7 +377,9 @@ fn an_upgraded_database_has_not_drifted_from_its_history() {
     dir.apply(&db);
     upgraded(&db);
     let (shadow, _keep) = shadow();
-    for expected in [Expected::Applied(dir.0.clone()), Expected::Source(Source::Migrations(dir.0.clone()))] {
+    let nothing = File::new("SELECT 1;\n");
+    let merged = Source::Merged(vec![Source::Merged(vec![Source::Migrations(dir.0.clone())]), nothing.source()]);
+    for expected in [Expected::Applied(dir.0.clone()), Expected::Source(Source::Migrations(dir.0.clone())), Expected::Source(merged)] {
         let found = pgmig::drift_check(&db.conninfo, &expected, &shadow, &Options::default()).expect("drift check");
         assert!(!found.drifted, "{found:?}");
     }
@@ -386,6 +388,60 @@ fn an_upgraded_database_has_not_drifted_from_its_history() {
     assert!(done.applied && done.blockers.is_empty(), "{done:?}");
     // It can go up again.
     dir.apply(&db);
+}
+
+/// `schema diff` finds nothing between a directory and the schema its last `migrate diff` was written for, in
+/// either direction and with the directory merged with another source, though the names differ. It finds them when
+/// asked, and from a database, where the renames run.
+#[test]
+fn a_directory_matches_its_schema_after_a_rename() {
+    for (name, first, desired) in [
+        (
+            "table",
+            "CREATE TABLE users (id int NOT NULL);\n",
+            "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int NOT NULL);\n",
+        ),
+        (
+            "column",
+            "CREATE TABLE users (id int NOT NULL);\n",
+            "-- pgmig:rename column public.users.id uid\nCREATE TABLE users (uid int NOT NULL);\n",
+        ),
+        (
+            "detach",
+            "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\nCREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n",
+            "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\nCREATE TABLE c (id int NOT NULL);\n",
+        ),
+    ] {
+        let dir = Migrations::new(&[("20260101000000_first.sql", first)]);
+        let to = File::new(desired);
+        let migrate = || {
+            let (shadow, _keep) = shadow();
+            pgmig::migrate_diff(&dir.0, "next", &to.source(), &shadow, &Options::default()).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        assert_eq!(migrate().plan.statements.len(), 1, "{name}");
+        assert!(migrate().plan.is_empty(), "{name}");
+
+        let schema_diff = |from: &Source, to: &Source, options: &Options| {
+            let (shadow, _keep) = shadow();
+            pgmig::schema_diff(from, to, &shadow, options).unwrap_or_else(|e| panic!("{name}: {e}")).to_sql()
+        };
+        let replay = Source::Migrations(dir.0.clone());
+        let nothing = File::new("SELECT 1;\n");
+        let merged = Source::Merged(vec![replay.clone(), nothing.source()]);
+        for (from, to) in [(&replay, &to.source()), (&merged, &to.source()), (&to.source(), &replay)] {
+            assert_eq!(schema_diff(from, to, &Options::default()), "", "{name}: {from:?}");
+        }
+
+        let db = TestDb::new();
+        dir.apply(&db);
+        let named = names(&db, "%").0;
+        assert_eq!(schema_diff(&replay, &to.source(), &renaming()).contains(" RENAME CONSTRAINT "), named, "{name}");
+        let live = Source::Database(db.conninfo.clone());
+        let plan = schema_diff(&live, &to.source(), &Options::default());
+        assert_eq!(plan.contains(" RENAME CONSTRAINT "), named, "{name}: {plan}");
+        db.connect().batch(&plan).unwrap_or_else(|e| panic!("{name}: {e}\n{plan}"));
+        assert_eq!(schema_diff(&live, &to.source(), &Options::default()), "", "{name}");
+    }
 }
 
 /// Partitions with names of their own, by every way the copy of the current state has to make them.

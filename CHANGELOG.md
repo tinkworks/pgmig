@@ -180,8 +180,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   compared only when both servers name them. **`migrate diff` leaves the renames out unless you pass
   `--rename-not-null`** (library: `Options::rename_not_null`): a database that is older than Postgres 18, was
   upgraded to it or was restored from an older server's dump does not have the names a replay gives, and the
-  statement fails there. For the same reason `drift check` and `migrate down` do not take a difference between
-  the names in the database and those of its migrations for drift. A saved plan or fingerprint of a schema with such names changes. Library:
+  statement fails there. `schema diff` with a migration directory and no database as `--from` does not compare the
+  names either, so a directory still matches its desired state after a rename. For the same reason `drift check`
+  and `migrate down` do not take a difference between the names in the database and those of its migrations for
+  drift. A saved plan or fingerprint of a schema with such names changes. Library:
   `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Model::names_not_null` and `with_reachable_names` are new, and
   `PlanOptions::not_null_names` is gone.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed

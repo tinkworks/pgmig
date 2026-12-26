@@ -106,7 +106,7 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
             let desired = Desired::read(source)?;
             let rows = desired.current_rows(&mut target_conn, &live_full)?;
             let Opened { mut model, mut loaded, declared, .. } = desired.open(shadow)?;
-            model.names_not_null &= !matches!(source, Source::Migrations(_));
+            model.names_not_null &= !source.replays_migrations();
             let mut wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, opts)?;
             // A live table without the key is drift of its columns, reported as such.
             wanted.retain_comparable(&rows);

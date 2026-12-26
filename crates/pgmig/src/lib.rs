@@ -553,6 +553,17 @@ impl Source {
         }
     }
 
+    /// Whether a migration directory is replayed for this state, alone or merged with others. The names
+    /// its `NOT NULL` constraints then have need not be those of a database that ran the migrations
+    /// ([`Options::rename_not_null`]).
+    pub(crate) fn replays_migrations(&self) -> bool {
+        match self {
+            Source::Migrations(_) => true,
+            Source::Merged(sources) => sources.iter().any(Source::replays_migrations),
+            Source::Sql(_) | Source::Database(_) | Source::Command(_) => false,
+        }
+    }
+
     /// [`Source::parse`] of each string: one is that source, several are [`Source::Merged`].
     pub fn parse_all<S: AsRef<str>>(sources: &[S]) -> Source {
         match sources {
@@ -643,8 +654,10 @@ pub struct Options {
     /// `migrate diff` plans the renames of `NOT NULL` constraints (`rename_not_null`) too. It names
     /// them as the replay does, and a database that was upgraded to Postgres 18, or restored from a
     /// dump of an older server, has others: there such a rename fails. Only for databases that ran
-    /// every migration on Postgres 18 or later. Commands that plan from a database read the names
-    /// there and always plan them. Left out of the JSON when false.
+    /// every migration on Postgres 18 or later. `schema diff` with a migration directory on either side
+    /// and no database as `from` follows this too, so that it finds nothing after `migrate diff`.
+    /// Commands that plan from a database read the names there and always plan them. Left out of the
+    /// JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rename_not_null: bool,
 }
@@ -1620,7 +1633,10 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
-    let (from_model, rows, opened) = open_both(from, to, shadow)?;
+    let (mut from_model, rows, opened) = open_both(from, to, shadow)?;
+    // As `migrate diff` does: the directory would never match its desired state after a rename.
+    let replayed = !matches!(from, Source::Database(_)) && (from.replays_migrations() || to.replays_migrations());
+    from_model.names_not_null &= !replayed || opts.rename_not_null;
     diff_opened(from_model, rows, opened, shadow, opts, names)
 }
 

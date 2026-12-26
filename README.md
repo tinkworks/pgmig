@@ -300,13 +300,15 @@ definition is already planned as `RENAME CONSTRAINT`; a schema cannot be renamed
 Postgres 18 names `NOT NULL` constraints after the table and column (`users_id_not_null`), and a rename leaves
 those names behind. When both the current state and the shadow database have such names, the plan ends with
 `ALTER TABLE public.accounts RENAME CONSTRAINT users_id_not_null TO accounts_id_not_null;`, as it does for any
-name that differs (`CONSTRAINT id_required NOT NULL`). `schema diff`, `schema plan` and `schema apply` read the
-names in the database. `migrate diff` only knows those that replaying the migrations gives, and a database has
+name that differs (`CONSTRAINT id_required NOT NULL`). `schema plan`, `schema apply` and a `schema diff` from a
+database read the names there. `migrate diff` only knows those that replaying the migrations gives, and a database has
 others when it is older than Postgres 18, was upgraded to it (`pg_upgrade`), or was restored from an older
 server's dump: every table and partition then has the default names. The rename would fail there, so **`migrate
 diff` leaves these renames out unless you pass `--rename-not-null`**, which is for databases that ran every
 migration on Postgres 18 or later. Without it a new column whose written name another column's constraint may
-have gets the server's name. `drift check` does not compare the names with a migration directory's, and
+have gets the server's name. `schema diff` between a migration directory and another state that is not a database
+does not compare the names either, so it finds nothing after `migrate diff`. `drift check` does not compare the
+names with a migration directory's, alone or merged with other sources, and
 `migrate down` does not take a difference in them for drift. The names stay as they are where Postgres cannot
 rename them: on a partitioned table while a partition attached with a name of its own stays, and on tables that
 share a column through `INHERITS` under different names. When another constraint in the schema already has the
