@@ -123,10 +123,11 @@
 //! its whole sequence: no constraint is added `NOT VALID` and left unvalidated, and
 //! no temporary check is left behind.
 //!
-//! A constraint or unique index the plan replaces is dropped and added again in one transaction. A
+//! What writes rely on is taken away and given back in one transaction when the plan does both: a
+//! constraint, unique index, default, identity, `NOT NULL`, column, replica identity or partition. A
 //! change planned between the two, on any table, keeps its plain statement: a `VALIDATE` there would
-//! commit the drop, so the table would do without the constraint during the scan, and for good when the
-//! scan fails. Other objects dropped and created again, such as a view, are not held together like this:
+//! commit the first half, so writes would do without it (an insert without its default fails) during the
+//! scan, and for good when the scan fails. Other objects dropped and created again, such as a view, are not held together like this:
 //! they are missing during the scan, and after a failed one until the next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
@@ -1150,7 +1151,7 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     ])
 }
 
-/// What a change takes away from, or gives back to, the rows a table or domain accepts.
+/// What writes to a table rely on, which a plan can take away in one change and give back in another.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Guard<'a> {
     /// Uniqueness: a primary key, a unique or exclusion constraint, or a unique index. By table: one with
@@ -1158,6 +1159,16 @@ enum Guard<'a> {
     Unique(&'a QualName),
     /// A check or a foreign key, by its table or domain and name.
     Named(&'a QualName, &'a str),
+    /// The value of a column a write leaves out: its default or identity.
+    Default(&'a QualName, &'a str),
+    DomainDefault(&'a QualName),
+    NotNull(&'a QualName, &'a str),
+    /// The column itself.
+    Column(&'a QualName, &'a str),
+    /// What logical replication finds a row by: without one, a published table refuses `UPDATE` and `DELETE`.
+    ReplicaIdentity(&'a QualName),
+    /// The place of a partition in its parent, which writes to the parent are routed by.
+    Partition(&'a QualName),
 }
 
 impl<'a> Guard<'a> {
@@ -1169,20 +1180,41 @@ impl<'a> Guard<'a> {
     }
 
     fn dropped(change: &'a Change) -> Option<Guard<'a>> {
-        match change {
-            Change::DropConstraint { table, constraint } => Some(Guard::of_constraint(table, constraint)),
-            Change::DropIndex { table, index } if index.unique => Some(Guard::Unique(table)),
-            Change::DropDomainConstraint { domain, constraint } => Some(Guard::Named(domain, &constraint.name)),
-            _ => None,
-        }
+        Some(match change {
+            Change::DropConstraint { table, constraint } => Guard::of_constraint(table, constraint),
+            Change::DropIndex { table, index } if index.unique => Guard::Unique(table),
+            Change::DropDomainConstraint { domain, constraint } => Guard::Named(domain, &constraint.name),
+            // A new default reaches the table's partitions, and replaces the one a partition has of its own.
+            Change::DropDefault { table, column, .. }
+            | Change::SetDefault { table, column, .. }
+            | Change::DropIdentity { table, column, .. } => Guard::Default(table, column),
+            Change::DropDomainDefault { name } => Guard::DomainDefault(name),
+            Change::DropNotNull { table, column, .. } => Guard::NotNull(table, column),
+            Change::DropColumn { table, column, .. } => Guard::Column(table, column),
+            Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Default, .. } => Guard::ReplicaIdentity(table),
+            Change::DetachPartition { table, .. } => Guard::Partition(table),
+            _ => return None,
+        })
     }
 
-    fn added(change: &'a Change) -> Option<Guard<'a>> {
+    /// What `change` gives back. A partition's own default or `NOT NULL` is lost to its ancestors' changes too.
+    fn added(change: &'a Change) -> Vec<Guard<'a>> {
+        let with_ancestors =
+            |guard: fn(&'a QualName, &'a str) -> Guard<'a>, table: &'a QualName, column: &'a str, ancestors: &'a [QualName]| {
+                std::iter::once(table).chain(ancestors).map(|t| guard(t, column)).collect()
+            };
         match change {
-            Change::AddConstraint { table, constraint } => Some(Guard::of_constraint(table, constraint)),
-            Change::CreateIndex { table, index, .. } if index.unique => Some(Guard::Unique(table)),
-            Change::AddDomainConstraint { domain, constraint } => Some(Guard::Named(domain, &constraint.name)),
-            _ => None,
+            Change::AddConstraint { table, constraint } => vec![Guard::of_constraint(table, constraint)],
+            Change::CreateIndex { table, index, .. } if index.unique => vec![Guard::Unique(table)],
+            Change::AddDomainConstraint { domain, constraint } => vec![Guard::Named(domain, &constraint.name)],
+            Change::SetDefault { table, column, ancestors, .. } => with_ancestors(Guard::Default, table, column, ancestors),
+            Change::AddIdentity { table, column, .. } => vec![Guard::Default(table, column)],
+            Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name)],
+            Change::SetNotNull { table, column, ancestors } => with_ancestors(Guard::NotNull, table, column, ancestors),
+            Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
+            Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
+            Change::AttachPartition { table, .. } => vec![Guard::Partition(table)],
+            _ => Vec::new(),
         }
     }
 }
@@ -1193,9 +1225,7 @@ impl<'a> Guard<'a> {
 fn replacing(ordered: &[&Change]) -> Vec<bool> {
     let mut last_add = BTreeMap::new();
     for (i, c) in ordered.iter().enumerate() {
-        if let Some(guard) = Guard::added(c) {
-            last_add.insert(guard, i);
-        }
+        last_add.extend(Guard::added(c).into_iter().map(|guard| (guard, i)));
     }
     // Where the last replacement of what was dropped so far is added.
     let mut until = 0;
@@ -5372,6 +5402,30 @@ mod tests {
         // A key only dropped, or only added, holds nothing together.
         assert_eq!(validates(&[drop("u", unique_key("u")), set_not_null()]), 1);
         assert_eq!(validates(&[set_not_null(), add_constraint("u", unique_key("u"))]), 1);
+        // What a parent's change takes from a partition that has its own: a default, NOT NULL.
+        let q = |t: &str| QualName::new("public", t);
+        let default = |ancestors: Vec<QualName>| Change::SetDefault {
+            table: q("c"),
+            column: "y".into(),
+            default: "1".into(),
+            sequences: vec![],
+            old_sequences: vec![],
+            functions: vec![],
+            ancestors,
+        };
+        let drop_default =
+            Change::DropDefault { table: q("p"), column: "y".into(), sequences: vec![], functions: vec![], ancestors: vec![] };
+        assert_eq!(validates(&[drop_default.clone(), set_not_null(), default(vec![q("p")])]), 0);
+        assert_eq!(validates(&[drop_default, set_not_null()]), 1);
+        let drop_not_null = Change::DropNotNull { table: q("p"), column: "y".into(), ancestors: vec![] };
+        let own = Change::SetNotNull { table: q("c"), column: "y".into(), ancestors: vec![q("p")] };
+        assert_eq!(validates(&[drop_not_null, set_not_null(), own]), 0);
+        // The replica identity goes back to the default before it gets another index.
+        let using = |i: &str| ReplicaIdentity::Index(i.into());
+        let identity = |from, to| Change::AlterReplicaIdentity { table: q("u"), from, to };
+        let through_default =
+            [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];
+        assert_eq!(validates(&through_default), 0);
         // A replaced check is dropped and added in one transaction, then validated.
         let replaced = [drop("t", check_constraint()), add_constraint("t", check_constraint())];
         let planned = plan_with(&replaced, &lock_safe()).expect("plan");
