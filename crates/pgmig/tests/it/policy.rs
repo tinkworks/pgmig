@@ -783,6 +783,33 @@ fn a_primary_key_is_not_added_beside_a_kept_one() {
     }
 }
 
+/// A key, check or index that did not use the recreated function stays when the one that replaces it, which does, is
+/// skipped.
+#[test]
+fn what_starts_to_use_a_recreated_function_does_not_lose_the_old_one() {
+    let schema = |result: &str, table: &str, rest: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int NOT NULL, n int, m int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL{table}); {rest}"
+        )
+    };
+    // What the target has, what is desired, in the table and after it, and the names before and after.
+    let cases = [
+        (", CONSTRAINT p PRIMARY KEY (id)", "", ", CONSTRAINT p2 PRIMARY KEY (id, g)", "", "p", "p2"),
+        (", CHECK (n > 0)", "", ", CHECK (f(n) > m)", "", "t_n_check", "t_check"),
+        ("", "CREATE UNIQUE INDEX i ON t (id);", "", "CREATE UNIQUE INDEX i2 ON t (id, g);", "i", "i2"),
+    ];
+    for (table, rest, new_table, new_rest, old, new) in cases {
+        let (from, to) = (schema("int", table, rest), schema("bigint", new_table, new_rest));
+        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+            let (sql, names, _) = left_after(&from, &to, &[kind]);
+            assert_eq!(names, [old], "{kind} skipped:\n{sql}");
+        }
+        let (sql, names, _) = left_after(&from, &to, &[]);
+        assert_eq!(names, [new], "{sql}");
+    }
+}
+
 /// A function given another argument type or name is another function: what called the old one stays while the new
 /// one is not created, and so does the old one.
 #[test]

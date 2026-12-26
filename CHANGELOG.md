@@ -208,8 +208,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   and not set again. It is now left alone.
 - With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
   index, constraint or domain check that is dropped and added again under another name was dropped only. It now stays
-  under its old name, also when its definition changes and it calls a function that is dropped and created again, or
-  one replaced by a function with another name or other argument types that is not created.
+  under its old name, also when its definition changes and the new one uses a function that is dropped and created again
+  or a generated column that calls it, or when it calls a function replaced by one with another name or other argument
+  types that is not created.
 - With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
   one to the table failed with `42P16`. The new key is now skipped too.
 - A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table

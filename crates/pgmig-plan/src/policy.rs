@@ -30,10 +30,10 @@
 //! - the drop of a constraint, domain check or index is skipped when the add or create of one with the same definition
 //!   on the same table or domain is, whatever its name: the old one stays under its old name, so the rows stay
 //!   guarded. An index and the constraint that has the same index count as one. It is also skipped when a skipped add
-//!   of the same kind there has another definition and both use something dropped and created again (a function, a
-//!   generated column that calls it): the server can print the definition differently for the function's new return
-//!   type. And it is skipped when the skipped add calls a function whose create is skipped while the function the old
-//!   one calls goes (one given another argument type or name). This can keep one that was to go for good, which is
+//!   of the same kind there has another definition and uses something dropped and created again (a function, a
+//!   generated column that calls it), whether the old one uses it or not: the skipped one can be what replaces it.
+//!   And it is skipped when the skipped add calls a function whose create is skipped while the function the old one
+//!   calls goes (one given another argument type or name). This can keep one that was to go for good, which is
 //!   reported. A skipped drop does not hold back an add under another name, but for a primary key: a table has one;
 //! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
 //!   again (or one of another name) is skipped when the one that sets it to that index is: the table keeps its
@@ -435,7 +435,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         || meets(&cd.alters, &sd.creates)
         || adds_again(s, c)
         || second_primary_key(c, s)
-        || (same_kind(s, c) && uses_any(&sd.requires, remade) && uses_any(&cd.releases, remade))
+        || (same_kind(s, c) && uses_any(&sd.requires, remade))
     {
         return true;
     }
@@ -553,9 +553,9 @@ fn adds_again(add: &Change, drop: &Change) -> bool {
 }
 
 /// Whether `add` adds what `drop` drops from the same table or domain: a constraint of the same kind, a domain
-/// check, or an index, a primary key's or unique constraint's included. Between two of these that both use
-/// something dropped and created again, `drop` can be there only for `add` to follow, with a definition the server
-/// prints differently (a cast to the function's new return type) or one that is edited too.
+/// check, or an index, a primary key's or unique constraint's included. When `add` uses something dropped and
+/// created again, it can be what replaces `drop`: with a definition the server prints differently (a cast to the
+/// function's new return type), or an edited one, which only now uses it.
 fn same_kind(add: &Change, drop: &Change) -> bool {
     use Change::*;
     match (add, drop) {
