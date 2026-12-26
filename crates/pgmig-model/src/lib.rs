@@ -568,6 +568,10 @@ pub struct Table {
     /// from older JSON, and left out of it when empty.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub kept_not_null: BTreeSet<String>,
+    /// The tables that have this one's columns through `INHERITS`, directly or not: what is added to it is added to
+    /// them. Not compared. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub children: BTreeSet<QualName>,
     /// `UNLOGGED` (`relpersistence = 'u'`). Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlogged: bool,
@@ -620,7 +624,8 @@ pub struct Inherited {
     pub indexes: Vec<Index>,
     /// The names of the partition's `NOT NULL` constraints that are its parent's too but have another
     /// name than the parent's, by column: a table attached as a partition keeps the names it had.
-    /// Postgres can rename neither those nor, while the partition is attached, the parent's.
+    /// Postgres can rename neither those nor, while the partition is attached, the parent's. For a table that
+    /// has columns through `INHERITS`, the names of theirs that are not the server's own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub not_null: BTreeMap<String, String>,
 }
@@ -734,6 +739,12 @@ impl Model {
             }
         }
         None
+    }
+
+    /// The columns of `table` whose `NOT NULL` constraint has this name ([`Model::not_null_constraint`]).
+    pub fn not_null_columns_named(&self, table: &QualName, name: &str) -> Vec<String> {
+        let columns = self.table_columns(table).into_iter().flatten().map(|c| c.name);
+        columns.filter(|c| self.not_null_constraint(table, c).as_deref() == Some(name)).collect()
     }
 
     /// The tables `table` is a partition of, nearest first (none for a table that is not a
@@ -1039,14 +1050,22 @@ pub struct Column {
 /// no other constraint in the schema has it: `<table>_<column>_not_null`, the longer of the two cut
 /// until the whole fits in 63 bytes.
 pub fn default_not_null_name(table: &str, column: &str) -> String {
-    const SUFFIX: &str = "_not_null";
-    let room = 63 - SUFFIX.len() - "_".len();
+    not_null_name(table, column, "_not_null")
+}
+
+/// The name Postgres 18 tries `n`th when others have [`default_not_null_name`]: `<table>_<column>_not_null<n>`.
+pub fn numbered_not_null_name(table: &str, column: &str, n: usize) -> String {
+    not_null_name(table, column, &format!("_not_null{n}"))
+}
+
+fn not_null_name(table: &str, column: &str, suffix: &str) -> String {
+    let room = 63 - suffix.len() - "_".len();
     let (mut t, mut c) = (table.len(), column.len());
     while t + c > room {
         if t > c { t -= 1 } else { c -= 1 }
     }
     // Never in the middle of a character.
-    format!("{}_{}{SUFFIX}", &table[..table.floor_char_boundary(t)], &column[..column.floor_char_boundary(c)])
+    format!("{}_{}{suffix}", &table[..table.floor_char_boundary(t)], &column[..column.floor_char_boundary(c)])
 }
 
 /// A generated column's expression and kind (`pg_attribute.attgenerated`).
@@ -1702,6 +1721,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1857,6 +1877,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         let want = r#"{

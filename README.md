@@ -313,7 +313,9 @@ names with a migration directory's, alone or merged with other sources, and
 rename them: on a partitioned table while a partition attached with a name of its own stays, and on tables that
 share a column through `INHERITS` under different names. When another constraint in the schema already has the
 name that `SET NOT NULL` would give, the server picks another one: the name is then a difference of its own,
-which the next diff plans (and `--verify` reports).
+which the next diff plans (and `--verify` reports). A new column whose name for it stays with another constraint of
+the table, of a partition or of a child gets the next free one, written out
+(`ADD COLUMN name text CONSTRAINT users_name_not_null1 NOT NULL`).
 
 `migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
 that was written or left by a rename, one that another constraint in the schema has too, and those its partitions

@@ -115,7 +115,8 @@
 //! A partition's `NOT NULL` that is its parent's too is the parent's to rename, under whatever name. Postgres
 //! renames a parent's together with its partitions', and refuses when one of them has it under another name
 //! (a table attached with `NOT NULL` keeps its name), so while such a partition stays, the parent's keeps
-//! its name as well.
+//! its name as well. A new column, which the partitions and `INHERITS` children get too, is given the next free
+//! name when a constraint of any of these keeps the one it is to have.
 //!
 //! # Partitioning
 //!
@@ -2685,6 +2686,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -2829,6 +2831,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -3015,6 +3018,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 
@@ -3576,6 +3580,7 @@ mod tests {
                     replica_identity: Default::default(),
                     unlogged: false,
                     kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -3894,6 +3899,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -4630,6 +4636,7 @@ mod tests {
                     replica_identity: Default::default(),
                     unlogged: false,
                     kept_not_null: Default::default(),
+                    children: Default::default(),
                 }
             },
         );
@@ -4652,6 +4659,7 @@ mod tests {
                     replica_identity: Default::default(),
                     unlogged: false,
                     kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -4676,6 +4684,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
     }

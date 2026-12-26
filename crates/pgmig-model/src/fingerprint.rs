@@ -180,6 +180,7 @@ pub fn canonical(model: &Model) -> String {
             inherited: _,
             // It says which names are left out below.
             kept_not_null,
+            children: _,
             unlogged,
             reloptions,
             replica_identity,
@@ -637,6 +638,7 @@ mod tests {
                 replica_identity: Default::default(),
                 unlogged: false,
                 kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");

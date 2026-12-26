@@ -183,8 +183,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   statement fails there. `schema diff` with a migration directory and no database as `--from` does not compare the
   names either, so a directory still matches its desired state after a rename. For the same reason `drift check`
   and `migrate down` do not take a difference between the names in the database and those of its migrations for
-  drift. A saved plan or fingerprint of a schema with such names changes. Library:
-  `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Model::names_not_null` and `with_reachable_names` are new, and
+  drift. A new column is not given a name that another constraint of the table, a partition or an `INHERITS` child
+  keeps: it gets the next free one. A saved plan or fingerprint of a schema with such names changes. Library:
+  `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Table::children`, `Model::names_not_null` and
+  `with_reachable_names` are new, and
   `PlanOptions::not_null_names` is gone.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or

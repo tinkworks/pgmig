@@ -668,6 +668,140 @@ fn a_partitions_default_does_not_hold_up_the_table() {
     assert_eq!(save_and_apply(&db, &to, &copy), ["ALTER TABLE public.users RENAME TO accounts"]);
 }
 
+/// `ADD COLUMN` is refused with a name that a constraint of the table, a partition or a child keeps, and so is a
+/// rename to one: the column gets the next name that is free, and an old one keeps its own.
+#[test]
+fn a_name_that_stays_is_not_given_to_another_column() {
+    let attached = "CREATE TABLE p (id int, name text NOT NULL) PARTITION BY RANGE (id);\n\
+                    CREATE TABLE c (id int, name text NOT NULL);\n\
+                    ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n\
+                    ALTER TABLE p RENAME COLUMN name TO full_name;\n";
+    let child = "CREATE TABLE p (id int, name text NOT NULL);\nCREATE TABLE c (name text NOT NULL) INHERITS (p);\n\
+                 ALTER TABLE p RENAME COLUMN name TO full_name;\n";
+    let c = "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n";
+    let by = "PARTITION BY RANGE (id)";
+    let held = |constraint: &str| {
+        format!(
+            "CREATE TABLE p (id int) {by};\nCREATE TABLE c (id int {constraint});\n\
+             ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n"
+        )
+    };
+    let with_x = |from: &str| format!("{from}ALTER TABLE p ADD COLUMN x int CONSTRAINT x_required NOT NULL;\n");
+    // The state, the desired one, and the statement that names the constraint, if one does.
+    let cases = [
+        (
+            "the table's, which an attached partition keeps",
+            attached.to_owned(),
+            format!("CREATE TABLE p (id int, full_name text NOT NULL, name text NOT NULL) {by};\n{c}"),
+            Some("ALTER TABLE public.p ADD COLUMN name text CONSTRAINT p_name_not_null1 NOT NULL"),
+        ),
+        (
+            "a written name that is the same",
+            attached.replace("name text NOT NULL) PARTITION", "name text CONSTRAINT foo NOT NULL) PARTITION"),
+            format!("CREATE TABLE p (id int, full_name text NOT NULL, other text CONSTRAINT foo NOT NULL) {by};\n{c}"),
+            Some("ALTER TABLE public.p ADD COLUMN other text CONSTRAINT p_other_not_null NOT NULL"),
+        ),
+        (
+            "the table's, which a child keeps",
+            child.to_owned(),
+            "CREATE TABLE p (id int, full_name text NOT NULL, name text NOT NULL);\nCREATE TABLE c (full_name text NOT NULL) INHERITS (p);"
+                .to_owned(),
+            Some("ALTER TABLE public.p ADD COLUMN name text CONSTRAINT p_name_not_null1 NOT NULL"),
+        ),
+        (
+            "a partition's",
+            held("CONSTRAINT foo NOT NULL"),
+            format!(
+                "CREATE TABLE p (id int, x int CONSTRAINT foo NOT NULL) {by};\n\
+                 CREATE TABLE c (id int CONSTRAINT foo NOT NULL, x int NOT NULL);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n"
+            ),
+            Some("ALTER TABLE public.p ADD COLUMN x integer CONSTRAINT p_x_not_null NOT NULL"),
+        ),
+        (
+            "a partition's check",
+            held("CONSTRAINT foo CHECK (id > 0)"),
+            format!(
+                "CREATE TABLE p (id int, x int CONSTRAINT foo NOT NULL) {by};\n\
+                 CREATE TABLE c (id int CONSTRAINT foo CHECK (id > 0), x int NOT NULL);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n"
+            ),
+            Some("ALTER TABLE public.p ADD COLUMN x integer CONSTRAINT p_x_not_null NOT NULL"),
+        ),
+        (
+            "a partition's check, for a column that is there",
+            with_x(&held("CONSTRAINT foo CHECK (id > 0)")),
+            format!(
+                "CREATE TABLE p (id int, x int CONSTRAINT foo NOT NULL) {by};\n\
+                 CREATE TABLE c (id int CONSTRAINT foo CHECK (id > 0), x int NOT NULL);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n"
+            ),
+            None,
+        ),
+        (
+            "a child's",
+            "CREATE TABLE p (id int);\nCREATE TABLE c (own int CONSTRAINT foo NOT NULL) INHERITS (p);\n".to_owned(),
+            "CREATE TABLE p (id int, x int CONSTRAINT foo NOT NULL);\nCREATE TABLE c (own int CONSTRAINT foo NOT NULL, x int NOT NULL) INHERITS (p);\n"
+                .to_owned(),
+            Some("ALTER TABLE public.p ADD COLUMN x integer CONSTRAINT p_x_not_null NOT NULL"),
+        ),
+        (
+            "a child's, for a column that is there",
+            "CREATE TABLE p (id int, x int NOT NULL);\nCREATE TABLE c (own int CONSTRAINT foo NOT NULL) INHERITS (p);\n".to_owned(),
+            "CREATE TABLE p (id int, x int CONSTRAINT foo NOT NULL);\nCREATE TABLE c (own int CONSTRAINT foo NOT NULL, x int NOT NULL) INHERITS (p);\n"
+                .to_owned(),
+            None,
+        ),
+    ];
+    for (name, from, to, expected) in cases {
+        println!("{name}");
+        let db = target(&from);
+        let (shadow, _keep) = shadow();
+        // pgmem does not mark the child's constraint as its parent's too when both are given the column
+        // (tinkworks/pgmem#542), so the result is not compared with the plan's there.
+        if postgres_dsn().is_none() && from.contains("INHERITS") && expected.is_some() {
+            let plan = diff(&db, &File::new(&to), &shadow, Options::default()).plan;
+            assert!(plan.statements.iter().any(|s| Some(s.as_str()) == expected), "{name}: {plan:?}");
+            pgmig::apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: {e}"));
+            continue;
+        }
+        let statements = save_and_apply(&db, &File::new(&to), &shadow);
+        if names(&db, "%").0 {
+            let found: Vec<&String> = statements.iter().filter(|s| s.contains("public.p ") && s.contains("CONSTRAINT")).collect();
+            assert_eq!(found, expected.iter().collect::<Vec<_>>(), "{name}: {statements:?}");
+        }
+    }
+}
+
+/// The copy that hints are tried on has the names of the replay, also when `migrate diff` does not compare them: a
+/// new column is not given one that an attached partition has.
+#[test]
+fn a_hint_does_not_hide_the_name_a_partition_has() {
+    let first = "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);\nCREATE TABLE c (id int CONSTRAINT foo NOT NULL);\n\
+                 ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\nCREATE TABLE users (id int);\n";
+    let desired = "CREATE TABLE p (id int NOT NULL, x int CONSTRAINT foo NOT NULL) PARTITION BY RANGE (id);\n\
+                   CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n";
+    for users in ["CREATE TABLE users (id int);\n", "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int);\n"] {
+        let dir = Migrations::new(&[("1_first.sql", first)]);
+        let to = File::new(&format!("{desired}{users}"));
+        let (copy, _keep) = shadow();
+        let res = pgmig::migrate_diff_with(&dir.0, "next", &to.source(), &copy, &Options::default(), None, true).expect("migrate diff");
+        let db = TestDb::new();
+        if names(&db, "%").0 {
+            let add = "ALTER TABLE public.p ADD COLUMN x integer NOT NULL";
+            assert!(res.plan.statements.iter().any(|s| s == add), "{}", res.sql);
+        }
+        dir.apply(&db);
+        // The other plan that does not compare the names of a directory.
+        let dir = Migrations::new(&[("1_first.sql", first)]);
+        let (copy, _keep) = shadow();
+        let plan = pgmig::schema_diff(&Source::Migrations(dir.0.clone()), &to.source(), &copy, &Options::default()).expect("diff");
+        let db = TestDb::new();
+        dir.apply(&db);
+        db.connect().batch(&plan.to_sql()).unwrap_or_else(|e| panic!("{e}\n{}", plan.to_sql()));
+    }
+}
+
 /// A partitioned table, tables under it and tables under those: each with its columns `NOT NULL` or not, under the
 /// server's name or a written one, and made as a partition or attached. Names are few, so that they collide.
 fn random_tree(seed: u64, keys: bool) -> String {
@@ -733,6 +867,55 @@ fn random_tree(seed: u64, keys: bool) -> String {
         }
     }
     sql
+}
+
+/// Columns of a tree from [`random_tree`] renamed, dropped and added, on the database and in the SQL that makes the
+/// desired state: names of columns that were there come back, as do those of the constraints that stay.
+fn random_columns(seed: u64) -> &'static str {
+    [
+        "ALTER TABLE p RENAME COLUMN a TO z;\nALTER TABLE p ADD COLUMN a int NOT NULL;\n",
+        "ALTER TABLE p RENAME COLUMN b TO z;\nALTER TABLE p ADD COLUMN b int CONSTRAINT n1 NOT NULL;\n",
+        "ALTER TABLE p DROP COLUMN a;\nALTER TABLE p ADD COLUMN y int CONSTRAINT n2 NOT NULL;\n",
+        "ALTER TABLE p ADD COLUMN y int CONSTRAINT c1_b_not_null NOT NULL;\nALTER TABLE p ADD COLUMN z int CONSTRAINT n1 NOT NULL;\n",
+    ][usize::try_from(seed % 4).expect("small")]
+}
+
+/// The columns' renames are made first, as a hint would, and the rest is planned: every statement runs, the plan makes
+/// what it says, and what it could not name the next ones do.
+#[test]
+fn added_columns_get_a_name_that_is_free() {
+    for (seed, sql, db) in random_trees(false) {
+        let columns = random_columns(seed);
+        // Made apart, as a tree under other names.
+        let wanted = format!("{}{columns}", random_tree(seed + 2000, false));
+        if TestDb::new().connect().batch(&wanted).is_err() {
+            continue;
+        }
+        if let Some((rename, _)) = columns.split_once('\n').filter(|(first, _)| first.contains("RENAME")) {
+            db.connect().batch(rename).expect("rename");
+        }
+        let to = File::new(&wanted);
+        let mut plans: Vec<Vec<String>> = Vec::new();
+        for _ in 0..4 {
+            let (shadow, _keep) = shadow();
+            let request =
+                SchemaPlanRequest { target: db.conninfo.clone(), desired: to.source(), shadow, options: Options::default(), verify: false };
+            let plan = match api::schema_plan(&request) {
+                Ok(plan) => plan,
+                Err(e) if plans.is_empty() => {
+                    println!("seed {seed} is not planned: {e:?}");
+                    break;
+                }
+                Err(e) => panic!("seed {seed}: {e:?}\n{sql}\n{wanted}\n{plans:#?}"),
+            };
+            plans.push(plan.plan.statements.clone());
+            if plan.plan.statements.is_empty() {
+                break;
+            }
+            pgmig::apply(&db.conninfo, &plan.plan).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"));
+        }
+        assert!(plans.last().is_none_or(Vec::is_empty), "seed {seed}:\n{sql}\n{wanted}\n{plans:#?}");
+    }
 }
 
 /// The trees the random tests use, and a database with each: those that Postgres can make.

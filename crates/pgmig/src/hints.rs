@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 
 use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_warnings, resolve, suggest};
-use pgmig_model::Model;
+use pgmig_model::{Model, QualName};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Loaded, Options, Result, ShadowSpec, assignment_castable, diff, files, inspect, plan, source::Prepared, verify};
@@ -135,7 +135,10 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
         // It comes back if a type change needs the server's answer about its cast.
         loaded = None;
         renamed_full = Some(renamed_copy(current, &renamed, desired.shadow)?);
+        // The copy is made with the names `current` has, also when they are not compared: a new column's may meet one.
+        let compared = a.names_not_null;
         a = renamed_full.as_ref().map_or(a, |m| desired.opts.managed(m));
+        a.names_not_null &= compared;
     }
     let from = renamed_full.as_ref().unwrap_or(current);
     let printed = b;
@@ -204,6 +207,17 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
         }
         if let Some(copy) = renamed.tables.get_mut(&table) {
             copy.kept_not_null = columns;
+        }
+    }
+    let after = |table: &QualName| {
+        renames.iter().fold(table.clone(), |at, c| match c {
+            Change::RenameTable { from, to } if *from == at => QualName::new(at.schema, to.clone()),
+            _ => at,
+        })
+    };
+    for t in current.tables.values().filter(|t| !t.children.is_empty()) {
+        if let Some(copy) = renamed.tables.get_mut(&after(&t.name)) {
+            copy.children = t.children.iter().map(after).collect();
         }
     }
     Ok(renamed)

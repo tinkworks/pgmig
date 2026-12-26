@@ -808,6 +808,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -824,6 +825,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });
@@ -989,6 +991,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(parent.name.clone(), parent);
         let partition = Table {
@@ -1009,6 +1012,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(partition.name.clone(), partition);
 
@@ -1083,6 +1087,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         };
         let mut m = Model::empty_database();
         let root = table(

@@ -1233,12 +1233,14 @@ fn migrate_diff_at(
     // empty. Verification starts from a fork of the replayed state so it does not replay it again.
     let (current, a, rows, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
-        let mut full = inspect(sh.conn())?;
-        full.names_not_null &= opts.rename_not_null;
-        let a = opts.managed(&full);
+        let full = inspect(sh.conn())?;
+        // `current` keeps the names, for the copy that hints are tried on.
+        let mut a = opts.managed(&full);
+        let current = clean::with_needs(&full, &a);
+        a.names_not_null &= opts.rename_not_null;
         let rows = to.current_rows(sh.conn(), &full)?;
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
-        (clean::with_needs(&full, &a), a, rows, verify_shadow)
+        (current, a, rows, verify_shadow)
     };
     let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
@@ -1633,11 +1635,10 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
-    let (mut from_model, rows, opened) = open_both(from, to, shadow)?;
+    let (from_model, rows, opened) = open_both(from, to, shadow)?;
     // As `migrate diff` does: the directory would never match its desired state after a rename.
     let replayed = !matches!(from, Source::Database(_)) && (from.replays_migrations() || to.replays_migrations());
-    from_model.names_not_null &= !replayed || opts.rename_not_null;
-    diff_opened(from_model, rows, opened, shadow, opts, names)
+    diff_opened(from_model, !replayed || opts.rename_not_null, rows, opened, shadow, opts, names)
 }
 
 /// `from`'s model, its rows of the tables `to` declares, and `to` opened. Two embedded shadows are two
@@ -1674,13 +1675,14 @@ fn diff_from_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Opti
     let to = Desired::read(to)?;
     let from_model = inspect(conn)?;
     let rows = to.current_rows(conn, &from_model)?;
-    diff_opened(from_model, rows, to.open(shadow)?, shadow, opts, names)
+    diff_opened(from_model, true, rows, to.open(shadow)?, shadow, opts, names)
 }
 
 /// [`diff_sources`] with `from`'s model, and its rows of the tables `to` declares, already read, and `to`
-/// open.
+/// open. The names of `NOT NULL` constraints are compared with `compare_names`.
 fn diff_opened(
     from_model: Model,
+    compare_names: bool,
     rows: CurrentRows,
     to: Opened,
     shadow: &ShadowSpec,
@@ -1688,8 +1690,9 @@ fn diff_opened(
     names: &PlanOptions,
 ) -> Result<Diffed> {
     let current = without_schema(&from_model, &opts.revisions_schema);
-    let a = opts.managed(&current);
+    let mut a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
+    a.names_not_null &= compare_names;
     let Opened { model: full, mut loaded, hints, declared, prepared } = to;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);

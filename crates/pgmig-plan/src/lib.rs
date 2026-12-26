@@ -3273,6 +3273,7 @@ mod tests {
             replica_identity: Default::default(),
             unlogged: false,
             kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 

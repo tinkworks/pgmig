@@ -298,6 +298,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
                 partition_of,
                 inherited: Default::default(),
                 kept_not_null: BTreeSet::new(),
+                children: BTreeSet::new(),
                 unlogged,
                 reloptions,
                 replica_identity,
@@ -541,7 +542,8 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
 /// The names of the tables' `NOT NULL` constraints, where the server has them: those a table has of its
 /// own that the server would not have given ([`Column::not_null_name`]), and those of partitions that
 /// are their parent's under another name ([`pgmig_model::Inherited::not_null`]). Those that cannot be renamed
-/// because of `INHERITS` are marked ([`Table::kept_not_null`]).
+/// because of `INHERITS` are marked ([`Table::kept_not_null`]), and the tables that inherit from each listed
+/// ([`Table::children`]).
 ///
 /// Runs before the partitions' columns are cut down to their own.
 fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
@@ -569,6 +571,9 @@ fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualN
                 && names.get(&(p.parent.clone(), c.name.clone())).is_some_and(|(parents, _)| parents != name)
             {
                 t.inherited.not_null.insert(c.name.clone(), name.clone());
+            } else if t.partition_of.is_none() && *name != default_not_null_name(&t.name.name, &c.name) {
+                // From `INHERITS`.
+                t.inherited.not_null.insert(c.name.clone(), name.clone());
             }
         }
     }
@@ -586,7 +591,24 @@ fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualN
             t.kept_not_null.insert(column);
         }
     }
+    for t in model.tables.values_mut() {
+        t.children = descendants(&t.name, &inherits);
+    }
     Ok(())
+}
+
+/// The children of `table`, and theirs; `inherits` has each child and one of its parents.
+fn descendants(table: &QualName, inherits: &[(QualName, QualName)]) -> BTreeSet<QualName> {
+    let mut out = BTreeSet::new();
+    let mut at = vec![table];
+    while let Some(parent) = at.pop() {
+        for (child, _) in inherits.iter().filter(|(_, p)| p == parent) {
+            if out.insert(child.clone()) {
+                at.push(child);
+            }
+        }
+    }
+    out
 }
 
 /// The columns, by table, whose `NOT NULL` constraint cannot be renamed because of `INHERITS`
