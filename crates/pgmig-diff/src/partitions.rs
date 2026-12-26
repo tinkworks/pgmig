@@ -161,6 +161,7 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
         columns: column_names(a, name),
         inherited_indexes: Vec::new(),
         inherited_constraints: Vec::new(),
+        ancestors: ancestor_names(a, name).into_iter().collect(),
     });
     out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
     if let Some(t) = out.a.tables.get_mut(name) {
@@ -185,6 +186,7 @@ fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &
             columns: column_names(a, &old.name),
             inherited_indexes: Vec::new(),
             inherited_constraints: Vec::new(),
+            ancestors: ancestors.into_iter().collect(),
         });
     }
 }
@@ -262,6 +264,7 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
         columns: column_names(a, name),
         inherited_indexes: names(indexes.iter().map(|i| &i.name).collect()),
         inherited_constraints: names(keys.iter().chain(checks.iter().copied()).map(|c| &c.name).collect()),
+        ancestors: ancestors.iter().map(|t| t.name.clone()).collect(),
     });
     let target = b.tables.get(name);
     // Not to a name the detached table has, nor one a copy had (a copy's index and constraint

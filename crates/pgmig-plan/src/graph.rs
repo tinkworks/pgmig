@@ -15,8 +15,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks two kinds before giving
-//! up (`release_generated`, `release_bound`).
+//! joins, so the graph never sees a cycle between tables. The planner breaks three kinds before
+//! giving up (`release_generated`, `release_bound`, `release_named`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -68,6 +68,11 @@ pub enum Object {
     /// partitions created or attached under the same parent come after. Only in [`Deps::settles`] and
     /// [`Deps::after`].
     Bound(QualName),
+    /// Something the plan creates or replaces after a partition leaves (a new partition whose
+    /// [`Object::Bound`] it waits for, or what needs one), by its name: waited for by the SQL routines
+    /// whose string body has the name, which is only text. Also a re-bound partition, by its attach: waited
+    /// for by the materialized views the plan creates, whose queries can read its rows. Only in [`Deps::settles`] and [`Deps::after`].
+    Named(QualName),
     /// What a partitioned table's partitions have from it: its columns, constraints and indexes.
     /// When a plan detaches or attaches one of its partitions, the steps changing those alter it,
     /// so a detach that leaves the partition standing alone runs before them, and an attach (or the

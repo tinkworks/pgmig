@@ -182,7 +182,9 @@
 //! after its parent's changes, which reach it while it is attached, and attached after
 //! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). Partitions that are detached or
 //! dropped leave before others are created or attached under the same parent, which may take their
-//! bounds ([`graph::Object::Bound`]), unless the plan has no such order. One detached to be dropped goes
+//! bounds ([`graph::Object::Bound`]), unless the plan has no such order. The rows declared on any table above
+//! such a new partition wait for it, and so do the SQL routines whose string body names it, or names
+//! something that needs it ([`graph::Object::Named`]). One detached to be dropped goes
 //! after them too, and after the foreign keys the plan drops: the detach fails while a row needs
 //! the partition through a key that is still there. An index on a partitioned table,
 //! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
@@ -810,6 +812,8 @@ pub(crate) struct Partitions<'a> {
     /// The partitions that give up their bounds, detached or dropped, by parent (see
     /// [`graph::Object::Bound`]).
     leaving: BTreeMap<&'a QualName, BTreeSet<&'a QualName>>,
+    /// All the partitioned tables that the partitions in `leaving` are partitions of, by parent.
+    ancestors: BTreeMap<&'a QualName, &'a [QualName]>,
     /// The detached partitions' indexes and constraints from their parents, by table (see
     /// [`Change::DetachPartition`]).
     copies: BTreeMap<&'a QualName, (&'a [String], &'a [String])>,
@@ -827,9 +831,12 @@ impl<'a> Partitions<'a> {
         let (mut attached_or_dropped, mut dropped) = (BTreeSet::new(), BTreeSet::new());
         let mut copies = BTreeMap::new();
         let mut leaving: BTreeMap<&QualName, BTreeSet<&QualName>> = BTreeMap::new();
+        let (mut above, mut parent_of) = (BTreeMap::new(), BTreeMap::new());
         for c in changes {
             match c {
-                Change::DetachPartition { table, parent, inherited_indexes, inherited_constraints, .. } => {
+                Change::DetachPartition { table, parent, inherited_indexes, inherited_constraints, ancestors, .. } => {
+                    above.insert(parent, ancestors.as_slice());
+                    parent_of.insert(table, parent);
                     detached.insert(table);
                     leaving.entry(parent).or_default().insert(table);
                     parents.insert(parent);
@@ -840,9 +847,10 @@ impl<'a> Partitions<'a> {
                     parents.insert(&partition_of.parent);
                     attached_or_dropped.insert(&partition_of.parent);
                 }
-                Change::DropTable { table, .. } => {
+                Change::DropTable { table, ancestors, .. } => {
                     dropped.insert(&table.name);
                     if let Some(p) = &table.partition_of {
+                        above.insert(&p.parent, ancestors.as_slice());
                         parents.insert(&p.parent);
                         leaving.entry(&p.parent).or_default().insert(&table.name);
                         attached_or_dropped.insert(&p.parent);
@@ -856,7 +864,19 @@ impl<'a> Partitions<'a> {
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
         let changed_columns = changes.iter().filter_map(changed_column).collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, leaving, copies, rows_before_attach, changed_columns }
+        // The changes to every table above a re-bound partition reach it while it is attached.
+        parents.extend(rebound.iter().filter_map(|t| parent_of.get(t)).filter_map(|p| above.get(p)).copied().flatten());
+        Partitions {
+            parents,
+            attached_or_dropped,
+            rebound,
+            detached_to_drop,
+            leaving,
+            ancestors: above,
+            copies,
+            rows_before_attach,
+            changed_columns,
+        }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -870,6 +890,12 @@ impl<'a> Partitions<'a> {
     /// [`partitioned_index_steps`]).
     fn attached_or_dropped_below(&self, table: &QualName, partitions: &[PartitionIndex]) -> bool {
         self.attached_or_dropped.contains(table) || partitions.iter().any(|p| self.attached_or_dropped.contains(&p.table))
+    }
+
+    /// `parent`, which partitions leave, and the partitioned tables it is a partition of; none when no partition
+    /// leaves it.
+    fn above(&self, parent: &QualName) -> &'a [QualName] {
+        self.ancestors.get(parent).copied().unwrap_or_default()
     }
 
     /// A partition's bounds are free once it is detached or dropped, and a partition is created or
@@ -886,8 +912,25 @@ impl<'a> Partitions<'a> {
                 d.settles.push(Object::Bound(table.name.clone()));
                 return;
             }
-            Change::CreateTable(t) => t.partition_of.as_ref().map(|p| &p.parent),
-            Change::AttachPartition { partition_of, .. } => Some(&partition_of.parent),
+            Change::CreateTable(t) => {
+                let parent = t.partition_of.as_ref().map(|p| &p.parent);
+                // It can be held back past the declared rows, and takes those of every table above it.
+                d.settles.extend(parent.into_iter().flat_map(|p| self.above(p)).cloned().map(Object::ReadyForRows));
+                parent
+            }
+            Change::AttachPartition { table, partition_of, .. } => {
+                // Detached early for a new partition, a re-bound one takes no rows and shows none until it is back.
+                if self.rebound.contains(table) {
+                    let above = self.above(&partition_of.parent).iter().filter(|t| !self.rows_before_attach.contains(t));
+                    d.settles.extend(above.cloned().map(Object::ReadyForRows));
+                    d.settles.push(Object::Named(table.clone()));
+                }
+                Some(&partition_of.parent)
+            }
+            Change::CreateMaterializedView(_) => {
+                d.after.extend(self.rebound.iter().map(|t| Object::Named((*t).clone())));
+                return;
+            }
             // The plain statement (see [`partitioned_index_steps`]) names no partition, and one created
             // later gets the index from its parent: waiting for it would hold back the detach of a
             // re-bound partition, which follows the index and frees the bounds the new one takes.
@@ -1231,16 +1274,90 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
             Node { phase: phase(c, &tables.partitions), rank: rank(c), deps }
         })
         .collect();
+    follow_named(changes, &mut nodes);
     loop {
         match graph::sort(&nodes) {
             Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
             Err(graph::Cycle(steps)) => {
-                if !release_generated(changes, &mut nodes, &steps) && !release_bound(&mut nodes, &steps) {
+                if !release_generated(changes, &mut nodes, &steps)
+                    && !release_bound(&mut nodes, &steps)
+                    && !release_named(&mut nodes, &steps)
+                {
                     return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
                 }
             }
         }
     }
+}
+
+/// Orders the SQL routines with a string body after what their bodies name, among the steps that are held
+/// back until a partition leaves (see [`Partitions::bound_deps`]): the new partitions, and what needs them.
+/// Postgres checks such a body when the routine is created, but the catalog has no dependencies for it, and
+/// the phases alone would run the routine first.
+fn follow_named(changes: &[&Change], nodes: &mut [Node]) {
+    let new_partition = |i: usize| matches!(changes[i], Change::CreateTable(_));
+    let waits = |i: usize| nodes[i].deps.after.iter().any(|o| matches!(o, Object::Bound(_)));
+    let mut queue: Vec<usize> = (0..nodes.len()).filter(|&i| new_partition(i) && waits(i)).collect();
+    if queue.is_empty() {
+        return;
+    }
+    let bodies: Vec<Option<String>> = changes.iter().map(|c| string_body(c).map(str::to_lowercase)).collect();
+    let mut held: BTreeSet<usize> = queue.iter().copied().collect();
+    let mut named = Vec::new();
+    while let Some(i) = queue.pop() {
+        let made = made_by(&nodes[i].deps);
+        for name in made.iter().filter_map(|o| object_name(o)).collect::<BTreeSet<_>>() {
+            let followers: Vec<usize> =
+                (0..nodes.len()).filter(|&j| j != i && bodies[j].as_ref().is_some_and(|b| body_names(b, &name.name))).collect();
+            queue.extend(followers.iter().filter(|&&j| held.insert(j)));
+            named.push((i, name.clone(), followers));
+        }
+        queue.extend((0..nodes.len()).filter(|&j| nodes[j].deps.requires.iter().any(|o| made.contains(&o)) && held.insert(j)));
+    }
+    for (i, name, followers) in named {
+        for j in followers {
+            nodes[j].deps.after.push(Object::Named(name.clone()));
+        }
+        nodes[i].deps.settles.push(Object::Named(name));
+    }
+}
+
+/// The tables, views and routines a step creates, and the views and routines it replaces.
+fn made_by(deps: &Deps) -> Vec<&Object> {
+    let replaced = deps.alters.iter().filter(|o| matches!(o, Object::View(_) | Object::Routine(_)));
+    deps.creates.iter().filter(|o| object_name(o).is_some()).chain(replaced).collect()
+}
+
+/// The name of a table, view or routine, as a query uses it.
+fn object_name(o: &Object) -> Option<&QualName> {
+    match o {
+        Object::Table(name) | Object::View(name) | Object::MaterializedView(name) => Some(name),
+        Object::Routine(id) => Some(&id.name),
+        _ => None,
+    }
+}
+
+/// The body of the SQL routine `change` creates or replaces, when it is a string and not `BEGIN ATOMIC`.
+fn string_body(change: &Change) -> Option<&str> {
+    match change {
+        Change::CreateFunction(r)
+        | Change::CreateProcedure(r)
+        | Change::ReplaceFunction { to: r, .. }
+        | Change::ReplaceProcedure { to: r, .. }
+            if r.language == "sql" && !r.sql_body =>
+        {
+            Some(&r.body)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `body`, in lower case, has `name` as a whole word, quoted or not. Conservative: true too when it is
+/// in a comment or a string, or names something else.
+fn body_names(body: &str, name: &str) -> bool {
+    let name = name.to_lowercase();
+    let part_of_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    body.match_indices(&name).any(|(i, _)| !body[..i].ends_with(part_of_name) && !body[i + name.len()..].starts_with(part_of_name))
 }
 
 /// Lets a function go before a dropped table whose generated column calls it, when the table going
@@ -1267,9 +1384,21 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
 /// `cycle`: the bounds may not overlap, and when they do, the server refuses the statement. Whether it
 /// changed `nodes`: each time it takes away one such order, so sorting again comes to an end.
 fn release_bound(nodes: &mut [Node], cycle: &[usize]) -> bool {
+    release_settled(nodes, cycle, |o| matches!(o, Object::Bound(_)))
+}
+
+/// Lets a routine be created before something its body names, when that order is part of `cycle`: the name
+/// can be in a comment or a string, or be another object's (see [`follow_named`]). Like [`release_bound`].
+fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
+    release_settled(nodes, cycle, |o| matches!(o, Object::Named(_)))
+}
+
+/// Takes one order out of `cycle` that is there only for an object that `releasable` accepts, which one
+/// step settles and the next is after. Whether there was one.
+fn release_settled(nodes: &mut [Node], cycle: &[usize], releasable: impl Fn(&Object) -> bool) -> bool {
     let next = cycle.iter().cycle().skip(1);
     for (&leaves, &takes) in cycle.iter().zip(next) {
-        let left: Vec<Object> = nodes[leaves].deps.settles.iter().filter(|o| matches!(o, Object::Bound(_))).cloned().collect();
+        let left: Vec<Object> = nodes[leaves].deps.settles.iter().filter(|o| releasable(o)).cloned().collect();
         let after = &mut nodes[takes].deps.after;
         let before = after.len();
         after.retain(|o| !left.contains(o));
@@ -1576,9 +1705,9 @@ fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
     let column = |t: &QualName, c: &str| Object::Column(t.clone(), c.to_owned());
     let of = |t: &QualName, columns: &[String]| columns.iter().map(|c| column(t, c)).collect::<Vec<_>>();
     match change {
-        Change::DetachPartition { table, parent, .. } if partitions.detached_late(table) => Some(Deps {
+        Change::DetachPartition { table, parent, ancestors, .. } if partitions.detached_late(table) => Some(Deps {
             drops: vec![Object::Partition(table.clone())],
-            alters: vec![Object::Inherited(parent.clone())],
+            alters: std::iter::once(parent).chain(ancestors.iter().filter(|t| *t != parent)).cloned().map(Object::Inherited).collect(),
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             // Before the table is dropped, when it is.
             releases: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
@@ -5729,7 +5858,14 @@ mod tests {
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "FOR VALUES FROM (1) TO (20)".into() };
         let changes = [
             Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone() },
-            Change::DetachPartition { table: c, parent: p, columns, inherited_indexes: vec![], inherited_constraints: vec![] },
+            Change::DetachPartition {
+                table: c,
+                parent: p,
+                columns,
+                inherited_indexes: vec![],
+                inherited_constraints: vec![],
+                ancestors: vec![],
+            },
         ];
         assert_eq!(
             sql(&changes),
@@ -5750,7 +5886,7 @@ mod tests {
         let partition_of = PartitionOf { parent: parent.clone(), bound: bound.into() };
         [
             Change::AttachPartition { table: table.clone(), partition_of, columns: columns.clone() },
-            Change::DetachPartition { table, parent, columns, inherited_indexes: vec![], inherited_constraints: vec![] },
+            Change::DetachPartition { table, parent, columns, inherited_indexes: vec![], inherited_constraints: vec![], ancestors: vec![] },
         ]
     }
 
@@ -5875,6 +6011,7 @@ mod tests {
             columns: columns.clone(),
             inherited_indexes: vec![],
             inherited_constraints: vec![],
+            ancestors: vec![],
         };
         let attach =
             Change::AttachPartition { table: c.clone(), partition_of: of.clone(), columns: [columns.clone(), vec!["w".into()]].concat() };
@@ -5939,6 +6076,7 @@ mod tests {
             columns,
             inherited_indexes: vec![],
             inherited_constraints: vec![],
+            ancestors: vec![],
         };
         let drop_parent_column =
             Change::DropColumn { table: p.clone(), column: "id".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };
