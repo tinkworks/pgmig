@@ -7,10 +7,10 @@
 //! - a step that `releases` an object (stops referencing it, or drops something that referenced
 //!   it) runs before the step that drops it;
 //! - a step that drops an object runs before a step that creates an object of the same identity;
-//! - steps that alter the same object run in phase order;
+//! - steps that alter the same object run in phase order, and within a phase in the order of their ranks;
 //! - a step runs after the steps that settle an object it is `after`.
 //!
-//! Among steps whose dependencies are met, the lowest `(phase, rank, index)` runs first, so the order is
+//! Among steps whose dependencies are met, the lowest `(phase, turn, index)` runs first, so the order is
 //! stable and unrelated steps keep the planner's fixed phases and the diff's order.
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
@@ -148,7 +148,7 @@ pub struct Deps {
 /// key started runs before the others, and the build of a key's index before those that have nothing
 /// to do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Rank {
+pub enum Turn {
     /// Adds a key in place of another, or a foreign key to one.
     Swap,
     /// Builds the index of a key that replaces another.
@@ -156,11 +156,15 @@ pub enum Rank {
     Other,
 }
 
-/// A step to order: its fixed phase and rank (the tie-break) and its dependencies.
+/// A step to order: its fixed phase, rank and turn, and its dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub phase: u8,
-    pub rank: Rank,
+    /// Orders the steps of one phase that alter the same object, before their index does. It must
+    /// agree with the other edges: a foreign key and the key it uses can share a column.
+    pub rank: u8,
+    /// The tie-break between steps of one phase that nothing orders, before their index.
+    pub turn: Turn,
     pub deps: Deps,
 }
 
@@ -180,8 +184,8 @@ pub fn sort(nodes: &[Node]) -> Result<Vec<usize>, Cycle> {
     }
 
     let mut indegree: Vec<usize> = preds.iter().map(BTreeSet::len).collect();
-    let key = |i: usize| Reverse((nodes[i].phase, nodes[i].rank, i));
-    let mut ready: BinaryHeap<Reverse<(u8, Rank, usize)>> = (0..nodes.len()).filter(|&i| indegree[i] == 0).map(key).collect();
+    let key = |i: usize| Reverse((nodes[i].phase, nodes[i].turn, i));
+    let mut ready: BinaryHeap<Reverse<(u8, Turn, usize)>> = (0..nodes.len()).filter(|&i| indegree[i] == 0).map(key).collect();
     let mut order = Vec::with_capacity(nodes.len());
     while let Some(Reverse((_, _, i))) = ready.pop() {
         order.push(i);
@@ -227,7 +231,7 @@ fn edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
         }
     }
     for steps in alterers.values_mut() {
-        steps.sort_by_key(|&i| (nodes[i].phase, i));
+        steps.sort_by_key(|&i| (nodes[i].phase, nodes[i].rank, i));
         edges.extend(steps.windows(2).map(|w| (w[0], w[1])));
     }
     edges.retain(|(a, b)| a != b);
@@ -261,7 +265,8 @@ mod tests {
     fn node(phase: u8, creates: &[&str], requires: &[&str]) -> Node {
         Node {
             phase,
-            rank: Rank::Other,
+            rank: 0,
+            turn: Turn::Other,
             deps: Deps {
                 creates: creates.iter().map(|n| obj(n)).collect(),
                 requires: requires.iter().map(|n| obj(n)).collect(),
@@ -284,27 +289,40 @@ mod tests {
 
     #[test]
     fn releases_run_before_the_drop() {
-        let drop_b = Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("b")], ..Deps::default() } };
-        let drop_a =
-            Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("a")], releases: vec![obj("b")], ..Deps::default() } };
+        let drop_b = Node { phase: 8, rank: 0, turn: Turn::Other, deps: Deps { drops: vec![obj("b")], ..Deps::default() } };
+        let drop_a = Node {
+            phase: 8,
+            rank: 0,
+            turn: Turn::Other,
+            deps: Deps { drops: vec![obj("a")], releases: vec![obj("b")], ..Deps::default() },
+        };
         assert_eq!(sort(&[drop_b, drop_a]), Ok(vec![1, 0]));
     }
 
     #[test]
     fn drop_runs_before_a_create_of_the_same_object() {
         let create = node(1, &["a"], &[]);
-        let drop = Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("a")], ..Deps::default() } };
+        let drop = Node { phase: 8, rank: 0, turn: Turn::Other, deps: Deps { drops: vec![obj("a")], ..Deps::default() } };
         assert_eq!(sort(&[create, drop]), Ok(vec![1, 0]));
     }
 
     #[test]
     fn alters_of_one_object_keep_phase_order() {
-        let alter = |phase| Node { phase, rank: Rank::Other, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
+        let alter = |phase| Node { phase, rank: 0, turn: Turn::Other, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
         // The phase-5 step is held back by a create; the phase-6 step must still wait for it.
         let mut late = alter(5);
         late.deps.requires.push(obj("x"));
         let nodes = vec![alter(6), late, node(9, &["x"], &[])];
         assert_eq!(sort(&nodes), Ok(vec![2, 1, 0]));
+    }
+
+    #[test]
+    fn alters_of_one_object_in_one_phase_keep_rank_order() {
+        let alter = |rank| Node { phase: 5, rank, turn: Turn::Other, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
+        assert_eq!(sort(&[alter(2), alter(1), alter(0), alter(1)]), Ok(vec![2, 1, 3, 0]));
+        // Unrelated steps keep their index order whatever their rank.
+        let unrelated = |rank| Node { phase: 5, rank, turn: Turn::Other, deps: Deps::default() };
+        assert_eq!(sort(&[unrelated(2), unrelated(0)]), Ok(vec![0, 1]));
     }
 
     #[test]

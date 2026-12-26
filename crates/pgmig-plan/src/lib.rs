@@ -290,7 +290,7 @@ pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, V
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use graph::{Deps, Node, Object, Rank};
+use graph::{Deps, Node, Object, Turn};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex, expression_names};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
@@ -1224,7 +1224,7 @@ impl Replaced {
                 Change::AddConstraint { table, constraint }
                     if uses(&node.deps.creates, &created) || uses(&node.deps.requires, &created) =>
                 {
-                    node.rank = Rank::Swap;
+                    node.turn = Turn::Swap;
                     if is_key(constraint) && tables.rekeyed.contains(table) {
                         node.deps.after.push(Object::KeysGone(table.clone()));
                     }
@@ -1243,7 +1243,7 @@ impl Replaced {
             nodes[*i].deps.after.push(Object::KeysBuilt);
             let after = vec![Object::Rows(table.clone())];
             let deps = Deps { requires, after, settles: vec![Object::KeysBuilt], ..Deps::default() };
-            nodes.push(Node { phase: KEY_PHASE, rank: Rank::Build, deps });
+            nodes.push(Node { phase: KEY_PHASE, rank: KEY_RANK, turn: Turn::Build, deps });
         }
     }
 
@@ -1367,7 +1367,7 @@ fn sorted<'a>(changes: &[&'a Change], opts: &PlanOptions, tables: &Tables<'a>) -
         .map(|c| {
             let mut deps = deps(c, &tables.partitions, &tables.continued);
             tables.defaulted.deps(c, &mut deps);
-            Node { phase: phase(c, &tables.partitions), rank: Rank::Other, deps }
+            Node { phase: phase(c, &tables.partitions), rank: rank(c), turn: Turn::Other, deps }
         })
         .collect();
     let mut plain = BTreeSet::new();
@@ -1490,6 +1490,8 @@ fn unsupported(change: &Change, opts: &PlanOptions) -> Option<String> {
 
 /// The [`phase`] of an added key.
 const KEY_PHASE: u8 = 10;
+/// The [`rank`] of an added key.
+const KEY_RANK: u8 = 1;
 
 /// `GENERATED ALWAYS AS (...) STORED | VIRTUAL`.
 fn generated_clause(g: &GeneratedColumn) -> String {
@@ -1600,6 +1602,16 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         Change::DropSchema(_) => 15,
         // After the object it describes exists and has settled.
         Change::SetComment { .. } => 16,
+    }
+}
+
+/// The order of the steps of one phase that alter the same column (or partitions): a foreign key goes
+/// before the other changes and comes after them, since one of them can be the key it uses.
+fn rank(change: &Change) -> u8 {
+    match change {
+        Change::DropConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => 0,
+        Change::AddConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => 2,
+        _ => KEY_RANK,
     }
 }
 
@@ -4485,6 +4497,36 @@ mod tests {
         assert_eq!(sql(&[drop_table(parent), drop_table(child)]), ["DROP TABLE public.t", "DROP TABLE public.p"]);
         // A table referencing itself has no cycle.
         assert_eq!(sql(&[drop_table(keyed("p", "up", vec![pkey("p"), fkey("p", "up", "p")]))]), ["DROP TABLE public.p"]);
+    }
+
+    #[test]
+    fn foreign_keys_and_the_keys_they_use_can_share_columns() {
+        use pgmig_model::ConstraintKind::Unique;
+        let add = |t: &str, c: &Constraint| Change::AddConstraint { table: QualName::new("public", t), constraint: c.clone() };
+        let drop = |t: &str, c: &Constraint| Change::DropConstraint { table: QualName::new("public", t), constraint: c.clone() };
+        let position = |statements: &[String], name: &str| {
+            statements.iter().position(|s| s.contains(&format!(" CONSTRAINT {name}"))).unwrap_or_else(|| panic!("{name}: {statements:?}"))
+        };
+        // Each foreign key with the key it uses.
+        let own = [("t", fkey("t", "id", "t")), ("t", pkey("t"))];
+        // Over a third constraint, which shares a column with each of the two.
+        let both = constraint("t_both_key", Unique, "UNIQUE (up, id)", &["up", "id"]);
+        let third = [("t", fkey("t", "up", "t")), ("t", both), ("t", pkey("t"))];
+        // Over two tables whose keys reference each other.
+        let mutual = [("a", fkey("a", "id", "b")), ("a", pkey("a")), ("b", fkey("b", "id", "a")), ("b", pkey("b"))];
+        for constraints in [&own[..], &third, &mutual] {
+            let mut reversed = constraints.to_vec();
+            reversed.reverse();
+            for order in [constraints.to_vec(), reversed] {
+                let added = sql(&order.iter().map(|(t, c)| add(t, c)).collect::<Vec<_>>());
+                let dropped = sql(&order.iter().map(|(t, c)| drop(t, c)).collect::<Vec<_>>());
+                for (_, fk) in &order {
+                    let Some(key) = fk.references.as_ref().and_then(|r| r.constraint.as_deref()) else { continue };
+                    assert!(position(&added, key) < position(&added, &fk.name), "{added:?}");
+                    assert!(position(&dropped, &fk.name) < position(&dropped, key), "{dropped:?}");
+                }
+            }
+        }
     }
 
     #[test]
