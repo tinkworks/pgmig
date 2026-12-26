@@ -241,7 +241,7 @@ Every object kind below is in scope. "Model" is when pgmig can inspect and diff 
 | Columns | type, collation, default, nullability, identity and its sequence options, serial, stored and virtual generated columns, storage and compression. Column order can't be altered; pgmig warns. | M1 |
 | Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX` | M1 |
 | Indexes | every method, expressions, partial, `INCLUDE`, operator classes, collation, ordering, storage parameters | M1 |
-| Sequences | type and options, `OWNED BY`; current value is never diffed; `serial` to identity and back keeps it | M1 |
+| Sequences | type and options, `OWNED BY`; current value is never diffed; `serial` to identity and back keeps it, and pgmig warns where it can't | M1 |
 | Enums | add, position, rename values | M1 |
 | Extensions | create, drop, version update, schema | M1 |
 | Comments | every object kind | M1 |

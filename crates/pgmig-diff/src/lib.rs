@@ -61,7 +61,8 @@
 //! a new sequence, which goes on from the old one's position ([`Change::AddIdentity`]'s
 //! `continues`, [`Change::DropIdentity`]'s `continued_by`) so the next insert does not repeat a
 //! value. Not when the default is more than one plain `nextval` call, when the two count in
-//! opposite directions, or when one new sequence replaces several identities.
+//! opposite directions, when one new sequence replaces several identities, or when the sequence of the
+//! new default is there already: [`sequence_warnings`] reports the identities whose position is lost.
 //!
 //! # Constraints
 //!
@@ -1359,6 +1360,51 @@ pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
         let resulting: Vec<String> = kept.iter().chain(added.iter()).cloned().collect();
         if resulting != desired {
             out.push(ColumnOrderWarning { table: name.clone(), current: resulting, desired });
+        }
+    }
+    out
+}
+
+/// A column whose identity becomes the `nextval` of a sequence that does not go on from the identity's
+/// position: one that is there already, or a new one that replaces several identities. The next number can
+/// be one the column has, so the plan's reader has to look at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceWarning {
+    pub table: QualName,
+    pub column: String,
+    /// The sequence of the column's new default.
+    pub sequence: QualName,
+}
+
+impl std::fmt::Display for SequenceWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "column {}.{}: sequence {} does not go on from the position of the identity it replaces, so an insert can get a number the \
+             column already has; before the next insert, compare the sequence's position with the column's values, and move it with setval if needed",
+            self.table,
+            quote_ident(&self.column),
+            self.sequence
+        )
+    }
+}
+
+/// The identities `changes` replace with a sequence that does not go on from them (see [`SequenceWarning`]).
+pub fn sequence_warnings(changes: &[Change]) -> Vec<SequenceWarning> {
+    let mut lost = BTreeSet::new();
+    for c in changes {
+        if let Change::DropIdentity { table, column, continued_by: None, .. } = c {
+            lost.insert((table, column));
+        }
+    }
+    let mut out = Vec::new();
+    for c in changes {
+        if let Change::SetDefault { table, column, sequences, .. } = c
+            && lost.contains(&(table, column))
+        {
+            let warning = |s: &QualName| SequenceWarning { table: table.clone(), column: column.clone(), sequence: s.clone() };
+            out.extend(sequences.iter().map(warning));
         }
     }
     out

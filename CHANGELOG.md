@@ -189,6 +189,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   dropped partition to one that comes in, the dropped one is detached first.
 - With `concurrent_indexes`, a new index on a partitioned table is the plain `CREATE INDEX` also when the plan attaches
   or drops a partition further down, not only one of the table's own (#252).
+- An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
+  another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
+  plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:
+  `sequence_warnings`. Library: `SequenceWarning`, `sequence_warnings`.
+- A plan that turns an identity into a `serial` column locks the table before the identity's sequence, as an insert
+  does (#257): the two could deadlock. The lock is that of a `SET NOT NULL` on the identity column, which changes nothing.
+- With the pgmem shadow, a view made under another `search_path` had the column types of the wrong table when two
+  schemas have one of that name, so a changed type below the view could be missed (#257).
+- A view whose only change is a row type that pgmem leaves out of its text (`ROW(id)::s1.t`) was taken as the same (#257).
+- `--verify` compares a view over a table the options do not manage together with that table (#257). `verify_plan`
+  and `verify_migration_sql` take the whole desired model now; one with only the managed objects works as before.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
