@@ -82,17 +82,26 @@
 //! constraint's `DEFERRABLE` and `INITIALLY DEFERRED`) attaches it in a transaction, under a brief
 //! lock instead of one held for the whole build. The two steps take the constraint's place in the
 //! order: after the columns it uses are added and set (those statements commit before the build
-//! starts), and before the foreign keys that reference it. The plain `ADD CONSTRAINT` stays for a
-//! constraint on a table the plan creates or drops, on a table that loses a primary key or unique
-//! constraint in the same plan (a replaced key stays in one transaction, so the table never goes
-//! without it, or without the foreign keys to it, while an index builds), for a key in a
+//! starts), and before the foreign keys that reference it.
+//!
+//! On a table that loses a primary key or unique constraint in the same plan, the index is built
+//! under a temporary name (`<constraint>_pgmig_new`) while the old key is still there. When every
+//! such index is built, one transaction drops the old keys and the foreign keys to them, adds the
+//! new keys (`USING INDEX` renames the index to the constraint) and adds the foreign keys back, so
+//! no other session sees the table without a key or the foreign keys to it. The columns' `SET NOT
+//! NULL` is committed before the build. When the index can only be built once the old key is gone,
+//! the plain statements stay: a column of both keys changes type, or declared rows of the table
+//! change (see [Reference data](#reference-data)). They also stay on a partition the plan attaches
+//! or detaches.
+//!
+//! The plain `ADD CONSTRAINT` stays for a constraint on a table the plan creates or drops, for a key in a
 //! tablespace (`pg_get_indexdef` leaves the tablespace out), on a partitioned table (Postgres allows neither
 //! `CONCURRENTLY` nor `USING INDEX` there; [`pgmig_model::Constraint::on_partitioned_table`]), for
 //! an exclusion constraint, and for an index `USING INDEX` cannot take (not a b-tree, such as a key
 //! `WITHOUT OVERLAPS`). A primary key needs its columns `NOT NULL`, and `USING INDEX` sets what is
 //! not set with a scan under an `ACCESS EXCLUSIVE` lock; the diff already sets them before the key
 //! (`SET NOT NULL`, which takes that scan itself), so the attach finds them set. A failed build
-//! leaves an `INVALID` index under the constraint's name; a failed attach leaves a valid index
+//! leaves an `INVALID` index under the name it was built as; a failed attach leaves a valid index
 //! that the next diff drops before planning the constraint again.
 //!
 //! # Lock-safe constraints and NOT NULL
@@ -277,7 +286,7 @@ pub use statement_rules::{InvalidRule, Judged, StatementPolicy, StatementRule, V
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use graph::{Deps, Node, Object};
+use graph::{Deps, Node, Object, Rank};
 use pgmig_diff::{Change, CommentTarget, EnumPosition, PartitionIndex};
 use pgmig_model::{
     Column, Constraint, ConstraintKind, Dependency, DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity,
@@ -503,9 +512,9 @@ pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, 
             _ => None,
         })
         .collect();
-    // Tables that lose a primary key or unique constraint in the plan: a key added there keeps the
-    // plain `ADD CONSTRAINT`, so the old key is replaced in one transaction instead of the table
-    // going without it (and without foreign keys to it) while a new index builds.
+    // Tables that lose a primary key or unique constraint in the plan: a key added there is built
+    // before the old one goes ([`Replaced`]) or keeps the plain `ADD CONSTRAINT`, so the table never
+    // goes without a key (or without the foreign keys to it) while an index builds.
     let rekeyed: BTreeSet<&QualName> = changes
         .iter()
         .filter_map(|c| match c {
@@ -614,21 +623,7 @@ impl<'a> Continued<'a> {
         let mut renamed = BTreeMap::new();
         let mut taken = BTreeSet::new();
         for name in once.chain(created.values().map(|(from, _)| *from)) {
-            let mut n = 1;
-            let old = loop {
-                let suffix = if n == 1 { "_pgmig_old".to_owned() } else { format!("_pgmig_old{n}") };
-                // Postgres cuts identifiers to 63 bytes.
-                let mut end = name.name.len().min(63 - suffix.len());
-                while !name.name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let old = QualName::new(name.schema.clone(), format!("{}{suffix}", &name.name[..end]));
-                if taken.insert(old.clone()) {
-                    break old;
-                }
-                n += 1;
-            };
-            renamed.insert(name, old);
+            renamed.insert(name, temporary_name(name, "_pgmig_old", &mut taken));
         }
         Continued { renamed, created }
     }
@@ -722,6 +717,24 @@ impl<'a> Continued<'a> {
     }
 }
 
+/// `name` with `suffix` (and a number, when `taken` has that), which it adds to `taken`.
+fn temporary_name(name: &QualName, suffix: &str, taken: &mut BTreeSet<QualName>) -> QualName {
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 { suffix.to_owned() } else { format!("{suffix}{n}") };
+        // Postgres cuts identifiers to 63 bytes.
+        let mut end = name.name.len().min(63 - suffix.len());
+        while !name.name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let new = QualName::new(name.schema.clone(), format!("{}{suffix}", &name.name[..end]));
+        if taken.insert(new.clone()) {
+            return new;
+        }
+        n += 1;
+    }
+}
+
 /// The columns whose default or identity a plan sets, while it inserts declared rows that leave them
 /// out: the rows take their value from it.
 struct Defaulted<'a> {
@@ -776,6 +789,8 @@ pub(crate) struct Partitions<'a> {
     /// one keeps the plain `CREATE INDEX ... ON <parent>` so the partition's table change and the
     /// index agree, and no partition is left without its copy when the parent index is attached.
     attached_or_dropped: BTreeSet<&'a QualName>,
+    /// Tables a plan detaches from or attaches to a partitioned table.
+    moved: BTreeSet<&'a QualName>,
     /// Partitions detached and attached again with a new bound.
     rebound: BTreeSet<&'a QualName>,
     /// Partitions detached only to be dropped.
@@ -816,10 +831,11 @@ impl<'a> Partitions<'a> {
             }
         }
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
+        let moved = detached.union(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop = detached.intersection(&dropped).copied().collect();
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
-        Partitions { parents, attached_or_dropped, rebound, detached_to_drop, copies, rows_before_attach }
+        Partitions { parents, attached_or_dropped, moved, rebound, detached_to_drop, copies, rows_before_attach }
     }
 
     /// Whether the detach of `table` runs after the changes to its parent, as it leaves no table
@@ -875,7 +891,8 @@ impl Step {
 }
 
 /// `change` as steps: one statement, or with a policy, more than one in the change's place in
-/// the order: two for a key built concurrently (see [`using_index`]), two for a constraint added
+/// the order: two for a new key built concurrently (see [`using_index`]; [`Replaced`] has the steps of
+/// one that replaces another), two for a constraint added
 /// `NOT VALID` then validated (see [`not_valid_add`]), four for a `NOT NULL` set via a validated
 /// check (see [`set_not_null_via_check`]).
 fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
@@ -1031,19 +1048,29 @@ fn concurrent_create(sql: &str, if_not_exists: bool) -> Option<String> {
 /// A primary key or unique constraint added to a table that exists before the plan, as two steps:
 /// its index built `CONCURRENTLY` under the constraint's name, outside a transaction, then `ADD
 /// CONSTRAINT ... USING INDEX` (see the module doc). `None` when the constraint keeps the plain
-/// `ADD CONSTRAINT`: another kind, a table the plan creates or drops, a table that loses a primary
-/// key or unique constraint in the plan (the replacement stays in one transaction), a key in a
-/// tablespace (`USING INDEX TABLESPACE`), a partitioned table, or an
-/// index `USING INDEX` cannot take (not a b-tree, as a key `WITHOUT OVERLAPS` is) or not in the form
-/// the server prints.
+/// `ADD CONSTRAINT`: one [`key_by_index`] refuses, or a table that loses a primary key or unique
+/// constraint in the plan ([`Replaced`] has those it builds under another name).
 fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[Step; 2]> {
+    let Change::AddConstraint { table, constraint } = change else { return None };
+    if tables.rekeyed.contains(table) {
+        return None;
+    }
+    key_by_index(change, &constraint.name, opts, tables)
+}
+
+/// A primary key or unique constraint as the step that builds its index `CONCURRENTLY` as
+/// `index_name` and the one that attaches it, which gives the index the constraint's name. `None`
+/// for another kind of constraint, a table the plan creates or drops, a key in a tablespace (`USING
+/// INDEX TABLESPACE`), a partitioned table, or an index `USING INDEX` cannot take (not a b-tree, as
+/// a key `WITHOUT OVERLAPS` is) or not in the form the server prints.
+fn key_by_index(change: &Change, index_name: &str, opts: &PlanOptions, tables: &Tables) -> Option<[Step; 2]> {
     let Change::AddConstraint { table, constraint: c } = change else { return None };
     let kind = match c.kind {
         ConstraintKind::PrimaryKey => "PRIMARY KEY",
         ConstraintKind::Unique => "UNIQUE",
         ConstraintKind::Check | ConstraintKind::ForeignKey | ConstraintKind::Exclusion => return None,
     };
-    if c.on_partitioned_table || tables.whole.contains(table) || tables.rekeyed.contains(table) {
+    if c.on_partitioned_table || tables.whole.contains(table) {
         return None;
     }
     // `pg_get_indexdef` leaves out the tablespace a key's index is in, so the index built from it
@@ -1051,10 +1078,9 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
     if c.definition.contains(" USING INDEX TABLESPACE ") {
         return None;
     }
-    let index = c.index_definition.as_deref()?;
-    let name = quote_ident(&c.name);
-    // The index carries the constraint's name, so the constraint that adopts it keeps it.
-    let on = index.strip_prefix("CREATE UNIQUE INDEX ")?.strip_prefix(name.as_str())?.strip_prefix(" ON ")?;
+    let (name, index_name) = (quote_ident(&c.name), quote_ident(index_name));
+    // The server names the index like the constraint.
+    let on = c.index_definition.as_deref()?.strip_prefix("CREATE UNIQUE INDEX ")?.strip_prefix(name.as_str())?.strip_prefix(" ON ")?;
     if !on.contains(" USING btree (") {
         return None;
     }
@@ -1063,13 +1089,129 @@ fn using_index(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<[
         (true, false) => " DEFERRABLE",
         (true, true) => " DEFERRABLE INITIALLY DEFERRED",
     };
+    let build = concurrent_create(&format!("CREATE UNIQUE INDEX {index_name} ON {on}"), opts.if_exists)?;
     Some([
-        Step::outside(StepKind::CreateIndexConcurrently, concurrent_create(index, opts.if_exists)?),
+        Step::outside(StepKind::CreateIndexConcurrently, build),
         Step::new(
             StepKind::AddKeyUsingIndex,
-            format!("ALTER TABLE {} ADD CONSTRAINT {name} {kind} USING INDEX {name}{timing}", opts.name(table)),
+            format!("ALTER TABLE {} ADD CONSTRAINT {name} {kind} USING INDEX {index_name}{timing}", opts.name(table)),
         ),
     ])
+}
+
+/// The keys of tables that lose a primary key or unique constraint in the plan, whose indexes are
+/// built `CONCURRENTLY` under temporary names before the old keys go (see the module doc). Each
+/// build is a node of its own in the graph, after those of the changes.
+struct Replaced<'a> {
+    tables: BTreeSet<&'a QualName>,
+    /// The index in the changes of each added key, with its build and the step that attaches it.
+    keys: Vec<(usize, [Step; 2])>,
+}
+
+impl<'a> Replaced<'a> {
+    /// `plain`: tables whose keys keep the plain statements. `nodes`: those of `changes`.
+    fn of(changes: &[&'a Change], nodes: &[Node], opts: &PlanOptions, tables: &Tables<'a>, plain: &BTreeSet<&QualName>) -> Replaced<'a> {
+        let mut out = Replaced { tables: BTreeSet::new(), keys: Vec::new() };
+        if !opts.concurrent_indexes {
+            return out;
+        }
+        let mut taken: BTreeSet<QualName> = nodes
+            .iter()
+            .flat_map(|n| n.deps.creates.iter().chain(&n.deps.drops))
+            .filter_map(|o| if let Object::Relation(name) = o { Some(name.clone()) } else { None })
+            .collect();
+        for (i, &change) in changes.iter().enumerate() {
+            let Change::AddConstraint { table, constraint } = change else { continue };
+            if !tables.rekeyed.contains(table) || plain.contains(table) || tables.partitions.moved.contains(table) {
+                continue;
+            }
+            let index = QualName::new(table.schema.clone(), constraint.name.clone());
+            // Only a key that is built takes a temporary name.
+            if key_by_index(change, &constraint.name, opts, tables).is_none() {
+                continue;
+            }
+            let name = temporary_name(&index, "_pgmig_new", &mut taken);
+            if let Some(pair) = key_by_index(change, &name.name, opts, tables) {
+                out.tables.insert(table);
+                out.keys.push((i, pair));
+            }
+        }
+        out
+    }
+
+    /// Orders `nodes` so that the builds run first and nothing outside a transaction comes between
+    /// the drop of an old key (or of a foreign key to it) and the new key, and adds the builds.
+    fn order(&self, changes: &[&Change], nodes: &mut Vec<Node>) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let is_key = |c: &Constraint| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique);
+        let (mut dropped, mut created) = (BTreeSet::new(), BTreeSet::new());
+        for (change, node) in changes.iter().zip(nodes.iter()) {
+            match change {
+                Change::DropConstraint { table, constraint } if is_key(constraint) && self.tables.contains(table) => {
+                    dropped.extend(node.deps.drops.iter().cloned());
+                }
+                Change::AddConstraint { table, constraint } if is_key(constraint) && self.tables.contains(table) => {
+                    created.extend(node.deps.creates.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        let uses = |objects: &[Object], of: &BTreeSet<Object>| objects.iter().any(|o| of.contains(o));
+        // The foreign keys that go with the old keys come back with the new ones.
+        for (change, node) in changes.iter().zip(nodes.iter()) {
+            if matches!(change, Change::DropConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey)
+                && uses(&node.deps.releases, &dropped)
+            {
+                created.extend(node.deps.drops.iter().cloned());
+            }
+        }
+        for (change, node) in changes.iter().zip(nodes.iter_mut()) {
+            match change {
+                Change::DropConstraint { table, constraint: c }
+                    if uses(&node.deps.drops, &dropped) || c.kind == ConstraintKind::ForeignKey && uses(&node.deps.releases, &dropped) =>
+                {
+                    node.deps.after.push(Object::KeysBuilt);
+                    // Only a type change and (for a primary key) `DROP NOT NULL` need the key gone:
+                    // `SET NOT NULL` scans the table, so it does not wait for it.
+                    node.deps.alters.retain(|o| !matches!(o, Object::Column(..)));
+                    node.deps.releases.extend(c.columns.iter().map(|col| Object::OldColumn(table.clone(), col.clone())));
+                    if is_key(c) {
+                        node.deps.settles.push(Object::KeysGone(table.clone()));
+                    }
+                }
+                Change::AlterReplicaIdentity { .. } if uses(&node.deps.releases, &dropped) => {
+                    node.deps.after.push(Object::KeysBuilt);
+                }
+                Change::DropNotNull { table, .. } if self.tables.contains(table) => {
+                    node.deps.after.push(Object::KeysGone(table.clone()));
+                }
+                Change::AddConstraint { .. } if uses(&node.deps.creates, &created) || uses(&node.deps.requires, &created) => {
+                    node.rank = Rank::Swap;
+                }
+                _ => {}
+            }
+        }
+        for (i, _) in &self.keys {
+            let Change::AddConstraint { table, constraint } = changes[*i] else { continue };
+            let mut requires = vec![Object::Table(table.clone())];
+            for column in &constraint.columns {
+                requires.push(Object::Column(table.clone(), column.clone()));
+                requires.push(Object::NewColumn(table.clone(), column.clone()));
+            }
+            nodes[*i].deps.after.extend([Object::KeysBuilt, Object::KeysGone(table.clone())]);
+            let after = vec![Object::Rows(table.clone())];
+            let deps = Deps { requires, after, settles: vec![Object::KeysBuilt], ..Deps::default() };
+            nodes.push(Node { phase: KEY_PHASE, rank: Rank::Build, deps });
+        }
+    }
+
+    /// The tables whose keys are built in a step of `cycle`, the changes being `changes` long.
+    fn on_cycle(&self, cycle: &[usize], changes: &[&'a Change]) -> Vec<&'a QualName> {
+        let builds = cycle.iter().filter_map(|i| self.keys.get(i.checked_sub(changes.len())?));
+        builds.filter_map(|(i, _)| if let Change::AddConstraint { table, .. } = changes[*i] { Some(table) } else { None }).collect()
+    }
 }
 
 /// A `CHECK` or `FOREIGN KEY` constraint added to a table that exists before the plan, as two
@@ -1128,25 +1270,49 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
     ])
 }
 
-fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
-    let mut nodes: Vec<Node> = changes
+fn sorted<'a>(changes: &[&'a Change], opts: &PlanOptions, tables: &Tables<'a>) -> Result<Vec<Vec<Step>>, Error> {
+    let mut own: Vec<Node> = changes
         .iter()
         .map(|c| {
             let mut deps = deps(c, &tables.partitions, &tables.continued);
             tables.defaulted.deps(c, &mut deps);
-            Node { phase: phase(c, &tables.partitions), deps }
+            Node { phase: phase(c, &tables.partitions), rank: Rank::Other, deps }
         })
         .collect();
+    let mut plain = BTreeSet::new();
     loop {
+        let replaced = Replaced::of(changes, &own, opts, tables, &plain);
+        let mut nodes = own.clone();
+        replaced.order(changes, &mut nodes);
         match graph::sort(&nodes) {
-            Ok(order) => return Ok(order.into_iter().map(|i| steps(changes[i], opts, tables)).collect()),
-            Err(graph::Cycle(steps)) => {
-                if !release_generated(changes, &mut nodes, &steps) {
-                    return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
+            Ok(order) => return Ok(in_order(&order, changes, replaced, opts, tables)),
+            Err(graph::Cycle(cycle)) => {
+                // A key that can only be built once the old one is gone is replaced with the plain
+                // statements. Each round has fewer builds, so this ends.
+                let waiting = replaced.on_cycle(&cycle, changes);
+                if !waiting.is_empty() {
+                    plain.extend(waiting);
+                } else if !release_generated(changes, &mut own, &cycle) {
+                    return Err(Error::Cycle(cycle.into_iter().map(|i| statement(changes[i], opts)).collect()));
                 }
             }
         }
     }
+}
+
+/// The steps of the nodes in `order`: those of `changes`, then the builds of `replaced`.
+fn in_order(order: &[usize], changes: &[&Change], replaced: Replaced, opts: &PlanOptions, tables: &Tables) -> Vec<Vec<Step>> {
+    let mut builds = BTreeMap::new();
+    let mut attaches = BTreeMap::new();
+    for (n, (i, [build, attach])) in replaced.keys.into_iter().enumerate() {
+        builds.insert(changes.len() + n, build);
+        attaches.insert(i, attach);
+    }
+    let of = |&i: &usize| match builds.remove(&i).or_else(|| attaches.remove(&i)) {
+        Some(step) => vec![step],
+        None => steps(changes[i], opts, tables),
+    };
+    order.iter().map(of).collect()
 }
 
 /// Lets a function go before a dropped table whose generated column calls it, when the table going
@@ -1219,6 +1385,9 @@ fn unsupported(change: &Change) -> Option<String> {
         _ => None,
     }
 }
+
+/// The [`phase`] of an added key.
+const KEY_PHASE: u8 = 10;
 
 /// The tie-break between statements the graph does not order.
 fn phase(change: &Change, partitions: &Partitions) -> u8 {
@@ -5059,14 +5228,87 @@ mod tests {
         plain(add_constraint("t", Constraint { definition: "UNIQUE (x) USING INDEX TABLESPACE ts".into(), ..unique_key("t") }));
     }
 
+    fn drop_constraint(table: &str, constraint: Constraint) -> Change {
+        Change::DropConstraint { table: QualName::new("public", table), constraint }
+    }
+
+    /// `UNIQUE (y)` under the name of [`unique_key`].
+    fn old_key(table: &str) -> Constraint {
+        Constraint { definition: "UNIQUE (y)".into(), columns: vec!["y".into()], index_definition: None, ..unique_key(table) }
+    }
+
     #[test]
-    fn a_key_replacing_another_on_the_same_table_stays_in_one_transaction() {
-        let old = Constraint { definition: "UNIQUE (y)".into(), ..unique_key("t") };
-        let changes =
-            [Change::DropConstraint { table: QualName::new("public", "t"), constraint: old }, add_constraint("t", unique_key("t"))];
+    fn a_key_replacing_another_is_built_first_then_swapped_in_one_transaction() {
+        let mut fk = fkey("c", "ty", "t");
+        fk.references = Some(pgmig_model::References {
+            table: QualName::new("public", "t"),
+            columns: vec!["y".into()],
+            constraint: Some("t_x_key".into()),
+        });
+        let changes = [
+            drop_constraint("c", fk),
+            drop_constraint("t", old_key("t")),
+            add_constraint("t", unique_key("t")),
+            create_index("a", "a_idx"),
+            drop_index("a", "a_old"),
+        ];
         let planned = plan_with(&changes, &concurrent()).expect("plan");
-        assert!(planned.non_transactional.is_empty(), "{:?}", planned.statements);
-        assert_eq!(planned.statements.last().map(String::as_str), Some("ALTER TABLE public.t ADD CONSTRAINT t_x_key UNIQUE (x)"));
+        assert_eq!(
+            planned.statements,
+            [
+                "DROP INDEX CONCURRENTLY public.a_old",
+                "CREATE UNIQUE INDEX CONCURRENTLY t_x_key_pgmig_new ON public.t USING btree (x)",
+                "ALTER TABLE public.c DROP CONSTRAINT c_ty_fkey",
+                "ALTER TABLE public.t DROP CONSTRAINT t_x_key",
+                "ALTER TABLE public.t ADD CONSTRAINT t_x_key UNIQUE USING INDEX t_x_key_pgmig_new",
+                "CREATE INDEX CONCURRENTLY a_idx ON public.a USING btree (x)",
+            ]
+        );
+        assert_eq!(planned.non_transactional, [0, 1, 5]);
+        // Without the policy: as before.
+        let plain = plan(&changes[1..3]).expect("plan");
+        assert_eq!(
+            plain.statements,
+            ["ALTER TABLE public.t DROP CONSTRAINT t_x_key", "ALTER TABLE public.t ADD CONSTRAINT t_x_key UNIQUE (x)"]
+        );
+    }
+
+    #[test]
+    fn a_temporary_key_index_takes_no_name_the_plan_uses_and_fits_an_identifier() {
+        // A failed attach left the index of an earlier run, which the plan drops.
+        let changes = [drop_index("t", "t_x_key_pgmig_new"), drop_constraint("t", old_key("t")), add_constraint("t", unique_key("t"))];
+        let planned = plan_with(&changes, &concurrent()).expect("plan");
+        assert_eq!(planned.statements[0], "DROP INDEX CONCURRENTLY public.t_x_key_pgmig_new");
+        assert!(planned.statements[1].starts_with("CREATE UNIQUE INDEX CONCURRENTLY t_x_key_pgmig_new2 ON "), "{:?}", planned.statements);
+
+        let long = "é".repeat(31);
+        let key = Constraint {
+            name: long.clone(),
+            index_definition: Some(format!("CREATE UNIQUE INDEX \"{long}\" ON public.t USING btree (x)")),
+            ..unique_key("t")
+        };
+        let planned = plan_with(&[drop_constraint("t", old_key("t")), add_constraint("t", key)], &concurrent()).expect("plan");
+        let name = format!("\"{}_pgmig_new\"", "é".repeat(26));
+        assert!(planned.statements[0].contains(&name), "{:?}", planned.statements);
+        assert!(planned.statements[2].ends_with(&format!("USING INDEX {name}")), "{:?}", planned.statements);
+    }
+
+    #[test]
+    fn a_key_that_can_only_be_built_without_the_old_one_is_replaced_with_plain_statements() {
+        let plain = |changes: &[Change]| {
+            let planned = plan_with(changes, &concurrent()).expect("plan");
+            assert!(planned.non_transactional.is_empty(), "{:?}", planned.statements);
+            assert_eq!(planned.statements.last().map(String::as_str), Some("ALTER TABLE public.t ADD CONSTRAINT t_x_key UNIQUE (x)"));
+        };
+        let on_x = Constraint { columns: vec!["x".into()], ..old_key("t") };
+        // The rows may need the old key gone, and the new one checks them.
+        let rows =
+            Change::DeleteRows { table: QualName::new("public", "t"), columns: vec!["x".into()], keys: vec![vec![Some("1".into())]] };
+        plain(&[rows, drop_constraint("t", on_x), add_constraint("t", unique_key("t"))]);
+        // A key `USING INDEX` cannot take.
+        let mut other = unique_key("t");
+        other.index_definition = Some("CREATE UNIQUE INDEX t_x_key ON public.t USING gist (x)".into());
+        plain(&[drop_constraint("t", old_key("t")), add_constraint("t", other)]);
     }
 
     #[test]

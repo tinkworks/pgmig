@@ -10,7 +10,7 @@
 //! - steps that alter the same object run in phase order;
 //! - a step runs after the steps that settle an object it is `after`.
 //!
-//! Among steps whose dependencies are met, the lowest `(phase, index)` runs first, so the order is
+//! Among steps whose dependencies are met, the lowest `(phase, rank, index)` runs first, so the order is
 //! stable and unrelated steps keep the planner's fixed phases and the diff's order.
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
@@ -98,6 +98,13 @@ pub enum Object {
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
     Defaults(QualName),
+    /// The indexes of the keys that replace others, built before those go: settled by the builds, and
+    /// waited for by the drops of the old keys and of the foreign keys to them. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    KeysBuilt,
+    /// A table without the keys the plan replaces: settled by their drops, and waited for by what
+    /// Postgres refuses while they are there. Only in [`Deps::settles`] and [`Deps::after`].
+    KeysGone(QualName),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,
@@ -125,10 +132,23 @@ pub struct Deps {
     pub after: Vec<Object>,
 }
 
-/// A step to order: its fixed phase (the tie-break) and its dependencies.
+/// The tie-break between steps of one phase, before their index: a step that ends what the drop of a
+/// key started runs before the others, and the build of a key's index before those that have nothing
+/// to do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+    /// Adds a key in place of another, or a foreign key to one.
+    Swap,
+    /// Builds the index of a key that replaces another.
+    Build,
+    Other,
+}
+
+/// A step to order: its fixed phase and rank (the tie-break) and its dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub phase: u8,
+    pub rank: Rank,
     pub deps: Deps,
 }
 
@@ -148,10 +168,10 @@ pub fn sort(nodes: &[Node]) -> Result<Vec<usize>, Cycle> {
     }
 
     let mut indegree: Vec<usize> = preds.iter().map(BTreeSet::len).collect();
-    let key = |i: usize| Reverse((nodes[i].phase, i));
-    let mut ready: BinaryHeap<Reverse<(u8, usize)>> = (0..nodes.len()).filter(|&i| indegree[i] == 0).map(key).collect();
+    let key = |i: usize| Reverse((nodes[i].phase, nodes[i].rank, i));
+    let mut ready: BinaryHeap<Reverse<(u8, Rank, usize)>> = (0..nodes.len()).filter(|&i| indegree[i] == 0).map(key).collect();
     let mut order = Vec::with_capacity(nodes.len());
-    while let Some(Reverse((_, i))) = ready.pop() {
+    while let Some(Reverse((_, _, i))) = ready.pop() {
         order.push(i);
         for &s in &succs[i] {
             indegree[s] -= 1;
@@ -229,6 +249,7 @@ mod tests {
     fn node(phase: u8, creates: &[&str], requires: &[&str]) -> Node {
         Node {
             phase,
+            rank: Rank::Other,
             deps: Deps {
                 creates: creates.iter().map(|n| obj(n)).collect(),
                 requires: requires.iter().map(|n| obj(n)).collect(),
@@ -251,21 +272,22 @@ mod tests {
 
     #[test]
     fn releases_run_before_the_drop() {
-        let drop_b = Node { phase: 8, deps: Deps { drops: vec![obj("b")], ..Deps::default() } };
-        let drop_a = Node { phase: 8, deps: Deps { drops: vec![obj("a")], releases: vec![obj("b")], ..Deps::default() } };
+        let drop_b = Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("b")], ..Deps::default() } };
+        let drop_a =
+            Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("a")], releases: vec![obj("b")], ..Deps::default() } };
         assert_eq!(sort(&[drop_b, drop_a]), Ok(vec![1, 0]));
     }
 
     #[test]
     fn drop_runs_before_a_create_of_the_same_object() {
         let create = node(1, &["a"], &[]);
-        let drop = Node { phase: 8, deps: Deps { drops: vec![obj("a")], ..Deps::default() } };
+        let drop = Node { phase: 8, rank: Rank::Other, deps: Deps { drops: vec![obj("a")], ..Deps::default() } };
         assert_eq!(sort(&[create, drop]), Ok(vec![1, 0]));
     }
 
     #[test]
     fn alters_of_one_object_keep_phase_order() {
-        let alter = |phase| Node { phase, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
+        let alter = |phase| Node { phase, rank: Rank::Other, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
         // The phase-5 step is held back by a create; the phase-6 step must still wait for it.
         let mut late = alter(5);
         late.deps.requires.push(obj("x"));

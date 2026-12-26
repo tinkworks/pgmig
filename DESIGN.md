@@ -225,7 +225,8 @@ are two databases, which are compared by their text.
      tables stay plain);
    - `ADD CONSTRAINT ... CHECK/FOREIGN KEY` → `NOT VALID` then `VALIDATE CONSTRAINT`;
    - `SET NOT NULL` → validated `CHECK (col IS NOT NULL)`, `SET NOT NULL`, drop the check;
-   - `ADD PRIMARY KEY / UNIQUE` → concurrent unique index, then `ADD CONSTRAINT ... USING INDEX`;
+   - `ADD PRIMARY KEY / UNIQUE` → concurrent unique index, then `ADD CONSTRAINT ... USING INDEX`; a
+     key that replaces another is built under a temporary name, then swapped for it in one transaction;
    - index on a partitioned table → `ON ONLY` on the parent, concurrent index per partition,
      `ALTER INDEX ... ATTACH PARTITION`.
 4. **Group.** Statements that can't run in a transaction (`CONCURRENTLY`, `ALTER TYPE ... ADD VALUE`

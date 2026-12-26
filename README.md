@@ -115,7 +115,13 @@ table is built without blocking writes: `CREATE [UNIQUE] INDEX ... ON ONLY` on t
 partitioned partition), `CREATE [UNIQUE] INDEX CONCURRENTLY` on each existing leaf partition (plain
 for a partition the plan creates), and `ALTER INDEX ... ATTACH PARTITION` bottom-up, so the parent
 index becomes valid after the last attach (the plain statement is kept when the plan attaches or
-drops a partition). `schema apply` commits each unit before the next, so a
+drops a partition). A new primary key or unique constraint is built as a concurrent unique index and
+attached with `ADD CONSTRAINT ... USING INDEX`. One that replaces another key of its table is built under a
+temporary name (`<constraint>_pgmig_new`) while the old key is there; one transaction then drops the old key
+and the foreign keys to it, and adds the new key and the foreign keys. A replaced key keeps the plain `DROP
+CONSTRAINT` and `ADD CONSTRAINT`, which block reads and writes while the index is built, when a column of
+both keys changes type, when declared rows of the table change, on a partitioned table, on a partition the
+plan attaches or detaches, and for a new key `USING INDEX TABLESPACE` or `WITHOUT OVERLAPS`. `schema apply` commits each unit before the next, so a
 failure leaves the earlier units applied; a failed `CONCURRENTLY` build can leave an `INVALID` index,
 and the error names it and says to remove it with `DROP INDEX CONCURRENTLY`. `migrate diff` writes a
 plan with such statements as one file per unit with consecutive versions (`<name>.sql`,

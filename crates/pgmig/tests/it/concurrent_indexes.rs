@@ -669,6 +669,52 @@ fn schema_apply_adds_a_key_by_building_its_index_concurrently_and_attaching_it()
 }
 
 #[test]
+fn schema_apply_replaces_a_key_with_one_built_concurrently_in_one_transaction() {
+    let db = target(
+        "CREATE TABLE t (id int PRIMARY KEY, k text NOT NULL, b int, CONSTRAINT t_k_key UNIQUE (k)); \
+         CREATE TABLE c (t_k text CONSTRAINT c_t_k_fkey REFERENCES t (k)); \
+         INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 1); INSERT INTO c VALUES ('a');",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE t (id int, k text NOT NULL, b int, PRIMARY KEY (id, k), CONSTRAINT t_k_key UNIQUE NULLS NOT DISTINCT (k) INCLUDE (b));\n\
+         CREATE TABLE c (t_k text CONSTRAINT c_t_k_fkey REFERENCES t (k));",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    // The builds, then everything else in one transaction.
+    let units: Vec<(usize, bool)> = plan.units().iter().map(|u| (u.statements.len(), u.transactional)).collect();
+    assert_eq!(units, [(1, false), (1, false), (6, true)], "{}", plan.to_sql());
+    apply(&db.conninfo, &plan).expect("apply");
+    // The indexes have the constraints' names.
+    assert_eq!(key_indexes(&db), [("t_k_key".into(), "t_k_key".into(), true), ("t_pkey".into(), "t_pkey".into(), true)]);
+    assert_eq!(indexes(&db).len(), 2);
+    let again = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}
+
+#[test]
+fn a_failed_build_of_a_replacing_key_leaves_the_old_key_and_the_next_plan_goes_on() {
+    let db = target("CREATE TABLE t (a int, b int, CONSTRAINT t_key UNIQUE (a)); INSERT INTO t VALUES (1, 7), (2, 7);");
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql("CREATE TABLE t (a int, b int, CONSTRAINT t_key UNIQUE (b));");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    let err = apply(&db.conninfo, &plan).expect_err("duplicates").to_string();
+    assert!(err.contains("23505") && err.contains("DROP INDEX CONCURRENTLY public.t_key_pgmig_new"), "{err}");
+    assert_eq!(key_indexes(&db), [("t_key".into(), "t_key".into(), true)]);
+    let refused = db.connect().batch("INSERT INTO t VALUES (1, 8)").expect_err("the old key holds");
+    assert_eq!(refused.code.as_deref(), Some("23505"), "{refused}");
+
+    // With the duplicates gone, a new plan replaces the key, whether or not the failed index was dropped.
+    db.connect().batch("DELETE FROM t WHERE a = 2").expect("delete");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{e}\n{}", plan.to_sql()));
+    assert_eq!(key_indexes(&db), [("t_key".into(), "t_key".into(), true)]);
+    assert_eq!(indexes(&db), [("t_key".into(), true)]);
+}
+
+#[test]
 fn a_failed_key_build_says_how_to_remove_the_invalid_index_and_leaves_the_constraint_out() {
     let db = target("CREATE TABLE t (id int, a int); INSERT INTO t VALUES (1, 7), (2, 7);");
     let t = Tmp::new();

@@ -1020,8 +1020,13 @@ struct PolicyArg {
     /// statement (`-- pgmig:txmode none`) and cannot be combined with --edit. A failed build leaves
     /// an INVALID index to drop (DROP INDEX CONCURRENTLY). A primary key or unique constraint is
     /// added by building its index that way and then attaching it (ADD CONSTRAINT ... USING
-    /// INDEX). Indexes and keys on tables the plan creates or drops, and on partitioned tables,
-    /// keep the plain statement (config: `[diff] concurrent_indexes`).
+    /// INDEX). One that replaces another key of its table is built under a temporary name, and one
+    /// transaction then drops the old key and adds the new one. Indexes and keys on tables the plan
+    /// creates or drops, and on partitioned tables, keep the plain statement. So do these changes of
+    /// a key, which build its index with reads and writes blocked: a column of both the old and the
+    /// new key changes type, declared rows of the table change (`-- pgmig:data`), the table is
+    /// a partition the plan attaches or detaches, or the new key is in a tablespace (USING INDEX
+    /// TABLESPACE) or WITHOUT OVERLAPS (config: `[diff] concurrent_indexes`).
     #[arg(long, overrides_with = "no_concurrent_indexes")]
     concurrent_indexes: bool,
     /// Plain CREATE INDEX and DROP INDEX, whatever `[diff] concurrent_indexes` says.
