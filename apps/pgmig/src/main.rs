@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
 use pgmig::{
-    ChangeKind, ColumnOrderWarning, DriftWebhook, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, ShadowSpec, Skipped,
-    Source, StageStatus, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
+    ChangeKind, ColumnOrderWarning, DriftWebhook, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, SequenceWarning,
+    ShadowSpec, Skipped, Source, StageStatus, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
 };
 use serde::Serialize;
 
@@ -1162,11 +1162,14 @@ fn print_hints(suggestions: &[Suggestion], unused: &[UnusedHint]) {
     }
 }
 
-/// On stderr: views that could not be compared, and column orders that differ (Postgres cannot reorder
-/// columns, so no change is planned).
-fn print_warnings(warnings: &[ColumnOrderWarning], uncompared: &[UncomparedView]) {
+/// On stderr: views that could not be compared, identities whose position the plan does not keep, and column
+/// orders that differ (Postgres cannot reorder columns, so no change is planned).
+fn print_warnings(warnings: &[ColumnOrderWarning], uncompared: &[UncomparedView], sequences: &[SequenceWarning]) {
     for v in uncompared {
         eprintln!("warning: {v}");
+    }
+    for s in sequences {
+        eprintln!("warning: {s}");
     }
     for w in warnings {
         eprintln!("warning: {w}");
@@ -1631,7 +1634,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     std::io::stdout().flush()?;
                     print_skipped(&res.skipped);
                     print_hints(&res.hints, &res.unused_hints);
-                    print_warnings(&res.warnings, &res.uncompared_views);
+                    print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
                 }
                 Format::Json => print_json(&res)?,
             }
@@ -1983,7 +1986,7 @@ fn migrate_diff(req: &api::MigrateDiffRequest, format: Format) -> anyhow::Result
     }
     print_skipped(&res.skipped);
     print_hints(&res.hints, &res.unused_hints);
-    print_warnings(&res.warnings, &res.uncompared_views);
+    print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
     if req.verify && res.file.is_some() {
         eprintln!("verified: in the shadow database the migration makes the desired state");
     }
@@ -2270,7 +2273,7 @@ fn print_drift(res: &pgmig::DriftCheck, target: &Target) -> anyhow::Result<()> {
     print!("{}", res.sql);
     std::io::stdout().flush()?;
     print_skipped(&res.skipped);
-    print_warnings(&[], &res.uncompared_views);
+    print_warnings(&[], &res.uncompared_views, &[]);
     for u in &res.unsupported {
         eprintln!("cannot plan: {u}");
     }
@@ -2456,7 +2459,7 @@ fn schema_plan(req: &api::SchemaPlanRequest, target: &Target, out: Option<&Path>
     if format == Format::Text {
         print_skipped(&saved.skipped);
         print_hints(&saved.hints, &saved.unused_hints);
-        print_warnings(&saved.warnings, &saved.uncompared_views);
+        print_warnings(&saved.warnings, &saved.uncompared_views, &saved.sequence_warnings);
         if req.verify {
             eprintln!("verified: in the shadow database the plan makes the desired state");
         }
@@ -2575,7 +2578,7 @@ fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, 
     if !json {
         print_skipped(&res.skipped);
         print_hints(&res.hints, &res.unused_hints);
-        print_warnings(&res.warnings, &res.uncompared_views);
+        print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
     }
     if res.plan.is_empty() {
         if json {

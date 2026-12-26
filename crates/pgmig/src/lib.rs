@@ -75,8 +75,8 @@ pub use pgmig_conn::postgres;
 #[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
-    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, SequenceWarning, Suggestion, UnknownKind,
+    column_order_warnings, diff, resolve, sequence_warnings, suggest,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -1123,6 +1123,8 @@ pub struct MigrateDiff {
     pub warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared ([`same_views`]).
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`SequenceWarning`]).
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// The plan from the replayed directory to the desired state.
     pub plan: Plan,
     /// The file's contents: [`Plan::to_sql`], or what the editor saved. For several files, the plan
@@ -1230,6 +1232,7 @@ fn migrate_diff_at(
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, &names)?;
     if editor.is_some() && !plan.non_transactional.is_empty() {
         return Err(Error::Options(
@@ -1251,9 +1254,9 @@ fn migrate_diff_at(
     if verify && statements > 0 {
         let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &full, &renames, shadow, opts)?;
         } else {
-            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &full, &renames, shadow, opts)?;
         }
     }
     let written =
@@ -1266,6 +1269,7 @@ fn migrate_diff_at(
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
         plan,
         sql,
         edited,
@@ -1584,8 +1588,8 @@ struct Diffed {
     /// What `--verify` copies ([`Current::Model`]): `from`'s managed objects and what they need
     /// ([`clean::with_needs`]).
     current: Model,
-    /// `to`'s model, as the options manage it: what `--verify` checks the result against.
-    to: Model,
+    /// `to`'s model, unmanaged objects included: what `--verify` checks the result against.
+    to_full: Model,
     /// The fingerprint of `from`'s managed objects, as inspected for this diff.
     from_fingerprint: String,
     /// The fingerprint of `to`, with the views `from` already has as `from`'s server prints them
@@ -1601,6 +1605,8 @@ struct Diffed {
     warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared.
     uncompared_views: Vec<UncomparedView>,
+    /// Identities the plan replaces with a sequence that does not go on from their position.
+    sequence_warnings: Vec<SequenceWarning>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
@@ -1691,6 +1697,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
     found.changes.append(&mut rows.changes);
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, names)?;
     let renames = hints.into_iter().map(|h| h.rename).collect();
     Ok(Diffed {
@@ -1698,7 +1705,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
         skipped,
         plan,
         current,
-        to: b,
+        to_full: full,
         from_fingerprint,
         to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,
@@ -1706,6 +1713,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
     })
 }
 
@@ -1810,7 +1818,7 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let current = clean::with_needs(&full, &opts.managed(&full));
     let Opened { model: to, hints, .. } = Desired::read(desired)?.open(shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
-    verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
+    verify_plan_with(Current::Model(&current), plan, &to, &renames, shadow, opts)
 }
 
 /// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of

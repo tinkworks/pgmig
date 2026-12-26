@@ -148,6 +148,19 @@ fn file_mode_failure_rolls_back_the_file_and_records_the_error() {
 
 const PARTIAL: &str = "CREATE TABLE x (id int);\nCREATE TABLE y (id int);\nINSERT INTO nope VALUES (1);\nCREATE TABLE z (id int);\n";
 
+/// The planned migration also runs where each statement commits on its own.
+#[test]
+fn identity_to_serial_applies_without_a_transaction() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/sequences/identity_to_serial_with_rows");
+    let read = |name: &str| std::fs::read_to_string(case.join(name)).expect(name);
+    let db = TestDb::new();
+    db.connect().batch(&read("from.sql")).expect("load the start");
+    let m = Migrations::new(&[(A, &read("plan.sql"))]);
+    let options = ApplyOptions { allow_dirty: true, ..with_mode(TxMode::None) };
+    apply(&db, &m, &options).expect("apply");
+    db.connect().batch(&read("after.sql")).expect("the numbers go on");
+}
+
 #[test]
 fn no_transaction_records_progress_and_resumes() {
     let db = TestDb::new();

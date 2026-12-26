@@ -20,8 +20,8 @@ use crate::{
     ApplyOptions, ApplyReport, Change, ChecksumError, ColumnOrderWarning, DiagramSyntax, DownOptions, DriftCheck, Error, Expected, Guard,
     ImportLayout, ImportedMigration, Kept, MigrateApplyReport, MigrateCheckpoint, MigrateDown, MigrateEdit, MigrateImport, MigrateLs,
     MigrateRebase, MigrateRm, MigrateSet, MigrateShow, MigrateStatus, MigrationOutcome, Model, Options, Plan, SavedApplied, SavedPlan,
-    SchemaFmt, SchemaStats, SetOptions, ShadowSpec, Skipped, Source, SqlTestOptions, SqlTestReport, StatementPolicy, Suggestion, SumFile,
-    UncomparedView, UnusedHint, filter::PatternError,
+    SchemaFmt, SchemaStats, SequenceWarning, SetOptions, ShadowSpec, Skipped, Source, SqlTestOptions, SqlTestReport, StatementPolicy,
+    Suggestion, SumFile, UncomparedView, UnusedHint, filter::PatternError,
 };
 
 /// `schema diff`.
@@ -60,6 +60,9 @@ pub struct DiffResponse {
     /// Views planned as changed because they could not be compared ([`crate::same_views`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`crate::SequenceWarning`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -234,6 +237,9 @@ pub struct PlanApplyResponse {
     /// Views planned as changed because they could not be compared ([`crate::same_views`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`crate::SequenceWarning`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// `plan` rendered as a SQL script ([`Plan::to_sql`]).
     pub sql: String,
 }
@@ -527,6 +533,9 @@ pub struct MigrateDiffResponse {
     /// Views planned as changed because they could not be compared ([`crate::same_views`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`crate::SequenceWarning`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// The new file's contents: `plan` rendered as a SQL script ([`Plan::to_sql`]), or with
     /// `editor`, what the editor saved. With several files, the plan as one script; the files hold
     /// its units.
@@ -1523,6 +1532,7 @@ pub fn schema_diff(req: &DiffRequest) -> Result<DiffResponse, ApiError> {
         unused_hints: d.unused_hints,
         warnings: d.warnings,
         uncompared_views: d.uncompared_views,
+        sequence_warnings: d.sequence_warnings,
     })
 }
 
@@ -1660,6 +1670,7 @@ pub fn migrate_diff(req: &MigrateDiffRequest) -> Result<MigrateDiffResponse, Api
         unused_hints: res.unused_hints,
         warnings: res.warnings,
         uncompared_views: res.uncompared_views,
+        sequence_warnings: res.sequence_warnings,
         edited: res.edited,
     })
 }
@@ -1759,7 +1770,7 @@ pub fn config_validate(req: &ConfigValidateRequest) -> Result<ConfigValidateResp
 pub fn schema_plan_apply(req: &PlanApplyRequest) -> Result<PlanApplyResponse, ApiError> {
     let d = crate::plan_apply_changes(&req.target, &req.desired, &req.shadow, &req.options)?;
     if req.verify {
-        crate::verify_plan_with(crate::Current::Model(&d.current), &d.plan, &d.to, &d.renames, &req.shadow, &req.options)?;
+        crate::verify_plan_with(crate::Current::Model(&d.current), &d.plan, &d.to_full, &d.renames, &req.shadow, &req.options)?;
     }
     Ok(PlanApplyResponse {
         sql: d.plan.to_sql(),
@@ -1770,6 +1781,7 @@ pub fn schema_plan_apply(req: &PlanApplyRequest) -> Result<PlanApplyResponse, Ap
         unused_hints: d.unused_hints,
         warnings: d.warnings,
         uncompared_views: d.uncompared_views,
+        sequence_warnings: d.sequence_warnings,
     })
 }
 
@@ -2011,6 +2023,7 @@ mod tests {
             unused_hints: unused_hints.clone(),
             warnings: vec![],
             uncompared_views: vec![],
+            sequence_warnings: vec![],
         });
         assert!(
             json.contains(r#""hints":[{"directive":"-- pgmig:rename column public.t.a b","message":"column public.t.a is dropped"#)
@@ -2033,6 +2046,7 @@ mod tests {
             unused_hints,
             warnings: vec![],
             uncompared_views: vec![],
+            sequence_warnings: vec![],
         });
         round_trip(&ApplyReport { batches: 2, statements: 5, non_transactional: 1 });
         round_trip(&MigrateDiffResponse {
@@ -2047,6 +2061,7 @@ mod tests {
             unused_hints: vec![],
             warnings: vec![],
             uncompared_views: vec![],
+            sequence_warnings: vec![],
             edited: true,
         });
         round_trip(&EditPlanResponse { plan: plan(), sql: plan().to_sql() });
@@ -2317,6 +2332,7 @@ mod tests {
             unused_hints: vec![],
             warnings: vec![],
             uncompared_views: vec![],
+            sequence_warnings: vec![],
         })
         .expect("serialize");
         assert_eq!(json["sql"], "CREATE SCHEMA app;\n");

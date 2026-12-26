@@ -87,6 +87,12 @@ fn a_view_two_servers_print_differently_is_the_same() {
             " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  WHERE c.m = ANY (ARRAY['a'::s1.mood, 'b'::s1.mood]);",
             &["integer"],
         ),
+        // Postgres drops a cast to the type the column has.
+        (
+            "SELECT c.id FROM codes c WHERE c.m::s1.mood IS NOT NULL",
+            " SELECT c.id\n   FROM public.codes c\n  WHERE (c.m IS NOT NULL);",
+            &["integer"],
+        ),
         (
             "WITH x AS (SELECT id FROM t) SELECT x.id FROM x",
             " WITH x AS (\n         SELECT t.id\n           FROM public.t\n        )\n SELECT x.id\n   FROM x;",
@@ -158,6 +164,8 @@ fn a_real_change_is_still_found() {
             "WITH pg_class(n) AS (SELECT 'x'::name) SELECT count(*) AS x FROM pg_catalog.pg_class",
             " WITH pg_class(n) AS (\n         SELECT 'x'::name\n        )\n SELECT count(*) AS x\n   FROM pg_class;",
         ),
+        // pgmem leaves this cast out too: only its record of what the view uses tells the two apart.
+        ("SELECT ROW(id)::s1.t IS NULL AS x FROM t", " SELECT ROW(t.id) IS NULL AS x\n   FROM public.t;"),
         ("SELECT (id + 1) * 2 AS x FROM t", " SELECT id + 1 * 2 AS x\n   FROM public.t;"),
         // pgmem leaves the cast out when it prints this one.
         ("SELECT id AS x FROM t WHERE ROW(id, s) IS NULL", " SELECT id AS x\n   FROM public.t\n  WHERE ROW(id, s)::text IS NULL;"),
