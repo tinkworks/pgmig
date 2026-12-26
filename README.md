@@ -122,7 +122,8 @@ and the foreign keys to it, and adds the new key and the foreign keys. A replace
 CONSTRAINT` and `ADD CONSTRAINT`, which block reads and writes while the index is built, when a column of
 both keys changes type or its generated expression, when a column of the new key changes type and is in a foreign key to another replaced
 key, when declared rows of the table change (for a partition, these changes count on its partitioned table too), on a partitioned table, on a partition the plan attaches or detaches, for a new key `USING INDEX TABLESPACE` or `WITHOUT OVERLAPS`, and
-when another constraint that the plan drops and adds back (a changed `CHECK`, say) can only come back after the build. `schema apply` commits each unit before the next, so a
+when another constraint, a view or a routine that the plan drops and adds back (a changed `CHECK`, or a view of a column
+that changes type, say) must go before the build and can only come back after it. `schema apply` commits each unit before the next, so a
 failure leaves the earlier units applied; a failed `CONCURRENTLY` build can leave an `INVALID` index,
 and the error names it and says to remove it with `DROP INDEX CONCURRENTLY`. `migrate diff` writes a
 plan with such statements as one file per unit with consecutive versions (`<name>.sql`,

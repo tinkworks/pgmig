@@ -825,3 +825,33 @@ fn constraints_are_inspected_with_the_index_they_own() {
     let p = &model.tables[&pgmig_model::QualName::new("public", "p")];
     assert!(p.constraints.iter().all(|c| c.on_partitioned_table), "{:?}", p.constraints);
 }
+
+#[test]
+fn a_failed_build_of_a_replacing_key_leaves_no_view_dropped() {
+    let db = target(
+        "CREATE TABLE t (id int CONSTRAINT t_key UNIQUE, y int NOT NULL); CREATE VIEW v AS SELECT id, y FROM t; \
+         CREATE VIEW w AS SELECT y FROM v; CREATE MATERIALIZED VIEW m AS SELECT id, y FROM t; \
+         CREATE UNIQUE INDEX m_id ON m (id); COMMENT ON VIEW v IS 'ids'; INSERT INTO t VALUES (1, 7), (2, 7);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE t (id int, y bigint NOT NULL CONSTRAINT t_key UNIQUE); CREATE VIEW v AS SELECT id, y FROM t; \
+         CREATE VIEW w AS SELECT y FROM v; CREATE MATERIALIZED VIEW m AS SELECT id, y FROM t; \
+         CREATE UNIQUE INDEX m_id ON m (id); COMMENT ON VIEW v IS 'ids';",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    let err = apply(&db.conninfo, &plan).expect_err("duplicates").to_string();
+    assert!(err.contains("23505") && err.contains("DROP INDEX CONCURRENTLY public.t_key_pgmig_new"), "{err}");
+    let mut c = db.connect();
+    for sql in ["SELECT id, y FROM v", "SELECT y FROM w", "SELECT id, y FROM m", "DROP INDEX m_id"] {
+        c.batch(sql).unwrap_or_else(|e| panic!("{sql}: {e}\n{}", plan.to_sql()));
+    }
+
+    // With the duplicates gone, the next plan replaces the key.
+    c.batch("DELETE FROM t WHERE id = 2; CREATE UNIQUE INDEX m_id ON m (id)").expect("delete");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{e}\n{}", plan.to_sql()));
+    let again = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}

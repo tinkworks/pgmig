@@ -99,7 +99,11 @@
 //! Another constraint that the plan drops and adds back (a changed `CHECK`, or a foreign key whose columns
 //! change type) is back before the first build, or goes and comes back with the keys when it needs a new one.
 //! When neither is possible, for example because it waits for declared rows or for a column that can only
-//! change once the old key is gone, the keys keep the plain statements too.
+//! change once the old key is gone, the keys keep the plain statements too. The same goes for a view,
+//! materialized view or routine that the plan drops and creates again, with the indexes and comments of one
+//! that is back before the first build; one that may use a key that changes (its query has a `GROUP BY`,
+//! say) always goes and comes back with the keys.
+//! A new key that takes over the replica identity from an old one is added before that one goes.
 //! Keys replaced with the plain statements go and come back in that transaction too, after the builds.
 //! So do the changes Postgres refuses while the old key or a foreign key to it is there: `SET LOGGED` and
 //! `SET UNLOGGED`, and `DROP NOT NULL`. A change of a partitioned table waits for the keys and foreign
@@ -1200,16 +1204,20 @@ impl Replaced {
     /// the drop of an old key (or of a foreign key to it) and the new key, and adds the builds. That
     /// holds for every table that loses a key, also one whose new key keeps the plain statements: it
     /// must not go without a key while the key of another table builds.
-    fn order(&self, changes: &[&Change], nodes: &mut Vec<Node>, opts: &PlanOptions, tables: &Tables) {
+    fn order(&self, changes: &[&Change], nodes: &mut Vec<Node>, recreated: &Recreated, opts: &PlanOptions, tables: &Tables) {
         if !opts.concurrent_indexes {
             return;
         }
         let is_key = |c: &Constraint| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique);
         let (mut dropped, mut created) = (BTreeSet::new(), BTreeSet::new());
+        let mut loses_primary_key = BTreeSet::new();
         for (change, node) in changes.iter().zip(nodes.iter()) {
             match change {
                 Change::DropConstraint { table, constraint, .. } if is_key(constraint) && tables.rekeyed.contains(table) => {
                     dropped.extend(node.deps.drops.iter().cloned());
+                    if constraint.kind == ConstraintKind::PrimaryKey {
+                        loses_primary_key.insert(table);
+                    }
                 }
                 Change::AddConstraint { table, constraint } if is_key(constraint) && tables.rekeyed.contains(table) => {
                     created.extend(node.deps.creates.iter().cloned());
@@ -1219,6 +1227,13 @@ impl Replaced {
         }
         let columns = KeyColumns::of(changes, nodes);
         let uses = |objects: &[Object], of: &BTreeSet<Object>| objects.iter().any(|o| of.contains(o));
+        // The indexes that take over the replica identity from an old key.
+        let identities: BTreeSet<Object> = changes
+            .iter()
+            .zip(nodes.iter())
+            .filter(|(c, node)| matches!(c, Change::AlterReplicaIdentity { .. }) && uses(&node.deps.releases, &dropped))
+            .flat_map(|(_, node)| node.deps.requires.iter().filter(|o| matches!(o, Object::Index(_))).cloned())
+            .collect();
         // The foreign keys that go with the old keys come back with the new ones.
         for (change, node) in changes.iter().zip(nodes.iter()) {
             if matches!(change, Change::DropConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey)
@@ -1263,7 +1278,11 @@ impl Replaced {
                     node.turn = Turn::Swap;
                     columns.wait_for(table, constraint, &mut node.deps);
                     if is_key(constraint) && tables.rekeyed.contains(table) {
-                        node.deps.after.push(Object::KeysGone(table.clone()));
+                        // A key that takes over the replica identity is there before the old one goes. Not a
+                        // primary key in place of another: a table has one at a time.
+                        let first = !(constraint.kind == ConstraintKind::PrimaryKey && loses_primary_key.contains(table))
+                            && uses(&node.deps.creates, &identities);
+                        node.deps.after.push(if first { Object::KeysBuilt } else { Object::KeysGone(table.clone()) });
                     }
                 }
                 Change::AddConstraint { table, constraint } if returning.before_the_builds.contains(&i) => {
@@ -1271,22 +1290,25 @@ impl Replaced {
                     node.deps.alters.retain(|o| !matches!(o, Object::Column(..)));
                     columns.wait_for(table, constraint, &mut node.deps);
                     node.deps.requires.extend(cast_targets(&constraint.definition, &table.schema).into_iter().map(Object::NewValues));
-                    node.deps.settles.push(Object::ConstraintsBack);
+                    node.deps.settles.push(Object::ReplacedBack);
                 }
                 Change::AddDomainConstraint { .. } if returning.before_the_builds.contains(&i) => {
-                    node.deps.settles.push(Object::ConstraintsBack);
+                    node.deps.settles.push(Object::ReplacedBack);
                 }
                 _ => {}
             }
         }
         wait_for_late_drops(changes, nodes);
+        if !self.keys.is_empty() {
+            recreated.order(changes, nodes);
+        }
         for (i, _) in &self.keys {
             let Change::AddConstraint { table, constraint } = changes[*i] else { continue };
             nodes[*i].deps.after.push(Object::KeysBuilt);
             let mut deps = Deps { requires: vec![Object::Table(table.clone())], settles: vec![Object::KeysBuilt], ..Deps::default() };
             columns.wait_for(table, constraint, &mut deps);
             deps.after.extend(columns.reached_through(table).map(|t| Object::Rows(t.clone())));
-            deps.after.push(Object::ConstraintsBack);
+            deps.after.push(Object::ReplacedBack);
             nodes.push(Node { phase: KEY_PHASE, rank: KEY_RANK, turn: Turn::Build, deps });
         }
     }
@@ -1346,6 +1368,113 @@ impl Returning {
         }
         out
     }
+}
+
+/// The views, materialized views and routines that the plan drops and creates again. As with
+/// [`Returning`], no build may commit the drop alone: a query that uses one would fail until the build
+/// ends, and for good when it fails.
+struct Recreated {
+    /// The index in the changes of each create, with those of the drops it follows.
+    drops: BTreeMap<usize, Vec<usize>>,
+    /// The creates that can't come before the builds, for example because a view needs a new key: they and
+    /// their drops come after them.
+    behind: BTreeSet<usize>,
+}
+
+impl Recreated {
+    /// `nodes`: those of `changes`.
+    fn of(changes: &[&Change], nodes: &[Node]) -> Recreated {
+        let mut dropped: BTreeMap<&Object, usize> = BTreeMap::new();
+        for (i, change) in changes.iter().enumerate() {
+            if let Change::DropView(_) | Change::DropMaterializedView(_) | Change::DropFunction(_) | Change::DropProcedure(_) = change {
+                let names = nodes[i].deps.drops.iter().filter(|o| matches!(o, Object::Relation(_) | Object::Routine(_)));
+                dropped.extend(names.map(|o| (o, i)));
+            }
+        }
+        let mut drops = BTreeMap::new();
+        for (i, change) in changes.iter().enumerate() {
+            if let Change::CreateView(_) | Change::CreateMaterializedView(_) | Change::CreateFunction(_) | Change::CreateProcedure(_) =
+                change
+            {
+                let of: Vec<usize> = nodes[i].deps.creates.iter().filter_map(|o| dropped.get(o).copied()).collect();
+                if !of.is_empty() {
+                    drops.insert(i, of);
+                }
+            }
+        }
+        let rekeyed: BTreeSet<&QualName> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint, .. }
+                    if matches!(constraint.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) =>
+                {
+                    Some(table)
+                }
+                _ => None,
+            })
+            .collect();
+        let behind = drops.keys().copied().filter(|&i| may_use_a_key(changes[i], &rekeyed)).collect();
+        Recreated { drops, behind }
+    }
+
+    /// Puts the creates on `cycle` behind the builds. Whether one was not there yet.
+    fn move_behind_the_builds(&mut self, cycle: &[usize]) -> bool {
+        let before = self.behind.len();
+        self.behind.extend(cycle.iter().filter(|i| self.drops.contains_key(i)));
+        self.behind.len() > before
+    }
+
+    /// Orders each drop and create on one side of the builds. The indexes of a materialized view that is
+    /// back before them, and the comments on what is, come before them too.
+    fn order(&self, changes: &[&Change], nodes: &mut [Node]) {
+        for (create, drops) in &self.drops {
+            if self.behind.contains(create) {
+                for &i in drops {
+                    nodes[i].deps.after.push(Object::KeysBuilt);
+                }
+            } else {
+                nodes[*create].deps.settles.push(Object::ReplacedBack);
+            }
+        }
+        let back = nodes.iter().filter(|n| n.deps.settles.contains(&Object::ReplacedBack));
+        let back: BTreeSet<Object> = back.flat_map(|n| n.deps.creates.iter().cloned()).collect();
+        for (change, node) in changes.iter().zip(nodes.iter_mut()) {
+            let follows = match change {
+                Change::SetComment { .. } => node.deps.requires.iter().any(|o| back.contains(o)),
+                Change::CreateIndex { table, .. } => back.contains(&Object::MaterializedView(table.clone())),
+                _ => false,
+            };
+            if follows {
+                node.deps.settles.push(Object::ReplacedBack);
+            }
+        }
+    }
+}
+
+/// Whether the view or routine that `change` creates may depend on a key of one of `tables`, which the
+/// model does not say: a query can leave columns out of its `GROUP BY` when it has the primary key, and
+/// `ON CONFLICT ON CONSTRAINT` names a key. Before the builds it would use the old key, which could then
+/// not go, or fail without the new one.
+fn may_use_a_key(change: &Change, tables: &BTreeSet<&QualName>) -> bool {
+    let (text, dependencies) = match change {
+        Change::CreateView(v) => (&v.definition, &v.dependencies),
+        Change::CreateMaterializedView(m) => (&m.definition, &m.dependencies),
+        Change::CreateFunction(f) | Change::CreateProcedure(f) if f.language == "sql" => {
+            // The tables of a body that is a string are not known.
+            if !f.sql_body {
+                return !tables.is_empty() && names_a_key(&f.body);
+            }
+            (&f.body, &f.dependencies)
+        }
+        _ => return false,
+    };
+    names_a_key(text) && dependencies.iter().any(|d| tables.contains(&d.name))
+}
+
+/// Whether a query has a clause that can make it depend on a key (see [`may_use_a_key`]).
+fn names_a_key(query: &str) -> bool {
+    let words: Vec<String> = query.split_whitespace().map(str::to_ascii_uppercase).collect();
+    words.windows(2).any(|w| matches!([w[0].trim_start_matches('('), w[1].as_str()], ["GROUP", "BY"] | ["ON", "CONFLICT"]))
 }
 
 /// Whether `new` takes the place of `old`, a constraint of the same table: it has its name or one of
@@ -1534,17 +1663,20 @@ fn sorted<'a>(changes: &[&'a Change], opts: &PlanOptions, tables: &Tables<'a>) -
         })
         .collect();
     let mut plain = BTreeSet::new();
+    let mut recreated = Recreated::of(changes, &own);
     loop {
         let replaced = Replaced::of(changes, &own, opts, tables, &plain);
         let mut nodes = own.clone();
-        replaced.order(changes, &mut nodes, opts, tables);
+        replaced.order(changes, &mut nodes, &recreated, opts, tables);
         match graph::sort(&nodes) {
             Ok(order) => return Ok(in_order(&order, changes, replaced, opts, tables)),
             Err(graph::Cycle(cycle)) => {
                 // A key that can only be built once the old one is gone is replaced with the plain
-                // statements. Each round has fewer builds, so this ends.
+                // statements. Each round has fewer builds, or fewer views before them, so this ends.
                 let waiting = replaced.on_cycle(&cycle, changes);
-                if !waiting.is_empty() {
+                if !waiting.is_empty() && recreated.move_behind_the_builds(&cycle) {
+                    // Tried first: the keys can still be built concurrently.
+                } else if !waiting.is_empty() {
                     plain.extend(waiting);
                 } else if !release_generated(changes, &mut own, &cycle) {
                     return Err(Error::Cycle(cycle.into_iter().map(|i| statement(changes[i], opts)).collect()));

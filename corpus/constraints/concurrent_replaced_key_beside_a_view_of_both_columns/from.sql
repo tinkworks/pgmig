@@ -1,0 +1,2 @@
+CREATE TABLE t (id int CONSTRAINT t_key UNIQUE, y int NOT NULL);
+CREATE VIEW v AS SELECT id, y FROM t;

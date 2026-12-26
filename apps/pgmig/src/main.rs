@@ -1028,8 +1028,8 @@ struct PolicyArg {
     /// in a foreign key to another replaced key, declared rows of the table change (`-- pgmig:data`; for a partition,
     /// these changes count on its partitioned table too), the table is a partition the
     /// plan attaches or detaches, the new key is in a tablespace (USING INDEX TABLESPACE) or
-    /// WITHOUT OVERLAPS, or another constraint that the plan drops and adds back can only come back
-    /// after the build (config: `[diff] concurrent_indexes`).
+    /// WITHOUT OVERLAPS, or another constraint, a view or a routine that the plan drops and adds back
+    /// must go before the build and can only come back after it (config: `[diff] concurrent_indexes`).
     #[arg(long, overrides_with = "no_concurrent_indexes")]
     concurrent_indexes: bool,
     /// Plain CREATE INDEX and DROP INDEX, whatever `[diff] concurrent_indexes` says.
