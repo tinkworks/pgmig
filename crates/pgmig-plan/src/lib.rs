@@ -124,7 +124,8 @@
 //! no temporary check is left behind.
 //!
 //! What writes rely on is taken away and given back in one transaction when the plan does both: a
-//! constraint, unique index, default, identity, `NOT NULL`, column, replica identity or partition. A
+//! constraint, unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition,
+//! also when it moves between a partition and its parent or between a domain and a column. A
 //! change planned between the two, on any table, keeps its plain statement: a `VALIDATE` there would
 //! commit the first half, so writes would do without it (an insert without its default fails) during the
 //! scan, and for good when the scan fails. Other objects dropped and created again, such as a view, are not held together like this:
@@ -1152,23 +1153,35 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 }
 
 /// What writes to a table rely on, which a plan can take away in one change and give back in another.
+///
+/// What belongs to a column goes by the column's name alone, whatever the table: it can move between a
+/// partition and its parent, where the column has the same name, and the changes do not say which tables
+/// are partitions of which. Two tables that only share a column's name are held together as well, which
+/// costs a scan that lets writes go on, never a constraint.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Guard<'a> {
     /// Uniqueness: a primary key, a unique or exclusion constraint, or a unique index. By table: one with
-    /// another name can take its place.
+    /// another name or other columns can take its place.
     Unique(&'a QualName),
+    /// Uniqueness, by each column.
+    UniqueOver(&'a str),
     /// A check or a foreign key, by its name.
     Named(&'a QualName, &'a str),
-    /// What the values of a column are checked by: a check over it, its `NOT NULL`, or its type, which can be
-    /// a domain. By column: each can take the place of another.
-    Values(&'a QualName, &'a str),
+    /// What the values of a column are checked by: a check over it, its `NOT NULL`, or its type (the limit of
+    /// a `varchar(n)`, a domain). Each can take the place of another.
+    Values(&'a str),
     /// A foreign key, by each of its columns: one with another name can take its place.
-    ForeignKey(&'a QualName, &'a str),
+    ForeignKey(&'a str),
     /// The checks and `NOT NULL` of a domain.
     Domain(&'a QualName),
     /// The value of a column a write leaves out: its default or identity.
-    Default(&'a QualName, &'a str),
+    Default(&'a str),
     DomainDefault(&'a QualName),
+    /// What goes from any domain (or composite type) to any column: the changes to a type do not say which
+    /// columns have it.
+    FromDomain(Held),
+    /// What goes from any column to any domain.
+    ToDomain(Held),
     /// The column itself.
     Column(&'a QualName, &'a str),
     /// What logical replication finds a row by: without one, a published table refuses `UPDATE` and `DELETE`.
@@ -1176,19 +1189,31 @@ enum Guard<'a> {
     /// The partitions of a table, which writes to it are routed to. By parent: another table can take the
     /// place of a partition.
     Partitions(&'a QualName),
+    /// A constraint or unique index of a table, which can come back as its parent's when it is attached.
+    Inherited(&'a QualName),
     /// The table itself.
     Table(&'a QualName),
 }
 
+/// What both a domain and a column can have.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Values,
+    Default,
+}
+
 impl<'a> Guard<'a> {
+    fn unique(table: &'a QualName, columns: &'a [String]) -> Vec<Guard<'a>> {
+        std::iter::once(Guard::Unique(table)).chain(columns.iter().map(|c| Guard::UniqueOver(c))).collect()
+    }
+
     fn of_constraint(table: &'a QualName, c: &'a Constraint) -> Vec<Guard<'a>> {
-        match c.kind {
-            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => vec![Guard::Unique(table)],
-            ConstraintKind::Check | ConstraintKind::ForeignKey => {
-                let over = if c.kind == ConstraintKind::Check { Guard::Values } else { Guard::ForeignKey };
-                std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| over(table, column))).collect()
-            }
-        }
+        let over = match c.kind {
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => return Guard::unique(table, &c.columns),
+            ConstraintKind::Check => Guard::Values,
+            ConstraintKind::ForeignKey => Guard::ForeignKey,
+        };
+        std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| over(column))).collect()
     }
 
     fn of_table(table: &'a pgmig_model::Table) -> Vec<Guard<'a>> {
@@ -1197,50 +1222,86 @@ impl<'a> Guard<'a> {
     }
 
     fn dropped(change: &'a Change) -> Vec<Guard<'a>> {
-        match change {
-            Change::DropConstraint { table, constraint } => Guard::of_constraint(table, constraint),
-            Change::DropIndex { table, index } if index.unique => vec![Guard::Unique(table)],
-            Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain)],
-            Change::DropDomainNotNull { name } => vec![Guard::Domain(name)],
+        let mut guards = match change {
+            Change::DropConstraint { table, constraint } => {
+                let mut guards = Guard::of_constraint(table, constraint);
+                // The replica identity can be this key: the default is the primary key.
+                guards.extend([Guard::Inherited(table), Guard::ReplicaIdentity(table)]);
+                guards
+            }
+            Change::DropIndex { table, index } if index.unique => {
+                let mut guards = Guard::unique(table, &index.columns);
+                // The replica identity can be this key: the default is the primary key.
+                guards.extend([Guard::Inherited(table), Guard::ReplicaIdentity(table)]);
+                guards
+            }
+            Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::FromDomain(Held::Values)],
+            Change::DropDomainNotNull { name } => vec![Guard::Domain(name), Guard::FromDomain(Held::Values)],
             // A new default reaches the table's partitions, and replaces the one a partition has of its own.
-            Change::DropDefault { table, column, .. }
-            | Change::SetDefault { table, column, .. }
-            | Change::DropIdentity { table, column, .. } => {
-                vec![Guard::Default(table, column)]
+            Change::DropDefault { column, .. } | Change::SetDefault { column, .. } | Change::DropIdentity { column, .. } => {
+                vec![Guard::Default(column)]
             }
-            Change::DropDomainDefault { name } => vec![Guard::DomainDefault(name)],
-            Change::DropNotNull { table, column, .. } | Change::AlterColumnType { table, column, old_type_ref: Some(_), .. } => {
-                vec![Guard::Values(table, column)]
-            }
-            Change::DropColumn { table, column, .. } => vec![Guard::Column(table, column)],
+            Change::DropDomainDefault { name } => vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default)],
+            Change::DropNotNull { column, .. } => vec![Guard::Values(column)],
+            // The type can be a domain, with a default of its own.
+            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column)],
+            // With what is dropped with it, when the plan adds the column again.
+            Change::DropColumn { table, column, .. } => vec![
+                Guard::Column(table, column),
+                Guard::Values(column),
+                Guard::Default(column),
+                Guard::UniqueOver(column),
+                Guard::ForeignKey(column),
+            ],
+            // As a domain's: a check of a column can take the place of the attribute's limit.
+            Change::AlterAttributeType { .. } => vec![Guard::FromDomain(Held::Values)],
             Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Default, .. } => vec![Guard::ReplicaIdentity(table)],
             Change::DetachPartition { parent, .. } => vec![Guard::Partitions(parent)],
             Change::DropTable { table, .. } => Guard::of_table(table),
             _ => Vec::new(),
-        }
+        };
+        Guard::across_domains(&mut guards, Guard::ToDomain);
+        guards
     }
 
-    /// What `change` gives back. A partition's own default or `NOT NULL` is lost to its ancestors' changes too.
+    /// What `change` gives back.
     fn added(change: &'a Change) -> Vec<Guard<'a>> {
-        let with_ancestors =
-            |guard: fn(&'a QualName, &'a str) -> Guard<'a>, table: &'a QualName, column: &'a str, ancestors: &'a [QualName]| {
-                std::iter::once(table).chain(ancestors).map(|t| guard(t, column)).collect()
-            };
-        match change {
-            Change::AddConstraint { table, constraint } => Guard::of_constraint(table, constraint),
-            Change::CreateIndex { table, index, .. } if index.unique => vec![Guard::Unique(table)],
-            Change::AddDomainConstraint { domain, .. } => vec![Guard::Domain(domain)],
-            Change::SetDomainNotNull { name } => vec![Guard::Domain(name)],
-            Change::SetDefault { table, column, ancestors, .. } => with_ancestors(Guard::Default, table, column, ancestors),
-            Change::AddIdentity { table, column, .. } => vec![Guard::Default(table, column)],
-            Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name)],
-            Change::SetNotNull { table, column, ancestors } => with_ancestors(Guard::Values, table, column, ancestors),
-            Change::AlterColumnType { table, column, type_ref: Some(_), .. } => vec![Guard::Values(table, column)],
+        let mut guards = match change {
+            Change::AddConstraint { table, constraint } => {
+                let mut guards = Guard::of_constraint(table, constraint);
+                if constraint.kind == ConstraintKind::PrimaryKey {
+                    guards.push(Guard::ReplicaIdentity(table));
+                }
+                guards
+            }
+            Change::CreateIndex { table, index, .. } if index.unique => Guard::unique(table, &index.columns),
+            Change::AddDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::ToDomain(Held::Values)],
+            Change::SetDomainNotNull { name } => vec![Guard::Domain(name), Guard::ToDomain(Held::Values)],
+            Change::SetDefault { column, .. } | Change::AddIdentity { column, .. } => vec![Guard::Default(column)],
+            Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name), Guard::ToDomain(Held::Default)],
+            Change::SetNotNull { column, .. } => vec![Guard::Values(column)],
+            Change::AlterColumnType { column, .. } => vec![Guard::Values(column), Guard::Default(column)],
             Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
             Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
-            Change::AttachPartition { partition_of, .. } => vec![Guard::Partitions(&partition_of.parent)],
+            Change::AttachPartition { table, partition_of, .. } => {
+                vec![Guard::Partitions(&partition_of.parent), Guard::Inherited(table)]
+            }
             Change::CreateTable(table) => Guard::of_table(table),
             _ => Vec::new(),
+        };
+        Guard::across_domains(&mut guards, Guard::FromDomain);
+        guards
+    }
+
+    /// Adds to the guards of a column the one that a change to a domain matches.
+    fn across_domains(guards: &mut Vec<Guard<'a>>, across: fn(Held) -> Guard<'a>) {
+        for (held, of_column) in [
+            (Held::Values, guards.iter().any(|g| matches!(g, Guard::Values(_)))),
+            (Held::Default, guards.iter().any(|g| matches!(g, Guard::Default(_)))),
+        ] {
+            if of_column {
+                guards.push(across(held));
+            }
         }
     }
 }
@@ -5543,14 +5604,57 @@ mod tests {
             },
         };
         assert_eq!(validates(&[domain_check, set_not_null(), Change::SetDomainNotNull { name: q("d") }]), 0);
+        let using = |i: &str| ReplicaIdentity::Index(i.into());
+        let identity = |from, to| Change::AlterReplicaIdentity { table: q("u"), from, to };
+        // The limit of a type replaced by a check.
+        let alter_type = |type_name: &str| Change::AlterColumnType {
+            table: q("u"),
+            column: "y".into(),
+            type_name: type_name.into(),
+            type_ref: None,
+            old_type_ref: None,
+            using: None,
+            collation: None,
+        };
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[alter_type("text"), set_not_null(), add_constraint("u", over(&["z"]))]), 2);
+        // A constraint that moves between a partition and its parent: a key up, a check down, a foreign key up.
+        let key = |t: &str, column: &str| Constraint { columns: vec![column.into()], ..unique_key(t) };
+        assert_eq!(validates(&[drop("c", key("c", "id")), set_not_null(), add_constraint("p", key("p", "id"))]), 0);
+        assert_eq!(validates(&[drop("c", key("c", "id")), set_not_null(), add_constraint("p", key("p", "other"))]), 1);
+        assert_eq!(validates(&[drop("p", over(&["y"])), set_not_null(), add_constraint("c", over(&["y"]))]), 1, "the check's own");
+        let up = add_constraint("p", fkey("p", "pid", "r"));
+        assert_eq!(validates(&[drop("c", fkey("c", "pid", "r")), set_not_null(), up]), 1, "the foreign key's own");
+        // A key a table has from its parent once it is attached.
+        assert_eq!(validates(&[drop("p_new", key("p_new", "id")), set_not_null(), attach("p")]), 0);
+        // The primary key is the default replica identity until an index is.
+        let pkey = || Constraint { name: "u_pkey".into(), kind: ConstraintKind::PrimaryKey, ..key("u", "id") };
+        let to_index = identity(ReplicaIdentity::Default, using("b"));
+        assert_eq!(validates(&[drop("u", pkey()), set_not_null(), to_index]), 0);
+        // A check that moves between a domain and a column.
+        let domain_check = |add: bool| {
+            let constraint = pgmig_model::DomainConstraint {
+                name: "d_check".into(),
+                definition: "CHECK (VALUE > 0)".into(),
+                validated: true,
+                comment: None,
+            };
+            if add {
+                Change::AddDomainConstraint { domain: q("d"), constraint }
+            } else {
+                Change::DropDomainConstraint { domain: q("d"), constraint }
+            }
+        };
+        assert_eq!(validates(&[domain_check(false), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), domain_check(true)]), 0);
+        assert_eq!(validates(&[domain_check(false), set_not_null()]), 1);
+        assert_eq!(validates(&[set_not_null(), domain_check(true)]), 1);
         // A foreign key replaced by one of another name over the same column.
         let old = || drop("u", fkey("u", "pid", "p"));
         let new = |column: &str| add_constraint("u", Constraint { name: "u_fk2".into(), ..fkey("u", column, "p") });
         assert_eq!(validates(&[old(), set_not_null(), new("pid")]), 1, "the new key's own");
         assert_eq!(validates(&[old(), set_not_null(), new("other")]), 2);
         // The replica identity goes back to the default before it gets another index.
-        let using = |i: &str| ReplicaIdentity::Index(i.into());
-        let identity = |from, to| Change::AlterReplicaIdentity { table: q("u"), from, to };
         let through_default =
             [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];
         assert_eq!(validates(&through_default), 0);

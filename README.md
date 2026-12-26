@@ -133,9 +133,11 @@ statement is, so the lock of the `ADD` is released before the scan; `migrate dif
 of its own, and `--edit` is refused there. When a `VALIDATE` fails, its constraint stays, `NOT VALID`:
 mend the rows and plan again or, with migration files, run `migrate apply` again, which resumes at the
 `VALIDATE`. A change planned between the drop and the add of something writes rely on (a constraint,
-unique index, default, identity, `NOT NULL`, column, replica identity or partition, also when the new
-one has another name, or a `NOT NULL` takes the place of a `CHECK`) keeps its plain statement, so the
-replacement stays in one transaction. Other objects the plan drops and creates again, such as a view,
+unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition) keeps
+its plain statement, so the replacement stays in one transaction. The new one can have another name, be
+of another kind (a `CHECK` for a `NOT NULL` or the limit of a `varchar(n)`), or be on the partition,
+parent or domain instead. pgmig matches columns by name here, also across tables, so a plan can keep a plain
+statement that did not need it. Other objects the plan drops and creates again, such as a view,
 are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is applied.
 
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;

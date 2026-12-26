@@ -167,6 +167,47 @@ fn a_failed_plan_that_replaces_a_check_by_not_null_leaves_the_check() {
 }
 
 #[test]
+fn a_failed_plan_that_replaces_a_type_limit_by_a_check_leaves_the_limit() {
+    let db = target("CREATE TABLE t (a int, v varchar(10)); INSERT INTO t VALUES (NULL, 'x');");
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql("CREATE TABLE t (a int NOT NULL, v text CONSTRAINT t_v_check CHECK (length(v) <= 10));");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in a");
+    let err = db.connect().batch("INSERT INTO t VALUES (1, 'longer than ten')").expect_err("v still has its limit");
+    assert_eq!(err.code.as_deref(), Some("22001"), "{err}");
+}
+
+/// The plan names only the table that has the constraint before and the one that has it after, not that one
+/// is a partition of the other.
+#[test]
+fn a_failed_plan_that_moves_a_constraint_between_a_partition_and_its_parent_leaves_the_old_one() {
+    let tables = |parent: &str, partition: &str, x: &str| {
+        format!(
+            "CREATE TABLE p (id int NOT NULL, v int{parent}) PARTITION BY RANGE (id);
+             CREATE TABLE c PARTITION OF p{partition} FOR VALUES FROM (1) TO (100);
+             CREATE TABLE t (x int{x});"
+        )
+    };
+    let cases = [
+        // Up: a key.
+        (["", " (CONSTRAINT c_key UNIQUE (id))"], [", CONSTRAINT p_key UNIQUE (id)", ""], "INSERT INTO p VALUES (1, 1), (1, 1)", "23505"),
+        // Down: a check.
+        ([", CONSTRAINT p_check CHECK (v > 0)", ""], ["", " (CONSTRAINT c_check CHECK (v > 0))"], "INSERT INTO p VALUES (1, 0)", "23514"),
+    ];
+    for (from, to, write, code) in cases {
+        let db = target(&format!("{} INSERT INTO t VALUES (NULL);", tables(from[0], from[1], "")));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(&tables(to[0], to[1], " NOT NULL"));
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        apply(&db.conninfo, &plan).expect_err("a null in x");
+        let err = db.connect().batch(write).expect_err(&plan.to_sql());
+        assert_eq!(err.code.as_deref(), Some(code), "{err}");
+    }
+}
+
+#[test]
 fn a_failed_validate_file_resumes_once_the_rows_are_mended() {
     let t = Tmp::new();
     let (spec, _keep) = shadow_spec();
