@@ -69,8 +69,9 @@
 //! SCHEMA`, `TABLE`, `SEQUENCE`, `INDEX [CONCURRENTLY]`, `ADD COLUMN`, `EXTENSION`) and `IF EXISTS` on drops
 //! (`DROP SCHEMA`, `TABLE`, `VIEW`, `MATERIALIZED VIEW`, `SEQUENCE`, `INDEX`, `TYPE`, `DOMAIN`,
 //! `EXTENSION`, `DROP COLUMN`, `DROP CONSTRAINT`, `DROP ATTRIBUTE`); `CREATE TYPE`, `CREATE DOMAIN`,
-//! `CREATE VIEW`, `CREATE MATERIALIZED VIEW` and `ADD CONSTRAINT` have no such form and stay as they
-//! are. [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP ATTRIBUTE` and `DROP
+//! `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `ADD CONSTRAINT` and `ALTER INDEX ... ATTACH PARTITION`
+//! have no such form and stay as they are.
+//! [`PlanOptions::cascade`] writes `CASCADE` on the drops except `DROP ATTRIBUTE` and `DROP
 //! INDEX CONCURRENTLY` (which has none), `DROP EXTENSION` included; it can drop objects outside the
 //! diff (policies, triggers) without listing them.
 //!
@@ -437,7 +438,8 @@ pub struct PlanOptions {
     /// (`DROP SCHEMA`/`TABLE`/`VIEW`/`MATERIALIZED VIEW`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`, `DROP
     /// COLUMN`, `DROP CONSTRAINT`, `DROP ATTRIBUTE`), so a plan can run again over a database it
     /// was partly applied to. Postgres has no `IF NOT EXISTS` for `CREATE TYPE`, `CREATE DOMAIN`,
-    /// `CREATE VIEW`, `CREATE MATERIALIZED VIEW` or `ADD CONSTRAINT`: those stay as they are.
+    /// `CREATE VIEW`, `CREATE MATERIALIZED VIEW` or `ADD CONSTRAINT`, and no `IF EXISTS` for
+    /// `ALTER INDEX ... ATTACH PARTITION`: those stay as they are.
     /// Absent from older JSON: false.
     #[serde(default)]
     pub if_exists: bool,
@@ -1006,8 +1008,8 @@ fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables)
         let parent_name = names.get(&p.parent)?;
         let parent = opts.name(&QualName::new(p.parent.schema.clone(), parent_name.clone()));
         let child = opts.name(&QualName::new(p.table.schema.clone(), p.index.name.clone()));
-        let ie = if opts.if_exists { " IF EXISTS" } else { "" };
-        steps.push(Step::new(StepKind::AttachIndex, format!("ALTER INDEX{ie} {parent} ATTACH PARTITION {child}")));
+        // No `IF EXISTS` form; attaching a partition index that is already attached does nothing.
+        steps.push(Step::new(StepKind::AttachIndex, format!("ALTER INDEX {parent} ATTACH PARTITION {child}")));
     }
     Some(steps)
 }
@@ -5128,7 +5130,7 @@ mod tests {
             [
                 "CREATE INDEX IF NOT EXISTS p_x_idx ON ONLY public.p USING btree (x)",
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS p_1_x_idx ON public.p_1 USING btree (x)",
-                "ALTER INDEX IF EXISTS public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
+                "ALTER INDEX public.p_x_idx ATTACH PARTITION public.p_1_x_idx",
             ]
         );
         assert_eq!(planned.non_transactional, [1]);

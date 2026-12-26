@@ -212,6 +212,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   one replaced by a function with another name or other argument types that is not created.
 - With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
   one to the table failed with `42P16`. The new key is now skipped too.
+  policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+- With `if_exists` and `concurrent_indexes`, a new index on a partitioned table was planned with `ALTER INDEX IF EXISTS
+  ... ATTACH PARTITION`, which Postgres refuses as a syntax error. The statement is now written without `IF EXISTS` (#253).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its
