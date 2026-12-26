@@ -106,6 +106,34 @@ fn a_type_change_nothing_converts_is_refused_when_planning() {
     assert!(reasons[0].contains("cannot change from app.feeling to integer"), "{reasons:?}");
 }
 
+/// A dropped type's column changes without `USING`, so a value too long for the new type fails the
+/// plan instead of being cut.
+#[test]
+fn a_change_from_a_dropped_type_does_not_cut_values() {
+    let to = "CREATE TABLE u (c varchar(3) DEFAULT 'abc');";
+    for (from, value) in [
+        ("CREATE SCHEMA app; CREATE DOMAIN app.d AS varchar(40); CREATE TABLE u (c app.d DEFAULT 'abc');", "abcdefgh"),
+        ("CREATE SCHEMA app; CREATE TYPE app.e AS ENUM ('abc', 'teal'); CREATE TABLE u (c app.e DEFAULT 'abc');", "teal"),
+        ("CREATE DOMAIN d AS varchar(40); CREATE TABLE u (c d DEFAULT 'abc');", "abcdefgh"),
+        ("CREATE TYPE e AS ENUM ('abc', 'teal'); CREATE TABLE u (c e DEFAULT 'abc');", "teal"),
+    ] {
+        let sql = plan(from, to).expect("planned");
+        assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{sql}");
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO u VALUES ('{value}')")).expect("load");
+        let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
+        assert_eq!(err.code.as_deref(), Some("22001"), "{err}");
+        conn.batch("ROLLBACK").expect("rollback");
+        assert_eq!(conn.query("SELECT c::text FROM u").expect("query"), [[Some(value.to_owned())]]);
+        // One that fits converts, with the default that named the dropped type.
+        conn.batch("DELETE FROM u; INSERT INTO u VALUES ('abc')").expect("rows");
+        conn.batch(&sql).expect("fits");
+        conn.batch("INSERT INTO u DEFAULT VALUES").expect("default");
+        assert_eq!(conn.query("SELECT DISTINCT c FROM u").expect("query"), [[Some("abc".to_owned())]]);
+    }
+}
+
 #[test]
 fn schema_diff_reports_the_refusal() {
     if postgres_dsn().is_some() {

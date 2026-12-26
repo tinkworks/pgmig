@@ -62,8 +62,9 @@
 //!
 //! and on one column:
 //!
-//! - a type change converting `USING`, the `drop_default` before it and the `set_default` after
-//!   it (see `pgmig_diff::add_casts`) go together: skipping one skips the others;
+//! - a type change converting `USING`, or from a type the plan drops, the `drop_default` before it
+//!   and the `set_default` after it (see `pgmig_diff::add_casts`) go together: skipping one skips
+//!   the others;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
@@ -192,7 +193,10 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
     while let Some(s) = work.pop() {
         for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
+            if skipped[c].is_none()
+                && (depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s])
+                    || moves_default(&changes[c], &changes[s], changes))
+            {
                 skipped[c] = Some(Some(cause(s)));
                 work.push(c);
             }
@@ -428,14 +432,32 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         return false;
     }
     use Change::*;
-    match (s, c) {
-        // A type change converting USING, with the default dropped before and set after.
-        (AlterColumnType { using: Some(_), .. }, DropDefault { .. } | SetDefault { .. }) => true,
-        (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
-        (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
-        (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
-        _ => false,
-    }
+    matches!(
+        (s, c),
+        (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) | (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. })
+    )
+}
+
+/// Whether one of `x` and `y` is a type change that `pgmig_diff::add_casts` moves the column's
+/// default around (it converts `USING`, or `changes` drop the old type), and the other drops or sets
+/// that default.
+fn moves_default(x: &Change, y: &Change, changes: &[Change]) -> bool {
+    use Change::{AlterColumnType, DropDefault, SetDefault};
+    let ((AlterColumnType { table, column, using, old_type_ref, .. }, other)
+    | (other, AlterColumnType { table, column, using, old_type_ref, .. })) = (x, y)
+    else {
+        return false;
+    };
+    let (DropDefault { table: t, column: c, .. } | SetDefault { table: t, column: c, .. }) = other else { return false };
+    let dropped = |name: &QualName| {
+        changes.iter().any(|d| match d {
+            Change::DropEnum(e) => e.name == *name,
+            Change::DropDomain(d) => d.name == *name,
+            Change::DropCompositeType(c) => c.name == *name,
+            _ => false,
+        })
+    };
+    t == table && c == column && (using.is_some() || old_type_ref.as_ref().is_some_and(dropped))
 }
 
 /// Whether `c` (printed as `statement`) is ordered after a [`Change::RecreateEnum`] of `name` on

@@ -235,7 +235,8 @@
 //! schema); any other such change carries [`Change::AlterColumnType`]'s `no_cast_from`, and the
 //! planner refuses it.
 //! A type change that needs `USING` also drops the column's old default first and sets the new
-//! one after (Postgres would have to convert the default too, and refuses when it cannot).
+//! one after (Postgres would have to convert the default too, and refuses when it cannot). So does
+//! one from a type that is dropped, which the default may name.
 //!
 //! # Table and column attributes
 //!
@@ -1164,6 +1165,9 @@ pub enum CastFrom {
 /// default is dropped before it and set after (adding the [`Change::DropDefault`] and
 /// [`Change::SetDefault`] the diff left out because the default did not change). A change that nothing
 /// converts gets `no_cast_from`, which the planner refuses.
+///
+/// A change with an assignment cast from a type `b` lacks has no `USING` either, but its default is
+/// moved the same way: it may name the type, which is dropped after.
 pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
     let b_original = b;
     // The models the diff compared (a table detached or attached as it stands alone).
@@ -1176,9 +1180,11 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
         let (from, gone) = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
         match cast(&from, type_name) {
-            // A default that names a type about to be dropped must go first, as with `USING`.
             Cast::Assignment if !gone => continue,
-            Cast::Assignment | Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
+            // No `USING`: an explicit cast would cut a value too long for the new type, where the
+            // assignment refuses it. A default that names the type about to be dropped still goes first.
+            Cast::Assignment => {}
+            Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
             Cast::None if through_text((a, &old.type_name, old.type_ref.as_ref()), (b, &new.type_name, new.type_ref.as_ref())) => {
                 *using = Some(format!("{}::text::{type_name}", quote_ident(name)));
             }

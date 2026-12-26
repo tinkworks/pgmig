@@ -4,7 +4,7 @@ ALTER TABLE app.t21 ALTER COLUMN c14 DROP DEFAULT;
 ALTER TABLE app.t21 ALTER COLUMN c14 TYPE public.e2 USING c14::text::public.e2;
 ALTER TABLE app.t21 ALTER COLUMN many TYPE public.e2[] USING many::text::public.e2[];
 ALTER TABLE app.t21 ALTER COLUMN shade TYPE public.shade USING shade::text::public.shade;
-ALTER TABLE app.t21 ALTER COLUMN label TYPE text USING label::text;
+ALTER TABLE app.t21 ALTER COLUMN label TYPE text;
 ALTER TABLE app.t21 ALTER COLUMN c14 SET DEFAULT 'cyan'::public.e2;
 DROP DOMAIN app.shade;
 DROP TYPE app.e2;

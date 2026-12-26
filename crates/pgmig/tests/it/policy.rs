@@ -261,6 +261,18 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "type change from a dropped type keeps its default",
+            "CREATE DOMAIN d AS text; CREATE TABLE t (c d DEFAULT '1', n int);",
+            "CREATE TABLE t (c text DEFAULT '1', n int NOT NULL);",
+            &[ChangeKind::AlterColumnType],
+            &[
+                "drop_default public.t.c (because alter_column_type public.t.c is skipped)",
+                "alter_column_type public.t.c (policy)",
+                "set_default public.t.c (because alter_column_type public.t.c is skipped)",
+                "drop_domain public.d (because alter_column_type public.t.c is skipped)",
+            ],
+        ),
+        (
             "removed serial column keeps its sequence",
             "CREATE TABLE t (id int, n serial); CREATE TABLE gone (n serial);",
             "CREATE TABLE t (id int);",
