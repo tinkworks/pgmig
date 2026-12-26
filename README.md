@@ -134,7 +134,8 @@ SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`/`FUNCTION`/`PROCEDURE`, `ALTE
 COLUMN`, `DROP CONSTRAINT` and `ALTER TYPE ... DROP ATTRIBUTE` get `IF EXISTS`, so a plan that was
 partly applied can run again.
 Postgres has no `IF NOT EXISTS` for `CREATE TYPE` (enums and composite types), `CREATE DOMAIN` or `ADD
-CONSTRAINT`, so those stay as they are, and so does every statement whose effect does not depend on
+CONSTRAINT`, and no `IF EXISTS` for `ALTER INDEX ... ATTACH PARTITION`, so those stay as they are,
+and so does every statement whose effect does not depend on
 whether the object exists. Note that `IF NOT EXISTS` skips an object that exists with a different
 definition (including an `INVALID` index a failed `CONCURRENTLY` build left), without comparing
 them. With `--cascade`, `DROP SCHEMA`/`TABLE`/`SEQUENCE`/`INDEX`/`TYPE`/`DOMAIN`/`FUNCTION`/

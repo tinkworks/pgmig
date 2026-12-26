@@ -200,6 +200,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
   policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+- With `if_exists` and `concurrent_indexes`, a new index on a partitioned table was planned with `ALTER INDEX IF EXISTS
+  ... ATTACH PARTITION`, which Postgres refuses as a syntax error. The statement is now written without `IF EXISTS` (#253).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its

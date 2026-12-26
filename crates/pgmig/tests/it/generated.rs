@@ -1719,12 +1719,6 @@ const KNOWN: &[Known] = &[
                     || (f.detail.starts_with("column ") && f.detail.contains(" cannot be cast automatically to type ")))
         },
     },
-    // `if_exists` writes `ALTER INDEX IF EXISTS ... ATTACH PARTITION`.
-    Known {
-        issue: "tinkworks/pgmig#253",
-        on: On::Both,
-        matches: |f, _| f.stage == "apply" && f.detail.starts_with("syntax error at or near") && f.plan.contains("ALTER INDEX IF EXISTS "),
-    },
     // A partition of a table a foreign key references is dropped without being detached: refused,
     // or with `CASCADE` the foreign key goes too.
     Known {
