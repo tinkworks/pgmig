@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{
-    Column, Constraint, ConstraintKind, Inherited, Model, PartitionOf, QualName, Table, inherited_constraint, inherited_index,
-    partition_column_own, quote_ident,
+    Column, Constraint, ConstraintKind, Dependency, Inherited, Model, PartitionOf, QualName, Routine, RoutineId, Table,
+    inherited_constraint, inherited_index, partition_column_own, quote_ident,
 };
 
 use crate::{Change, CommentTarget};
@@ -155,12 +155,15 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     if o == n {
         return;
     }
+    let ancestors = ancestor_names(a, name);
     out.changes.push(Change::DetachPartition {
         table: name.clone(),
         parent: o.parent.clone(),
         columns: column_names(a, name),
         inherited_indexes: Vec::new(),
         inherited_constraints: Vec::new(),
+        referenced: stays_referenced(a, b, &ancestors),
+        ancestors: ancestors.into_iter().collect(),
     });
     out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
     if let Some(t) = out.a.tables.get_mut(name) {
@@ -173,17 +176,39 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
 /// on, so the partition is detached first. The detach fails when a referencing row needs the
 /// partition, so none is planned when every such key goes: those are dropped before the partition,
 /// also with their tables ([`crate::foreign_keys_dropped_before_their_tables`]).
+///
+/// It is also detached first when a view or routine moves from it to a partition that comes in
+/// ([`moves_to_new_partition`]).
 fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared) {
     let ancestors = ancestor_names(a, &old.name);
-    if b.tables.values().any(|t| references_any(t, &ancestors)) {
+    if b.tables.values().any(|t| references_any(t, &ancestors)) || moves_to_new_partition(a, b, old, o) {
         out.changes.push(Change::DetachPartition {
             table: old.name.clone(),
             parent: o.parent.clone(),
             columns: column_names(a, &old.name),
             inherited_indexes: Vec::new(),
             inherited_constraints: Vec::new(),
+            referenced: stays_referenced(a, b, &ancestors),
+            ancestors: ancestors.into_iter().collect(),
         });
     }
+}
+
+/// Whether a view or routine kept in `b` uses the dropped partition `old` in `a`, and in `b` one that is
+/// created or gets new bounds under the same parent. It is replaced after that one is there and before
+/// `old` is dropped, so only a detach can free `old`'s bounds before the other takes them.
+fn moves_to_new_partition(a: &Model, b: &Model, old: &Table, o: &PartitionOf) -> bool {
+    let comes_in = |name: &QualName| {
+        let new = b.tables.get(name).and_then(|t| t.partition_of.as_ref());
+        new.is_some_and(|n| n.parent == o.parent && a.tables.get(name).and_then(|t| t.partition_of.as_ref()) != Some(n))
+    };
+    let moves = |from: &[Dependency], to: &[Dependency]| from.iter().any(|d| d.name == old.name) && to.iter().any(|d| comes_in(&d.name));
+    let routines = |x: &BTreeMap<RoutineId, Routine>, y: &BTreeMap<RoutineId, Routine>| {
+        x.iter().any(|(id, from)| y.get(id).is_some_and(|to| moves(&from.dependencies, &to.dependencies)))
+    };
+    a.views.iter().any(|(name, from)| b.views.get(name).is_some_and(|to| moves(&from.dependencies, &to.dependencies)))
+        || routines(&a.functions, &b.functions)
+        || routines(&a.procedures, &b.procedures)
 }
 
 /// The names of the partitioned tables `table` is a partition of, directly or through others.
@@ -194,6 +219,12 @@ pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> 
 /// Whether a foreign key of `table` references one of `tables`.
 fn references_any(table: &Table, tables: &BTreeSet<QualName>) -> bool {
     table.constraints.iter().filter_map(|c| c.references.as_ref()).any(|r| tables.contains(&r.table))
+}
+
+/// Whether a table references one of `tables` by a foreign key in `a` and still does in `b`: its rows can then
+/// need a partition of theirs when that is detached.
+fn stays_referenced(a: &Model, b: &Model, tables: &BTreeSet<QualName>) -> bool {
+    a.tables.values().any(|t| references_any(t, tables) && b.tables.get(&t.name).is_some_and(|t| references_any(t, tables)))
 }
 
 /// A partition of `a` that is a standalone table in `b`: `DETACH PARTITION`, then the table as it
@@ -242,6 +273,8 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
         columns: column_names(a, name),
         inherited_indexes: names(indexes.iter().map(|i| &i.name).collect()),
         inherited_constraints: names(keys.iter().chain(checks.iter().copied()).map(|c| &c.name).collect()),
+        ancestors: ancestors.iter().map(|t| t.name.clone()).collect(),
+        referenced: stays_referenced(a, b, &ancestor_names(a, name)),
     });
     let target = b.tables.get(name);
     // Not to a name the detached table has, nor one a copy had (a copy's index and constraint

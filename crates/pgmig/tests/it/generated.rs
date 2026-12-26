@@ -1719,16 +1719,6 @@ const KNOWN: &[Known] = &[
                     || (f.detail.starts_with("column ") && f.detail.contains(" cannot be cast automatically to type ")))
         },
     },
-    // A partition created into the range another partition leaves, before that one is detached.
-    Known {
-        issue: "tinkworks/pgmig#252",
-        on: On::Both,
-        matches: |f, _| {
-            f.stage == "apply"
-                && (f.detail.contains(" would overlap partition ") || f.detail.contains(" conflicts with existing default partition "))
-                && (f.plan.contains(" DETACH PARTITION ") || f.plan.contains("DROP TABLE "))
-        },
-    },
     // A partition of a table a foreign key references is dropped without being detached: refused,
     // or with `CASCADE` the foreign key goes too.
     Known {

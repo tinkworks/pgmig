@@ -183,6 +183,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
+  or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
+  now leave before others are created or attached under the same parent (#252). When a view or function moves from a
+  dropped partition to one that comes in, the dropped one is detached first.
+- With `concurrent_indexes`, a new index on a partitioned table is the plain `CREATE INDEX` also when the plan attaches
+  or drops a partition further down, not only one of the table's own (#252).
+- While partitions of a table are replaced or get new bounds, rows declared on a table further up, SQL functions whose
+  string body names a new partition, and new materialized views wait until the partitions are in place (#252).
+  JSON: `detach_partition` has `ancestors`.
+- A dropped or re-bound partition that a foreign key still references is detached after the declared rows that are
+  updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
 - An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
   another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
   plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:

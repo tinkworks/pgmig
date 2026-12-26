@@ -1,0 +1,2 @@
+DROP TABLE public.t_1;
+CREATE TABLE public.t_2 PARTITION OF public.t DEFAULT;

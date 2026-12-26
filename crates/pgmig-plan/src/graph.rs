@@ -15,8 +15,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks one kind before giving
-//! up (`release_generated`).
+//! joins, so the graph never sees a cycle between tables. The planner breaks four kinds before
+//! giving up (`release_generated`, `release_bound`, `release_named`, `release_detach`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -64,6 +64,15 @@ pub enum Object {
     /// creates it, dropping a partition or detaching it drops it, so a re-bound partition is
     /// detached before it is attached again.
     Partition(QualName),
+    /// The bounds of a partition the plan detaches or drops: its detach or drop settles them, and the
+    /// partitions created or attached under the same parent come after. Only in [`Deps::settles`] and
+    /// [`Deps::after`].
+    Bound(QualName),
+    /// Something the plan creates or replaces after a partition leaves (a new partition whose
+    /// [`Object::Bound`] it waits for, or what needs one), by its name: waited for by the SQL routines
+    /// whose string body has the name, which is only text. Also a re-bound partition, by its attach: waited
+    /// for by the materialized views the plan creates, whose queries can read its rows. Only in [`Deps::settles`] and [`Deps::after`].
+    Named(QualName),
     /// What a partitioned table's partitions have from it: its columns, constraints and indexes.
     /// When a plan detaches or attaches one of its partitions, the steps changing those alter it,
     /// so a detach that leaves the partition standing alone runs before them, and an attach (or the
@@ -104,7 +113,7 @@ pub enum Object {
     /// [`Deps::settles`] and [`Deps::after`].
     InheritedColumn(String),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
-    /// it for the materialized views the plan creates.
+    /// it for the materialized views the plan creates and the detaches of partitions the rows can reference.
     AllRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those
