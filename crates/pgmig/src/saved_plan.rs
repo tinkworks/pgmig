@@ -15,8 +15,8 @@ use pgmig_model::QualName;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApplyReport, Change, ColumnOrderWarning, Error, Options, Plan, Result, ShadowSpec, Skipped, Source, Suggestion, UncomparedView,
-    UnusedHint,
+    ApplyReport, Change, ColumnOrderWarning, Error, Options, Plan, Result, SequenceWarning, ShadowSpec, Skipped, Source, Suggestion,
+    UncomparedView, UnusedHint,
 };
 
 /// The version of the file layout, `format` in the file. A file with another number is refused.
@@ -58,6 +58,9 @@ pub struct SavedPlan {
     /// Views planned as changed because they could not be compared. Notes for the reader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`crate::SequenceWarning`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// What is managed and how: the plan and both fingerprints are relative to these options.
     pub options: Options,
     /// The statements to run, schema-qualified, with their transaction units.
@@ -166,7 +169,7 @@ impl SavedPlan {
 pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, opts: &Options, verify: bool) -> Result<SavedPlan> {
     let d = crate::plan_apply_changes(target, desired, shadow, opts)?;
     if verify {
-        crate::verify_plan_with(crate::Current::Model(&d.current), &d.plan, &d.to, &d.renames, shadow, opts)?;
+        crate::verify_plan_with(crate::Current::Model(&d.current), &d.plan, &d.to_full, &d.renames, shadow, opts)?;
     }
     Ok(SavedPlan {
         format: FORMAT,
@@ -178,6 +181,7 @@ pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, op
         unused_hints: d.unused_hints,
         warnings: d.warnings,
         uncompared_views: d.uncompared_views,
+        sequence_warnings: d.sequence_warnings,
         options: opts.clone(),
         sql: d.plan.to_sql(),
         plan: d.plan,
@@ -374,6 +378,7 @@ mod tests {
             unused_hints: Vec::new(),
             warnings: Vec::new(),
             uncompared_views: Vec::new(),
+            sequence_warnings: Vec::new(),
             options: Options::default(),
             sql: plan.to_sql(),
             plan,

@@ -102,8 +102,8 @@ pub(crate) struct Hinted {
     /// as its server prints them ([`crate::same_views`]), unless `b` is a database's, and with the names of
     /// `NOT NULL` constraints the plan can give ([`pgmig_diff::with_reachable_names`]).
     pub to: Model,
-    /// The desired state as its own server prints it, with the names of [`Hinted::to`]: what the plan
-    /// makes in another database of that server (`--verify`).
+    /// The desired state as its own server prints it, unmanaged objects included, with the names of
+    /// [`Hinted::to`]: what the plan makes in another database of that server (`--verify`).
     pub desired: Model,
     /// Views planned as changed because they could not be compared.
     pub uncompared: Vec<crate::UncomparedView>,
@@ -174,8 +174,24 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
         })
         .collect();
     let to = pgmig_diff::with_reachable_names(&a, b);
-    let desired = pgmig_diff::with_reachable_names(&a, printed);
+    let desired = with_names_of(desired.full, &pgmig_diff::with_reachable_names(&a, printed));
     Ok(Hinted { changes, suggestions, unused, warnings, to, desired, uncompared: same.uncompared })
+}
+
+/// `full` with what [`pgmig_diff::with_reachable_names`] changed in `named`, its managed objects: the names are
+/// worked out from those alone, as the plan's are.
+pub(crate) fn with_names_of(full: &Model, named: &Model) -> Model {
+    let mut out = Model { names_not_null: named.names_not_null, ..full.clone() };
+    for (name, from) in &named.tables {
+        let Some(t) = out.tables.get_mut(name) else { continue };
+        t.kept_not_null.clone_from(&from.kept_not_null);
+        for c in &mut t.columns {
+            if let Some(from) = from.column(&c.name) {
+                c.not_null_name.clone_from(&from.not_null_name);
+            }
+        }
+    }
+    out
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that
@@ -224,23 +240,22 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
 }
 
 /// What the hints say about `after` (a model of the current state), compared with `to`: the
-/// renames that apply, and `after` once they ran. Used where a plan is checked against the desired
+/// renames that apply, and a copy of `full` once they ran, if any does. Used where a plan is checked against the desired
 /// state (`--verify`): a plan that leaves a rename out (the policy skips `rename_table`, say)
 /// leaves it to find again.
 pub(crate) fn renamed_state(
     full: &Model,
-    after: Model,
+    after: &Model,
     to: &Model,
     renames: &[Rename],
     shadow: &ShadowSpec,
-    opts: &Options,
-) -> Result<(Vec<Change>, Model)> {
-    let resolution = resolve(&after, to, renames);
+) -> Result<(Vec<Change>, Option<Model>)> {
+    let resolution = resolve(after, to, renames);
     if resolution.applied.is_empty() {
-        return Ok((Vec::new(), after));
+        return Ok((Vec::new(), None));
     }
     let changes: Vec<Change> = resolution.applied.into_iter().map(|(_, c)| c).collect();
-    let copied = crate::clean::with_needs(full, &after);
-    let after = opts.managed(&renamed_copy(&copied, &changes, shadow)?);
-    Ok((changes, after))
+    let copied = crate::clean::with_needs(full, after);
+    let renamed = renamed_copy(&copied, &changes, shadow)?;
+    Ok((changes, Some(renamed)))
 }

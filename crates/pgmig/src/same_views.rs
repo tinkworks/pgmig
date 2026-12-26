@@ -212,9 +212,13 @@ impl Found<'_> {
         let (Some(from), Some(to), Some(old)) = (view(self.from, name), view(self.to, name), self.old.get(name)) else { return false };
         let wanted = Printed::of(&to);
         // As the desired view was made, or as its text says when read again: pgmem records an enum type only
-        // where the text names it, as in `'a'::mood`. The called functions are those of
-        // the view as it was made, since a call has lost its schema in the text.
-        let uses_differ = old.uses != wanted.uses && self.new.get(name).is_none_or(|new| old.uses != new.uses);
+        // where the text names it, as in `'a'::mood`. So the text can add to what the view uses. What it lost is a
+        // difference, such as the type of `ROW(id)::s1.t`, which pgmem prints as `ROW(id)` (tinkworks/pgmem#482),
+        // but for a cast to the type a value has already, which Postgres leaves out as well. The called functions are
+        // those of the view as it was made, since a call has lost its schema in the text.
+        let as_read_again =
+            |new: &Printed| old.uses == new.uses && wanted.uses.difference(&old.uses).all(|lost| self.reads_type(&from, lost));
+        let uses_differ = old.uses != wanted.uses && !self.new.get(name).is_some_and(as_read_again);
         if uses_differ || old.routines != wanted.routines {
             return false;
         }
@@ -238,6 +242,17 @@ impl Found<'_> {
             self.uncompared.insert(name.clone(), reason);
         }
         same
+    }
+
+    /// Whether a column that `view` of the current state reads, or the result of a function it calls, is of the
+    /// user's type `name`.
+    fn reads_type(&self, body: &Body, name: &QualName) -> bool {
+        let is = |t: &Option<QualName>| t.as_ref() == Some(name);
+        body.dependencies.iter().any(|d| {
+            let read = |column: &String| d.columns.contains(column);
+            self.from.tables.get(&d.name).is_some_and(|t| t.columns.iter().any(|c| read(&c.name) && is(&c.type_ref)))
+                || view(self.from, &d.name).is_some_and(|v| v.columns.iter().any(|c| read(&c.name) && is(&c.type_ref)))
+        }) || body.routines.iter().any(|r| self.from.functions.get(r).is_some_and(|f| is(&f.result_ref)))
     }
 
     /// Whether everything in `dependencies` gives the same column types in both states.

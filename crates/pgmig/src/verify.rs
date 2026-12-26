@@ -64,8 +64,9 @@ struct Step<'a> {
     sensitive: bool,
 }
 
-/// Check that `plan`, applied to a copy of `current`, reaches `to` (the desired state's model, as
-/// `opts` manages it) but for the changes `opts` skips.
+/// Check that `plan`, applied to a copy of `current`, reaches `to` (the desired state's model) in what
+/// `opts` manages, but for the changes `opts` skips. `to` holds the objects `opts` does not manage too: a
+/// view over one of them can only be compared with them ([`crate::same_views`]).
 pub fn verify_plan(current: Current, plan: &Plan, to: &Model, shadow: &ShadowSpec, opts: &Options) -> Result<()> {
     verify_plan_with(current, plan, to, &[], shadow, opts)
 }
@@ -132,12 +133,13 @@ fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename]
     // The copy's server may name `NOT NULL` constraints that the target's does not. As in the diff, the names are
     // those after the hints' renames: a renamed column is not a new one. A Postgres shadow holds one database at a
     // time, so this comes before the copy the plan runs on.
-    let to = &if from.names_not_null && to.names_not_null {
-        let (_, renamed) = crate::hints::renamed_state(from, from.clone(), to, renames, shadow, opts)?;
-        pgmig_diff::with_reachable_names(&renamed, to)
+    let managed = opts.managed(to);
+    let renamed = if from.names_not_null && to.names_not_null {
+        crate::hints::renamed_state(from, from, &managed, renames, shadow)?.1.map(|m| opts.managed(&m))
     } else {
-        pgmig_diff::with_reachable_names(from, to)
+        None
     };
+    let to = &crate::hints::with_names_of(to, &pgmig_diff::with_reachable_names(renamed.as_ref().unwrap_or(from), &managed));
     let sh = copy(current, shadow)?;
     // The copy has no rows: changing them there could only fail for want of the others.
     let schema_only: Vec<Unit> = units
@@ -189,11 +191,13 @@ fn verify_units_in(mut sh: Shadow, units: &[Unit], to: &Model, renames: &[Rename
     }
     let full = inspect(conn)?;
     drop(sh);
-    let after = opts.managed(&full);
+    let (to_full, to) = (to, &opts.managed(to));
     // A rename the plan left out is still to be made: it remains, as the change it is.
-    let (mut left, after) = crate::hints::renamed_state(&full, after, to, renames, shadow, opts)?;
+    let (mut left, renamed) = crate::hints::renamed_state(&full, &opts.managed(&full), to, renames, shadow)?;
+    let full = renamed.unwrap_or(full);
+    let after = opts.managed(&full);
     // A view that cannot be compared stays among the changes left.
-    let to = &crate::same_views(&after, to, to, shadow)?.to;
+    let to = &crate::same_views(&full, to_full, to, shadow)?.to;
     left.extend(diff(&after, to));
     let names = PlanOptions::default();
     let (remaining, _expected) = opts.apply_policy(&left, &names);
@@ -253,7 +257,11 @@ fn run_unit(conn: &mut Conn, unit: &Unit) -> Result<()> {
         conn.batch("BEGIN").map_err(|e| fail(conn, None, "BEGIN", e))?;
     }
     for s in &unit.statements {
-        let (res, shown) = if s.sensitive { (conn.run_sensitive(s.sql), pgmig_sql::WITHHELD) } else { (conn.batch(s.sql), s.sql) };
+        let (res, shown) = if s.sensitive {
+            (conn.run_sensitive(s.sql), pgmig_sql::WITHHELD)
+        } else {
+            (partition_names::run_sql_in_shadow(conn, s.sql), s.sql)
+        };
         if let Err(e) = res {
             return Err(fail(conn, Some(s.index), shown, e));
         }
