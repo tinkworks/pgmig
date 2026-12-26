@@ -227,7 +227,8 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
             return;
         }
     }
-    let Inherited { constraints: keys, indexes } = old.inherited.clone();
+    // Their `NOT NULL`s' names are in `columns`.
+    let Inherited { constraints: keys, indexes, not_null: _ } = old.inherited.clone();
     let mut detached = Table { columns, partition_of: None, inherited: Inherited::default(), ..old.clone() };
     let checks: Vec<&Constraint> = ancestors.iter().flat_map(|t| &t.constraints).filter(|c| !keyed(c)).collect();
     for c in &checks {
@@ -470,6 +471,10 @@ fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepar
     };
     let ancestors = b.partition_ancestors(name);
     let mut attached = Table { columns, partition_of: None, inherited: Inherited::default(), ..new.clone() };
+    // A `NOT NULL` that becomes its parent's too keeps the name it has.
+    for c in attached.columns.iter_mut().filter(|c| parents.iter().any(|p| p.name == c.name && p.not_null)) {
+        c.not_null_name = old.column(&c.name).filter(|o| o.not_null).and_then(|o| o.not_null_name.clone());
+    }
     for c in &old.constraints {
         if attached.constraint(&c.name).is_none() && ancestors.iter().any(|t| t.constraints.iter().any(|pc| inherited_constraint(pc, c))) {
             attached.constraints.push(c.clone());

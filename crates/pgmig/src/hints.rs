@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 
 use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_warnings, resolve, suggest};
-use pgmig_model::Model;
+use pgmig_model::{Model, QualName};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Loaded, Options, Result, ShadowSpec, assignment_castable, diff, files, inspect, plan, source::Prepared, verify};
@@ -99,8 +99,12 @@ pub(crate) struct Hinted {
     /// Tables whose desired column order differs (not planned).
     pub warnings: Vec<ColumnOrderWarning>,
     /// The desired state the diff was made with: `b` with the views the current state already has
-    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's.
+    /// as its server prints them ([`crate::same_views`]), unless `b` is a database's, and with the names of
+    /// `NOT NULL` constraints the plan can give ([`pgmig_diff::with_reachable_names`]).
     pub to: Model,
+    /// The desired state as its own server prints it, with the names of [`Hinted::to`]: what the plan
+    /// makes in another database of that server (`--verify`).
+    pub desired: Model,
     /// Views planned as changed because they could not be compared.
     pub uncompared: Vec<crate::UncomparedView>,
 }
@@ -131,9 +135,13 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
         // It comes back if a type change needs the server's answer about its cast.
         loaded = None;
         renamed_full = Some(renamed_copy(current, &renamed, desired.shadow)?);
+        // The copy is made with the names `current` has, also when they are not compared: a new column's may meet one.
+        let compared = a.names_not_null;
         a = renamed_full.as_ref().map_or(a, |m| desired.opts.managed(m));
+        a.names_not_null &= compared;
     }
     let from = renamed_full.as_ref().unwrap_or(current);
+    let printed = b;
     let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
     let b = &same.to;
     let mut reopen_failed = None;
@@ -165,7 +173,9 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
             UnusedHint { directive: h.rename.directive(), file: h.path.clone(), line: h.pos.line, column: h.pos.col, reason }
         })
         .collect();
-    Ok(Hinted { changes, suggestions, unused, warnings, to: same.to, uncompared: same.uncompared })
+    let to = pgmig_diff::with_reachable_names(&a, b);
+    let desired = pgmig_diff::with_reachable_names(&a, printed);
+    Ok(Hinted { changes, suggestions, unused, warnings, to, desired, uncompared: same.uncompared })
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that
@@ -180,7 +190,37 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
     for statement in plan(renames)?.statements {
         sh.conn().batch(&statement).map_err(|source| setup(&statement, source))?;
     }
-    Ok(inspect(sh.conn())?)
+    let mut renamed = inspect(sh.conn())?;
+    // The copy's server may name `NOT NULL` constraints that the target's does not.
+    renamed.names_not_null &= current.names_not_null;
+    // The copy has no `INHERITS`, so what that keeps from being renamed is not seen there.
+    for t in current.tables.values().filter(|t| !t.kept_not_null.is_empty()) {
+        let (mut table, mut columns) = (t.name.clone(), t.kept_not_null.clone());
+        for c in renames {
+            match c {
+                Change::RenameTable { from, to } if *from == table => table.name.clone_from(to),
+                Change::RenameColumn { table: of, from, to } if *of == table && columns.remove(from) => {
+                    columns.insert(to.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(copy) = renamed.tables.get_mut(&table) {
+            copy.kept_not_null = columns;
+        }
+    }
+    let after = |table: &QualName| {
+        renames.iter().fold(table.clone(), |at, c| match c {
+            Change::RenameTable { from, to } if *from == at => QualName::new(at.schema, to.clone()),
+            _ => at,
+        })
+    };
+    for t in current.tables.values().filter(|t| !t.children.is_empty()) {
+        if let Some(copy) = renamed.tables.get_mut(&after(&t.name)) {
+            copy.children = t.children.iter().map(after).collect();
+        }
+    }
+    Ok(renamed)
 }
 
 /// What the hints say about `after` (a model of the current state), compared with `to`: the

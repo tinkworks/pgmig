@@ -385,7 +385,10 @@ fn locked(
     let (_, _, mut current) = crate::drift::replay_rows(conn, d, &rows, &|_| true, shadow, schema)?;
     let expected_all = crate::without_schema(&inspect(current.conn())?, schema);
     let expected = opts.managed(&expected_all);
-    let same = same_views(&live_all, &expected_all, &expected, shadow)?;
+    let mut same = same_views(&live_all, &expected_all, &expected, shadow)?;
+    // A database that was upgraded to Postgres 18 has other names than a replay. That is no reason to refuse;
+    // the plan is from the live database, so it renames what is there.
+    same.to.names_not_null = false;
     let mut uncompared = same.uncompared;
     let drift = diff_with_casts(&live, &same.to, current.conn());
     let mut catalog_errors = Vec::new();
@@ -649,6 +652,7 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::AddConstraint { .. }
             | Change::DropConstraint { .. }
             | Change::RenameConstraint { .. }
+            | Change::RenameNotNull { .. }
             | Change::AlterConstraint { .. }
             | Change::CreateIndex { .. }
             | Change::DropIndex { .. }
@@ -1193,6 +1197,7 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::AddConstraint { .. }
             | Change::DropConstraint { .. }
             | Change::RenameConstraint { .. }
+            | Change::RenameNotNull { .. }
             | Change::AlterConstraint { .. }
             | Change::CreateIndex { .. }
             | Change::DropIndex { .. }

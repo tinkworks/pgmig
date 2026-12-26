@@ -372,7 +372,7 @@ impl StepKind {
             Change::AddConstraint { constraint, .. } => add_constraint(constraint),
             Change::DropConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => StepKind::DropForeignKey,
             Change::DropConstraint { .. } => StepKind::DropConstraint,
-            Change::RenameConstraint { .. } => StepKind::RenameConstraint,
+            Change::RenameConstraint { .. } | Change::RenameNotNull { .. } => StepKind::RenameConstraint,
             Change::AlterConstraint { .. } => StepKind::AlterConstraint,
             Change::CreateIndex { index, .. } if index.on_partitioned_table => StepKind::CreateIndexOnPartitions,
             Change::CreateIndex { .. } => StepKind::CreateIndex,

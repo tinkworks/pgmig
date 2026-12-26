@@ -199,6 +199,12 @@ enum MigrateCommand {
         scope: ScopeArgs,
         #[command(flatten)]
         skip: PolicyArg,
+        /// Also rename NOT NULL constraints to the names the desired state has. Only for databases that
+        /// ran every migration on Postgres 18 or later: one that is older, was upgraded to 18, or was
+        /// restored from a dump of an older server does not have the names the migrations make, and
+        /// there the statement fails.
+        #[arg(long)]
+        rename_not_null: bool,
         /// Open the plan in $VISUAL, else $EDITOR, else vi (split on whitespace; no shell) before
         /// writing it: what you save is what is written (a file left without statements writes nothing), with no new diff. Needs a terminal; not with
         /// --format json.
@@ -1001,6 +1007,7 @@ impl ScopeArgs {
             cascade: false,
             not_valid_constraints: false,
             set_not_null_via_check: false,
+            rename_not_null: false,
         })
     }
 }
@@ -1726,16 +1733,17 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 Format::Json => print_json(&res)?,
             }
         }
-        MigrateCommand::Diff { name, dir: d, to, shadow, scope, skip, edit, verify, format: _ } => {
+        MigrateCommand::Diff { name, dir: d, to, shadow, scope, skip, rename_not_null, edit, verify, format: _ } => {
             if edit {
                 check_edit(format)?;
             }
+            let options = Options { rename_not_null, ..skip.add_to(scope.options(s)?, s)? };
             let req = api::MigrateDiffRequest {
                 dir: dir(d)?,
                 name,
                 to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
-                options: skip.add_to(scope.options(s)?, s)?,
+                options,
                 editor: edit.then(editor),
                 verify: verify.on(s),
             };

@@ -396,9 +396,9 @@ lint, drift and down never see it; only `migrate apply` on a new database does.
   its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
   other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
   migration (`now()`, a random key) would be frozen in a file and shared by every database.
-- **`NOT NULL` names.** The model doesn't hold the names Postgres 18 gives these constraints. A replay
-  can leave others than a new table gets (written ones, or a table renamed since), so the checkpoint
-  writes those out (`CONSTRAINT x NOT NULL`, which older versions accept and ignore).
+- **`NOT NULL` names.** A replay can leave other names than Postgres 18 gives a new table's (written
+  ones, or a table renamed since), so the checkpoint writes those out (`CONSTRAINT x NOT NULL`, which
+  older versions accept and ignore), as every plan does.
 - **Sensitive.** When a covered migration has a statement marked `-- pgmig:sensitive`, which part of the
   schema came from it is not known, so every statement of the checkpoint is marked, and a refusal
   names what differs without its values.

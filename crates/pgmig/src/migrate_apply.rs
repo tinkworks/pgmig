@@ -918,7 +918,7 @@ pub(crate) fn segments(no_tx: bool, commits: &[(usize, pgmig_sql::Pos)], len: us
     out
 }
 
-/// Run a migration file as `migrate apply` does, without its revision row, hooks or lock: its
+/// Run a migration file in a shadow database as `migrate apply` does, without its revision row, hooks or lock: its
 /// directives are checked, each stretch between commit points runs in a transaction of its own and a
 /// `-- pgmig:txmode none` file runs one statement at a time with none. An error names the file and
 /// the statement.
@@ -945,7 +945,7 @@ pub(crate) fn run_file_stepwise(
         }
         for index in seg.range.clone() {
             let stmt = &file.statements[index];
-            let ran = run_statement(conn, stmt).map_err(|source| Error::Load {
+            let ran = crate::partition_names::run_in_shadow(conn, stmt).map_err(|source| Error::Load {
                 path: path.to_owned(),
                 pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
                 source,

@@ -17,8 +17,9 @@
 //! The live database and the expected state are compared as `schema diff` compares them, for the
 //! objects the options manage, under the diff policy (skipped changes are reported and are not
 //! drift), the rows of tables declared with `-- pgmig:data` included when the expected state is
-//! desired-state SQL. The plan turns the live database into the expected state; it will be executed, so it is
-//! always schema-qualified. Changes the planner cannot plan are listed in
+//! desired-state SQL. The names of `NOT NULL` constraints are not compared with a migration directory's: a
+//! database that was upgraded to Postgres 18 has others than a replay. The plan turns the live database into the
+//! expected state; it will be executed, so it is always schema-qualified. Changes the planner cannot plan are listed in
 //! [`DriftCheck::unsupported`] instead of failing the command; the plan is then empty.
 
 use std::path::{Path, PathBuf};
@@ -104,7 +105,8 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
         Expected::Source(source) => {
             let desired = Desired::read(source)?;
             let rows = desired.current_rows(&mut target_conn, &live_full)?;
-            let Opened { model, mut loaded, declared, .. } = desired.open(shadow)?;
+            let Opened { mut model, mut loaded, declared, .. } = desired.open(shadow)?;
+            model.names_not_null &= !source.replays_migrations();
             let mut wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, opts)?;
             // A live table without the key is drift of its columns, reported as such.
             wanted.retain_comparable(&rows);
@@ -113,7 +115,8 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
         }
         Expected::Applied(dir) => {
             let (history, mut sh) = replay_applied(target, dir, shadow, &opts.revisions_schema)?;
-            let model = inspect(sh.conn())?;
+            let mut model = inspect(sh.conn())?;
+            model.names_not_null = false;
             (Some(history), (model, crate::Loaded::Shadow(sh)))
         }
     };

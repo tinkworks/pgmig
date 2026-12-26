@@ -691,6 +691,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
@@ -724,6 +725,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }

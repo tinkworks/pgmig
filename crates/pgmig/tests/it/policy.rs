@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use pgmig::api::{self, DiffRequest, PlanApplyRequest};
 use pgmig::{ChangeKind, Options, ShadowSpec, SkipCause, Skipped, Source};
 
-use crate::support::{TestDb, postgres_dsn};
+use crate::support::{TestDb, postgres_dsn, without_not_null_names};
 
 /// A temporary directory, removed on drop.
 struct Tmp(PathBuf);
@@ -381,7 +381,8 @@ fn plans_with_skipped_changes_apply(shard: usize) {
         let req =
             PlanApplyRequest { target: db.conninfo.clone(), desired: t.sql("to.sql", to), shadow, options: skipping(kinds), verify: false };
         let res = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{name}: plan: {e}"));
-        let mut got = shown(&res.skipped);
+        let shown = shown(&res.skipped);
+        let mut got = without_not_null_names(&shown);
         let mut want_sorted: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
         got.sort();
         want_sorted.sort();

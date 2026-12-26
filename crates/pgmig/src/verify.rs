@@ -34,7 +34,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect, plan_with,
+    Change, Conn, Error, MigrationDir, Model, Options, Plan, PlanOptions, Rename, Result, Shadow, ShadowSpec, diff, inspect,
+    partition_names, plan_with,
 };
 
 /// The current state a plan under test starts from, copied into the shadow database.
@@ -124,10 +125,20 @@ fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Uni
 }
 
 fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
+    let from = match current {
+        Current::Migrations(_) => return verify_units_in(copy(current, shadow)?, units, to, renames, shadow, opts),
+        Current::Model(from) => from,
+    };
+    // The copy's server may name `NOT NULL` constraints that the target's does not. As in the diff, the names are
+    // those after the hints' renames: a renamed column is not a new one. A Postgres shadow holds one database at a
+    // time, so this comes before the copy the plan runs on.
+    let to = &if from.names_not_null && to.names_not_null {
+        let (_, renamed) = crate::hints::renamed_state(from, from.clone(), to, renames, shadow, opts)?;
+        pgmig_diff::with_reachable_names(&renamed, to)
+    } else {
+        pgmig_diff::with_reachable_names(from, to)
+    };
     let sh = copy(current, shadow)?;
-    if let Current::Migrations(_) = current {
-        return verify_units_in(sh, units, to, renames, shadow, opts);
-    }
     // The copy has no rows: changing them there could only fail for want of the others.
     let schema_only: Vec<Unit> = units
         .iter()
@@ -201,19 +212,31 @@ fn copy(current: Current, shadow: &ShadowSpec) -> Result<Shadow> {
     }
 }
 
-/// Make the empty shadow hold `from`: the plan from a new database.
+/// Make the empty shadow hold `from`: the plan from a new database, with every name its
+/// `NOT NULL` constraints have there written out, on a server that names them.
 pub(crate) fn recreate(conn: &mut Conn, from: &Model) -> Result<()> {
     let setup = |statement: &str, source| Error::VerifySetup { statement: statement.to_owned(), source };
-    let plan = plan_with(&diff(&Model::empty_database(), from), &PlanOptions::default())?;
+    let named = from.names_not_null && partition_names::names_not_null(conn)?;
+    let mut changes = diff(&Model::empty_database(), from);
+    if named {
+        partition_names::name_new(from, &mut changes, partition_names::Write::All);
+    }
+    let plan = plan_with(&changes, &PlanOptions::default())?;
     for unit in plan_units(&plan) {
         let transaction = unit.transaction;
-        let mut statements =
-            transaction.then_some("BEGIN").into_iter().chain(unit.statements.iter().map(|s| s.sql)).chain(transaction.then_some("COMMIT"));
-        if let Some((statement, e)) = statements.find_map(|s| conn.batch(s).err().map(|e| (s, e))) {
-            if transaction {
-                let _ = conn.batch("ROLLBACK");
+        if transaction {
+            conn.batch("BEGIN").map_err(|e| setup("BEGIN", e))?;
+        }
+        for s in &unit.statements {
+            if let Err(e) = partition_names::run_sql_in_shadow(conn, s.sql) {
+                if transaction {
+                    let _ = conn.batch("ROLLBACK");
+                }
+                return Err(setup(s.sql, e));
             }
-            return Err(setup(statement, e));
+        }
+        if transaction {
+            conn.batch("COMMIT").map_err(|e| setup("COMMIT", e))?;
         }
     }
     Ok(())

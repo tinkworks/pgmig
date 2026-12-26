@@ -27,6 +27,7 @@ pub mod migrate_apply;
 pub mod migrate_down;
 pub mod migrate_maintain;
 pub mod migrate_status;
+mod partition_names;
 mod reference_data;
 mod remote;
 pub mod rollout;
@@ -76,7 +77,7 @@ pub use pgmig_conn::postgres;
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
     Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    resolve, suggest, with_reachable_names,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -552,6 +553,17 @@ impl Source {
         }
     }
 
+    /// Whether a migration directory is replayed for this state, alone or merged with others. The names
+    /// its `NOT NULL` constraints then have need not be those of a database that ran the migrations
+    /// ([`Options::rename_not_null`]).
+    pub(crate) fn replays_migrations(&self) -> bool {
+        match self {
+            Source::Migrations(_) => true,
+            Source::Merged(sources) => sources.iter().any(Source::replays_migrations),
+            Source::Sql(_) | Source::Database(_) | Source::Command(_) => false,
+        }
+    }
+
     /// [`Source::parse`] of each string: one is that source, several are [`Source::Merged`].
     pub fn parse_all<S: AsRef<str>>(sources: &[S]) -> Source {
         match sources {
@@ -589,8 +601,8 @@ impl ShadowSpec {
 /// What pgmig manages, how it prints names, and which changes it never plans. Serialized as
 /// `{"filter": {...}, "schema": ..., "revisions_schema": ..., "skip": [...], "concurrent_indexes":
 /// ..., "if_exists": ..., "cascade": ..., "not_valid_constraints": ..., "set_not_null_via_check":
-/// ...}`; each may be left out, `revisions_schema` is left out when it is the default, `skip` when
-/// it is empty and the booleans when they are false.
+/// ..., "rename_not_null": ...}`; each may be left out, `revisions_schema` is left out when it is the
+/// default, `skip` when it is empty and the booleans when they are false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
@@ -639,6 +651,15 @@ pub struct Options {
     /// the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub set_not_null_via_check: bool,
+    /// `migrate diff` plans the renames of `NOT NULL` constraints (`rename_not_null`) too. It names
+    /// them as the replay does, and a database that was upgraded to Postgres 18, or restored from a
+    /// dump of an older server, has others: there such a rename fails. Only for databases that ran
+    /// every migration on Postgres 18 or later. `schema diff` with a migration directory on either side
+    /// and no database as `from` follows this too, so that it finds nothing after `migrate diff`.
+    /// Commands that plan from a database read the names there and always plan them. Left out of the
+    /// JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rename_not_null: bool,
 }
 
 impl Default for Options {
@@ -653,6 +674,7 @@ impl Default for Options {
             cascade: false,
             not_valid_constraints: false,
             set_not_null_via_check: false,
+            rename_not_null: false,
         }
     }
 }
@@ -706,7 +728,7 @@ impl Options {
             not_valid_constraints: self.not_valid_constraints,
             set_not_null_via_check: self.set_not_null_via_check,
             matview_no_data: false,
-            ..PlanOptions::default()
+            server_version: None,
         }
     }
 
@@ -729,9 +751,9 @@ impl Options {
         pgmig_plan::skip(changes, &self.skip.iter().copied().collect(), names)
     }
 
-    /// What a new database holds, as these options see it.
-    fn empty_database(&self) -> Model {
-        self.managed(&Model::empty_database())
+    /// What a new database holds, as these options see it, on a server like that of `m`.
+    fn empty_database(&self, m: &Model) -> Model {
+        Model { names_not_null: m.names_not_null, ..self.managed(&Model::empty_database()) }
     }
 }
 
@@ -822,7 +844,7 @@ fn exec_file_stepwise(
     after: &mut dyn FnMut(&mut Conn, usize) -> Result<()>,
 ) -> Result<()> {
     for (index, stmt) in file.statements.iter().enumerate() {
-        migrate_apply::run_statement(conn, stmt).map_err(|source| Error::Load {
+        partition_names::run_in_shadow(conn, stmt).map_err(|source| Error::Load {
             path: path.to_owned(),
             pos: source.position.map_or(stmt.pos, |n| stmt.locate(n)),
             source,
@@ -1213,11 +1235,14 @@ fn migrate_diff_at(
     let (current, a, rows, version, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
         let full = inspect(sh.conn())?;
-        let a = opts.managed(&full);
+        // `current` keeps the names, for the copy that hints are tried on.
+        let mut a = opts.managed(&full);
+        let current = clean::with_needs(&full, &a);
+        a.names_not_null &= opts.rename_not_null;
         let rows = to.current_rows(sh.conn(), &full)?;
         let version = if *shadow == ShadowSpec::Pgmem { None } else { server_version(sh.conn())? };
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
-        (clean::with_needs(&full, &a), a, rows, version, verify_shadow)
+        (current, a, rows, version, verify_shadow)
     };
     let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
@@ -1251,9 +1276,9 @@ fn migrate_diff_at(
     if verify && statements > 0 {
         let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &found.desired, &renames, shadow, opts)?;
         } else {
-            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &found.desired, &renames, shadow, opts)?;
         }
     }
     let written =
@@ -1458,7 +1483,12 @@ fn migrate_baseline_at(dir: &Path, name: &str, target: &str, opts: &Options, now
     let mut conn = Conn::connect(target)?;
     let model = opts.managed(&inspect(&mut conn)?);
     drop(conn);
-    let plan = plan_with(&diff(&opts.empty_database(), &model), &PlanOptions::default())?;
+    let mut changes = diff(&opts.managed(&Model::empty_database()), &model);
+    // The file does not run on this database, so a later migration finds the names that are here.
+    if model.names_not_null {
+        partition_names::name_new(&model, &mut changes, partition_names::Write::Needed);
+    }
+    let plan = plan_with(&changes, &PlanOptions::default())?;
     write_migration(dir, lock, existing, &description, plan.to_sql(), now)
 }
 
@@ -1607,8 +1637,10 @@ struct Diffed {
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
-    let (from, opened) = open_both(from, to, shadow)?;
-    diff_opened(from, opened, shadow, opts, names)
+    let (from_state, opened) = open_both(from, to, shadow)?;
+    // As `migrate diff` does: the directory would never match its desired state after a rename.
+    let replayed = !matches!(from, Source::Database(_)) && (from.replays_migrations() || to.replays_migrations());
+    diff_opened(from_state, !replayed || opts.rename_not_null, opened, shadow, opts, names)
 }
 
 /// What a diff reads of the state it starts from.
@@ -1671,16 +1703,18 @@ fn diff_from_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Opti
     let model = inspect(conn)?;
     let rows = to.current_rows(conn, &model)?;
     let from = Start { model, rows, version: server_version(conn)? };
-    diff_opened(from, to.open(shadow)?, shadow, opts, names)
+    diff_opened(from, true, to.open(shadow)?, shadow, opts, names)
 }
 
-/// [`diff_sources`] with `from` already read, and `to` open.
-fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
+/// [`diff_sources`] with `from` already read, and `to` open. The names of `NOT NULL` constraints are compared
+/// with `compare_names`.
+fn diff_opened(from: Start, compare_names: bool, to: Opened, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     let Start { model: from_model, rows, version } = from;
     let names = &PlanOptions { server_version: version, ..names.clone() };
     let current = without_schema(&from_model, &opts.revisions_schema);
-    let a = opts.managed(&current);
+    let mut a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
+    a.names_not_null &= compare_names;
     let Opened { model: full, mut loaded, hints, declared, prepared } = to;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);
@@ -1698,7 +1732,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
         skipped,
         plan,
         current,
-        to: b,
+        to: found.desired,
         from_fingerprint,
         to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,
@@ -1752,7 +1786,7 @@ pub fn schema_fingerprint(source: &Source, shadow: &ShadowSpec, opts: &Options) 
 fn inspect_source(source: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<(Model, Plan)> {
     opts.validate()?;
     let m = opts.managed(&load_model(source, shadow)?);
-    let plan = plan_with(&diff(&opts.empty_database(), &m), &opts.plan_options())?;
+    let plan = plan_with(&diff(&opts.empty_database(&m), &m), &opts.plan_options())?;
     Ok((m, plan))
 }
 
