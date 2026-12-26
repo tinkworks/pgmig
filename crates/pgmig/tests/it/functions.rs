@@ -886,12 +886,36 @@ fn what_moves_off_a_dropped_object_waits_with_if_exists_and_cascade() {
     moves_off_dropped_objects(true);
 }
 
+/// The cases of `a_function_that_stops_using_a_recreated_object_is_replaced` run as this many tests (case `i` in test
+/// `i % REPLACED_SHARDS`), side by side: together they were one of the longest tests of the run.
+const REPLACED_SHARDS: usize = 4;
+const _: () = assert!(REPLACED_SHARDS == 4, "one test below per shard");
+
+#[test]
+fn a_function_that_stops_using_a_recreated_object_is_replaced_0() {
+    a_function_that_stops_using_a_recreated_object_is_replaced(0);
+}
+
+#[test]
+fn a_function_that_stops_using_a_recreated_object_is_replaced_1() {
+    a_function_that_stops_using_a_recreated_object_is_replaced(1);
+}
+
+#[test]
+fn a_function_that_stops_using_a_recreated_object_is_replaced_2() {
+    a_function_that_stops_using_a_recreated_object_is_replaced(2);
+}
+
+#[test]
+fn a_function_that_stops_using_a_recreated_object_is_replaced_3() {
+    a_function_that_stops_using_a_recreated_object_is_replaced(3);
+}
+
 /// A function that stops using what is dropped and created again is replaced before the drop, so what
 /// uses the function stays, and so do its grants. One that starts using something the plan makes only
 /// after that drop is still dropped and created again. Real Postgres only: pgmem records nothing of a
 /// `BEGIN ATOMIC` body (tinkworks/pgmem#387).
-#[test]
-fn a_function_that_stops_using_a_recreated_object_is_replaced() {
+fn a_function_that_stops_using_a_recreated_object_is_replaced(shard: usize) {
     if postgres_dsn().is_none() {
         eprintln!("skipped: pgmem has no SQL-standard bodies (tinkworks/pgmem#387)");
         return;
@@ -1033,7 +1057,7 @@ fn a_function_that_stops_using_a_recreated_object_is_replaced() {
             false,
         ),
     ];
-    for (name, from, to, replaced) in &cases {
+    for (name, from, to, replaced) in cases.iter().skip(shard).step_by(REPLACED_SHARDS) {
         let desired = SqlFile::new(to);
         for all in [false, true] {
             let db = target(from);
