@@ -59,6 +59,15 @@
 //! - a skipped `drop_function` or `drop_procedure` keeps the types its signature releases (they are
 //!   not dropped), and skips creating or replacing the same signature again and its comments; a
 //!   skipped `create_function`/`create_procedure` skips comments waiting for it;
+//! - a function whose `replace_function` is skipped keeps returning what it did: an index or exclusion
+//!   constraint that calls it is not made (again), and a stored generated column not computed again;
+//! - a skipped `drop_index` or `drop_constraint` keeps a unique index, key or exclusion constraint that the `UPDATE` of
+//!   `recompute_generated` could fail on: that is skipped with it. And with `recompute_generated` skipped, what
+//!   would only be dropped and made again to make way for it stays;
+//! - a skipped `drop_table` keeps a partition that `recompute_generated` updates too. The `UPDATE` is skipped with
+//!   it when it could fail there (`refused_by`): on a unique index or key of the partition's own, or a replica
+//!   identity that uses its copy of a parent's index;
+//! - a replica identity that is not set again after its index's drop stays as it was;
 //!
 //! and on one column:
 //!
@@ -92,16 +101,18 @@
 //!
 //! A skipped change leaves a difference between the database and the desired state, so every
 //! later diff finds it again and reports it as skipped again: with `drop_table` skipped, a table
-//! removed from the desired state stays in the database and in every report.
+//! removed from the desired state stays in the database and in every report. `recompute_generated` is the
+//! exception: once its function is replaced, the schemas are the same and only the stored values are old, which no
+//! later diff finds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
-use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
+use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse, Rebuild};
+use pgmig_model::{ConstraintKind, QualName, ReplicaIdentity, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
-use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, object_deps, statement};
+use crate::{Continued, Partitions, PlanOptions, deps, is_unsupported, object_deps, statement, stores_results_of};
 
 /// A change the policy left out. Serialized as `{"kind", "object", "statement", "because"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,18 +201,58 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         }
     }
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
-    while let Some(s) = work.pop() {
-        for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
+    loop {
+        while let Some(s) = work.pop() {
+            for c in 0..changes.len() {
+                if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
+                    skipped[c] = Some(Some(cause(s)));
+                    work.push(c);
+                }
+            }
+        }
+        for (c, change) in changes.iter().enumerate().filter(|(c, _)| skipped[*c].is_none()).collect::<Vec<_>>() {
+            if let Some(s) = made_way_for(change, changes, |i| skipped[i].is_some()) {
                 skipped[c] = Some(Some(cause(s)));
                 work.push(c);
             }
+        }
+        if work.is_empty() {
+            break;
         }
     }
     let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
         skip.map(|because| Skipped { kind: change.kind(), object: change.object(), statement, because })
     };
     changes.iter().zip(skipped).zip(statements).map(report).collect()
+}
+
+/// The index of a skipped [`Change::RecomputeGenerated`] that `c` makes an index or constraint again for, when all
+/// those it does it for are skipped.
+fn made_way_for(c: &Change, changes: &[Change], skipped: impl Fn(usize) -> bool) -> Option<usize> {
+    let made = match c {
+        Change::CreateIndex { table, index, .. } => Rebuild::Index { table: table.clone(), name: index.name.clone() },
+        Change::AddConstraint { table, constraint } => Rebuild::Constraint { table: table.clone(), name: constraint.name.clone() },
+        _ => return None,
+    };
+    let mut recomputes =
+        (0..changes.len()).filter(|&i| matches!(&changes[i], Change::RecomputeGenerated { rebuilds, .. } if rebuilds.contains(&made)));
+    let first = recomputes.next()?;
+    (skipped(first) && recomputes.all(skipped)).then_some(first)
+}
+
+/// Whether `drop` removes what makes an `UPDATE` changing `columns` of the tables `of` fail while it stays: a
+/// unique index, key or exclusion constraint over one of them.
+fn clears_recompute(drop: &Change, of: &[&QualName], columns: &[String]) -> bool {
+    let (table, used) = match drop {
+        Change::DropIndex { table, index } if index.unique => (table, &index.columns),
+        Change::DropConstraint { table, constraint: c }
+            if matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion) =>
+        {
+            (table, &c.columns)
+        }
+        _ => return false,
+    };
+    of.contains(&table) && used.iter().any(|c| columns.contains(c))
 }
 
 /// A view, materialized view or routine that is dropped and created again, or replaced, without need.
@@ -386,6 +437,32 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
                 return true;
             }
         }
+        // A unique index or key not dropped: it would check the new values of a generated column row by row.
+        Change::DropIndex { .. } | Change::DropConstraint { .. }
+            if matches!(c, Change::RecomputeGenerated { table, columns, partition_tree, .. }
+                if clears_recompute(s, &partition_tree.iter().chain([table]).collect::<Vec<_>>(), columns)) =>
+        {
+            return true;
+        }
+        // A partition not dropped, whose own unique index or replica identity would make the `UPDATE` fail.
+        Change::DropTable { table, .. } if matches!(c, Change::RecomputeGenerated { refused_by, .. } if refused_by.contains(&table.name)) =>
+        {
+            return true;
+        }
+        // A replica identity not set after an index's drop: the one the table has meanwhile is not set either.
+        Change::AlterReplicaIdentity { table, from: meanwhile @ (ReplicaIdentity::Default | ReplicaIdentity::Full), .. }
+            if matches!(c, Change::AlterReplicaIdentity { table: of, from: ReplicaIdentity::Index(_), to }
+                if of == table && to == meanwhile) =>
+        {
+            return true;
+        }
+        // A function not replaced: what is made again to hold its new results waits with it.
+        Change::ReplaceFunction { to, .. }
+            if matches!(c, Change::CreateIndex { .. } | Change::AddConstraint { .. } | Change::RecomputeGenerated { .. })
+                && stores_results_of(c).contains(&&to.id()) =>
+        {
+            return true;
+        }
         // An identity not dropped keeps its sequence, whose name the new one may need.
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
         // An enum value not added (or not renamed): what names it as a literal waits with it.
@@ -539,6 +616,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | RenameColumn { table, .. }
         | InsertRows { table, .. }
         | UpdateRow { table, .. }
+        | RecomputeGenerated { table, .. }
         | DeleteRows { table, .. }
         | RenameIndex { table, .. } => vec![table],
         AddConstraint { table, constraint } | DropConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
@@ -650,6 +728,7 @@ mod tests {
             comment: None,
             default_sequences: Vec::new(),
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -734,6 +813,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "o_uid_fkey".into(),
@@ -837,6 +917,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
@@ -918,6 +999,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             recreate(),
@@ -1039,6 +1121,7 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
@@ -1071,6 +1154,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "c_pid_fkey".into(),
@@ -1084,6 +1168,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
@@ -1135,6 +1220,7 @@ mod tests {
                 columns: vec!["id".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }],
             dependencies: Vec::new(),
             routine_dependencies: Vec::new(),

@@ -16,7 +16,7 @@
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
 //! joins, so the graph never sees a cycle between tables. The planner breaks one kind before giving
-//! up (`release_generated`).
+//! up (`release_generated`), and gives up one order it only prefers (`release_dropped`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -46,10 +46,12 @@ pub enum Object {
     ColumnType(QualName, String),
     /// A column (or composite type attribute) as it is before its type changes: the change drops it,
     /// and a view or routine that uses the column and goes before the change releases it. Postgres
-    /// refuses the change while one uses the column. Nothing creates it.
+    /// refuses the change while one uses the column. Nothing creates it. In [`Deps::settles`] and
+    /// [`Deps::after`]: a column before it becomes an identity, when no declared row waits for that.
     OldColumn(QualName, String),
     /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
-    /// using the column requires it, so it is created after the change. Nothing drops it.
+    /// using the column requires it, so it is created after the change. Nothing drops it. In
+    /// [`Deps::settles`] and [`Deps::after`]: a column whose identity has changed.
     NewColumn(QualName, String),
     /// A sequence, standalone or (by its implicit name) an identity column's.
     Sequence(QualName),
@@ -98,6 +100,16 @@ pub enum Object {
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
     Defaults(QualName),
+    /// A function as the plan leaves it: settled by the step that replaces it, and waited for by the steps
+    /// that store what it returns (an index, a generated column). Only in [`Deps::settles`] and
+    /// [`Deps::after`].
+    Replaced(RoutineId),
+    /// A partitioned table without the partitions the plan drops: settled by their drops, and waited for by
+    /// the step that updates every row. Only in [`Deps::settles`] and [`Deps::after`].
+    WithoutDropped(QualName),
+    /// A table the plan attaches, once the `UPDATE` of the table it becomes a partition of is done: its replica
+    /// identity then changes from the one that `UPDATE` finds. Only in [`Deps::settles`] and [`Deps::after`].
+    UpdatedAttached(QualName),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

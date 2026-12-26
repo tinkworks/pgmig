@@ -1080,3 +1080,161 @@ fn a_function_that_stops_using_a_recreated_object_is_replaced(shard: usize) {
         }
     }
 }
+
+/// Plans `to` for a target loaded with `from` and `rows`, applies it, and checks that nothing is left.
+fn migrate(from: &str, rows: &str, to: &str, shadow: &ShadowSpec) -> (TestDb, String) {
+    let db = target(from);
+    db.connect().batch(rows).expect("rows");
+    let desired = SqlFile::new(to);
+    let plan = |what: &str| schema_plan_apply(&db.conninfo, &desired.source(), shadow, &Options::default()).expect(what);
+    let planned = plan("plan");
+    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+    let left = plan("plan again");
+    assert!(left.is_empty() || postgres_dsn().is_some() && *shadow == ShadowSpec::Pgmem, "left after apply:\n{}", left.to_sql());
+    (db, planned.to_sql())
+}
+
+const INDEXED: &str = "CREATE TABLE t (id int PRIMARY KEY, n int); \
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+    CREATE INDEX t_f ON t (f(n)); CREATE INDEX t_n ON t (n) WHERE f(n) > 3;";
+
+/// Also with a pgmem shadow of a Postgres target, whose index definitions pgmem prints in its own way
+/// (tinkworks/pgmem#282).
+#[test]
+fn an_index_is_built_again_after_the_function_it_calls_changes() {
+    let (own, _shadow_db) = shadow_spec();
+    for shadow in [own, ShadowSpec::Pgmem] {
+        let rows = "INSERT INTO t SELECT i, i FROM generate_series(1, 5000) i;";
+        let (db, sql) = migrate(INDEXED, rows, &INDEXED.replace("x + 1", "x + 2"), &shadow);
+        let replaced = sql.find("CREATE OR REPLACE FUNCTION public.f").expect("the function is replaced");
+        for index in ["t_f", "t_n"] {
+            assert!(sql.find(&format!("CREATE INDEX {index}")).is_some_and(|created| created > replaced), "{index}:\n{sql}");
+        }
+        let mut conn = db.connect();
+        for scan in ["enable_seqscan", "enable_indexscan"] {
+            let found = conn.query(&format!("SET {scan} = off; SELECT n FROM t WHERE f(n) = 12")).expect("query");
+            assert_eq!(found, [[Some("10".to_owned())]], "with {scan} off");
+            conn.batch(&format!("RESET {scan}")).expect("reset");
+        }
+    }
+}
+
+#[test]
+fn inspect_reads_the_functions_and_columns_that_stored_values_come_from() {
+    let db = target(&format!("{INDEXED} CREATE TABLE g (a int, b int, c int GENERATED ALWAYS AS (f(b)) STORED);"));
+    let model = inspect(&mut db.connect()).expect("inspect");
+    let f = function_id(QualName::new("public", "f"), &["integer"]);
+    let t = &model.tables[&QualName::new("public", "t")];
+    assert_eq!(t.indexes.iter().map(|i| i.functions.clone()).collect::<Vec<_>>(), [vec![f.clone()], vec![f.clone()]]);
+    let c = &model.tables[&QualName::new("public", "g")].columns[2];
+    assert_eq!((&c.default_functions, &c.generated_from), (&vec![f], &vec!["b".to_owned()]));
+}
+
+#[test]
+fn a_stored_generated_column_that_no_update_computes_again_is_refused() {
+    let from = "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+        CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(3)) STORED);";
+    let (shadow, _shadow_db) = shadow_spec();
+    let db = target(from);
+    let desired = SqlFile::new(&from.replace("x + 1", "x + 2"));
+    let err = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect_err("refused").to_string();
+    assert!(err.contains("column public.t.g: function public.f(integer) changes"), "{err}");
+    let skip = Options { skip: vec![pgmig::ChangeKind::RecomputeGenerated], ..Options::default() };
+    let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &skip).expect("plan");
+    apply(&db.conninfo, &planned).expect("apply");
+}
+
+/// Real Postgres only, as pgmem has no publications: Postgres refuses to update a published table that has no
+/// replica identity, so the corpus case must also apply when its tables are published.
+#[test]
+fn generated_columns_of_published_tables_are_computed_again() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions/generated_column_with_replica_identity");
+    let read = |name: &str| std::fs::read_to_string(case.join(name)).expect("read the corpus case");
+    let (shadow, _shadow_db) = shadow_spec();
+    let db = target(&read("from.sql"));
+    let mut conn = db.connect();
+    publish_all(&mut conn);
+    let update = |table: &str| format!("UPDATE {table} SET n = n");
+    let err = conn.batch(&update("by_nothing")).expect_err("no replica identity").to_string();
+    assert!(err.contains("does not have a replica identity"), "{err}");
+    let desired = SqlFile::new(&read("to.sql"));
+    let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+    conn.batch(&read("after.sql")).expect("new values");
+    // Each has its own identity again.
+    for table in ["by_index", "by_index_with_key", "by_index_with_deferrable_key", "by_key", "by_renamed_key", "p", "q", "r"] {
+        conn.batch(&update(table)).unwrap_or_else(|e| panic!("{table}: {e}"));
+    }
+}
+
+fn publish_all(conn: &mut pgmig::Conn) {
+    // Postgres 18 refuses an identity with a generated column that isn't published.
+    conn.batch(
+        "DO $$ BEGIN EXECUTE 'CREATE PUBLICATION pub FOR ALL TABLES' || CASE WHEN current_setting('server_version_num')::int >= 180000 \
+         THEN ' WITH (publish_generated_columns = stored)' ELSE '' END; END $$",
+    )
+    .expect("publish");
+}
+
+/// Real Postgres only, as above: a partition the plan drops, which has no replica identity, goes before the
+/// `UPDATE`, and has one for it when the policy keeps the partition.
+#[test]
+fn generated_columns_are_computed_again_beside_a_dropped_partition_of_a_published_table() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let to = "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+        CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+        CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);";
+    let from = format!(
+        "{} CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); \
+         INSERT INTO p (id, n) SELECT i, i FROM generate_series(1, 150) i;",
+        to.replace("x + 2", "x + 1")
+    );
+    for (skip, rows) in [(vec![], "99"), (vec![pgmig::ChangeKind::DropTable], "150")] {
+        let (shadow, _shadow_db) = shadow_spec();
+        let db = target(&from);
+        let mut conn = db.connect();
+        publish_all(&mut conn);
+        let options = Options { skip, ..Options::default() };
+        let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(to).source(), &shadow, &options).expect("plan");
+        apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
+        let found = conn.query("SELECT count(*), count(*) FILTER (WHERE g = n + 2) FROM p").expect("query");
+        assert_eq!(found, [[Some(rows.to_owned()), Some(rows.to_owned())]], "{}", planned.to_sql());
+    }
+}
+
+/// Real Postgres only, as above: the corpus cases whose partitions are dropped only after the `UPDATE`, or are there
+/// for it only since the plan created or attached them, also apply when their tables are published.
+#[test]
+fn partitions_that_come_or_go_with_a_recompute_can_be_published() {
+    if postgres_dsn().is_none() {
+        return;
+    }
+    let (create, attach) = (pgmig::ChangeKind::CreateTable, pgmig::ChangeKind::AttachPartition);
+    let cases = [
+        ("generated_column_with_dropped_partition_in_view", vec![]),
+        ("generated_column_with_new_partitions", vec![]),
+        ("generated_column_with_attached_partitions", vec![]),
+        // One that the policy leaves out is given no identity.
+        ("generated_column_with_new_partitions", vec![create]),
+        ("generated_column_with_attached_partitions", vec![attach]),
+    ];
+    for (case, skip) in cases {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions").join(case);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect("read the corpus case");
+        let (shadow, _shadow_db) = shadow_spec();
+        let db = target(&read("from.sql"));
+        let mut conn = db.connect();
+        publish_all(&mut conn);
+        let options = Options { skip: skip.clone(), ..Options::default() };
+        let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(&read("to.sql")).source(), &shadow, &options).expect("plan");
+        apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{case}, skip {skip:?}: {e}\n{}", planned.to_sql()));
+        if skip.is_empty() {
+            conn.batch(&read("after.sql")).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+    }
+}

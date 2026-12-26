@@ -659,6 +659,8 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::SetComment { .. }
             | Change::CreateExtension(..)
             | Change::AlterExtension { .. } => {}
+            // Computed from the other columns by the function the down puts back.
+            Change::RecomputeGenerated { .. } => {}
             // A down compares two replays' schemas, which hold no rows.
             Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. } => out.push(Irreversible {
                 kind: "unknown_effect".into(),
@@ -1156,6 +1158,7 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
             | Change::DropIdentity { .. }
             | Change::InsertRows { .. }
             | Change::UpdateRow { .. }
+            | Change::RecomputeGenerated { .. }
             | Change::DeleteRows { .. }
             | Change::CreateSequence(..)
             | Change::DropSequence(..)

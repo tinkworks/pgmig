@@ -1,0 +1,5 @@
+CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+CREATE TABLE t (n int NOT NULL, code text PRIMARY KEY, g int GENERATED ALWAYS AS (f(n)) STORED);
+CREATE TABLE u (n int, code text PRIMARY KEY, g int GENERATED ALWAYS AS (f(n)) STORED);
+INSERT INTO t (n, code) VALUES (100, 'old');
+INSERT INTO u (n, code) VALUES (100, 'old');

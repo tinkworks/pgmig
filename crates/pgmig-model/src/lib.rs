@@ -742,6 +742,12 @@ pub struct Index {
     /// Absent from older JSON, and left out of it when false: not partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions its expressions and predicate call, from `pg_depend`, by signature, so the diff
+    /// builds it again when one changes and the planner orders it after them. Derived from
+    /// [`Index::definition`]; not compared by the diff or the fingerprint. Absent from older JSON, and
+    /// left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// `pg_constraint.contype`.
@@ -772,7 +778,8 @@ pub struct Constraint {
     pub deferred: bool,
     /// `convalidated`: false for `NOT VALID` (and `NOT ENFORCED`) constraints.
     pub validated: bool,
-    /// The constrained columns (`conkey`); for a check, the columns its expression uses.
+    /// The constrained columns (`conkey`); for a check, the columns its expression uses, and for an
+    /// exclusion constraint also those its index's expressions and predicate use (`pg_depend`).
     pub columns: Vec<String>,
     /// What a foreign key references.
     pub references: Option<References>,
@@ -790,6 +797,10 @@ pub struct Constraint {
     /// partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions the expressions and predicate of an exclusion constraint's index call, as for
+    /// [`Index::functions`]. Empty for other constraints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// The referenced side of a foreign key.
@@ -946,12 +957,17 @@ pub struct Column {
     /// [`Column::default`], resolved by the server), so the planner can order the default
     /// against them. Empty without a default.
     pub default_sequences: Vec<QualName>,
-    /// The functions the default calls, from `pg_attrdef`'s `pg_depend`, by signature, so the
+    /// The functions the default (or a generated column's expression) calls, from `pg_attrdef`'s `pg_depend`, by signature, so the
     /// planner can order the default after their creation and before their drop. Derived from
     /// [`Column::default`]; not compared by the diff or the fingerprint. Absent from older JSON,
     /// and left out of it when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_functions: Vec<RoutineId>,
+    /// The table columns a generated column's expression uses, from `pg_attrdef`'s `pg_depend`: an
+    /// `UPDATE` setting one computes the column again. Derived from [`Column::generated`]; not compared
+    /// by the diff or the fingerprint. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_from: Vec<String>,
     /// `GENERATED ... AS IDENTITY` (`attidentity`), with its sequence's options.
     pub identity: Option<Identity>,
     /// `COLLATE`: the column's collation when it differs from its type's (`attcollation`).
@@ -1480,6 +1496,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let base = "FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE";
         assert_eq!(fk(base, false, false).definition_without_deferrability(), base);
@@ -1529,6 +1546,7 @@ mod tests {
             comment: Some("the key".into()),
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fk = Constraint {
             name: "users_team_fkey".into(),
@@ -1546,6 +1564,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let column = |name: &str, type_name: &str| Column {
             name: name.into(),
@@ -1556,6 +1575,7 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: None,
 
             collation: None,
@@ -1578,6 +1598,7 @@ mod tests {
                 default: Some("nextval('app.users_n_seq'::regclass)".into()),
                 default_sequences: vec![QualName::new("app", "users_n_seq")],
                 default_functions: Vec::new(),
+                generated_from: Vec::new(),
                 not_null: true,
                 ..column("n", "integer")
             },
@@ -1591,6 +1612,7 @@ mod tests {
             columns: vec!["mood".into(), "team".into()],
             comment: Some("lookups".into()),
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1712,6 +1734,7 @@ mod tests {
             comment: None,
             default_sequences: vec![],
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity: Some(Identity {
                 generated: Generated::Always,
                 options: SequenceOptions::defaults("bigint", 1).expect("bigint"),
@@ -1736,6 +1759,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let index = Index {
             name: "t_id_idx".into(),
@@ -1744,6 +1768,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1900,6 +1925,7 @@ mod tests {
                     columns: vec!["id".into()],
                     comment: None,
                     on_partitioned_table: false,
+                    functions: Vec::new(),
                 }],
                 dependencies: vec![],
                 routine_dependencies: Vec::new(),

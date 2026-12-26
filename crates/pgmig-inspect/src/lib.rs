@@ -433,6 +433,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             comment: row.get(8).cloned().flatten(),
             default_sequences,
             default_functions: Vec::new(),
+            generated_from: Vec::new(),
             identity,
             collation: qual_name(&row, 12, 13),
             generated: generated_column,
@@ -499,6 +500,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             comment: row.get(13).cloned().flatten(),
             index_definition: row.get(14).cloned().flatten(),
             on_partitioned_table: text(&row, 15, what)? == "t",
+            functions: Vec::new(),
         };
         if let Some(t) = model.tables.get_mut(&table) {
             if text(&row, 16, what)? == "t" {
@@ -515,8 +517,10 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     }
 
     inspect_views(conn, &mut model, &mut attnames, session_path)?;
-    inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
+    inspect_routines(conn, &mut model)?;
+    inspect_generated_from(conn, &mut model)?;
+    inspect_exclusion_columns(conn, &mut model)?;
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
@@ -863,6 +867,7 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
             col.default_functions.push(id);
         }
     }
+    inspect_index_functions(conn, model, &by_oid)?;
     let what = "view routine dependencies";
     let view_routines = format!(
         "SELECT n.nspname, c.relname, d.refobjid::text \
@@ -910,6 +915,99 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
     }
     for m in model.materialized_views.values_mut() {
         m.routine_dependencies.sort();
+    }
+    Ok(())
+}
+
+/// The functions of `by_oid` that the indexes of the model call in their expressions and predicates
+/// ([`Index::functions`]), an exclusion constraint's among them ([`Constraint::functions`]). pgmem
+/// records none for an exclusion constraint's (tinkworks/pgmem#527).
+fn inspect_index_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let what = "index functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, t.relname, i.relname, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_index x ON x.indexrelid = d.objid \
+         JOIN pg_class i ON i.oid = x.indexrelid \
+         JOIN pg_class t ON t.oid = x.indrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_proc'::regclass AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let index = text(&row, 2, what)?;
+        let Some(id) = by_oid.get(&text(&row, 3, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some(t) = model.tables.get_mut(&table) {
+            let indexes = t.indexes.iter_mut().chain(&mut t.inherited.indexes).filter(|i| i.name == index);
+            indexes.for_each(|i| i.functions.push(id.clone()));
+            let constraints = t.constraints.iter_mut().chain(&mut t.inherited.constraints);
+            let excluded = constraints.filter(|c| c.kind == ConstraintKind::Exclusion && c.name == index);
+            excluded.for_each(|c| c.functions.push(id.clone()));
+        } else if let Some(m) = model.materialized_views.get_mut(&table) {
+            m.indexes.iter_mut().filter(|i| i.name == index).for_each(|i| i.functions.push(id.clone()));
+        }
+    }
+    let indexes = model.tables.values_mut().flat_map(|t| t.indexes.iter_mut().chain(&mut t.inherited.indexes));
+    indexes.for_each(|i| i.functions.sort());
+    model.materialized_views.values_mut().flat_map(|m| &mut m.indexes).for_each(|i| i.functions.sort());
+    let constraints = model.tables.values_mut().flat_map(|t| t.constraints.iter_mut().chain(&mut t.inherited.constraints));
+    constraints.for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// Adds to each exclusion constraint's columns those the expressions and predicate of its index use, which
+/// `conkey` leaves out. pgmem records none (tinkworks/pgmem#527).
+fn inspect_exclusion_columns(conn: &mut Conn, model: &mut Model) -> Result<()> {
+    let constraints = |t: &Table| t.constraints.iter().chain(&t.inherited.constraints).any(|c| c.kind == ConstraintKind::Exclusion);
+    if !model.tables.values().any(constraints) {
+        return Ok(());
+    }
+    let what = "exclusion constraint columns";
+    let used = format!(
+        "SELECT DISTINCT n.nspname, t.relname, co.conname, a.attname, a.attnum \
+         FROM pg_constraint co \
+         JOIN pg_class t ON t.oid = co.conrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = co.conindid \
+         JOIN pg_attribute a ON d.refclassid = 'pg_class'::regclass AND a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+         WHERE co.contype = 'x' AND d.refobjid = t.oid AND a.attnum > 0 AND {USER_SCHEMA} \
+         ORDER BY 1, 2, 3, 5"
+    );
+    for row in run(conn, what, &used)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let (name, column) = (text(&row, 2, what)?, text(&row, 3, what)?);
+        let Some(t) = model.tables.get_mut(&table) else { continue };
+        let constraints = t.constraints.iter_mut().chain(&mut t.inherited.constraints);
+        for c in constraints.filter(|c| c.name == name && !c.columns.contains(&column)) {
+            c.columns.push(column.clone());
+        }
+    }
+    Ok(())
+}
+
+/// The columns each generated column's expression uses ([`Column::generated_from`]).
+fn inspect_generated_from(conn: &mut Conn, model: &mut Model) -> Result<()> {
+    if !model.tables.values().flat_map(|t| &t.columns).any(|c| c.generated.is_some()) {
+        return Ok(());
+    }
+    let what = "generated column expressions";
+    let used = format!(
+        "SELECT DISTINCT n.nspname, c.relname, a.attname, u.attname, u.attnum \
+         FROM pg_attrdef ad \
+         JOIN pg_class c ON c.oid = ad.adrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+         JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid \
+         JOIN pg_attribute u ON d.refclassid = 'pg_class'::regclass AND u.attrelid = d.refobjid AND u.attnum = d.refobjsubid \
+         WHERE a.attgenerated <> '' AND d.refobjid = ad.adrelid AND u.attnum > 0 AND u.attnum <> a.attnum AND {USER_SCHEMA} \
+         ORDER BY 1, 2, 3, 5"
+    );
+    for row in run(conn, what, &used)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let (column, from) = (text(&row, 2, what)?, text(&row, 3, what)?);
+        if let Some(c) = model.tables.get_mut(&table).and_then(|t| t.columns.iter_mut().find(|c| c.name == column)) {
+            c.generated_from.push(from);
+        }
     }
     Ok(())
 }
@@ -1088,6 +1186,7 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             columns,
             comment: row.get(6).cloned().flatten(),
             on_partitioned_table: text(&row, 8, what)? == "t",
+            functions: Vec::new(),
         };
         let oid = text(&row, 7, what)?;
         if let Some(t) = model.tables.get_mut(&table) {
