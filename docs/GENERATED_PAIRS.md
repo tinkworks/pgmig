@@ -17,12 +17,12 @@ It runs on pgmem by default and on Postgres when `PGMIG_TEST_DSN` is set, like e
 
 ## Running it
 
-In CI the pairs are part of the test suite: `generated::shard_0` to `shard_7` run 48 fixed pairs
+In CI the pairs are part of the test suite: `generated::shard_0` to `shard_7` run 49 fixed pairs
 (about 6 pairs per shard at roughly 2 s each in the unoptimized test build on pgmem, far less on
 Postgres), in the `rust` job on pgmem and in the `postgres` job on every Postgres version it runs.
 Of these, 44 (`CI_SEEDS`) were chosen because they pass and for the kinds of change they have. They
-must pass: a known failure among them counts as new. The other 4 (`CI_REFUSED_SEEDS`) are one plan
-the planner refuses for each documented limit. A unit test fails when the 48 together no longer have
+must pass: a known failure among them counts as new. The other 5 (`CI_REFUSED_SEEDS`) are one plan
+the planner refuses for each documented limit. A unit test fails when the 49 together no longer have
 every kind of change that at least 2 of 2,000 random pairs have.
 
 A change to the generator changes what every seed means. Choose CI's pairs again then, and paste
@@ -78,8 +78,8 @@ A failure is one of:
 - **known**: it matches an entry of `KNOWN` in `generated.rs`, an open issue with a test that tells
   its failures apart (pgmem-only entries count on pgmem only). Counted under the issue; the test
   passes. When the issue is fixed, remove its entry.
-- **refused**: the planner declined with `unsupported changes` for one of four documented limits
-  (`LIMITS`: a domain's base type, a composite attribute in use, an enum value in use, a table's
+- **refused**: the planner declined with `unsupported changes` for one of five documented limits
+  (`LIMITS`: a column type nothing casts the old one to, a domain's base type, a composite attribute in use, an enum value in use, a table's
   partitioning), and the pair has that change. Counted; the test passes. A refusal for any other
   reason is a failure.
 

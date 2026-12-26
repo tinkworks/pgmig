@@ -10,8 +10,8 @@ use pgmig_model::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, Object,
     OwnedBy, ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
-    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
-    quote_ident, quote_literal,
+    StorageMode, Table, UserCast, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index,
+    partition_column_differs, quote_ident, quote_literal,
 };
 
 mod identity;
@@ -334,6 +334,12 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         let name = text(&row, 0, "extensions")?;
         let ext = Extension { name: name.clone(), version: text(&row, 1, "extensions")?, schema: text(&row, 2, "extensions")? };
         model.extensions.insert(name, ext);
+    }
+
+    // Oids below 16384 are the server's own objects.
+    let casts = "SELECT format_type(castsource, NULL), format_type(casttarget, NULL) FROM pg_cast WHERE oid >= 16384";
+    for row in run(conn, "casts", casts)? {
+        model.casts.insert(UserCast { source: text(&row, 0, "casts")?, target: text(&row, 1, "casts")? });
     }
 
     // Note: an extension-owned schema is excluded here, but user objects created in such a

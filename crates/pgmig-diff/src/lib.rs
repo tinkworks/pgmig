@@ -232,8 +232,13 @@
 //! a column's values to the new type on its own (an assignment cast, as `integer` to `bigint`) or
 //! needs `USING` (as `text` to `integer`). [`Change::AlterColumnType`] comes out of [`diff`] with
 //! no `using`; [`add_casts`] takes the answer from the caller, who asks a server, and fills it in.
+//! Where Postgres has no cast at all, values of one enum convert to another through `text`, and so do
+//! those of a composite type to one with the same attributes (as when a type moves to another
+//! schema); any other such change carries [`Change::AlterColumnType`]'s `no_cast_from`, and the
+//! planner refuses it.
 //! A type change that needs `USING` also drops the column's old default first and sets the new
-//! one after (Postgres would have to convert the default too, and refuses when it cannot).
+//! one after (Postgres would have to convert the default too, and refuses when it cannot). So does
+//! one from a type that is dropped, which the default may name.
 //!
 //! # Table and column attributes
 //!
@@ -284,7 +289,8 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
-    Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    Sequence, SequenceOptions, StorageMode, Table, UserCast, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index,
+    quote_ident,
 };
 
 mod dropped_defaults;
@@ -479,7 +485,9 @@ pub enum Change {
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
     /// `collation` is the column's new `COLLATE` when it has one different from its type's
     /// default; a change only to the collation is emitted with the same type name. Absent from
-    /// older JSON, and left out of it when `None`.
+    /// older JSON, and left out of it when `None`. `no_cast_from` is the column's old type when
+    /// nothing converts it to the new one (see [`add_casts`]); the planner reports it as an error.
+    /// It is left out of JSON when `None`.
     AlterColumnType {
         table: QualName,
         column: String,
@@ -489,6 +497,8 @@ pub enum Change {
         using: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collation: Option<QualName>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_cast_from: Option<String>,
     },
     /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
     /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
@@ -1164,15 +1174,46 @@ impl Change {
     }
 }
 
+/// How Postgres converts a column of one type to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cast {
+    /// On its own: `ALTER COLUMN ... TYPE` needs no `USING`.
+    Assignment,
+    /// With an explicit cast in `USING`.
+    Explicit,
+    /// It has no cast between the two.
+    None,
+}
+
+/// The type a column changes from, for a caller of [`add_casts`] to ask a server that holds the
+/// desired state about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastFrom {
+    /// A type by its printed name.
+    Type(String),
+    /// An enum the desired state does not have (or an array of it): any enum has the same casts.
+    GoneEnum { array: bool },
+    /// The same for a composite type.
+    GoneComposite { array: bool },
+}
+
 /// Fills in `using` on the [`Change::AlterColumnType`]s of `diff(a, b)` whose old type has no
-/// assignment cast to the new one. `assignable(from, to)` answers that for two printed type names
-/// (`from` is `a`'s, `to` is `b`'s); the caller asks a server, and answers `false` when it cannot
-/// tell, since `USING` is valid for any change an explicit cast can make.
+/// assignment cast to the new one. `cast(from, to)` answers that, `to` being a type name `b` prints;
+/// the caller asks a server, and answers [`Cast::Explicit`] when it cannot tell, since `USING` is
+/// valid for any change an explicit cast can make.
 ///
-/// Such a change converts with `USING column::type`, and the column's default is dropped before
-/// it and set after (adding the [`Change::DropDefault`] and [`Change::SetDefault`] the diff left
-/// out because the default did not change).
-pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Change> {
+/// Such a change converts with `USING column::type`, or `USING column::text::type` where there is
+/// no cast but the text of a value means the same in both types ([`through_text`]). The column's
+/// default is dropped before it and set after (adding the [`Change::DropDefault`] and
+/// [`Change::SetDefault`] the diff left out because the default did not change). A change that nothing
+/// converts gets `no_cast_from`, which the planner refuses.
+///
+/// A cast only `a` has ([`Model::casts`]) counts too: the server holding `b` does not know it, since
+/// pgmig does not manage casts, but the plan runs where it is.
+///
+/// A change with an assignment cast from a type `b` lacks has no `USING` either, but its default is
+/// moved the same way: it may name the type, which is dropped after.
+pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
     let b_original = b;
     // The models the diff compared (a table detached or attached as it stands alone).
     let prepared = partitions::prepare(a, b);
@@ -1180,12 +1221,29 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
     let column = |m: &Model, table: &QualName, name: &str| m.tables.get(table).and_then(|t| t.column(name)).cloned();
     let mut extra = Vec::new();
     for change in &mut changes {
-        let Change::AlterColumnType { table, column: name, type_name, using, .. } = change else { continue };
+        let Change::AlterColumnType { table, column: name, type_name, using, no_cast_from, .. } = change else { continue };
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
-        if assignable(&old.type_name, type_name) {
-            continue;
+        let AskedType { from, gone, another } = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
+        let (old_type, new_type) = ((a, &*old.type_name, old.type_ref.as_ref()), (b, &*new.type_name, new.type_ref.as_ref()));
+        let answer = match cast(&from, type_name) {
+            // The server denied a cast from another type: there may be one from the old type.
+            Cast::None if another || has_user_cast(old_type, new_type) => Cast::Explicit,
+            answer => answer,
+        };
+        match answer {
+            Cast::Assignment if !gone => continue,
+            // No `USING`: an explicit cast would cut a value too long for the new type, where the
+            // assignment refuses it. A default that names the type about to be dropped still goes first.
+            Cast::Assignment => {}
+            Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
+            Cast::None if through_text(old_type, new_type) => {
+                *using = Some(format!("{}::text::{type_name}", quote_ident(name)));
+            }
+            Cast::None => {
+                *no_cast_from = Some(old.type_name);
+                continue;
+            }
         }
-        *using = Some(format!("{}::{type_name}", quote_ident(name)));
         if old.default.is_some() {
             extra.push((table.clone(), new, old.default_sequences));
         }
@@ -1221,6 +1279,137 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
         }
     }
     changes
+}
+
+/// What [`cast_from`] says about a column's old type.
+struct AskedType {
+    /// The type to ask a server holding the desired state about.
+    from: CastFrom,
+    /// Whether the plan drops the old type.
+    gone: bool,
+    /// Whether the server may know another type by the name in `from`, so that its [`Cast::None`] says nothing
+    /// about the old one. Its [`Cast::Assignment`] still stands: at worst the plan has no `USING` and fails when
+    /// applied, where an explicit cast could cut values.
+    another: bool,
+}
+
+/// What to ask a server holding `b` about a column of `a` of type `type_name`. The plan drops that type when
+/// `b` lacks it, or has another domain of its name ([`other_base`]). A domain that goes has the casts of its
+/// base type.
+fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> AskedType {
+    let array = type_name.ends_with("[]");
+    let gone_type = |from| AskedType { from, gone: true, another: false };
+    let named = || CastFrom::Type(type_name.to_owned());
+    let kept = || AskedType { from: named(), gone: false, another: false };
+    let Some(name) = type_ref else { return kept() };
+    if a.enums.contains_key(name) && !b.enums.contains_key(name) {
+        return gone_type(CastFrom::GoneEnum { array });
+    }
+    if a.composites.contains_key(name) && !b.composites.contains_key(name) {
+        return gone_type(CastFrom::GoneComposite { array });
+    }
+    match a.domains.get(name) {
+        Some(d) if b.domains.get(name).is_none_or(|new| other_base(d, new)) => {
+            let of_base = |base: &str| AskedType { gone: true, ..cast_from(a, b, base, d.base_ref.as_ref()) };
+            match (array, d.base_type.ends_with("[]")) {
+                // An array of a domain over an array: no other type has its casts, and `b` may have another
+                // type of the domain's name.
+                (true, true) => AskedType { from: named(), gone: true, another: true },
+                (true, false) => of_base(&format!("{}[]", d.base_type)),
+                (false, _) => of_base(&d.base_type),
+            }
+        }
+        _ => kept(),
+    }
+}
+
+/// A type as a model has it: the model, the printed name and the user-defined type it uses.
+type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
+
+/// Whether the old model has a user-defined cast that converts `old` to `new`, found as Postgres finds
+/// one: a domain has the casts of its base type, and an array those of its elements.
+///
+/// A type its model lacks (a filter left it out) can be a domain over any type, so any cast that fits the
+/// other type counts: the change is planned, and fails when applied if the cast is not for it.
+fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if a.casts.is_empty() {
+        return false;
+    }
+    let (old_array, new_array) = (old_name.strip_suffix("[]"), new_name.strip_suffix("[]"));
+    if let Some(d) = old_ref.filter(|_| old_array.is_none()).and_then(|r| a.domains.get(r)) {
+        return has_user_cast((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.filter(|_| new_array.is_none()).and_then(|r| b.domains.get(r)) {
+        return has_user_cast(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    if a.casts.contains(&UserCast { source: without_modifier(old_name), target: without_modifier(new_name) }) {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (old_array, new_array) {
+        return has_user_cast((a, x, old_ref), (b, y, new_ref));
+    }
+    let (any_old, any_new) = (is_unmanaged(a, old_ref), is_unmanaged(b, new_ref));
+    // The type left out can be a domain over an array.
+    let element = |name: &str| without_modifier(name.strip_suffix("[]").unwrap_or(name));
+    (any_old || any_new)
+        && a.casts
+            .iter()
+            .any(|c| (any_old || element(&c.source) == element(old_name)) && (any_new || element(&c.target) == element(new_name)))
+}
+
+/// Whether `name` is a user-defined type that `m` does not have: one a filter left out, or of a kind
+/// pgmig does not model.
+fn is_unmanaged(m: &Model, name: Option<&QualName>) -> bool {
+    name.is_some_and(|n| {
+        !(m.enums.contains_key(n) || m.domains.contains_key(n) || m.composites.contains_key(n) || m.tables.contains_key(n))
+    })
+}
+
+/// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for
+/// `numeric(10,2)`.
+fn without_modifier(name: &str) -> String {
+    let (element, array) = name.strip_suffix("[]").map_or((name, ""), |e| (e, "[]"));
+    let element = match element {
+        // How the server prints these two when they have no length.
+        "bpchar" => "character".to_owned(),
+        "\"bit\"" => "bit".to_owned(),
+        // `interval day to second(3)`: the fields are part of the modifier.
+        e if e.starts_with("interval ") || e.starts_with("interval(") => "interval".to_owned(),
+        // A quoted name may have parentheses of its own.
+        e if e.contains('"') => e.to_owned(),
+        e => match (e.find('('), e.find(')')) {
+            (Some(open), Some(close)) if open < close => format!("{}{}", &e[..open], &e[close + 1..]),
+            _ => e.to_owned(),
+        },
+    };
+    format!("{element}{array}")
+}
+
+/// Whether the text of a value of type `old` means the same in type `new`: both are enums (a value
+/// `new` lacks fails when applied), or composite types with the same attributes in the same order, or
+/// arrays or domains of those. The text of any other type can be read as something else (`20260102`
+/// as a date).
+fn through_text(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if let Some(d) = old_ref.and_then(|r| a.domains.get(r)) {
+        return !old_name.ends_with("[]") && through_text((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.and_then(|r| b.domains.get(r)) {
+        return !new_name.ends_with("[]") && through_text(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    let (Some(old_ref), Some(new_ref)) = (old_ref, new_ref) else { return false };
+    if old_name.ends_with("[]") != new_name.ends_with("[]") {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (a.composites.get(old_ref), b.composites.get(new_ref)) {
+        return x.attributes.len() == y.attributes.len()
+            && x.attributes.iter().zip(&y.attributes).all(|(x, y)| {
+                let same = x.type_name == y.type_name && x.type_ref.as_ref().is_none_or(|r| !a.composites.contains_key(r));
+                x.name == y.name && (same || through_text((a, &x.type_name, x.type_ref.as_ref()), (b, &y.type_name, y.type_ref.as_ref())))
+            });
+    }
+    a.enums.contains_key(old_ref) && b.enums.contains_key(new_ref)
 }
 
 /// The [`Change::SetDefault`] or [`Change::DropDefault`] of the partitions of `table` (at any
@@ -2211,11 +2400,16 @@ fn domain_constraint_target(domain: &QualName, c: &DomainConstraint) -> CommentT
     CommentTarget::DomainConstraint { domain: domain.clone(), name: c.name.clone() }
 }
 
+/// Whether a domain has to be dropped and created again: `ALTER DOMAIN` changes neither of these.
+fn other_base(old: &Domain, new: &Domain) -> bool {
+    old.base_type != new.base_type || old.collation != new.collation
+}
+
 fn diff_domains(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     for (name, d) in &b.domains {
         match a.domains.get(name) {
             None => create_domain(d, changes),
-            Some(old) if old.base_type != d.base_type || old.collation != d.collation => {
+            Some(old) if other_base(old, d) => {
                 let used_by = kept_users(a, b, name);
                 if used_by.is_empty() {
                     changes.push(Change::DropDomain(old.clone()));
@@ -2515,6 +2709,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 old_type_ref: old.type_ref.clone(),
                 using: None,
                 collation: col.collation.clone(),
+                no_cast_from: None,
             });
         }
         let mut generated = generated::change(table, (old, &a.columns), (col, &b.columns), &[]);
@@ -2677,6 +2872,23 @@ mod tests {
     use super::*;
     use pgmig_model::{ColumnStorage, Inherited};
 
+    #[test]
+    fn a_type_name_without_its_modifier_is_what_a_cast_names() {
+        for (name, bare) in [
+            ("integer", "integer"),
+            ("numeric(10,2)", "numeric"),
+            ("character varying(40)[]", "character varying[]"),
+            ("timestamp(3) with time zone", "timestamp with time zone"),
+            ("interval day to second(3)", "interval"),
+            ("interval(3)[]", "interval[]"),
+            ("bpchar", "character"),
+            ("public.vector(3)", "public.vector"),
+            ("public.\"a(b)\"", "public.\"a(b)\""),
+        ] {
+            assert_eq!(without_modifier(name), bare);
+        }
+    }
+
     /// Kind names are part of pgmig's interface (`skip`): they are the changes' `kind` tags.
     #[test]
     fn kinds_are_named_like_the_changes_tags() {
@@ -2776,8 +2988,9 @@ mod tests {
         let b = model(vec![with_default("n", "integer", "1"), with_default("m", "integer", "f()"), col("k", "integer")]);
         let mut asked = Vec::new();
         let changes = add_casts(diff(&a, &b), &a, &b, &mut |from, to| {
+            let CastFrom::Type(from) = from else { panic!("{from:?}") };
             asked.push(format!("{from} -> {to}"));
-            from == "bigint"
+            if from == "bigint" { Cast::Assignment } else { Cast::Explicit }
         });
         assert_eq!(asked, ["text -> integer", "text -> integer", "bigint -> integer"]);
         let t = QualName::new("public", "t");
@@ -2790,6 +3003,7 @@ mod tests {
             using: using.map(Into::into),
 
             collation: None,
+            no_cast_from: None,
         };
         let set = |column: &str, default: &str| Change::SetDefault {
             table: t.clone(),
@@ -2854,6 +3068,7 @@ mod tests {
                     using: None,
 
                     collation: None,
+                    no_cast_from: None,
                 },
                 Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
@@ -3714,6 +3929,7 @@ mod tests {
             using: None,
 
             collation: None,
+            no_cast_from: None,
         };
         let fk_changes =
             [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
@@ -3972,6 +4188,7 @@ mod tests {
                 using: Some("id::bigint".into()),
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
             Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
@@ -5140,6 +5357,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                no_cast_from: None,
             }]
         );
         // Changing type and collation together is one ALTER COLUMN TYPE.

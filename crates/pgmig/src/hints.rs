@@ -21,10 +21,12 @@
 use std::path::{Path, PathBuf};
 
 use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_warnings, resolve, suggest};
-use pgmig_model::Model;
+use pgmig_model::{Model, QualName, UserCast};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Loaded, Options, Result, ShadowSpec, assignment_castable, diff, files, inspect, plan, source::Prepared, verify};
+use crate::{
+    Cast, CastFrom, Error, Loaded, Options, Result, ShadowSpec, cast_between, diff, files, inspect, plan, source::Prepared, verify,
+};
 
 /// A rename hint in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,17 +139,17 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
     let b = &same.to;
     let mut reopen_failed = None;
-    let mut probe = |from: &str, to: &str| {
+    let mut probe = |from: &CastFrom, to: &str| {
         if loaded.is_none() {
             match desired.source.open(desired.shadow) {
                 Ok((_, l)) => loaded = Some(l),
                 Err(e) => {
                     reopen_failed = Some(e);
-                    return false;
+                    return Cast::Explicit;
                 }
             }
         }
-        assignment_castable(loaded.as_mut().expect("opened above").conn(), from, to)
+        cast_between(loaded.as_mut().expect("opened above").conn(), from, to)
     };
     let diffed = pgmig_diff::add_casts(diff(&a, b), &a, b, &mut probe);
     if let Some(e) = reopen_failed {
@@ -169,7 +171,8 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
 }
 
 /// `current` after `renames` ran on a copy of it in a fresh shadow database, as the catalog of that
-/// copy says (the model is not patched: the server prints what a rename also changes).
+/// copy says (the model is not patched: the server prints what a rename also changes). The copy lacks
+/// `current`'s casts, which are not managed, so those are carried over under the types' new names.
 pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) -> Result<Model> {
     let mut sh = shadow.open()?;
     let setup = |statement: &str, source| Error::RenameSetup { statement: statement.to_owned(), source };
@@ -180,7 +183,29 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
     for statement in plan(renames)?.statements {
         sh.conn().batch(&statement).map_err(|source| setup(&statement, source))?;
     }
-    Ok(inspect(sh.conn())?)
+    let mut copied = inspect(sh.conn())?;
+    copied.casts.extend(
+        current.casts.iter().map(|c| UserCast { source: renamed_type(&c.source, renames), target: renamed_type(&c.target, renames) }),
+    );
+    Ok(copied)
+}
+
+/// The printed name of the type `name` after `renames` ran.
+fn renamed_type(name: &str, renames: &[Change]) -> String {
+    let (element, array) = name.strip_suffix("[]").map_or((name, ""), |e| (e, "[]"));
+    let mut element = element.to_owned();
+    for change in renames {
+        // A table's name is its row type's too.
+        if let Change::RenameEnum { from, to }
+        | Change::RenameDomain { from, to }
+        | Change::RenameCompositeType { from, to }
+        | Change::RenameTable { from, to } = change
+            && from.to_string() == element
+        {
+            element = QualName::new(from.schema.clone(), to.clone()).to_string();
+        }
+    }
+    format!("{element}{array}")
 }
 
 /// What the hints say about `after` (a model of the current state), compared with `to`: the

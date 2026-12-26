@@ -34,7 +34,7 @@ const CI_SEEDS: &[u64] = &[
     227_218, 227_278, 227_351, 227_410, 227_413, 227_414, 227_494, 227_526, 227_536, 227_568, 227_640, 227_859, 227_910, 227_921,
 ];
 /// One pair for each documented limit ([`LIMITS`]), also run by CI: the planner must refuse no other.
-const CI_REFUSED_SEEDS: &[u64] = &[226_000, 226_214, 226_828, 227_867];
+const CI_REFUSED_SEEDS: &[u64] = &[226_000, 226_029, 226_214, 226_828, 227_867];
 const DEFAULT_SHRINK_SECS: u64 = 60;
 
 // ---------------------------------------------------------------------------------------------
@@ -1708,17 +1708,6 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // A type change with no cast between the types is planned as `USING col::type`, or without
-    // `USING` when the old type's schema is gone.
-    Known {
-        issue: "tinkworks/pgmig#250",
-        on: On::Both,
-        matches: |f, _| {
-            f.stage == "apply"
-                && ((f.detail.starts_with("cannot cast type ") && f.plan.contains(" USING "))
-                    || (f.detail.starts_with("column ") && f.detail.contains(" cannot be cast automatically to type ")))
-        },
-    },
     // A partition created into the range another partition leaves, before that one is detached.
     Known {
         issue: "tinkworks/pgmig#252",
@@ -1834,6 +1823,7 @@ fn known_issue(f: &Failure, pair: &(Schema, Schema)) -> Option<&'static str> {
 /// The planner's documented limits: what a reason to refuse a plan starts with (the object's kind,
 /// then what it says after the name), and the change of the pair it answers.
 const LIMITS: &[(&str, &str, &str)] = &[
+    ("column", "the type cannot change from ", "column type changed"),
     ("composite type", "attribute ", "attribute type changed"),
     ("domain", "the base type cannot change from ", "domain base changed"),
     ("enum", "values (", "enum values changed"),
@@ -2426,14 +2416,11 @@ mod tests {
     #[test]
     fn known_failures_match_their_issue_only() {
         let pair = (Schema::default(), Schema::default());
-        let cast = fail(
-            "apply",
-            "cannot cast type bigint to timestamp with time zone",
-            "ALTER TABLE t ALTER COLUMN c TYPE timestamptz USING c::timestamptz;",
-        );
-        assert_eq!(known_issue(&cast, &pair), Some("tinkworks/pgmig#250"));
-        // Without `USING` the planner did not ask for a cast: not this issue.
-        let plain = fail("apply", "cannot cast type bigint to timestamp with time zone", "ALTER TABLE t ALTER COLUMN c TYPE timestamptz;");
+        let overlap = "partition \"p2\" would overlap partition \"p1\"";
+        let detached = fail("apply", overlap, "ALTER TABLE public.t DETACH PARTITION public.p1;");
+        assert_eq!(known_issue(&detached, &pair), Some("tinkworks/pgmig#252"));
+        // Without a partition that leaves the range: not this issue.
+        let plain = fail("apply", overlap, "CREATE TABLE public.p2 PARTITION OF public.t DEFAULT;");
         assert_eq!(known_issue(&plain, &pair), None);
     }
 

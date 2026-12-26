@@ -168,7 +168,7 @@
 //! transaction, so a failure leaves the old type standing. Changes Postgres cannot make even that
 //! way (an enum a kept domain or composite attribute uses, a new base type for a domain something
 //! keeps using, a new attribute type for a composite type a table column uses, a new partition
-//! key; see `pgmig_diff` for the partition changes) fail the plan with [`Error::Unsupported`].
+//! key, a column type nothing casts the old one to; see `pgmig_diff` for the partition changes) fail the plan with [`Error::Unsupported`].
 //!
 //! # Partitions
 //!
@@ -1246,6 +1246,10 @@ fn unsupported(change: &Change, opts: &PlanOptions) -> Option<String> {
             if used_by.len() == 1 { "uses" } else { "use" }
         )),
         Change::UnsupportedPartitionChange { name, detail } => Some(format!("table {name}: {detail}")),
+        Change::AlterColumnType { table, column, type_name, no_cast_from: Some(from), .. } => Some(format!(
+            "column {table}.{}: the type cannot change from {from} to {type_name}: Postgres has no cast between them; write the change by hand in a migration, with a USING expression that converts the values",
+            quote_ident(column)
+        )),
         Change::SetExpression { table, column, from, to, .. } => {
             let (since, kind) = match to.kind {
                 GeneratedKind::Stored => (17, "stored"),
@@ -3501,6 +3505,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::AddColumn { table: t, column: col("added", row_type("public", "znew")) },
             Change::CreateTable(new),
@@ -3539,6 +3544,7 @@ mod tests {
                 using: Some("n::integer".into()),
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::DropDefault { table: t, column: "n".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
         ];
@@ -4331,6 +4337,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::DropConstraint { table: t.clone(), constraint: pkey("t") },
             Change::AddColumn { table: t.clone(), column: col("x", None) },
@@ -4364,6 +4371,7 @@ mod tests {
             using: None,
 
             collation: None,
+            no_cast_from: None,
         };
         let changes = [
             alter(&p, "id"),
@@ -4497,6 +4505,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                no_cast_from: None,
             },
             // A constraint taking the index's name waits for the drop too.
             Change::AddConstraint {
@@ -4760,6 +4769,7 @@ mod tests {
             using: None,
 
             collation: None,
+            no_cast_from: None,
         };
         assert_eq!(sql(&[retyped, retype_pair(vec![])]), [RETYPE_PAIR, "ALTER TABLE public.u ALTER COLUMN p TYPE public.pair[]"]);
     }
@@ -6068,6 +6078,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                no_cast_from: None,
             }]),
             ["ALTER TABLE public.t ALTER COLUMN c TYPE text COLLATE pg_catalog.\"C\""]
         );
