@@ -21,7 +21,7 @@ type Names = BTreeMap<String, Option<String>>;
 /// `a` and `b` with the tables that are attached or detached as they are while they stand alone.
 pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Vec<Change>) {
     if !a.names_not_null || !b.names_not_null {
-        leave_out_held(a, changes);
+        leave_out_held(a, b, changes);
         return;
     }
     let taken = Taken::new(a, b);
@@ -93,6 +93,7 @@ fn other_names(a: &Model, b: &Model, prepared: &Prepared, taken: &Taken) -> BTre
                         .any(|c| c != column && (stays(c) || a.not_null_constraint(table, c).as_deref() != Some(name)))
                         || has_constraint(t, name)
                 })
+                || is_given_on_reached(a, b, table, column, name)
         };
         for c in added {
             let default = default_not_null_name(&table.name, &c.name);
@@ -126,6 +127,15 @@ fn reached<'a>(m: &'a Model, table: &'a QualName) -> impl Iterator<Item = &'a Ta
     })
 }
 
+/// Whether a partition or child of `table` is to have a constraint with this name other than the `NOT NULL` of
+/// `column`. The plan may add it before or after it gives `table`'s constraint the name, which reaches the partition
+/// or child: one of the two fails. Not for a table that is attached by the plan, which keeps the names it has.
+fn is_given_on_reached(a: &Model, b: &Model, table: &QualName, column: &str, name: &str) -> bool {
+    reached(b, table)
+        .filter(|t| !a.tables.contains_key(&t.name) || reached(a, table).any(|old| old.name == t.name))
+        .any(|t| has_constraint(t, name) || b.not_null_columns_named(&t.name, name).iter().any(|c| c != column))
+}
+
 /// Whether `t` has a constraint with this name that is not a `NOT NULL`.
 fn has_constraint(t: &Table, name: &str) -> bool {
     t.constraints.iter().chain(&t.inherited.constraints).any(|c| c.name == name)
@@ -134,7 +144,7 @@ fn has_constraint(t: &Table, name: &str) -> bool {
 /// Where names are not compared, the constraint that has a name keeps it: a column added to its table with that
 /// name would be refused, so it gets the server's. The table may have the names in `a` or, on a server upgraded
 /// to one that names them, the default ones.
-fn leave_out_held(a: &Model, changes: &mut [Change]) {
+fn leave_out_held(a: &Model, b: &Model, changes: &mut [Change]) {
     for change in changes {
         let Change::AddColumn { table, column } = change else { continue };
         let Some(name) = &column.not_null_name else { continue };
@@ -146,7 +156,7 @@ fn leave_out_held(a: &Model, changes: &mut [Change]) {
                 || a.table_columns(&t.name).into_iter().flatten().any(|c| default(&c))
         };
         // The column is added to the partitions and children too.
-        if a.tables.get(table).into_iter().chain(reached(a, table)).any(holds) {
+        if a.tables.get(table).into_iter().chain(reached(a, table)).any(holds) || is_given_on_reached(a, b, table, &column.name, name) {
             column.not_null_name = None;
         }
     }
@@ -263,14 +273,16 @@ fn table_renames(
 /// that is `NOT NULL` before its parent is.
 fn is_kept(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     keeps(a, b, table, column) || {
-        // Or the name it is to have stays with another column.
+        // Or the name it is to have stays with another column, or with one that goes too late.
         let mut seen = BTreeSet::from([column.to_owned()]);
         let mut at = column.to_owned();
         loop {
             let Some(to) = b.not_null_constraint(table, &at) else { return false };
             let holds = |c: &Column| c.name != at && a.not_null_constraint(table, &c.name).as_ref() == Some(&to);
             let Some(next) = a.table_columns(table).into_iter().flatten().find(holds).map(|c| c.name) else { return false };
-            if keeps(a, b, table, &next) && b.not_null_constraint(table, &next).is_some() {
+            // One that only loses its `NOT NULL` does so before the renames; a column is dropped after them.
+            let stays = || b.not_null_constraint(table, &next).is_some() || !has_column(b, table, &next);
+            if keeps(a, b, table, &next) && stays() {
                 return true;
             }
             if !seen.insert(next.clone()) {
@@ -279,6 +291,10 @@ fn is_kept(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
             at = next;
         }
     }
+}
+
+fn has_column(m: &Model, table: &QualName, column: &str) -> bool {
+    m.table_columns(table).into_iter().flatten().any(|c| c.name == column)
 }
 
 /// [`is_kept`] for a reason of its own, not for that of the column that has the name.
@@ -298,8 +314,8 @@ fn keeps(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     })
 }
 
-/// Whether another constraint of a partition or child has the name `column` of `table` is to have: a rename reaches
-/// it there. For another column's of a partition see [`meets_another`].
+/// Whether another constraint of a partition or child has, or is given, the name `column` of `table` is to have: a
+/// rename reaches it there. For another column's of a partition see [`meets_another`].
 fn meets_on_reached(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     let Some(to) = b.not_null_constraint(table, column) else { return false };
     if a.not_null_constraint(table, column).as_ref() == Some(&to) {
@@ -307,6 +323,7 @@ fn meets_on_reached(a: &Model, b: &Model, table: &QualName, column: &str) -> boo
     }
     reached(a, table)
         .any(|t| has_constraint(t, &to) || (t.partition_of.is_none() && a.not_null_columns_named(&t.name, &to).iter().any(|c| c != column)))
+        || is_given_on_reached(a, b, table, column, &to)
 }
 
 /// Whether the name `column` of `table` is to have meets that of another column's constraint which does not move out

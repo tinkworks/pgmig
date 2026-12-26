@@ -547,7 +547,8 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) ->
 ///
 /// Runs before the partitions' columns are cut down to their own.
 fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
-    if !model.names_not_null || !model.tables.values().any(|t| t.columns.iter().any(|c| c.not_null)) {
+    // The children count without a `NOT NULL` too: one that is added meets their other constraints.
+    if !model.names_not_null || model.tables.is_empty() {
         return Ok(());
     }
     let what = "NOT NULL constraints";
@@ -557,7 +558,8 @@ fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualN
          WHERE co.contype = 'n' AND c.relkind IN ('r', 'p') AND {USER_SCHEMA}"
     );
     let mut names: BTreeMap<(QualName, String), (String, i64)> = BTreeMap::new();
-    for row in run(conn, what, &sql)? {
+    let any = model.tables.values().any(|t| t.columns.iter().any(|c| c.not_null));
+    for row in if any { run(conn, what, &sql)? } else { Vec::new() } {
         let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
         let Some(column) = int_array(&text(&row, 2, what)?).find_map(|n| attnames.get(&(table.clone(), n))) else { continue };
         names.insert((table, column.clone()), (text(&row, 3, what)?, number(&row, 4, what)?));

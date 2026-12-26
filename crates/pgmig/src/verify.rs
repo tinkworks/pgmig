@@ -125,13 +125,20 @@ fn migration_units<'a>(path: &Path, file: &'a pgmig_sql::File) -> Result<Vec<Uni
 }
 
 fn verify_units(current: Current, units: &[Unit], to: &Model, renames: &[Rename], shadow: &ShadowSpec, opts: &Options) -> Result<()> {
-    let sh = copy(current, shadow)?;
     let from = match current {
-        Current::Migrations(_) => return verify_units_in(sh, units, to, renames, shadow, opts),
+        Current::Migrations(_) => return verify_units_in(copy(current, shadow)?, units, to, renames, shadow, opts),
         Current::Model(from) => from,
     };
-    // The copy's server may name `NOT NULL` constraints that the target's does not.
-    let to = &pgmig_diff::with_reachable_names(from, to);
+    // The copy's server may name `NOT NULL` constraints that the target's does not. As in the diff, the names are
+    // those after the hints' renames: a renamed column is not a new one. A Postgres shadow holds one database at a
+    // time, so this comes before the copy the plan runs on.
+    let to = &if from.names_not_null && to.names_not_null {
+        let (_, renamed) = crate::hints::renamed_state(from, from.clone(), to, renames, shadow, opts)?;
+        pgmig_diff::with_reachable_names(&renamed, to)
+    } else {
+        pgmig_diff::with_reachable_names(from, to)
+    };
+    let sh = copy(current, shadow)?;
     // The copy has no rows: changing them there could only fail for want of the others.
     let schema_only: Vec<Unit> = units
         .iter()
