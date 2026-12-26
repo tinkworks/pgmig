@@ -821,6 +821,9 @@ pub enum Change {
     ///
     /// `ancestors` are the partitioned tables it is a partition of, `parent` included, as in
     /// [`Change::DropTable`]: rows declared on any of them can go to the partition that takes its place.
+    ///
+    /// `referenced`: a foreign key that stays references one of `ancestors`, so the detach fails while a
+    /// referencing row needs the partition. Absent from older JSON, and left out of it when false.
     DetachPartition {
         table: QualName,
         parent: QualName,
@@ -831,6 +834,8 @@ pub enum Change {
         inherited_constraints: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        referenced: bool,
     },
     /// `ALTER TABLE <parent> ATTACH PARTITION <table> <bound>`. `columns` are the partition's (its
     /// parent's): the changes that make the table's columns match go first.
@@ -4113,6 +4118,7 @@ mod tests {
                 inherited_indexes: vec!["c_id_idx".into()],
                 inherited_constraints: vec!["c_pkey".into()],
                 ancestors: vec![],
+                referenced: false,
             },
             Change::AttachPartition {
                 table: QualName::new("public", "c"),
@@ -4779,6 +4785,7 @@ mod tests {
                     inherited_indexes: vec![],
                     inherited_constraints: vec![],
                     ancestors: vec![p.clone()],
+                    referenced: false,
                 },
                 Change::AttachPartition { table: c, partition_of: PartitionOf { parent: p, bound: high.into() }, columns },
             ]
@@ -4859,6 +4866,7 @@ mod tests {
                     inherited_indexes: vec!["c_id_idx".into(), "c_v_idx".into()],
                     inherited_constraints: vec!["c_pkey".into(), "c_v_id_key".into()],
                     ancestors: vec![p],
+                    referenced: false,
                 },
                 Change::RenameConstraint {
                     table: c.clone(),

@@ -820,6 +820,10 @@ pub(crate) struct Partitions<'a> {
     /// Partitioned tables with a change their partitions have too that waits for declared rows (a new
     /// index, constraint or `SET NOT NULL`). An attach follows it, so the rows cannot wait for the attach.
     rows_before_attach: BTreeSet<&'a QualName>,
+    /// Partitions to detach after the declared rows, which can stop referencing them until then: a foreign key
+    /// that stays references them, and the plan updates or deletes rows. Not a re-bound one whose parent has
+    /// declared rows that change: those can belong in its new bounds, so they wait for its attach.
+    detached_after_rows: BTreeSet<&'a QualName>,
     /// The names of the columns the plan adds or gives another type or expression (see
     /// [`graph::Object::InheritedColumn`]).
     changed_columns: BTreeSet<&'a str>,
@@ -830,12 +834,18 @@ impl<'a> Partitions<'a> {
         let (mut detached, mut attached, mut parents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let (mut attached_or_dropped, mut dropped) = (BTreeSet::new(), BTreeSet::new());
         let mut copies = BTreeMap::new();
+        let mut referenced = BTreeSet::new();
         let mut leaving: BTreeMap<&QualName, BTreeSet<&QualName>> = BTreeMap::new();
         let (mut above, mut parent_of) = (BTreeMap::new(), BTreeMap::new());
         for c in changes {
             match c {
-                Change::DetachPartition { table, parent, inherited_indexes, inherited_constraints, ancestors, .. } => {
+                Change::DetachPartition {
+                    table, parent, inherited_indexes, inherited_constraints, ancestors, referenced: held, ..
+                } => {
                     above.insert(parent, ancestors.as_slice());
+                    if *held {
+                        referenced.insert(table);
+                    }
                     parent_of.insert(table, parent);
                     detached.insert(table);
                     leaving.entry(parent).or_default().insert(table);
@@ -861,7 +871,15 @@ impl<'a> Partitions<'a> {
         }
         let rebound: BTreeSet<&QualName> = detached.intersection(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
-        let detached_to_drop = detached.intersection(&dropped).copied().collect();
+        let detached_to_drop: BTreeSet<&QualName> = detached.intersection(&dropped).copied().collect();
+        let detached_after_rows = if changes.iter().any(|c| matches!(c, Change::UpdateRow { .. } | Change::DeleteRows { .. })) {
+            let with_rows: BTreeSet<&QualName> = changes.iter().filter_map(rows_of).collect();
+            let rows_wait = |t: &QualName| parent_of.get(t).is_some_and(|p| with_rows.contains(*p));
+            referenced.retain(|t| detached_to_drop.contains(t) || (rebound.contains(t) && !rows_wait(t)));
+            referenced
+        } else {
+            BTreeSet::new()
+        };
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
         let changed_columns = changes.iter().filter_map(changed_column).collect();
         // The changes to every table above a re-bound partition reach it while it is attached.
@@ -875,6 +893,7 @@ impl<'a> Partitions<'a> {
             ancestors: above,
             copies,
             rows_before_attach,
+            detached_after_rows,
             changed_columns,
         }
     }
@@ -905,6 +924,9 @@ impl<'a> Partitions<'a> {
         let parent = match change {
             Change::DetachPartition { table, .. } => {
                 d.settles.push(Object::Bound(table.clone()));
+                if self.detached_after_rows.contains(table) {
+                    d.after.push(Object::AllRows);
+                }
                 return;
             }
             // One detached first has left already.
@@ -921,8 +943,10 @@ impl<'a> Partitions<'a> {
             Change::AttachPartition { table, partition_of, .. } => {
                 // Detached early for a new partition, a re-bound one takes no rows and shows none until it is back.
                 if self.rebound.contains(table) {
-                    let above = self.above(&partition_of.parent).iter().filter(|t| !self.rows_before_attach.contains(t));
-                    d.settles.extend(above.cloned().map(Object::ReadyForRows));
+                    if !self.detached_after_rows.contains(table) {
+                        let above = self.above(&partition_of.parent).iter().filter(|t| !self.rows_before_attach.contains(t));
+                        d.settles.extend(above.cloned().map(Object::ReadyForRows));
+                    }
                     d.settles.push(Object::Named(table.clone()));
                 }
                 Some(&partition_of.parent)
@@ -1282,6 +1306,7 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
                 if !release_generated(changes, &mut nodes, &steps)
                     && !release_bound(&mut nodes, &steps)
                     && !release_named(&mut nodes, &steps)
+                    && !release_detach(changes, &mut nodes, &steps)
                 {
                     return Err(Error::Cycle(steps.into_iter().map(|i| statement(changes[i], opts)).collect()));
                 }
@@ -1391,6 +1416,19 @@ fn release_bound(nodes: &mut [Node], cycle: &[usize]) -> bool {
 /// can be in a comment or a string, or be another object's (see [`follow_named`]). Like [`release_bound`].
 fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
     release_settled(nodes, cycle, |o| matches!(o, Object::Named(_)))
+}
+
+/// Lets a partition be detached before the declared rows change, when that order is part of `cycle`: they may
+/// not reference it, and when they do, the server refuses the detach. Like [`release_bound`].
+fn release_detach(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    cycle.iter().any(|&i| {
+        let after = &mut nodes[i].deps.after;
+        let before = after.len();
+        if matches!(changes[i], Change::DetachPartition { .. }) {
+            after.retain(|o| *o != Object::AllRows);
+        }
+        after.len() < before
+    })
 }
 
 /// Takes one order out of `cycle` that is there only for an object that `releasable` accepts, which one
@@ -1655,6 +1693,14 @@ fn settled_for_rows(change: &Change) -> Vec<&QualName> {
         // A new partition takes rows of its parent.
         Change::CreateTable(t) => t.partition_of.iter().map(|p| &p.parent).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The table whose declared rows `change` inserts, updates or deletes.
+fn rows_of(change: &Change) -> Option<&QualName> {
+    match change {
+        Change::InsertRows { table, .. } | Change::UpdateRow { table, .. } | Change::DeleteRows { table, .. } => Some(table),
+        _ => None,
     }
 }
 
@@ -5865,6 +5911,7 @@ mod tests {
                 inherited_indexes: vec![],
                 inherited_constraints: vec![],
                 ancestors: vec![],
+                referenced: false,
             },
         ];
         assert_eq!(
@@ -5886,7 +5933,15 @@ mod tests {
         let partition_of = PartitionOf { parent: parent.clone(), bound: bound.into() };
         [
             Change::AttachPartition { table: table.clone(), partition_of, columns: columns.clone() },
-            Change::DetachPartition { table, parent, columns, inherited_indexes: vec![], inherited_constraints: vec![], ancestors: vec![] },
+            Change::DetachPartition {
+                table,
+                parent,
+                columns,
+                inherited_indexes: vec![],
+                inherited_constraints: vec![],
+                ancestors: vec![],
+                referenced: false,
+            },
         ]
     }
 
@@ -6012,6 +6067,7 @@ mod tests {
             inherited_indexes: vec![],
             inherited_constraints: vec![],
             ancestors: vec![],
+            referenced: false,
         };
         let attach =
             Change::AttachPartition { table: c.clone(), partition_of: of.clone(), columns: [columns.clone(), vec!["w".into()]].concat() };
@@ -6077,6 +6133,7 @@ mod tests {
             inherited_indexes: vec![],
             inherited_constraints: vec![],
             ancestors: vec![],
+            referenced: false,
         };
         let drop_parent_column =
             Change::DropColumn { table: p.clone(), column: "id".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };

@@ -760,6 +760,7 @@ mod tests {
                 inherited_indexes: vec![],
                 inherited_constraints: vec![],
                 ancestors: vec![],
+                referenced: false,
             },
             Change::AddConstraint { table: QualName::new("public", "o"), constraint: fkey },
             Change::SetComment { target: CommentTarget::Table(accounts), comment: Some("x".into()) },

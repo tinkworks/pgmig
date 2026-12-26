@@ -192,6 +192,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - While partitions of a table are replaced or get new bounds, rows declared on a table further up, SQL functions whose
   string body names a new partition, and new materialized views wait until the partitions are in place (#252).
   JSON: `detach_partition` has `ancestors`.
+- A dropped or re-bound partition that a foreign key still references is detached after the declared rows that are
+  updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
 - An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
   another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
   plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:

@@ -155,13 +155,15 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
     if o == n {
         return;
     }
+    let ancestors = ancestor_names(a, name);
     out.changes.push(Change::DetachPartition {
         table: name.clone(),
         parent: o.parent.clone(),
         columns: column_names(a, name),
         inherited_indexes: Vec::new(),
         inherited_constraints: Vec::new(),
-        ancestors: ancestor_names(a, name).into_iter().collect(),
+        referenced: stays_referenced(a, b, &ancestors),
+        ancestors: ancestors.into_iter().collect(),
     });
     out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
     if let Some(t) = out.a.tables.get_mut(name) {
@@ -186,6 +188,7 @@ fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &
             columns: column_names(a, &old.name),
             inherited_indexes: Vec::new(),
             inherited_constraints: Vec::new(),
+            referenced: stays_referenced(a, b, &ancestors),
             ancestors: ancestors.into_iter().collect(),
         });
     }
@@ -216,6 +219,12 @@ pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> 
 /// Whether a foreign key of `table` references one of `tables`.
 fn references_any(table: &Table, tables: &BTreeSet<QualName>) -> bool {
     table.constraints.iter().filter_map(|c| c.references.as_ref()).any(|r| tables.contains(&r.table))
+}
+
+/// Whether a table references one of `tables` by a foreign key in `a` and still does in `b`: its rows can then
+/// need a partition of theirs when that is detached.
+fn stays_referenced(a: &Model, b: &Model, tables: &BTreeSet<QualName>) -> bool {
+    a.tables.values().any(|t| references_any(t, tables) && b.tables.get(&t.name).is_some_and(|t| references_any(t, tables)))
 }
 
 /// A partition of `a` that is a standalone table in `b`: `DETACH PARTITION`, then the table as it
@@ -265,6 +274,7 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
         inherited_indexes: names(indexes.iter().map(|i| &i.name).collect()),
         inherited_constraints: names(keys.iter().chain(checks.iter().copied()).map(|c| &c.name).collect()),
         ancestors: ancestors.iter().map(|t| t.name.clone()).collect(),
+        referenced: stays_referenced(a, b, &ancestor_names(a, name)),
     });
     let target = b.tables.get(name);
     // Not to a name the detached table has, nor one a copy had (a copy's index and constraint
