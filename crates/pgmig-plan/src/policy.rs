@@ -27,6 +27,8 @@
 //!   the table either way. So is the `drop_constraint` or `drop_index` of what calls a dropped function;
 //! - a `drop_default` or `drop_domain_default` that only makes way for a function dropped and created again is skipped
 //!   when the default is not set again;
+//! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
+//!   again is skipped when the one that sets it to the index again is: the table keeps its replica identity;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -99,7 +101,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
-use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
+use pgmig_model::{ConstraintKind, QualName, ReplicaIdentity, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
@@ -395,6 +397,11 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         }
         // A domain's default not set again after its function is made again: it stays.
         Change::SetDomainDefault { name, .. } if matches!(c, Change::DropDomainDefault { name: n, functions } if n == name && !functions.is_empty()) =>
+        {
+            return true;
+        }
+        // A replica identity not set to its index again: it is not reset before the index goes.
+        Change::AlterReplicaIdentity { table, from: ReplicaIdentity::Default, to: again @ ReplicaIdentity::Index(_) } if matches!(c, Change::AlterReplicaIdentity { table: t, from, to: ReplicaIdentity::Default } if t == table && from == again) =>
         {
             return true;
         }

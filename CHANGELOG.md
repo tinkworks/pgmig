@@ -194,6 +194,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
   function is now created after the function. The model has the functions that checks, indexes and domain
   defaults call (`functions`, `default_functions`).
+- With `create_index` or `drop_index` skipped, a table whose replica identity index changed had its replica identity reset
+  and not set again. It is now left alone.
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its

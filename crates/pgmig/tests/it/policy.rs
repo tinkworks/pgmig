@@ -551,9 +551,10 @@ fn what_calls_a_recreated_function_is_kept_or_dropped_with_it() {
     let schema = |result: &str| {
         format!(
             "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
-             CREATE TABLE t (n int CONSTRAINT t_check CHECK (f(n) > 0), m int DEFAULT f(1), g int GENERATED ALWAYS AS (f(n)) STORED); \
+             CREATE TABLE t (n int CONSTRAINT t_check CHECK (f(n) > 0), m int DEFAULT f(1), g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); \
              CREATE INDEX t_f ON t (f(n)); \
-             CREATE INDEX t_g ON t (g);"
+             CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g;"
         )
     };
     for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
@@ -577,6 +578,42 @@ fn what_calls_a_recreated_function_is_kept_or_dropped_with_it() {
         let sql = out.plan.to_sql();
         assert!(!sql.contains("FUNCTION"), "{kind} skipped:\n{sql}");
         pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{kind} skipped: {e}\n{sql}"));
+        let identity = db.connect().query("SELECT relreplident::text FROM pg_class WHERE oid = 'public.t'::regclass").expect("query");
+        assert_eq!(identity, [[Some("i".to_owned())]], "{kind} skipped:\n{sql}");
+    }
+}
+
+/// A replica identity is reset for its changed index only if it is set again.
+#[test]
+fn a_kept_index_keeps_the_replica_identity() {
+    let schema = |columns: &str| {
+        format!(
+            "CREATE TABLE t (a int NOT NULL, b int NOT NULL); \
+             CREATE UNIQUE INDEX t_i ON t ({columns}); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_i;"
+        )
+    };
+    for kind in [ChangeKind::DropIndex, ChangeKind::CreateIndex, ChangeKind::AlterReplicaIdentity] {
+        let out = diff(&schema("a"), &schema("a, b"), &[kind]);
+        let sql = out.plan.to_sql();
+        assert!(!sql.contains("REPLICA IDENTITY"), "{kind} skipped:\n{sql}");
+    }
+}
+
+/// A check that goes for its function and comes back does not hide the rename of a key.
+#[test]
+fn a_key_is_renamed_beside_a_check_that_calls_a_recreated_function() {
+    let schema = |result: &str, key: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int CONSTRAINT {key} PRIMARY KEY, n int CONSTRAINT t_check CHECK (f(n) > 0));"
+        )
+    };
+    for skip in [&[][..], &[ChangeKind::DropFunction]] {
+        let sql = diff(&schema("int", "old_pk"), &schema("bigint", "new_pk"), skip).plan.to_sql();
+        assert!(sql.contains("RENAME CONSTRAINT old_pk TO new_pk"), "{skip:?} skipped:\n{sql}");
+        assert!(!sql.contains("PRIMARY KEY"), "{skip:?} skipped:\n{sql}");
+        assert_eq!(sql.contains("ADD CONSTRAINT t_check"), skip.is_empty(), "{skip:?} skipped:\n{sql}");
     }
 }
 

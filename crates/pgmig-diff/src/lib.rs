@@ -73,7 +73,7 @@
 //!   altered in place ([`Change::AlterConstraint`]);
 //! - when a table loses exactly one constraint and gains exactly one, of the same kind and with the
 //!   same definition, the constraint is renamed ([`Change::RenameConstraint`]). Any other mix of
-//!   names is a drop and an add;
+//!   names is a drop and an add. One that only goes and comes back for a function it calls does not count;
 //! - a foreign key that stays the same but references a primary key, unique or exclusion
 //!   constraint that is dropped (or dropped and added again) is dropped first and added again
 //!   after: Postgres refuses to drop a constraint a foreign key uses;
@@ -1364,6 +1364,7 @@ pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
 /// The changes between two models whose partitions have been prepared ([`partitions::prepare`]).
 /// `callers` are changes made to `a` already ([`Dropped::take_from`]), and returned with the others.
 fn diff_models(a: &Model, b: &Model, callers: Vec<Change>) -> Vec<Change> {
+    let taken = taken_constraints(&callers);
     let mut changes = Vec::new();
 
     // Extensions first: modeled objects may use what they provide (see the module doc).
@@ -1398,7 +1399,7 @@ fn diff_models(a: &Model, b: &Model, callers: Vec<Change>) -> Vec<Change> {
         let old = a.enums.get(name);
         match old {
             None => changes.push(Change::CreateEnum(e.clone())),
-            Some(old) => diff_enum_values(a, b, old, e, &mut changes),
+            Some(old) => diff_enum_values(a, b, old, e, &taken, &mut changes),
         }
         set_comment(CommentTarget::Type(name.clone()), old.and_then(|o| o.comment.as_ref()), e.comment.as_ref(), &mut changes);
     }
@@ -1494,7 +1495,7 @@ fn diff_models(a: &Model, b: &Model, callers: Vec<Change>) -> Vec<Change> {
     diff_materialized_views(a, b, &recreated.views, &mut changes);
     diff_routines(a, b, &recreated, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
-    diff_constraints(a, b, &mut changes);
+    diff_constraints(a, b, &taken, &mut changes);
     changes
 }
 
@@ -1835,7 +1836,18 @@ enum Step<'a> {
     Add(&'a Constraint),
 }
 
-fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
+/// The constraints `(table, name)` that `callers` ([`Dropped::take_from`]) drop.
+fn taken_constraints(callers: &[Change]) -> BTreeSet<(QualName, String)> {
+    let taken = callers.iter().filter_map(|c| match c {
+        Change::DropConstraint { table, constraint } => Some((table.clone(), constraint.name.clone())),
+        _ => None,
+    });
+    taken.collect()
+}
+
+/// `taken` are constraints taken out of `a` ([`taken_constraints`]): one `b` has is added again, and is not
+/// what another one is renamed to.
+fn constraint_steps<'a>(a: &'a Table, b: &'a Table, taken: &BTreeSet<(QualName, String)>) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
     let mut added = Vec::new();
     for c in &b.constraints {
@@ -1853,8 +1865,13 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
         }
     }
     let gone: Vec<&Constraint> = a.constraints.iter().filter(|o| b.constraint(&o.name).is_none()).collect();
-    match (&gone[..], &added[..]) {
-        ([o], [c]) if o.kind == c.kind && o.definition == c.definition => steps.push(Step::Rename(o, c)),
+    let (again, new): (Vec<&Constraint>, Vec<&Constraint>) =
+        added.iter().copied().partition(|c| taken.contains(&(b.name.clone(), c.name.clone())));
+    match (&gone[..], &new[..]) {
+        ([o], [c]) if o.kind == c.kind && o.definition == c.definition => {
+            steps.push(Step::Rename(o, c));
+            steps.extend(again.into_iter().map(Step::Add));
+        }
         _ => {
             steps.extend(gone.into_iter().map(Step::Drop));
             steps.extend(added.into_iter().map(Step::Add));
@@ -1870,9 +1887,9 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
 /// [`diff_constraints`]). Shared with the enum recreation's enumeration, which may carry only
 /// the constraints this leaves standing (keep, alter, rename): carrying a replaced one too
 /// would drop it twice.
-fn promoted_steps<'a>(a: &'a Model, b: &'a Model) -> Vec<(&'a QualName, Vec<Step<'a>>)> {
+fn promoted_steps<'a>(a: &'a Model, b: &'a Model, taken: &BTreeSet<(QualName, String)>) -> Vec<(&'a QualName, Vec<Step<'a>>)> {
     let kept: Vec<(&Table, &Table)> = b.tables.values().filter_map(|t| Some((a.tables.get(&t.name)?, t))).collect();
-    let raw: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new))).collect();
+    let raw: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new, taken))).collect();
     // Constraints and indexes of `a` that stop existing under their name: a foreign key using one
     // must go too.
     let mut removed = removed_indexes(a, b);
@@ -1913,9 +1930,9 @@ fn promoted_steps<'a>(a: &'a Model, b: &'a Model) -> Vec<(&'a QualName, Vec<Step
         .collect()
 }
 
-fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+fn diff_constraints(a: &Model, b: &Model, taken: &BTreeSet<(QualName, String)>, changes: &mut Vec<Change>) {
     let target = |t: &QualName, c: &Constraint| CommentTarget::Constraint { table: t.clone(), name: c.name.clone() };
-    let steps = promoted_steps(a, b);
+    let steps = promoted_steps(a, b, taken);
 
     for (name, table) in &b.tables {
         if a.tables.contains_key(name) {
@@ -1985,7 +2002,7 @@ fn set_comment(target: CommentTarget, old: Option<&String>, new: Option<&String>
     }
 }
 
-fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, changes: &mut Vec<Change>) {
+fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, taken: &BTreeSet<(QualName, String)>, changes: &mut Vec<Change>) {
     let (old, new) = (&a.labels, &b.labels);
     if old == new {
         return;
@@ -2080,7 +2097,7 @@ fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, change
     // too would drop it twice. An index is carried only where the diff leaves it standing too:
     // the same name with the same definition (a renamed or replaced index is its own drop and
     // create, and indexes have no promotion of their own).
-    let standing: BTreeSet<(QualName, String)> = promoted_steps(a_model, b_model)
+    let standing: BTreeSet<(QualName, String)> = promoted_steps(a_model, b_model, taken)
         .iter()
         .flat_map(|(table, steps)| {
             steps.iter().filter_map(|step| match step {
