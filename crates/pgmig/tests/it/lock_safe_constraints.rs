@@ -293,6 +293,57 @@ fn a_failed_plan_leaves_no_column_not_null_without_what_fills_it() {
     }
 }
 
+/// Each write is one that both the old and the new schema accept.
+#[test]
+fn a_failed_plan_leaves_no_default_without_its_row_and_no_old_name_without_its_view() {
+    const STATUSES: &str = "CREATE TABLE statuses (name text PRIMARY KEY);";
+    let rows = |rows: &str| format!("-- pgmig:data sync public.statuses\n{STATUSES} INSERT INTO statuses VALUES {rows};");
+    let old_row = &format!("{STATUSES} INSERT INTO statuses VALUES ('a');");
+    let o = |default: &str| format!("CREATE TABLE o (id int, status text NOT NULL DEFAULT {default} REFERENCES statuses);");
+    let f = |value: &str| format!("CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT '{value}'::text $$;");
+    let count = |table: &str| {
+        format!("CREATE FUNCTION f() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM {table}); END $$;")
+    };
+    let domain = |default: &str| {
+        format!("CREATE DOMAIN d AS text DEFAULT '{default}'; CREATE TABLE o (id int, status d NOT NULL REFERENCES statuses);")
+    };
+    let write = "INSERT INTO o (id) VALUES (1)";
+    let cases = [
+        // A default, of the column or its domain, that refers to a new row.
+        (format!("{old_row} {}", o("'a'")), format!("{} {}", rows("('a'), ('b')"), o("'b'")), write),
+        (format!("{old_row} {}", domain("a")), format!("{} {}", rows("('a'), ('b')"), domain("b")), write),
+        // The old default's row goes, and the new default waits for its function or is a replaced one's.
+        (format!("{old_row} {}", o("'a'")), format!("{} {} {}", rows("('b')"), f("b"), o("f()")), write),
+        (format!("{old_row} {} {}", f("a"), o("f()")), format!("{} {} {}", rows("('b')"), f("b"), o("f()")), write),
+        // A view that keeps the old name of a table.
+        (
+            "CREATE TABLE users (id int);".to_owned(),
+            "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int); CREATE VIEW users AS SELECT id FROM accounts;"
+                .to_owned(),
+            "INSERT INTO users VALUES (1)",
+        ),
+        // A function whose body has the name of the table.
+        (
+            format!("CREATE TABLE users (id int); {} CREATE TABLE o (id int, n bigint DEFAULT f());", count("users")),
+            format!(
+                "-- pgmig:rename table public.users accounts\nCREATE TABLE accounts (id int); {} \
+                 CREATE TABLE o (id int, n bigint DEFAULT f());",
+                count("accounts")
+            ),
+            write,
+        ),
+    ];
+    for (from, to, write) in cases {
+        let db = target(&format!("{from} CREATE TABLE t (x int); INSERT INTO t VALUES (NULL);"));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(&format!("{to}\nCREATE TABLE t (x int NOT NULL);"));
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        apply(&db.conninfo, &plan).expect_err("a null in x");
+        db.connect().batch(write).unwrap_or_else(|e| panic!("{e}\n{from}\n{}", plan.to_sql()));
+    }
+}
+
 /// The plan names only the table that has the constraint before and the one that has it after, not that one
 /// is a partition of the other.
 #[test]

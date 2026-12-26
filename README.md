@@ -140,7 +140,9 @@ partition or a value removed from an enum; a unique index for a case-insensitive
 be on the partition, parent or domain instead. The same goes for a default, identity or generated expression
 and the `NOT NULL` or check of its column, so no committed state refuses an insert that leaves the column out
 when the old and the new schema both accept it: a column that becomes an identity, for example, gets a plain
-`SET NOT NULL`. pgmig matches columns by name here, also across tables, so
+`SET NOT NULL`. A changed default is held with changes to declared rows, one of which a foreign key can need for
+it, and a renamed table or column with a view, table or column that gets its old name and with replaced
+functions, whose bodies can use it. pgmig matches columns by name here, also across tables, so
 a plan can keep a plain statement that did not need it. Other objects the plan drops and creates again,
 such as a view, are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is
 applied.

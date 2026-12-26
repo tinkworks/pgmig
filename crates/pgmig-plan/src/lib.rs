@@ -131,7 +131,9 @@
 //! commit the first half, so writes would do without it (an insert without its default fails) during the
 //! scan, and for good when the scan fails. A default, identity or expression and the `NOT NULL` or check of its
 //! column are held together too, as a column that is `NOT NULL` with nothing to fill it refuses such an insert:
-//! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. Other
+//! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. So
+//! are a changed default and the declared rows, which a foreign key can look it up in, and a hinted rename and
+//! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. Other
 //! objects dropped and created again, such as a view, are not held together like this: they are missing during the scan, and after a failed one until the next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
@@ -568,12 +570,12 @@ pub fn plan_with_kinds(changes: &[Change], opts: &PlanOptions) -> Result<(Plan, 
     plan.statements.extend(renames.iter().map(|c| statement(c, opts)));
     let mut kinds: Vec<StepKind> = renames.iter().map(|c| StepKind::of(c, opts.matview_no_data)).collect();
     let renamed = plan.statements.len();
-    for step in sorted(&adds, opts, &tables)?.into_iter().flatten() {
+    for step in sorted(&adds, &renames, opts, &tables)?.into_iter().flatten() {
         plan.statements.push(step.sql);
         kinds.push(step.kind);
     }
     plan.commit_after = (plan.statements.len() > renamed && !rest.is_empty()).then(|| plan.statements.len() - 1);
-    for step in sorted(&rest, opts, &tables)?.into_iter().flatten() {
+    for step in sorted(&rest, &renames, opts, &tables)?.into_iter().flatten() {
         if step.non_transactional {
             plan.non_transactional.push(plan.statements.len());
         }
@@ -1225,8 +1227,16 @@ enum Guard<'a> {
     Partitions(&'a QualName),
     /// A constraint or unique index of a table, which can come back as its parent's when it is attached.
     Inherited(&'a QualName),
-    /// The table itself.
+    /// The table itself, or a view with its name: writes can go through either.
     Table(&'a QualName),
+    /// The declared rows a default can refer to. The changes to rows and defaults do not say which refers to
+    /// which, so any of one is held with any of the other.
+    RowsOfDefaults,
+    /// The defaults that can refer to a declared row.
+    DefaultsOfRows,
+    /// The bodies of routines, which name objects in text: a default or check that calls one fails until the
+    /// routine is replaced.
+    Routines,
 }
 
 /// What both a domain and a column can have.
@@ -1235,6 +1245,22 @@ enum Held {
     Values,
     Default,
     Optional,
+}
+
+/// Whether `change` can give a column that a write leaves out another value, which a foreign key looks up.
+fn changes_default(change: &Change) -> bool {
+    match change {
+        Change::SetDefault { .. }
+        | Change::SetDomainDefault { .. }
+        | Change::SetExpression { .. }
+        // The default of the column's domain is left.
+        | Change::DropDefault { .. }
+        // What a default calls.
+        | Change::ReplaceFunction { .. } => true,
+        // To or from a domain with a default.
+        Change::AlterColumnType { type_ref, old_type_ref, .. } => type_ref.is_some() || old_type_ref.is_some(),
+        _ => false,
+    }
 }
 
 impl<'a> Guard<'a> {
@@ -1322,8 +1348,20 @@ impl<'a> Guard<'a> {
                 std::iter::once(Guard::Partitions(parent)).chain(columns.iter().map(|c| Guard::Values(c))).collect()
             }
             Change::DropTable { table, .. } => Guard::of_table(table),
+            Change::DeleteRows { .. } | Change::UpdateRow { .. } => vec![Guard::DefaultsOfRows, Guard::RowsOfDefaults],
+            // The old name, which a view or another table can get.
+            Change::RenameTable { from, .. } => vec![Guard::Table(from), Guard::Routines],
+            Change::RenameColumn { table, from, .. } => vec![Guard::Column(table, from), Guard::Routines],
+            Change::RenameEnum { .. }
+            | Change::RenameDomain { .. }
+            | Change::RenameCompositeType { .. }
+            | Change::RenameSequence { .. }
+            | Change::RenameEnumValue { .. } => vec![Guard::Routines],
             _ => Vec::new(),
         };
+        if changes_default(change) {
+            guards.push(Guard::RowsOfDefaults);
+        }
         Guard::across_domains(&mut guards, Guard::ToDomain);
         guards
     }
@@ -1364,8 +1402,15 @@ impl<'a> Guard<'a> {
                 .chain(columns.iter().map(|c| Guard::Values(c)))
                 .collect(),
             Change::CreateTable(table) => Guard::of_table(table),
+            Change::CreateView(view) => vec![Guard::Table(&view.name)],
+            Change::CreateMaterializedView(view) => vec![Guard::Table(&view.name)],
+            Change::InsertRows { .. } | Change::UpdateRow { .. } => vec![Guard::RowsOfDefaults],
+            Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => vec![Guard::Routines],
             _ => Vec::new(),
         };
+        if changes_default(change) {
+            guards.push(Guard::DefaultsOfRows);
+        }
         Guard::across_domains(&mut guards, Guard::FromDomain);
         guards
     }
@@ -1435,14 +1480,15 @@ impl<'a> Parents<'a> {
 /// replacement. A commit there would leave the table without it during a scan, and for good when the
 /// scan fails (see the module doc). A `SET NOT NULL`, check or foreign key that comes before the new default
 /// of its column is held too: added `NOT VALID`, it already refuses the writes that leave the column out.
-fn replacing(ordered: &[&Change]) -> Vec<bool> {
+/// `renames` are the changes that run before `ordered`, which take away the old names.
+fn replacing(renames: &[&Change], ordered: &[&Change]) -> Vec<bool> {
     let parents = Parents::new(ordered);
     let mut last_add = BTreeMap::new();
     for (i, c) in ordered.iter().enumerate() {
         last_add.extend(Parents::routed(&parents.after, Guard::added(c)).into_iter().map(|guard| (guard, i)));
     }
     // Where the last replacement of what was dropped so far is added.
-    let mut until = 0;
+    let mut until = renames.iter().flat_map(|c| Guard::dropped(c)).filter_map(|guard| last_add.get(&guard).copied()).max().unwrap_or(0);
     let mut out = Vec::with_capacity(ordered.len());
     for (i, c) in ordered.iter().enumerate() {
         let between = i < until;
@@ -1454,7 +1500,8 @@ fn replacing(ordered: &[&Change]) -> Vec<bool> {
     out
 }
 
-fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
+/// The steps of `changes` in the order they run, after `renames`.
+fn sorted(changes: &[&Change], renames: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
     let mut nodes: Vec<Node> = changes
         .iter()
         .map(|c| {
@@ -1468,7 +1515,7 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
             Ok(order) => {
                 let ordered: Vec<&Change> = order.into_iter().map(|i| changes[i]).collect();
                 let plain = PlanOptions { not_valid_constraints: false, set_not_null_via_check: false, ..opts.clone() };
-                let replacing = replacing(&ordered);
+                let replacing = replacing(renames, &ordered);
                 return Ok(ordered.iter().zip(replacing).map(|(c, r)| steps(c, if r { &plain } else { opts }, tables)).collect());
             }
             Err(graph::Cycle(steps)) => {
@@ -5838,8 +5885,8 @@ mod tests {
         assert_eq!(validates(&[alter_type("text"), set_not_null(), create("y")]), 0);
         assert_eq!(validates(&[alter_type("text"), set_not_null(), create("z")]), 1);
         let drop_index = |column: &str| Change::DropIndex { table: q("u"), index: unique_index(column) };
-        assert_eq!(replacing(&[&drop_index("y"), &set_not_null(), &alter_type("citext")]), [false, true, false]);
-        assert_eq!(replacing(&[&drop_index("z"), &set_not_null(), &alter_type("citext")]), [false, false, false]);
+        assert_eq!(replacing(&[], &[&drop_index("y"), &set_not_null(), &alter_type("citext")]), [false, true, false]);
+        assert_eq!(replacing(&[], &[&drop_index("z"), &set_not_null(), &alter_type("citext")]), [false, false, false]);
         // A check replaced by an enum without the value, which waits for a view that goes, and the reverse.
         let recreate = |column: &str, preserve_default: bool| Change::RecreateEnum {
             name: q("mood"),
@@ -5856,7 +5903,7 @@ mod tests {
             indexes: vec![],
             comment: None,
         };
-        let order = |changes: &[Change]| replacing(&changes.iter().collect::<Vec<_>>());
+        let order = |changes: &[Change]| replacing(&[], &changes.iter().collect::<Vec<_>>());
         assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("y", true)]), [false, true, false]);
         assert_eq!(order(&[drop("u", over(&["y"])), set_not_null(), recreate("z", true)]), [false, false, false]);
         assert_eq!(order(&[recreate("y", true), set_not_null(), add_constraint("u", over(&["y"]))]), [false, true, false]);
@@ -5961,6 +6008,61 @@ mod tests {
         let through_default =
             [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];
         assert_eq!(validates(&through_default), 0);
+        // A new default and the declared row it can refer to, and a row that goes before the default that did.
+        let row = || vec![vec![Some("a".to_owned())]];
+        let insert = || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false };
+        let delete = || Change::DeleteRows { table: q("r"), columns: vec!["name".into()], keys: row() };
+        let to_domain = Change::AlterColumnType {
+            table: q("u"),
+            column: "y".into(),
+            type_name: "public.d".into(),
+            type_ref: Some(q("d")),
+            old_type_ref: None,
+            using: None,
+            collation: None,
+        };
+        let new_domain_default = || Change::SetDomainDefault { name: q("d"), default: "1".into() };
+        assert_eq!(validates(&[default_of("y"), set_not_null(), insert()]), 0);
+        assert_eq!(validates(&[new_domain_default(), set_not_null(), insert()]), 0);
+        assert_eq!(order(&[to_domain, set_not_null(), insert()]), [false, true, false]);
+        assert_eq!(order(&[alter_type("text"), set_not_null(), insert()]), [false, false, false]);
+        assert_eq!(order(&[delete(), set_not_null(), default_of("y")]), [false, true, false]);
+        assert_eq!(order(&[default_of("y"), set_not_null(), delete()]), [false, false, false]);
+        assert_eq!(validates(&[set_not_null(), insert()]), 1);
+        // A renamed table and the view that gets its old name, and a routine that names it.
+        let rename = |from: &str| Change::RenameTable { from: q(from), to: "accounts".into() };
+        assert_eq!(validates(&[rename("users"), set_not_null(), Change::CreateView(view_change("users", " SELECT 1 AS id;", &[]))]), 0);
+        assert_eq!(validates(&[rename("other"), set_not_null(), Change::CreateView(view_change("users", " SELECT 1 AS id;", &[]))]), 1);
+        assert_eq!(validates(&[rename("users"), set_not_null()]), 1);
+        let function = || Routine {
+            name: q("f"),
+            args: vec![],
+            result: Some("integer".into()),
+            result_ref: None,
+            language: "sql".into(),
+            volatility: pgmig_model::Volatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel_safety: pgmig_model::ParallelSafety::Unsafe,
+            cost: "100".into(),
+            rows: "0".into(),
+            config: vec![],
+            body: "SELECT 1".into(),
+            sql_body: false,
+            comment: None,
+            dependencies: vec![],
+            routine_dependencies: vec![],
+        };
+        let replace = || Change::ReplaceFunction { from: function(), to: function() };
+        assert_eq!(validates(&[rename("users"), set_not_null(), replace()]), 0);
+        assert_eq!(validates(&[set_not_null(), replace()]), 1);
+        // A renamed column and the one that gets its old name.
+        let rename_column = Change::RenameColumn { table: q("u"), from: "y".into(), to: "z".into() };
+        let add_column = |column: &str| Change::AddColumn { table: q("u"), column: col(column, None) };
+        let after = |changes: &[Change]| replacing(&[&rename_column], &changes.iter().collect::<Vec<_>>());
+        assert_eq!(after(&[set_not_null(), add_column("y")]), [true, false]);
+        assert_eq!(after(&[set_not_null(), add_column("w")]), [false, false]);
         // A replaced check is dropped and added in one transaction, then validated.
         let replaced = [drop("t", check_constraint()), add_constraint("t", check_constraint())];
         let planned = plan_with(&replaced, &lock_safe()).expect("plan");
