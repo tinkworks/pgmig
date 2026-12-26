@@ -861,6 +861,7 @@ mod tests {
                 using: Some("c::integer".into()),
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::SetDefault {
                 table: t.clone(),
@@ -1187,6 +1188,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: None,
+                no_cast_from: None,
             },
             Change::DropView(v.clone()),
             Change::CreateView(v),

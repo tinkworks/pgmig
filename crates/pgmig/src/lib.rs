@@ -75,8 +75,8 @@ pub use pgmig_conn::postgres;
 #[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
-    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    Cast, CastFrom, Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind,
+    column_order_warnings, diff, resolve, suggest,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -1689,29 +1689,45 @@ fn diff_opened(
 }
 
 /// `diff(a, b)`, with each type change that has no assignment cast converting `USING` an explicit
-/// cast (see [`pgmig_diff::add_casts`]). `conn` holds `b`'s schema, where the new types exist.
+/// cast, or refused when there is none (see [`pgmig_diff::add_casts`]). `conn` holds `b`'s schema, where the new types exist.
 pub fn diff_with_casts(a: &Model, b: &Model, conn: &mut Conn) -> Vec<Change> {
-    pgmig_diff::add_casts(diff(a, b), a, b, &mut |from, to| assignment_castable(conn, from, to))
+    pgmig_diff::add_casts(diff(a, b), a, b, &mut |from, to| cast_between(conn, from, to))
 }
 
-/// Whether Postgres converts a column of type `from` to `to` without `USING`: asked of the server
-/// by making that change to an empty temporary table in a transaction that is rolled back. The
-/// server applies its own rules (assignment casts in `pg_cast`, binary coercion, I/O conversion to
-/// string types, arrays and domains), so pgmig keeps no table of them.
+/// How Postgres converts a column of type `from` to `to`: asked of the server with an empty
+/// temporary table in a transaction that is rolled back. The server applies its own rules (casts in
+/// `pg_cast`, binary coercion, I/O conversion to string types, arrays and domains), so pgmig keeps no
+/// table of them. A temporary enum or composite type stands in for one `conn` does not have.
 ///
-/// A failing `ALTER` answers `false`, and so does an old type `conn` does not have (42704: a column
-/// whose type is dropped), where only an explicit cast can work. When the probe cannot start for
-/// any other reason (no `TEMP` privilege, a read-only transaction), the answer is `true`: the plan
-/// then has no `USING`, and an impossible change fails loudly when applied instead of an explicit
-/// cast silently truncating values (`varchar(40)` to `varchar(10)`).
-pub fn assignment_castable(conn: &mut Conn, from: &str, to: &str) -> bool {
-    let ok = match conn.batch(&format!("BEGIN; CREATE TEMPORARY TABLE pgmig_cast_probe (c {from})")) {
-        Ok(()) => conn.batch(&format!("ALTER TABLE pg_temp.pgmig_cast_probe ALTER COLUMN c TYPE {to}")).is_ok(),
-        Err(e) => e.code.as_deref() != Some("42704"),
+/// Only the server saying that there is no cast (42846) answers [`Cast::None`]. An old type `conn`
+/// does not have (42704, or 3F000 when its schema is gone too) answers [`Cast::Explicit`]: a cast
+/// may exist where the plan runs. When the probe cannot start for any other reason (no `TEMP`
+/// privilege, a read-only transaction), the answer is [`Cast::Assignment`]: the plan then has no
+/// `USING`, and an impossible change fails loudly when applied instead of an explicit cast silently
+/// truncating values (`varchar(40)` to `varchar(10)`).
+pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
+    let suffix = |array: bool| if array { "[]" } else { "" };
+    let (stand_in, from) = match from {
+        CastFrom::Type(name) => ("", name.clone()),
+        CastFrom::GoneEnum { array } => {
+            ("CREATE TYPE pg_temp.pgmig_cast_from AS ENUM ();", format!("pg_temp.pgmig_cast_from{}", suffix(*array)))
+        }
+        CastFrom::GoneComposite { array } => {
+            ("CREATE TYPE pg_temp.pgmig_cast_from AS ();", format!("pg_temp.pgmig_cast_from{}", suffix(*array)))
+        }
+    };
+    let cast = match conn.batch(&format!("BEGIN; {stand_in} CREATE TEMPORARY TABLE pgmig_cast_probe (c {from}); SAVEPOINT pgmig_cast")) {
+        Ok(()) if conn.batch(&format!("ALTER TABLE pg_temp.pgmig_cast_probe ALTER COLUMN c TYPE {to}")).is_ok() => Cast::Assignment,
+        Ok(()) => match conn.batch(&format!("ROLLBACK TO SAVEPOINT pgmig_cast; SELECT c::{to} FROM pg_temp.pgmig_cast_probe")) {
+            Err(e) if e.code.as_deref() == Some("42846") => Cast::None,
+            _ => Cast::Explicit,
+        },
+        Err(e) if matches!(e.code.as_deref(), Some("42704" | "3F000")) => Cast::Explicit,
+        Err(_) => Cast::Assignment,
     };
     // Also ends the transaction a failed statement left open.
     let _ = conn.batch("ROLLBACK");
-    ok
+    cast
 }
 
 /// `schema inspect`: SQL that recreates the objects `opts` manages in a new database.

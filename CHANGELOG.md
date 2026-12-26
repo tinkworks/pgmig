@@ -174,6 +174,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A column type change between types Postgres has no cast for no longer plans a statement that fails when applied
+  (#250). Values of an enum convert to another enum through `text` (`USING c::text::public.e2`), as when the type
+  moves to another schema, and so do those of a composite type to one with the same attributes. Any other such
+  change (`bigint` to `timestamptz`) is refused when planning, with the column and both types. Library:
+  `cast_between` replaces `assignment_castable`, `add_casts` takes a `Cast` for a `CastFrom`, and
+  `AlterColumnType` has a new `no_cast_from` field.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now

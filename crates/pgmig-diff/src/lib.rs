@@ -230,6 +230,10 @@
 //! a column's values to the new type on its own (an assignment cast, as `integer` to `bigint`) or
 //! needs `USING` (as `text` to `integer`). [`Change::AlterColumnType`] comes out of [`diff`] with
 //! no `using`; [`add_casts`] takes the answer from the caller, who asks a server, and fills it in.
+//! Where Postgres has no cast at all, values of one enum convert to another through `text`, and so do
+//! those of a composite type to one with the same attributes (as when a type moves to another
+//! schema); any other such change carries [`Change::AlterColumnType`]'s `no_cast_from`, and the
+//! planner refuses it.
 //! A type change that needs `USING` also drops the column's old default first and sets the new
 //! one after (Postgres would have to convert the default too, and refuses when it cannot).
 //!
@@ -470,7 +474,9 @@ pub enum Change {
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
     /// `collation` is the column's new `COLLATE` when it has one different from its type's
     /// default; a change only to the collation is emitted with the same type name. Absent from
-    /// older JSON, and left out of it when `None`.
+    /// older JSON, and left out of it when `None`. `no_cast_from` is the column's old type when
+    /// nothing converts it to the new one (see [`add_casts`]); the planner reports it as an error.
+    /// It is left out of JSON when `None`.
     AlterColumnType {
         table: QualName,
         column: String,
@@ -480,6 +486,8 @@ pub enum Change {
         using: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collation: Option<QualName>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_cast_from: Option<String>,
     },
     /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
     /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
@@ -1123,15 +1131,40 @@ impl Change {
     }
 }
 
+/// How Postgres converts a column of one type to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cast {
+    /// On its own: `ALTER COLUMN ... TYPE` needs no `USING`.
+    Assignment,
+    /// With an explicit cast in `USING`.
+    Explicit,
+    /// It has no cast between the two.
+    None,
+}
+
+/// The type a column changes from, for a caller of [`add_casts`] to ask a server that holds the
+/// desired state about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastFrom {
+    /// A type by its printed name.
+    Type(String),
+    /// An enum the desired state does not have (or an array of it): any enum has the same casts.
+    GoneEnum { array: bool },
+    /// The same for a composite type.
+    GoneComposite { array: bool },
+}
+
 /// Fills in `using` on the [`Change::AlterColumnType`]s of `diff(a, b)` whose old type has no
-/// assignment cast to the new one. `assignable(from, to)` answers that for two printed type names
-/// (`from` is `a`'s, `to` is `b`'s); the caller asks a server, and answers `false` when it cannot
-/// tell, since `USING` is valid for any change an explicit cast can make.
+/// assignment cast to the new one. `cast(from, to)` answers that, `to` being a type name `b` prints;
+/// the caller asks a server, and answers [`Cast::Explicit`] when it cannot tell, since `USING` is
+/// valid for any change an explicit cast can make.
 ///
-/// Such a change converts with `USING column::type`, and the column's default is dropped before
-/// it and set after (adding the [`Change::DropDefault`] and [`Change::SetDefault`] the diff left
-/// out because the default did not change).
-pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Change> {
+/// Such a change converts with `USING column::type`, or `USING column::text::type` where there is
+/// no cast but the text of a value means the same in both types ([`through_text`]). The column's
+/// default is dropped before it and set after (adding the [`Change::DropDefault`] and
+/// [`Change::SetDefault`] the diff left out because the default did not change). A change that nothing
+/// converts gets `no_cast_from`, which the planner refuses.
+pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
     let b_original = b;
     // The models the diff compared (a table detached or attached as it stands alone).
     let prepared = partitions::prepare(a, b);
@@ -1139,12 +1172,21 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
     let column = |m: &Model, table: &QualName, name: &str| m.tables.get(table).and_then(|t| t.column(name)).cloned();
     let mut extra = Vec::new();
     for change in &mut changes {
-        let Change::AlterColumnType { table, column: name, type_name, using, .. } = change else { continue };
+        let Change::AlterColumnType { table, column: name, type_name, using, no_cast_from, .. } = change else { continue };
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
-        if assignable(&old.type_name, type_name) {
-            continue;
+        let (from, gone) = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
+        match cast(&from, type_name) {
+            // A default that names a type about to be dropped must go first, as with `USING`.
+            Cast::Assignment if !gone => continue,
+            Cast::Assignment | Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
+            Cast::None if through_text((a, &old.type_name, old.type_ref.as_ref()), (b, &new.type_name, new.type_ref.as_ref())) => {
+                *using = Some(format!("{}::text::{type_name}", quote_ident(name)));
+            }
+            Cast::None => {
+                *no_cast_from = Some(old.type_name);
+                continue;
+            }
         }
-        *using = Some(format!("{}::{type_name}", quote_ident(name)));
         if old.default.is_some() {
             extra.push((table.clone(), new, old.default_sequences));
         }
@@ -1180,6 +1222,58 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
         }
     }
     changes
+}
+
+/// What to ask a server holding `b` about a column of `a` of type `type_name`, and whether `b` lacks
+/// that type. A domain `b` lacks has the casts of its base type.
+fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> (CastFrom, bool) {
+    let array = type_name.ends_with("[]");
+    let named = || CastFrom::Type(type_name.to_owned());
+    let Some(name) = type_ref else { return (named(), false) };
+    if a.enums.contains_key(name) && !b.enums.contains_key(name) {
+        return (CastFrom::GoneEnum { array }, true);
+    }
+    if a.composites.contains_key(name) && !b.composites.contains_key(name) {
+        return (CastFrom::GoneComposite { array }, true);
+    }
+    match a.domains.get(name) {
+        Some(d) if !b.domains.contains_key(name) => match (array, d.base_type.ends_with("[]")) {
+            // An array of a domain over an array: no other type has its casts.
+            (true, true) => (named(), true),
+            (true, false) => (cast_from(a, b, &format!("{}[]", d.base_type), d.base_ref.as_ref()).0, true),
+            (false, _) => (cast_from(a, b, &d.base_type, d.base_ref.as_ref()).0, true),
+        },
+        _ => (named(), false),
+    }
+}
+
+/// A type as a model has it: the model, the printed name and the user-defined type it uses.
+type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
+
+/// Whether the text of a value of type `old` means the same in type `new`: both are enums (a value
+/// `new` lacks fails when applied), or composite types with the same attributes in the same order, or
+/// arrays or domains of those. The text of any other type can be read as something else (`20260102`
+/// as a date).
+fn through_text(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if let Some(d) = old_ref.and_then(|r| a.domains.get(r)) {
+        return !old_name.ends_with("[]") && through_text((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.and_then(|r| b.domains.get(r)) {
+        return !new_name.ends_with("[]") && through_text(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    let (Some(old_ref), Some(new_ref)) = (old_ref, new_ref) else { return false };
+    if old_name.ends_with("[]") != new_name.ends_with("[]") {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (a.composites.get(old_ref), b.composites.get(new_ref)) {
+        return x.attributes.len() == y.attributes.len()
+            && x.attributes.iter().zip(&y.attributes).all(|(x, y)| {
+                let same = x.type_name == y.type_name && x.type_ref.as_ref().is_none_or(|r| !a.composites.contains_key(r));
+                x.name == y.name && (same || through_text((a, &x.type_name, x.type_ref.as_ref()), (b, &y.type_name, y.type_ref.as_ref())))
+            });
+    }
+    a.enums.contains_key(old_ref) && b.enums.contains_key(new_ref)
 }
 
 /// The [`Change::SetDefault`] or [`Change::DropDefault`] of the partitions of `table` (at any
@@ -2429,6 +2523,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 old_type_ref: old.type_ref.clone(),
                 using: None,
                 collation: col.collation.clone(),
+                no_cast_from: None,
             });
         }
         if old.generated != col.generated {
@@ -2691,8 +2786,9 @@ mod tests {
         let b = model(vec![with_default("n", "integer", "1"), with_default("m", "integer", "f()"), col("k", "integer")]);
         let mut asked = Vec::new();
         let changes = add_casts(diff(&a, &b), &a, &b, &mut |from, to| {
+            let CastFrom::Type(from) = from else { panic!("{from:?}") };
             asked.push(format!("{from} -> {to}"));
-            from == "bigint"
+            if from == "bigint" { Cast::Assignment } else { Cast::Explicit }
         });
         assert_eq!(asked, ["text -> integer", "text -> integer", "bigint -> integer"]);
         let t = QualName::new("public", "t");
@@ -2705,6 +2801,7 @@ mod tests {
             using: using.map(Into::into),
 
             collation: None,
+            no_cast_from: None,
         };
         let set = |column: &str, default: &str| Change::SetDefault {
             table: t.clone(),
@@ -2769,6 +2866,7 @@ mod tests {
                     using: None,
 
                     collation: None,
+                    no_cast_from: None,
                 },
                 Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
@@ -3629,6 +3727,7 @@ mod tests {
             using: None,
 
             collation: None,
+            no_cast_from: None,
         };
         let fk_changes =
             [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
@@ -3887,6 +3986,7 @@ mod tests {
                 using: Some("id::bigint".into()),
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
             Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
@@ -5015,6 +5115,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                no_cast_from: None,
             }]
         );
         // Changing type and collation together is one ALTER COLUMN TYPE.

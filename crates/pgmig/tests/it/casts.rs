@@ -1,28 +1,132 @@
-//! `assignment_castable`: the server says which type changes need `USING`.
+//! `cast_between`: the server says which type changes need `USING`, and which nothing converts.
 
-use crate::support::shadow;
+use pgmig::Cast::{self, Assignment, Explicit};
+use pgmig::{CastFrom, Error, Options, PlanOptions, Source, diff_with_casts, inspect, plan_with, schema_diff};
+
+use crate::support::{TestDb, postgres_dsn, shadow};
 
 #[test]
-fn the_server_says_which_type_changes_need_using() {
+fn the_server_says_how_a_type_change_converts() {
     let (mut sh, _db) = shadow();
-    sh.load("CREATE TYPE mood AS ENUM ('a'); CREATE DOMAIN d AS integer;").expect("load");
+    sh.load(
+        "CREATE TYPE mood AS ENUM ('a'); CREATE TYPE other AS ENUM ('a'); CREATE DOMAIN d AS integer; CREATE DOMAIN word AS text;
+         CREATE TYPE pair AS (a integer);",
+    )
+    .expect("load");
+    let named = |name: &str| CastFrom::Type(name.to_owned());
+    let (gone_enum, gone_enums) = (CastFrom::GoneEnum { array: false }, CastFrom::GoneEnum { array: true });
+    let gone_composite = CastFrom::GoneComposite { array: false };
     let cases = [
-        ("integer", "bigint", true),
-        ("bigint", "integer", true),
-        ("character varying(40)", "character varying(10)", true),
-        ("public.mood", "text", true),
-        ("integer[]", "bigint[]", true),
-        ("public.d", "bigint", true),
-        ("text", "integer", false),
-        ("text", "public.mood", false),
-        ("text[]", "integer[]", false),
-        ("integer", "boolean", false),
-        // A type the server does not have: answered with USING.
-        ("public.gone", "integer", false),
+        (named("integer"), "bigint", Assignment),
+        (named("bigint"), "integer", Assignment),
+        (named("character varying(40)"), "character varying(10)", Assignment),
+        (named("public.mood"), "text", Assignment),
+        (named("integer[]"), "bigint[]", Assignment),
+        (named("public.d"), "bigint", Assignment),
+        (named("text"), "integer", Explicit),
+        (named("text"), "public.mood", Explicit),
+        (named("text[]"), "integer[]", Explicit),
+        (named("integer"), "boolean", Explicit),
+        (named("bigint"), "timestamp with time zone", Cast::None),
+        (named("smallint"), "boolean", Cast::None),
+        (named("boolean"), "bigint", Cast::None),
+        (named("integer"), "date", Cast::None),
+        (named("date"), "integer", Cast::None),
+        (named("numeric(10,2)"), "timestamp with time zone", Cast::None),
+        (named("integer"), "public.mood", Cast::None),
+        (named("boolean"), "public.pair", Cast::None),
+        (named("public.other"), "public.mood", Cast::None),
+        (named("public.other[]"), "public.mood[]", Cast::None),
+        // A type the server does not have, or whose schema it does not have: there may be a cast.
+        (named("public.gone"), "integer", Explicit),
+        (named("gone.gone"), "integer", Explicit),
+        // Unless what it was is known.
+        (gone_enum.clone(), "text", Assignment),
+        (gone_enum.clone(), "public.word", Assignment),
+        (gone_enum.clone(), "integer", Cast::None),
+        (gone_enum, "public.mood", Cast::None),
+        (gone_enums, "public.mood[]", Cast::None),
+        (gone_composite.clone(), "text", Assignment),
+        (gone_composite, "public.pair", Cast::None),
     ];
-    for (from, to, expected) in cases {
-        assert_eq!(pgmig::assignment_castable(sh.conn(), from, to), expected, "{from} -> {to}");
+    let wrong: Vec<String> = cases
+        .iter()
+        .map(|(from, to, expected)| (from, to, expected, pgmig::cast_between(sh.conn(), from, to)))
+        .filter(|(_, _, expected, got)| *expected != got)
+        .map(|(from, to, expected, got)| format!("{from:?} -> {to}: expected {expected:?}, got {got:?}"))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for (catalog, name) in [("pg_class", "relname"), ("pg_type", "typname")] {
+        let left = sh.conn().query(&format!("SELECT count(*) FROM {catalog} WHERE {name} LIKE 'pgmig_cast%'")).expect("query");
+        assert_eq!(left, [[Some("0".to_owned())]], "the probe is rolled back: {catalog}");
     }
-    let left = sh.conn().query("SELECT count(*) FROM pg_class WHERE relname = 'pgmig_cast_probe'").expect("query");
-    assert_eq!(left, [[Some("0".to_owned())]], "the probe table is rolled back");
+}
+
+/// The plan from `from` to `to`, or the reasons it is refused for.
+fn plan(from: &str, to: &str) -> Result<String, Vec<String>> {
+    let target = TestDb::new();
+    let mut conn = target.connect();
+    conn.batch(from).expect("load from");
+    let a = inspect(&mut conn).expect("inspect from");
+    let (mut sh, _db) = shadow();
+    sh.load(to).expect("load to");
+    let b = inspect(sh.conn()).expect("inspect to");
+    match plan_with(&diff_with_casts(&a, &b, sh.conn()), &PlanOptions::default()) {
+        Ok(plan) => Ok(plan.to_sql()),
+        Err(pgmig_plan::Error::Unsupported(reasons)) => Err(reasons),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn a_type_change_nothing_converts_is_refused_when_planning() {
+    let types = "CREATE TYPE mood AS ENUM ('a'); CREATE TYPE pair AS (a integer, b text); CREATE TYPE flipped AS (b text, a integer);";
+    for (from, to) in [
+        ("bigint", "timestamp with time zone"),
+        ("integer", "date"),
+        ("integer", "public.mood"),
+        ("public.mood", "integer"),
+        ("boolean", "public.pair"),
+        // Their text converts, to the wrong attributes.
+        ("public.pair", "public.flipped"),
+        ("public.mood", "public.mood[]"),
+    ] {
+        let table = |ty: &str| format!("{types} CREATE TABLE t (c {ty});");
+        let reasons = plan(&table(from), &table(to)).expect_err(&format!("{from} -> {to} is refused"));
+        let [reason] = reasons.as_slice() else { panic!("{reasons:?}") };
+        assert!(
+            reason.starts_with(&format!("column public.t.c: the type cannot change from {from} to {to}: Postgres has no cast")),
+            "{reason}"
+        );
+    }
+    // The old type goes too, so the server that holds the desired state does not know it.
+    let from =
+        "CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('a'); CREATE DOMAIN app.feeling AS app.mood; CREATE TABLE t (c app.feeling);";
+    let reasons = plan(from, "CREATE TABLE t (c integer);").expect_err("app.feeling -> integer is refused");
+    assert!(reasons[0].contains("cannot change from app.feeling to integer"), "{reasons:?}");
+}
+
+#[test]
+fn schema_diff_reports_the_refusal() {
+    if postgres_dsn().is_some() {
+        return; // `schema_diff` opens its own shadow; the plan is the same as above.
+    }
+    let dir = std::env::temp_dir().join(format!("pgmig-casts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let file = |name: &str, sql: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, sql).expect("write");
+        path
+    };
+    let from = file("from.sql", "CREATE TABLE public.t5 (c2 bigint);");
+    let to = file("to.sql", "CREATE TABLE public.t5 (c2 timestamptz);");
+    let result = schema_diff(
+        &Source::parse(&from.to_string_lossy()),
+        &Source::parse(&to.to_string_lossy()),
+        &pgmig::ShadowSpec::Pgmem,
+        &Options::default(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let Err(Error::Plan(pgmig_plan::Error::Unsupported(reasons))) = result else { panic!("not refused") };
+    assert!(reasons[0].starts_with("column public.t5.c2: the type cannot change from bigint to timestamp with time zone"), "{reasons:?}");
 }

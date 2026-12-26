@@ -24,7 +24,9 @@ use pgmig_diff::{Change, ColumnOrderWarning, Rename, Suggestion, column_order_wa
 use pgmig_model::Model;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Loaded, Options, Result, ShadowSpec, assignment_castable, diff, files, inspect, plan, source::Prepared, verify};
+use crate::{
+    Cast, CastFrom, Error, Loaded, Options, Result, ShadowSpec, cast_between, diff, files, inspect, plan, source::Prepared, verify,
+};
 
 /// A rename hint in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,17 +139,17 @@ pub(crate) fn diff_hinted(current: &Model, a: Model, b: &Model, loaded: Loaded, 
     let same = crate::same_views::same_views_in(read_from, from, desired.full, b, desired.shadow)?;
     let b = &same.to;
     let mut reopen_failed = None;
-    let mut probe = |from: &str, to: &str| {
+    let mut probe = |from: &CastFrom, to: &str| {
         if loaded.is_none() {
             match desired.source.open(desired.shadow) {
                 Ok((_, l)) => loaded = Some(l),
                 Err(e) => {
                     reopen_failed = Some(e);
-                    return false;
+                    return Cast::Explicit;
                 }
             }
         }
-        assignment_castable(loaded.as_mut().expect("opened above").conn(), from, to)
+        cast_between(loaded.as_mut().expect("opened above").conn(), from, to)
     };
     let diffed = pgmig_diff::add_casts(diff(&a, b), &a, b, &mut probe);
     if let Some(e) = reopen_failed {
