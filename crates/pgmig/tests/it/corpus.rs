@@ -23,7 +23,8 @@
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
 //! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
 //! and `matview_no_data` (booleans, default false). `min_version = 17` is for a plan that needs a statement
-//! of Postgres 17: on an older server the planner must refuse the case and name that version.
+//! of Postgres 17: on an older server the planner must refuse the case and name that version, unless the server
+//! already refuses `from.sql` as a feature it does not have (SQLSTATE 0A000).
 //!
 //! On pgmem, the failing cases must be exactly those in `corpus/pgmem_known_failures.txt`; on Postgres,
 //! every case must pass.
@@ -110,9 +111,18 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
 fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<(), String> {
     let target = TestDb::new();
     let mut conn = target.connect();
+    let mut opts = case_options(dir)?;
+    let version = major(&mut conn);
+    let too_old_for = opts.server_version.replace(version).filter(|min| version < *min);
     let from = read_opt(&dir.join("from.sql"));
-    if !from.trim().is_empty() {
-        conn.batch(&from).map_err(|e| format!("loading from.sql into the target: {e}"))?;
+    if !from.trim().is_empty()
+        && let Err(e) = conn.batch(&from)
+    {
+        // Such a server cannot hold the schema, so there is no plan to refuse.
+        if too_old_for.is_some() && e.code.as_deref() == Some("0A000") {
+            return Ok(());
+        }
+        return Err(format!("loading from.sql into the target: {e}"));
     }
     let a = inspect(&mut conn).map_err(|e| format!("inspecting the target: {e}"))?;
 
@@ -130,11 +140,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
     changes.extend(rows);
-    let mut opts = case_options(dir)?;
-    let version = major(&mut conn);
-    if let Some(min_version) = opts.server_version.replace(version)
-        && version < min_version
-    {
+    if let Some(min_version) = too_old_for {
         return match plan_with(&changes, &opts) {
             Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(()),
             other => Err(format!("Postgres {version} is older than min_version, but the plan is not refused for it: {other:?}")),
