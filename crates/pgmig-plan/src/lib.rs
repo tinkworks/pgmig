@@ -267,8 +267,9 @@
 //! refuses to alter or index a table while checks or triggers the `UPDATE` deferred wait for the commit. A `GENERATED ALWAYS` identity is `BY
 //! DEFAULT` around it, and a column that becomes an identity does so after it, unless declared rows need the
 //! identity. A table without a replica identity (no primary key, or one that is dropped for the `UPDATE`) has
-//! `REPLICA IDENTITY FULL` around it, because Postgres refuses to update a published table without one. The
-//! partitions the plan drops go before it, unless that is a cycle: it would write their rows for nothing, and could fail on them. An
+//! `REPLICA IDENTITY FULL` around it, because Postgres refuses to update a published table without one, and so has a
+//! partition that the plan has created or attached by then. The partitions the plan drops go before it, as it would
+//! write their rows for nothing, and could fail on them. Where that is a cycle, they are only detached before it. An
 //! expression that uses no column cannot be computed again: [`Error::Unsupported`].
 //!
 //! # Locks
@@ -1178,9 +1179,9 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 }
 
 /// A [`Change::RecomputeGenerated`]: the `UPDATE`, and around it what lets it run (see the module doc,
-/// "Functions and stored values"). `gone` are the tables dropped before it.
-fn recompute_steps(change: &Change, opts: &PlanOptions, defaulted: &Defaulted, gone: &BTreeSet<&QualName>) -> Vec<Step> {
-    let Change::RecomputeGenerated { table, through, always_identities, without_identity, .. } = change else { return Vec::new() };
+/// "Functions and stored values"). `before` are the changes that run before it, of `changes`.
+fn recompute_steps(change: &Change, opts: &PlanOptions, defaulted: &Defaulted, changes: &[&Change], before: &[&Change]) -> Vec<Step> {
+    let Change::RecomputeGenerated { table, through, always_identities, without_identity, added, .. } = change else { return Vec::new() };
     let becomes_always = |c: &String| defaulted.identities.get(&(table, c.as_str())) == Some(&Generated::Always);
     let always: Vec<&String> = through.iter().filter(|c| always_identities.contains(c) || becomes_always(c)).collect();
     let set = |generated: &str| {
@@ -1192,16 +1193,50 @@ fn recompute_steps(change: &Change, opts: &PlanOptions, defaulted: &Defaulted, g
             let (from, to) = if full { (own.clone(), ReplicaIdentity::Full) } else { (ReplicaIdentity::Full, own.clone()) };
             Step::of(&Change::AlterReplicaIdentity { table: table.clone(), from, to }, opts)
         };
-        let there = |(table, _): &&(QualName, ReplicaIdentity)| !gone.contains(table);
+        let there = |(t, _): &&(QualName, ReplicaIdentity)| {
+            let joined = added.iter().find(|p| p.table == *t).is_none_or(|p| p.through.iter().all(|t| joins(before, t)));
+            joined && !changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *t))
+        };
         without_identity.iter().filter(there).map(alter).collect::<Vec<_>>()
     };
     let mut steps = vec![Step::new(StepKind::NoTable, "SET CONSTRAINTS ALL IMMEDIATE".to_owned())];
+    steps.extend(detached_for_update(table, changes, before).iter().map(|c| Step::of(c, opts)));
     steps.extend(identity(true));
     steps.extend(set("BY DEFAULT"));
     steps.push(Step::of(change, opts));
     steps.extend(set("ALWAYS"));
     steps.extend(identity(false));
     steps
+}
+
+/// Whether one of `changes` makes `table` a partition.
+fn joins(changes: &[&Change], table: &QualName) -> bool {
+    changes.iter().any(|c| match c {
+        Change::CreateTable(t) => t.name == *table,
+        Change::AttachPartition { table: t, .. } => t == table,
+        _ => false,
+    })
+}
+
+/// The detaches of the partitions of `table` that `changes` drop only after its `UPDATE` ([`release_dropped`]), for
+/// the `UPDATE` not to reach them. Partitions of theirs go with them, and one the plan detaches is no partition by then.
+fn detached_for_update(table: &QualName, changes: &[&Change], before: &[&Change]) -> Vec<Change> {
+    let drops =
+        |changes: &[&Change], name: &QualName| changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *name));
+    let detached = |name: &QualName| before.iter().any(|c| matches!(c, Change::DetachPartition { table, .. } if table == name));
+    let detach = |change: &&Change| {
+        let Change::DropTable { table: t, ancestors, .. } = change else { return None };
+        let parent = &t.partition_of.as_ref()?.parent;
+        let reached = ancestors.contains(table) && !drops(changes, parent) && !drops(before, &t.name) && !detached(&t.name);
+        reached.then(|| Change::DetachPartition {
+            table: t.name.clone(),
+            parent: parent.clone(),
+            columns: Vec::new(),
+            inherited_indexes: Vec::new(),
+            inherited_constraints: Vec::new(),
+        })
+    };
+    changes.iter().filter_map(detach).collect()
 }
 
 fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Vec<Vec<Step>>, Error> {
@@ -1216,17 +1251,12 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
     loop {
         match graph::sort(&nodes) {
             Ok(order) => {
-                let mut gone = BTreeSet::new();
-                let steps = |i: usize| match changes[i] {
-                    change @ Change::RecomputeGenerated { .. } => recompute_steps(change, opts, &tables.defaulted, &gone),
-                    change => {
-                        if let Change::DropTable { table, .. } = change {
-                            gone.insert(&table.name);
-                        }
-                        steps(change, opts, tables)
-                    }
+                let order: Vec<&Change> = order.into_iter().map(|i| changes[i]).collect();
+                let steps = |(at, change): (usize, &&Change)| match change {
+                    Change::RecomputeGenerated { .. } => recompute_steps(change, opts, &tables.defaulted, changes, &order[..at]),
+                    _ => steps(change, opts, tables),
                 };
-                return Ok(order.into_iter().map(steps).collect());
+                return Ok(order.iter().enumerate().map(steps).collect());
             }
             Err(graph::Cycle(steps)) => {
                 if !release_generated(changes, &mut nodes, &steps) && !release_dropped(changes, &mut nodes, &steps) {
@@ -1315,15 +1345,29 @@ fn unsupported(change: &Change) -> Option<String> {
 
 /// Lets the `UPDATE` of a partitioned table go before the drop of one of its partitions, when the drop going
 /// first is part of `cycle` (a view that stops reading the partition reads a new materialized view, say, which
-/// waits for the `UPDATE`). Whether it changed `nodes`, as for [`release_generated`].
+/// waits for the `UPDATE`). The partitions are detached before it instead: those the plan detaches anyway by that
+/// step, the others by the `UPDATE`'s own ([`detached_for_update`]). Whether it changed `nodes`, as for
+/// [`release_generated`].
 fn release_dropped(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
     let next = cycle.iter().cycle().skip(1);
     for (&drop, &update) in cycle.iter().zip(next) {
         let (Change::DropTable { .. }, Change::RecomputeGenerated { table, .. }) = (changes[drop], changes[update]) else { continue };
-        let after = &mut nodes[update].deps.after;
-        let before = after.len();
-        after.retain(|o| *o != Object::WithoutDropped(table.clone()));
-        return after.len() < before;
+        let without = Object::WithoutDropped(table.clone());
+        let mut dropped = BTreeSet::new();
+        for (node, change) in nodes.iter_mut().zip(changes) {
+            let Change::DropTable { table: t, .. } = change else { continue };
+            let before = node.deps.settles.len();
+            node.deps.settles.retain(|o| *o != without);
+            if node.deps.settles.len() < before {
+                dropped.insert(&t.name);
+            }
+        }
+        for (node, change) in nodes.iter_mut().zip(changes) {
+            if matches!(change, Change::DetachPartition { table: t, .. } if dropped.contains(t)) {
+                node.deps.settles.push(without.clone());
+            }
+        }
+        return !dropped.is_empty();
     }
     false
 }
@@ -2043,7 +2087,7 @@ fn object_deps(change: &Change) -> Deps {
                     settles.push(Object::ReadyForRows(table.clone()));
                 }
                 (ReplicaIdentity::Index(_), _) => {}
-                _ => after.push(Object::Rows(table.clone())),
+                _ => after.extend([Object::Rows(table.clone()), Object::UpdatedAttached(table.clone())]),
             }
             Deps { alters: vec![in_table(table)], requires, releases, settles, after, ..Deps::default() }
         }
@@ -2053,7 +2097,7 @@ fn object_deps(change: &Change) -> Deps {
             d
         }
         Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
-        Change::RecomputeGenerated { table, columns, through, partition_tree, .. } => {
+        Change::RecomputeGenerated { table, columns, through, partition_tree, added, .. } => {
             let mut d = rows_deps(table, columns.iter().chain(through).map(String::as_str));
             // An identity it goes through has changed, and a column that becomes one has not.
             d.after.extend(through.iter().map(|c| Object::NewColumn(table.clone(), c.clone())));
@@ -2062,6 +2106,7 @@ fn object_deps(change: &Change) -> Deps {
             d.settles.extend(partition_tree.iter().cloned().map(Object::Rows));
             // It would write the rows of a partition about to go, and could fail on them.
             d.after.push(Object::WithoutDropped(table.clone()));
+            d.settles.extend(added.iter().map(|p| Object::UpdatedAttached(p.table.clone())));
             d
         }
         Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),

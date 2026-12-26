@@ -132,14 +132,14 @@ neither when the function changes. When a plan changes what a function does, it 
 Unique indexes and keys over such a column are dropped before that and made again after it, and `SET CONSTRAINTS ALL IMMEDIATE`
 makes deferred checks and triggers run at once for the rest of the transaction. With `--tx-mode all` that includes the later
 migrations of the run: one whose rows reference each other through `INITIALLY DEFERRED` keys then fails, so run it on its own.
-A table without a replica identity (no primary key, a `DEFERRABLE` one, or its index is dropped for the `UPDATE`) has `REPLICA IDENTITY FULL`
-meanwhile, since Postgres refuses to update a published table that has none. Postgres also refuses `FULL` when the publication lists
+A table without a replica identity (no primary key, a `DEFERRABLE` one, or its index is dropped for the `UPDATE`), a partition the plan
+creates or attaches among them, has `REPLICA IDENTITY FULL` meanwhile, since Postgres refuses to update a published table that has none. Postgres also refuses `FULL` when the publication lists
 columns, or on Postgres 18 leaves out stored generated columns. A table that has an index as its identity and keeps a primary key that
 is not deferrable has that key meanwhile, so Postgres refuses the `UPDATE` when the publication's row filter (`WHERE`) uses a column outside the key.
 The `UPDATE` also fails when a row breaks a `NOT VALID` check constraint, as Postgres checks every row it writes: correct
 those rows first, or leave the `UPDATE` out.
 `--skip recompute_generated` leaves it out and keeps the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
-A partition the plan drops goes before the `UPDATE`. With `--skip drop_table` it stays and is updated too, unless a unique index or key of its own,
+A partition the plan drops goes before the `UPDATE`, or is detached before it when a view has to stop reading it first. With `--skip drop_table` it stays and is updated too, unless a unique index or key of its own,
 or a replica identity that uses its copy of a parent's index, could refuse that: then the `UPDATE` is left out.
 That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
 change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.

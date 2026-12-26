@@ -7,7 +7,7 @@ use pgmig_model::{
     Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, ReplicaIdentity, Routine, RoutineId, Table,
 };
 
-use crate::{Change, Rebuild, Step, constraint_steps, is_key, promoted_steps};
+use crate::{AddedPartition, Change, Rebuild, Step, constraint_steps, is_key, promoted_steps};
 
 /// The changed functions, and what holds values computed with their old versions.
 #[derive(Debug, Default)]
@@ -112,7 +112,17 @@ impl Stale {
         if b.tables.contains_key(&holder.name) {
             return self.keeps_primary_key(a, b, &holder.name);
         }
-        holder.constraints.iter().any(|c| c.kind == ConstraintKind::PrimaryKey && !c.deferrable)
+        has_identity_key(holder)
+    }
+
+    /// [`Stale::keeps_primary_key`] of a partition that only `b` has, once it is created: it has its own key, and
+    /// that of a parent the plan does not make (again) after the `UPDATE`.
+    fn created_with_primary_key(&self, a: &Model, b: &Model, table: &QualName) -> bool {
+        let Some(holder) = primary_key_holder(b, table) else { return false };
+        if a.tables.contains_key(&holder.name) {
+            return self.keeps_primary_key(a, b, &holder.name);
+        }
+        has_identity_key(holder)
     }
 
     /// Whether an `UPDATE` that computes `columns` again can fail on `old`, a partition that the plan drops, if
@@ -127,21 +137,27 @@ impl Stale {
     }
 
     /// Of the tables `of`, those without a replica identity while their rows are updated, and theirs. One
-    /// that uses an index is not here: `diff_replica_identity` gives it another while the index is gone.
+    /// that uses an index is not here: `diff_replica_identity` gives it another while the index is gone. A new
+    /// table has the default one until after the `UPDATE`, unless it is to have `FULL`.
     fn without_identity<'a>(&self, a: &Model, b: &Model, of: impl Iterator<Item = &'a QualName>) -> Vec<(QualName, ReplicaIdentity)> {
         let without = |name: &QualName| {
-            let old = a.tables.get(name)?;
-            let new = b.tables.get(name);
-            let has = match old.replica_identity {
+            let (old, new) = (a.tables.get(name), b.tables.get(name));
+            let own = match (old.map(|t| &t.replica_identity), new.map(|t| &t.replica_identity)) {
+                // It leaves its index before the `UPDATE`, with no other identity meanwhile (`diff_replica_identity`).
+                (Some(ReplicaIdentity::Index(_)), Some(ReplicaIdentity::Default)) if !self.updates(name) => ReplicaIdentity::Default,
+                (old, _) => old.cloned().unwrap_or_default(),
+            };
+            let has = match own {
+                ReplicaIdentity::Default if old.is_none() => self.created_with_primary_key(a, b, name),
                 ReplicaIdentity::Default if new.is_none() => self.dropped_keeps_primary_key(a, b, name),
                 ReplicaIdentity::Default => self.keeps_primary_key(a, b, name),
                 ReplicaIdentity::Nothing => false,
                 ReplicaIdentity::Full | ReplicaIdentity::Index(_) => true,
             };
             // Postgres looks at the partitions that hold the rows. One that becomes `FULL` does so before.
-            let after = new.unwrap_or(old);
+            let after = new.or(old)?;
             let updated = after.partition_key.is_none() && after.replica_identity != ReplicaIdentity::Full;
-            (updated && !has).then(|| (name.clone(), old.replica_identity.clone()))
+            (updated && !has).then(|| (name.clone(), own))
         };
         of.filter_map(without).collect()
     }
@@ -152,8 +168,9 @@ impl Stale {
     }
 
     /// Adds the changes computing the stale columns again, and names in each change that builds an index
-    /// the changed functions it reaches, for the planner to order it after them.
-    pub(crate) fn finish(&self, a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    /// the changed functions it reaches, for the planner to order it after them. In `b` a table the plan attaches
+    /// stands alone; `attached` is `b` with it as the partition it becomes.
+    pub(crate) fn finish(&self, a: &Model, b: &Model, attached: &Model, changes: &mut Vec<Change>) {
         if self.reached.is_empty() {
             return;
         }
@@ -180,7 +197,7 @@ impl Stale {
             // An `UPDATE` of a partitioned table computes its partitions' columns too.
             let ancestors = b.partition_ancestors(table);
             let own = |c: &&String| !ancestors.iter().any(|t| self.columns.get(&t.name).is_some_and(|stale| stale.contains(*c)));
-            changes.extend(self.recompute(a, b, table, columns.iter().filter(own)));
+            changes.extend(self.recompute(a, b, attached, table, columns.iter().filter(own)));
         }
         let without = self.rebuilds(a, b, BTreeMap::new());
         for change in changes {
@@ -215,7 +232,14 @@ impl Stale {
 
     /// The changes computing `columns` of `table` again: one for all that an `UPDATE` can, and one for each it
     /// cannot, which the planner refuses.
-    fn recompute<'a>(&self, a: &Model, b: &Model, table: &QualName, columns: impl Iterator<Item = &'a String>) -> Vec<Change> {
+    fn recompute<'a>(
+        &self,
+        a: &Model,
+        b: &Model,
+        attached: &Model,
+        table: &QualName,
+        columns: impl Iterator<Item = &'a String>,
+    ) -> Vec<Change> {
         let all = b.table_columns(table).unwrap_or_default();
         let find = |name: &str| all.iter().find(|c| c.name == name);
         // One that only becomes an identity does so after it.
@@ -224,6 +248,7 @@ impl Stale {
         let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always) && was_identity(c);
         let partition_tree = partition_tree(a, b, table);
         let dropped = dropped_partitions(a, b, table);
+        let added = added_partitions(a, attached, table);
         let mut out = Vec::new();
         let (mut computed, mut through) = (Vec::new(), BTreeSet::new());
         let mut functions: BTreeSet<RoutineId> = BTreeSet::new();
@@ -247,13 +272,15 @@ impl Stale {
                     rebuilds: Vec::new(),
                     without_identity: Vec::new(),
                     refused_by: Vec::new(),
+                    added: Vec::new(),
                     functions: changed.into_iter().collect(),
                 }),
             }
         }
         if !computed.is_empty() {
             let refused_by = dropped.iter().filter(|t| self.refuses_update(t, &computed)).map(|t| t.name.clone()).collect();
-            let updated = partition_tree.iter().chain([table]).chain(dropped.iter().map(|t| &t.name));
+            let joining = added.iter().map(|p| &p.table).filter(|t| !partition_tree.contains(t));
+            let updated = partition_tree.iter().chain([table]).chain(dropped.iter().map(|t| &t.name)).chain(joining);
             out.push(Change::RecomputeGenerated {
                 table: table.clone(),
                 columns: computed,
@@ -261,6 +288,7 @@ impl Stale {
                 through: through.into_iter().map(|(c, _)| c).collect(),
                 without_identity: self.without_identity(a, b, updated),
                 refused_by,
+                added,
                 partition_tree,
                 rebuilds: Vec::new(),
                 functions: functions.into_iter().collect(),
@@ -276,6 +304,25 @@ fn primary_key_holder<'a>(model: &'a Model, table: &QualName) -> Option<&'a Tabl
     model.tables.get(table).into_iter().chain(model.partition_ancestors(table)).find(has_key)
 }
 
+/// Whether the table has a primary key of its own that Postgres takes for the default replica identity.
+fn has_identity_key(table: &Table) -> bool {
+    table.constraints.iter().any(|c| c.kind == ConstraintKind::PrimaryKey && !c.deferrable)
+}
+
+/// The partitions of `table` in `b`, directly or through others, that the plan creates or attaches, or that come
+/// with one it attaches.
+fn added_partitions(a: &Model, b: &Model, table: &QualName) -> Vec<AddedPartition> {
+    let joins = |name: &&QualName| a.tables.get(*name).is_none_or(|t| t.partition_of.is_none());
+    let added = |name: &QualName| {
+        let ancestors = b.partition_ancestors(name);
+        let depth = ancestors.iter().position(|t| t.name == *table)?;
+        let path = std::iter::once(name).chain(ancestors[..depth].iter().map(|t| &t.name));
+        let through: Vec<QualName> = path.filter(joins).cloned().collect();
+        (!through.is_empty()).then(|| AddedPartition { table: name.clone(), through })
+    };
+    b.tables.keys().filter_map(added).collect()
+}
+
 /// The partitions of `table`, directly or through others, that the plan drops.
 fn dropped_partitions<'a>(a: &'a Model, b: &Model, table: &QualName) -> Vec<&'a Table> {
     let of_table = |t: &&Table| a.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
@@ -283,13 +330,15 @@ fn dropped_partitions<'a>(a: &'a Model, b: &Model, table: &QualName) -> Vec<&'a 
 }
 
 /// The tables `table` is a partition of and those that are partitions of it, directly or through others, in
-/// both models. One the plan attaches or detaches stands alone in between and is not among them.
+/// both models, and the partitions of it that the plan creates. One the plan attaches or detaches stands alone in
+/// between and is not among them.
 fn partition_tree(a: &Model, b: &Model, table: &QualName) -> Vec<QualName> {
     let ancestors = |name: &QualName| -> Vec<QualName> {
         let old = a.partition_ancestors(name);
         b.partition_ancestors(name).into_iter().filter(|t| old.iter().any(|o| o.name == t.name)).map(|t| t.name.clone()).collect()
     };
-    let partitions = b.tables.keys().filter(|name| ancestors(name).contains(table)).cloned();
+    let created = |name: &QualName| !a.tables.contains_key(name) && b.partition_ancestors(name).iter().any(|t| t.name == *table);
+    let partitions = b.tables.keys().filter(|name| ancestors(name).contains(table) || created(name)).cloned();
     ancestors(table).into_iter().chain(partitions).collect()
 }
 

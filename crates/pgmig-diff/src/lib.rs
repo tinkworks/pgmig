@@ -918,8 +918,8 @@ pub enum Change {
         through: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         always_identities: Vec<String>,
-        /// The tables `table` is a partition of, and its partitions, at any depth: what is dropped and
-        /// made again around the `UPDATE` may be on them.
+        /// The tables `table` is a partition of, and its partitions, at any depth, new ones among them: what is
+        /// dropped and made again around the `UPDATE` may be on them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partition_tree: Vec<QualName>,
         /// What the plan drops and makes again only to make way for the `UPDATE`: without it, they stay.
@@ -928,13 +928,16 @@ pub enum Change {
         /// The tables whose rows it changes that have no replica identity then (`DEFAULT` without a primary
         /// key, or `NOTHING`), and theirs: `FULL` for the `UPDATE`, which Postgres refuses without one
         /// when the table is published. Partitions the plan drops are among them, for when they are kept: a
-        /// drop goes before the `UPDATE`.
+        /// drop, or a detach, goes before the `UPDATE`. So are those it adds (`added`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         without_identity: Vec<(QualName, ReplicaIdentity)>,
         /// The partitions the plan drops on which the `UPDATE` could fail if they were kept: for a unique index or
         /// key of their own, or a replica identity that goes with a parent's index.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refused_by: Vec<QualName>,
+        /// The partitions the plan adds: the `UPDATE` updates those that are in place by then.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added: Vec<AddedPartition>,
         functions: Vec<RoutineId>,
     },
     /// `DELETE` of the rows with these values in `columns`, which no declared row has.
@@ -1291,7 +1294,7 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
 
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
     let prepared = partitions::prepare(a, b);
-    let mut changes = diff_models(&prepared.a, &prepared.b);
+    let mut changes = diff_models(&prepared.a, &prepared.b, b);
     for change in &mut changes {
         if let Change::CreateIndex { table, index, partitions } = change {
             *partitions = partition_indexes(b, table, index);
@@ -1323,6 +1326,16 @@ fn partition_indexes(b: &Model, table: &QualName, index: &Index) -> Vec<Partitio
     }
     found.sort_by(|(da, a), (db, b)| da.cmp(db).then_with(|| a.table.cmp(&b.table)));
     found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A partition that a plan adds to a table it updates ([`Change::RecomputeGenerated`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddedPartition {
+    pub table: QualName,
+    /// The tables whose `CREATE TABLE ... PARTITION OF` or `ATTACH PARTITION` make it one: itself, tables it is
+    /// a partition of, or both.
+    pub through: Vec<QualName>,
 }
 
 /// The sequence an added identity goes on from ([`Change::AddIdentity`]), or the one that goes on
@@ -1387,8 +1400,9 @@ pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
     out
 }
 
-/// The changes between two models whose partitions have been prepared ([`partitions::prepare`]).
-fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
+/// The changes between two models whose partitions have been prepared ([`partitions::prepare`]). `desired` is `b`
+/// before that.
+fn diff_models(a: &Model, b: &Model, desired: &Model) -> Vec<Change> {
     let mut changes = Vec::new();
     let stale = Stale::of(a, b);
 
@@ -1520,7 +1534,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     diff_routines(a, b, &recreated, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
     diff_constraints(a, b, &stale, &mut changes);
-    stale.finish(a, b, &mut changes);
+    stale.finish(a, b, desired, &mut changes);
     changes
 }
 
@@ -4140,6 +4154,7 @@ mod tests {
                 rebuilds: vec![Rebuild::Index { table: QualName::new("public", "t"), name: "t_g".into() }],
                 without_identity: vec![(QualName::new("public", "t"), ReplicaIdentity::Default)],
                 refused_by: vec![QualName::new("public", "t_old")],
+                added: vec![AddedPartition { table: QualName::new("public", "t_new"), through: vec![QualName::new("public", "t_new")] }],
                 functions: vec![RoutineId { name: QualName::new("public", "f"), args: vec!["integer".into()] }],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },

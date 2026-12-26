@@ -107,6 +107,9 @@ pub enum Object {
     /// A partitioned table without the partitions the plan drops: settled by their drops, and waited for by
     /// the step that updates every row. Only in [`Deps::settles`] and [`Deps::after`].
     WithoutDropped(QualName),
+    /// A table the plan attaches, once the `UPDATE` of the table it becomes a partition of is done: its replica
+    /// identity then changes from the one that `UPDATE` finds. Only in [`Deps::settles`] and [`Deps::after`].
+    UpdatedAttached(QualName),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
     /// it for the materialized views the plan creates.
     AllRows,

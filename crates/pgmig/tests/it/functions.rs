@@ -1207,19 +1207,34 @@ fn generated_columns_are_computed_again_beside_a_dropped_partition_of_a_publishe
     }
 }
 
-/// Real Postgres only, as above: a partition whose drop has to wait for the `UPDATE` has an identity for it.
+/// Real Postgres only, as above: the corpus cases whose partitions are dropped only after the `UPDATE`, or are there
+/// for it only since the plan created or attached them, also apply when their tables are published.
 #[test]
-fn a_published_partition_that_goes_after_the_update_has_a_replica_identity() {
+fn partitions_that_come_or_go_with_a_recompute_can_be_published() {
     if postgres_dsn().is_none() {
         return;
     }
-    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions/generated_column_with_dropped_partition_in_view");
-    let read = |name: &str| std::fs::read_to_string(case.join(name)).expect("read the corpus case");
-    let (shadow, _shadow_db) = shadow_spec();
-    let db = target(&read("from.sql"));
-    let mut conn = db.connect();
-    publish_all(&mut conn);
-    let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(&read("to.sql")).source(), &shadow, &Options::default()).expect("plan");
-    apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
-    conn.batch(&read("after.sql")).expect("new values");
+    let (create, attach) = (pgmig::ChangeKind::CreateTable, pgmig::ChangeKind::AttachPartition);
+    let cases = [
+        ("generated_column_with_dropped_partition_in_view", vec![]),
+        ("generated_column_with_new_partitions", vec![]),
+        ("generated_column_with_attached_partitions", vec![]),
+        // One that the policy leaves out is given no identity.
+        ("generated_column_with_new_partitions", vec![create]),
+        ("generated_column_with_attached_partitions", vec![attach]),
+    ];
+    for (case, skip) in cases {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/functions").join(case);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect("read the corpus case");
+        let (shadow, _shadow_db) = shadow_spec();
+        let db = target(&read("from.sql"));
+        let mut conn = db.connect();
+        publish_all(&mut conn);
+        let options = Options { skip: skip.clone(), ..Options::default() };
+        let planned = schema_plan_apply(&db.conninfo, &SqlFile::new(&read("to.sql")).source(), &shadow, &options).expect("plan");
+        apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{case}, skip {skip:?}: {e}\n{}", planned.to_sql()));
+        if skip.is_empty() {
+            conn.batch(&read("after.sql")).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+    }
 }
