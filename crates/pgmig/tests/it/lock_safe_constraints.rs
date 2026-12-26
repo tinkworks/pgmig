@@ -213,6 +213,47 @@ fn a_failed_plan_that_replaces_the_uniqueness_of_a_type_by_an_index_leaves_the_t
     assert_eq!(err.code.as_deref(), Some("23505"), "{err}");
 }
 
+#[test]
+fn a_failed_plan_that_replaces_a_check_by_a_foreign_key_or_the_reverse_leaves_the_old_one() {
+    let tables = |status: &str, x: &str| {
+        format!("CREATE TABLE statuses (name text PRIMARY KEY); CREATE TABLE t (status text CONSTRAINT {status}, x int{x});")
+    };
+    let check = "t_status_check CHECK (status IN ('a', 'b'))";
+    let key = "t_status_fkey REFERENCES statuses (name)";
+    for (from, to, code) in [(check, key, "23514"), (key, check, "23503")] {
+        let db = target(&format!("{} INSERT INTO statuses VALUES ('a'); INSERT INTO t VALUES ('a', NULL);", tables(from, "")));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(&tables(to, " NOT NULL"));
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        apply(&db.conninfo, &plan).expect_err("a null in x");
+        let err = db.connect().batch("INSERT INTO t VALUES ('c', 1)").expect_err(&plan.to_sql());
+        assert_eq!(err.code.as_deref(), Some(code), "{err}");
+    }
+}
+
+/// The bound also refuses rows written to the partition itself.
+#[test]
+fn a_failed_plan_that_replaces_the_bound_of_a_partition_by_a_check_leaves_the_partition() {
+    let db = target(
+        "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);
+         CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (100);
+         CREATE TABLE t (x int);
+         INSERT INTO t VALUES (NULL);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql(
+        "CREATE TABLE p (id int NOT NULL) PARTITION BY RANGE (id);
+         CREATE TABLE c (id int NOT NULL CONSTRAINT c_id_check CHECK (id >= 1 AND id < 100));
+         CREATE TABLE t (x int NOT NULL);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in x");
+    let err = db.connect().batch("INSERT INTO c VALUES (200)").expect_err(&plan.to_sql());
+    assert_eq!(err.code.as_deref(), Some("23514"), "{err}");
+}
+
 /// The plan names only the table that has the constraint before and the one that has it after, not that one
 /// is a partition of the other.
 #[test]

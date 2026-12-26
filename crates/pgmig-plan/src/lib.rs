@@ -1167,11 +1167,10 @@ enum Guard<'a> {
     UniqueOver(&'a str),
     /// A check or a foreign key, by its name.
     Named(&'a QualName, &'a str),
-    /// What the values of a column are checked by: a check over it, its `NOT NULL`, or its type (the limit of
-    /// a `varchar(n)`, a domain, the values of an enum). Each can take the place of another.
+    /// What the values of a column are checked by: a check or a foreign key over it, its `NOT NULL`, its type
+    /// (the limit of a `varchar(n)`, a domain, the values of an enum), or the bound of a partition. Each can
+    /// take the place of another.
     Values(&'a str),
-    /// A foreign key, by each of its columns: one with another name can take its place.
-    ForeignKey(&'a str),
     /// The checks and `NOT NULL` of a domain.
     Domain(&'a QualName),
     /// The value of a column a write leaves out: its default or identity.
@@ -1208,12 +1207,12 @@ impl<'a> Guard<'a> {
     }
 
     fn of_constraint(table: &'a QualName, c: &'a Constraint) -> Vec<Guard<'a>> {
-        let over = match c.kind {
-            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => return Guard::unique(table, &c.columns),
-            ConstraintKind::Check => Guard::Values,
-            ConstraintKind::ForeignKey => Guard::ForeignKey,
-        };
-        std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| over(column))).collect()
+        match c.kind {
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => Guard::unique(table, &c.columns),
+            ConstraintKind::Check | ConstraintKind::ForeignKey => {
+                std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| Guard::Values(column))).collect()
+            }
+        }
     }
 
     fn of_table(table: &'a pgmig_model::Table) -> Vec<Guard<'a>> {
@@ -1255,17 +1254,16 @@ impl<'a> Guard<'a> {
                 })
                 .collect(),
             // With what is dropped with it, when the plan adds the column again.
-            Change::DropColumn { table, column, .. } => vec![
-                Guard::Column(table, column),
-                Guard::Values(column),
-                Guard::Default(column),
-                Guard::UniqueOver(column),
-                Guard::ForeignKey(column),
-            ],
+            Change::DropColumn { table, column, .. } => {
+                vec![Guard::Column(table, column), Guard::Values(column), Guard::Default(column), Guard::UniqueOver(column)]
+            }
             // As a domain's: a check of a column can take the place of the attribute's limit.
             Change::AlterAttributeType { .. } => vec![Guard::FromDomain(Held::Values)],
             Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Default, .. } => vec![Guard::ReplicaIdentity(table)],
-            Change::DetachPartition { parent, .. } => vec![Guard::Partitions(parent)],
+            // With its bound, which direct writes to the partition were checked by.
+            Change::DetachPartition { parent, columns, .. } => {
+                std::iter::once(Guard::Partitions(parent)).chain(columns.iter().map(|c| Guard::Values(c))).collect()
+            }
             Change::DropTable { table, .. } => Guard::of_table(table),
             _ => Vec::new(),
         };
@@ -1294,9 +1292,11 @@ impl<'a> Guard<'a> {
             Change::RecreateEnum { columns, .. } => columns.iter().map(|c| Guard::Values(&c.column)).collect(),
             Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
             Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
-            Change::AttachPartition { table, partition_of, .. } => {
-                vec![Guard::Partitions(&partition_of.parent), Guard::Inherited(table)]
-            }
+            // With its bound, as in `dropped`.
+            Change::AttachPartition { table, partition_of, columns } => [Guard::Partitions(&partition_of.parent), Guard::Inherited(table)]
+                .into_iter()
+                .chain(columns.iter().map(|c| Guard::Values(c)))
+                .collect(),
             Change::CreateTable(table) => Guard::of_table(table),
             _ => Vec::new(),
         };
@@ -5703,6 +5703,34 @@ mod tests {
         let new = |column: &str| add_constraint("u", Constraint { name: "u_fk2".into(), ..fkey("u", column, "p") });
         assert_eq!(validates(&[old(), set_not_null(), new("pid")]), 1, "the new key's own");
         assert_eq!(validates(&[old(), set_not_null(), new("other")]), 2);
+        // A check replaced by a foreign key, and the reverse: also of a domain, a type or an enum.
+        let fk = |column: &str| fkey("u", column, "p");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", fk("y"))]), 1, "the new key's own");
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", fk("z"))]), 2);
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), add_constraint("u", over(&["z"]))]), 2);
+        assert_eq!(validates(&[drop("u", fk("y")), set_not_null(), domain_check(true)]), 0);
+        assert_eq!(validates(&[domain_check(false), set_not_null(), add_constraint("u", fk("y"))]), 1, "the new key's own");
+        assert_eq!(order(&[drop("u", fk("y")), set_not_null(), recreate("y", true)]), [false, true, false]);
+        assert_eq!(order(&[drop("u", fk("y")), set_not_null(), alter_type("d")]), [false, true, false]);
+        // The bound of a partition replaced by a check, and a type's limit replaced by the bound.
+        let of = |column: &str| vec![column.to_owned()];
+        let detach_of = |column: &str| Change::DetachPartition {
+            table: q("u"),
+            parent: q("p"),
+            columns: of(column),
+            inherited_indexes: vec![],
+            inherited_constraints: vec![],
+        };
+        assert_eq!(validates(&[detach_of("y"), set_not_null(), add_constraint("u", over(&["y"]))]), 1, "the check's own");
+        assert_eq!(validates(&[detach_of("z"), set_not_null(), add_constraint("u", over(&["y"]))]), 2);
+        let attach_of = |column: &str| Change::AttachPartition {
+            table: q("u"),
+            partition_of: pgmig_model::PartitionOf { parent: q("p"), bound: "FOR VALUES IN ('a')".into() },
+            columns: of(column),
+        };
+        assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("y")]), [false, true, false]);
+        assert_eq!(order(&[alter_type("text"), set_not_null(), attach_of("z")]), [false, false, false]);
         // The replica identity goes back to the default before it gets another index.
         let through_default =
             [identity(using("a"), ReplicaIdentity::Default), set_not_null(), identity(ReplicaIdentity::Default, using("b"))];
