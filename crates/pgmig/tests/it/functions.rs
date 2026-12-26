@@ -1170,7 +1170,7 @@ fn generated_columns_of_published_tables_are_computed_again() {
     apply(&db.conninfo, &planned).unwrap_or_else(|e| panic!("{e}\n{}", planned.to_sql()));
     conn.batch(&read("after.sql")).expect("new values");
     // Each has its own identity again.
-    for table in ["by_index", "by_index_with_key", "by_key", "p", "q"] {
+    for table in ["by_index", "by_index_with_key", "by_index_with_deferrable_key", "by_key", "by_renamed_key", "p", "q", "r"] {
         conn.batch(&update(table)).unwrap_or_else(|e| panic!("{table}: {e}"));
     }
 }

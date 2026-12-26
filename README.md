@@ -132,10 +132,13 @@ neither when the function changes. When a plan changes what a function does, it 
 Unique indexes and keys over such a column are dropped before that and made again after it, and `SET CONSTRAINTS ALL IMMEDIATE`
 makes deferred checks and triggers run at once for the rest of the transaction. With `--tx-mode all` that includes the later
 migrations of the run: one whose rows reference each other through `INITIALLY DEFERRED` keys then fails, so run it on its own.
-A table without a replica identity (no primary key, or its index is dropped for the `UPDATE`) has `REPLICA IDENTITY FULL`
+A table without a replica identity (no primary key, a `DEFERRABLE` one, or its index is dropped for the `UPDATE`) has `REPLICA IDENTITY FULL`
 meanwhile, since Postgres refuses to update a published table that has none. Postgres also refuses `FULL` when the publication lists
-columns, or on Postgres 18 leaves out stored generated columns.
-`--skip recompute_generated` leaves the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
+columns, or on Postgres 18 leaves out stored generated columns. A table that has an index as its identity and keeps a primary key that
+is not deferrable has that key meanwhile, so Postgres refuses the `UPDATE` when the publication's row filter (`WHERE`) uses a column outside the key.
+The `UPDATE` also fails when a row breaks a `NOT VALID` check constraint, as Postgres checks every row it writes: correct
+those rows first, or leave the `UPDATE` out.
+`--skip recompute_generated` leaves it out and keeps the old values, as skipping the drop of such an index or key does (`drop_index`, `drop_constraint`).
 That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
 change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
 A function called by another one is only seen when the caller has a SQL-standard body (`RETURN ...` or `BEGIN ATOMIC`):

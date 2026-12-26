@@ -1494,7 +1494,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                     });
                 }
             }
-            Some(old) => diff_table(old, table, &stale, &|c| owned(name, Some(c)), &mut changes),
+            Some(old) => diff_table(old, table, &stale, &|| stale.keeps_primary_key(a, b, name), &|c| owned(name, Some(c)), &mut changes),
         }
     }
     for table in a.tables.values().filter(|t| !b.tables.contains_key(&t.name)) {
@@ -2423,8 +2423,16 @@ fn diff_composites(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     }
 }
 
+/// `keeps_key` says whether the table keeps a primary key that is a replica identity ([`Stale::keeps_primary_key`]);
 /// `owned` gives the sequences dropped with a column of `a` (see [`implicit_sequence_drops`]).
-fn diff_table(a: &Table, b: &Table, stale: &Stale, owned: &dyn Fn(&str) -> Vec<QualName>, changes: &mut Vec<Change>) {
+fn diff_table(
+    a: &Table,
+    b: &Table,
+    stale: &Stale,
+    keeps_key: &dyn Fn() -> bool,
+    owned: &dyn Fn(&str) -> Vec<QualName>,
+    changes: &mut Vec<Change>,
+) {
     let table = &b.name;
     set_comment(CommentTarget::Table(table.clone()), a.comment.as_ref(), b.comment.as_ref(), changes);
     if a.unlogged != b.unlogged {
@@ -2449,7 +2457,7 @@ fn diff_table(a: &Table, b: &Table, stale: &Stale, owned: &dyn Fn(&str) -> Vec<Q
             .filter(|c| is_key(c) && b.constraint(&c.name).is_none_or(|n| n.definition != c.definition || stale.constraint(table, c, n)))
             .map(|c| c.name.as_str()),
     );
-    diff_replica_identity(a, b, stale, &replaced_indexes, changes);
+    diff_replica_identity(a, b, stale, keeps_key, &replaced_indexes, changes);
     for col in &b.columns {
         let Some(old) = a.column(&col.name) else {
             changes.push(Change::AddColumn { table: table.clone(), column: col.clone() });
@@ -2615,7 +2623,14 @@ fn index_target(table: &QualName, i: &Index) -> CommentTarget {
 /// The changes to a table's replica identity. While the index it uses is gone (`replaced`: the table's own
 /// indexes that the diff drops), and until a generated column is computed again, the table has another one:
 /// Postgres refuses to update a published table that has none.
-fn diff_replica_identity(a: &Table, b: &Table, stale: &Stale, replaced: &BTreeSet<&str>, changes: &mut Vec<Change>) {
+fn diff_replica_identity(
+    a: &Table,
+    b: &Table,
+    stale: &Stale,
+    keeps_key: &dyn Fn() -> bool,
+    replaced: &BTreeSet<&str>,
+    changes: &mut Vec<Change>,
+) {
     let (old, new) = (&a.replica_identity, &b.replica_identity);
     let mut alter = |from: &ReplicaIdentity, to: &ReplicaIdentity| {
         if from != to {
@@ -2630,7 +2645,7 @@ fn diff_replica_identity(a: &Table, b: &Table, stale: &Stale, replaced: &BTreeSe
         return alter(old, new);
     }
     // `FULL` is refused where a publication lists columns, so only without a primary key to use.
-    let meanwhile = if stale.keeps_primary_key(a, b) { ReplicaIdentity::Default } else { ReplicaIdentity::Full };
+    let meanwhile = if keeps_key() { ReplicaIdentity::Default } else { ReplicaIdentity::Full };
     alter(old, &meanwhile);
     let exists = |name: &str| {
         let keys = b.constraints.iter().chain(&b.inherited.constraints);

@@ -7,7 +7,7 @@ use pgmig_model::{
     Column, Constraint, ConstraintKind, Generated, GeneratedKind, Index, Model, QualName, ReplicaIdentity, Routine, RoutineId, Table,
 };
 
-use crate::{Change, Rebuild, Step, promoted_steps};
+use crate::{Change, Rebuild, Step, constraint_steps, promoted_steps};
 
 /// The changed functions, and what holds values computed with their old versions.
 #[derive(Debug, Default)]
@@ -94,11 +94,16 @@ impl Stale {
         })
     }
 
-    /// Whether the table has a primary key, its own or its parent's, that stays in place.
-    pub(crate) fn keeps_primary_key(&self, a: &Table, b: &Table) -> bool {
-        let key = |t: &Table| t.constraints.iter().chain(&t.inherited.constraints).find(|c| c.kind == ConstraintKind::PrimaryKey).cloned();
-        let (Some(old), Some(new)) = (key(a), key(b)) else { return false };
-        old.definition == new.definition && !self.constraint(&b.name, &old, &new)
+    /// Whether the table has a primary key, its own or one from a table it is a partition of, that is its
+    /// default replica identity throughout the plan: Postgres takes no deferrable key for one, and one that
+    /// is dropped and added again (under a new name, say) is gone for the `UPDATE`.
+    pub(crate) fn keeps_primary_key(&self, a: &Model, b: &Model, table: &QualName) -> bool {
+        let is_primary = |c: &Constraint| c.kind == ConstraintKind::PrimaryKey;
+        let (Some(old), Some(new)) = (primary_key_holder(a, table), primary_key_holder(b, table)) else { return false };
+        old.name == new.name
+            && constraint_steps(old, new, self)
+                .iter()
+                .any(|step| matches!(step, Step::Keep(o, _) | Step::Rename(o, _) if is_primary(o) && !o.deferrable))
     }
 
     /// Of the tables `of`, those without a replica identity while their rows are updated, and theirs. One
@@ -107,7 +112,7 @@ impl Stale {
         let without = |name: &QualName| {
             let (old, new) = (a.tables.get(name)?, b.tables.get(name)?);
             let has = match old.replica_identity {
-                ReplicaIdentity::Default => self.keeps_primary_key(old, new),
+                ReplicaIdentity::Default => self.keeps_primary_key(a, b, name),
                 ReplicaIdentity::Nothing => false,
                 ReplicaIdentity::Full | ReplicaIdentity::Index(_) => true,
             };
@@ -235,6 +240,12 @@ impl Stale {
         }
         out
     }
+}
+
+/// The table that has `table`'s primary key as its own: `table`, or the one of its ancestors it is from.
+fn primary_key_holder<'a>(model: &'a Model, table: &QualName) -> Option<&'a Table> {
+    let has_key = |t: &&Table| t.constraints.iter().any(|c| c.kind == ConstraintKind::PrimaryKey);
+    model.tables.get(table).into_iter().chain(model.partition_ancestors(table)).find(has_key)
 }
 
 /// The tables `table` is a partition of and those that are partitions of it, directly or through others, in
