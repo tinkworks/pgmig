@@ -10,5 +10,6 @@ CREATE VIEW public.a_view AS SELECT t.v
    FROM public.t,
     public.one
   GROUP BY t.id, t.k;
-CREATE VIEW public.b_view AS SELECT v
-   FROM public.a_view;
+CREATE VIEW public.b_view AS SELECT a_view.v
+   FROM public.a_view,
+    public.one;

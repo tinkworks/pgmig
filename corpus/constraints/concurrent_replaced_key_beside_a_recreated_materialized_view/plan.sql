@@ -1,9 +1,10 @@
 DROP INDEX public.m_id;
 DROP MATERIALIZED VIEW public.m;
 ALTER TABLE public.t ALTER COLUMN y TYPE bigint;
-CREATE MATERIALIZED VIEW public.m AS SELECT id,
-    y
-   FROM public.t WITH DATA;
+CREATE MATERIALIZED VIEW public.m AS SELECT t.id,
+    t.y
+   FROM public.t,
+    public.one WITH DATA;
 CREATE UNIQUE INDEX m_id ON public.m USING btree (id);
 -- Runs outside a transaction: Postgres refuses it inside one.
 -- pgmig:notx

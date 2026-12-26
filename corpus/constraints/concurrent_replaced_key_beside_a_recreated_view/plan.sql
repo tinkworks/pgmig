@@ -1,8 +1,9 @@
 DROP VIEW public.v;
 ALTER TABLE public.t ALTER COLUMN y TYPE bigint;
-CREATE VIEW public.v AS SELECT id,
-    y
-   FROM public.t;
+CREATE VIEW public.v AS SELECT t.id,
+    t.y
+   FROM public.t,
+    public.one;
 COMMENT ON VIEW public.v IS 'ids';
 -- Runs outside a transaction: Postgres refuses it inside one.
 -- pgmig:notx
