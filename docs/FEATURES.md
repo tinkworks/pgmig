@@ -60,7 +60,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 |---|---|---|
 | DIF-1 | Diff any two states (file, directory, migration directory, live database) and print the plan as SQL. | M1 |
 | DIF-2 | Dependency-aware ordering: create types before tables, tables before foreign keys, views and functions after what they reference; drop in reverse. | M1 |
-| DIF-3 | Drop and recreate dependent views, functions, policies and triggers when an object they depend on must change. | M3 |
+| DIF-3 | Drop and recreate dependent views, functions, checks, defaults, indexes, generated columns, policies and triggers when an object they depend on must change. | M3 |
 | DIF-4 | Column type changes with an explicit `USING` cast when there is no implicit cast. | M1 |
 | DIF-5 | Enum changes: add values at a position and rename values; removing a value swaps in a new type. | M3 |
 | DIF-6 | Function and procedure diffs by signature (overloads), with `CREATE OR REPLACE` when allowed and drop/create when the return type or arguments change. | M3 |

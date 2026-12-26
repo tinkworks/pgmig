@@ -543,3 +543,346 @@ fn a_kept_sequence_leaves_a_recreation_something_else_needs() {
     let changed = at("ALTER TABLE public.t ALTER COLUMN n");
     assert!(at("DROP VIEW public.v") < changed && changed < at("CREATE VIEW public.v"), "{:?}", res.plan.statements);
 }
+
+/// What makes way for a function dropped and created again stays when the function does, and the function stays
+/// when one of them does.
+#[test]
+fn what_calls_a_recreated_function_is_kept_or_dropped_with_it() {
+    let schema = |result: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int CONSTRAINT t_check CHECK (f(n) > 0), m int DEFAULT f(1), g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); \
+             CREATE INDEX t_f ON t (f(n)); \
+             CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g;"
+        )
+    };
+    for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+        let out = diff(&schema("int"), &schema("bigint"), &[kind]);
+        assert!(out.plan.to_sql().is_empty(), "{kind} skipped:\n{}", out.plan.to_sql());
+    }
+    let kinds = [ChangeKind::DropConstraint, ChangeKind::DropDefault, ChangeKind::DropIndex, ChangeKind::DropColumn];
+    for kind in kinds.into_iter().chain([ChangeKind::SetDefault, ChangeKind::AddColumn, ChangeKind::AddConstraint]) {
+        let t = Tmp::new();
+        let db = TestDb::new();
+        db.connect().batch(&schema("int")).expect("load target");
+        let (shadow, _keep) = shadow();
+        let req = PlanApplyRequest {
+            target: db.conninfo.clone(),
+            desired: t.sql("to.sql", &schema("bigint")),
+            shadow,
+            options: skipping(&[kind]),
+            verify: false,
+        };
+        let out = api::schema_plan_apply(&req).expect("plan");
+        let sql = out.plan.to_sql();
+        assert!(!sql.contains("FUNCTION"), "{kind} skipped:\n{sql}");
+        pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{kind} skipped: {e}\n{sql}"));
+        let identity = db.connect().query("SELECT relreplident::text FROM pg_class WHERE oid = 'public.t'::regclass").expect("query");
+        assert_eq!(identity, [[Some("i".to_owned())]], "{kind} skipped:\n{sql}");
+    }
+}
+
+/// What calls a recreated function and gets another name stays, under its old name, when it cannot be added again.
+#[test]
+fn what_calls_a_kept_function_is_not_lost_to_a_rename() {
+    let table = "CREATE TABLE t (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED); ";
+    // A name, what the target has besides the function, and what is desired.
+    let cases: &[(&str, String, String)] = &[
+        (
+            "a check",
+            "CREATE TABLE t (n int, CONSTRAINT ck CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "a check to validate",
+            "CREATE TABLE t (n int); ALTER TABLE t ADD CONSTRAINT ck CHECK (f(n) > 0) NOT VALID;".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "a check of a renamed table",
+            "CREATE TABLE t (n int CHECK (f(n) > 0));".into(),
+            "-- pgmig:rename table public.t u\nCREATE TABLE u (n int CHECK (f(n) > 0));".into(),
+        ),
+        (
+            "an index of a renamed table",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX t_i ON t (f(n));".into(),
+            "-- pgmig:rename table public.t u\nCREATE TABLE u (n int); CREATE UNIQUE INDEX u_i ON u (f(n));".into(),
+        ),
+        (
+            "a domain's check",
+            "CREATE DOMAIN d AS int CONSTRAINT ck CHECK (f(VALUE) > 0);".into(),
+            "CREATE DOMAIN d AS int CONSTRAINT ck2 CHECK (f(VALUE) > 0);".into(),
+        ),
+        (
+            "an index",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i ON t (f(n));".into(),
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i2 ON t (f(n));".into(),
+        ),
+        (
+            "an index of a materialized view",
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS n; CREATE UNIQUE INDEX i ON m (f(n));".into(),
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS n; CREATE UNIQUE INDEX i2 ON m (f(n));".into(),
+        ),
+        (
+            "an index of a generated column",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} CREATE UNIQUE INDEX i2 ON t (g);"),
+        ),
+        (
+            "a constraint of a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k2 UNIQUE (g);"),
+        ),
+        (
+            "an index that becomes a constraint",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g);"),
+        ),
+        (
+            "an index with a predicate",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i ON t (n) WHERE f(n) > 0;".into(),
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i2 ON t (n) WHERE f(n) > 0;".into(),
+        ),
+        (
+            "an edited check",
+            "CREATE TABLE t (n int, CONSTRAINT ck CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 1));".into(),
+        ),
+        (
+            "an edited check of a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck CHECK (g > 0);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck2 CHECK (g > 1);"),
+        ),
+        (
+            "a check of a generated column that calls the function instead",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck CHECK (g > 0);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck2 CHECK (f(n) > 0);"),
+        ),
+        (
+            "an index that becomes a constraint over more columns",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g, id);"),
+        ),
+        (
+            "an edited foreign key to a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g); CREATE TABLE r (g int CONSTRAINT fk REFERENCES t (g));"),
+            format!(
+                "{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g); CREATE TABLE r (g int CONSTRAINT fk2 REFERENCES t (g) ON DELETE CASCADE);"
+            ),
+        ),
+        (
+            "a key and a check that swap names",
+            "CREATE TABLE t (id int CONSTRAINT a PRIMARY KEY, n int CONSTRAINT b CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (id int CONSTRAINT b PRIMARY KEY, n int CONSTRAINT a CHECK (f(n) > 0));".into(),
+        ),
+    ];
+    // pgmem does not see that an exclusion constraint uses the function (tinkworks/pgmem#527).
+    let exclusion = |name: &str| format!("CREATE TABLE t (n int, CONSTRAINT {name} EXCLUDE USING btree (f(n) WITH =));");
+    let exclusion = postgres_dsn().map(|_| ("an exclusion constraint", exclusion("x"), exclusion("x2")));
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    // With `numeric` the server prints the constant that the result is compared with as `(0)::numeric`.
+    for (name, from, to) in cases.iter().cloned().chain(exclusion) {
+        for result in ["bigint", "numeric"] {
+            for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+                let out = diff(&[&function("int"), from.as_str()].concat(), &[&function(result), to.as_str()].concat(), &[kind]);
+                let sql = out.plan.to_sql();
+                assert!(!sql.contains("DROP ") && !sql.contains("ADD "), "{name}, {result}, {kind} skipped:\n{sql}");
+                // Skipped as this change and not hidden: each is reported.
+                assert!(!out.skipped.is_empty(), "{name}, {result}, {kind} skipped");
+            }
+        }
+    }
+}
+
+/// A skipped drop does not hold back an index or key with the same columns, nor does a skipped add another add, or a
+/// skipped drop another drop.
+#[test]
+fn a_kept_index_or_key_does_not_hold_back_another() {
+    let table = |rest: &str| format!("CREATE TABLE t (n int NOT NULL); {rest}");
+    let index = |name: &str| format!("CREATE UNIQUE INDEX {name} ON t (n);");
+    let key = |name: &str, kind: &str| format!("ALTER TABLE t ADD CONSTRAINT {name} {kind} (n);");
+    let both = [index("i"), key("k", "UNIQUE")].concat();
+    // What the target has, what is desired, the skipped kind, and the only statement left.
+    let cases = [
+        (key("k", "UNIQUE"), key("p", "PRIMARY KEY"), ChangeKind::DropConstraint, "ALTER TABLE public.t ADD CONSTRAINT p PRIMARY KEY (n)"),
+        (key("p", "PRIMARY KEY"), key("k", "UNIQUE"), ChangeKind::DropConstraint, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (key("k", "UNIQUE"), index("i"), ChangeKind::DropConstraint, "CREATE UNIQUE INDEX i ON public.t USING btree (n)"),
+        (index("i"), key("k", "UNIQUE"), ChangeKind::DropIndex, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (String::new(), both.clone(), ChangeKind::AddConstraint, "CREATE UNIQUE INDEX i ON public.t USING btree (n)"),
+        (String::new(), both.clone(), ChangeKind::CreateIndex, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (both.clone(), String::new(), ChangeKind::DropConstraint, "DROP INDEX public.i"),
+        (both, String::new(), ChangeKind::DropIndex, "ALTER TABLE public.t DROP CONSTRAINT k"),
+    ];
+    for (from, to, kind, left) in cases {
+        let out = diff(&table(&from), &table(&to), &[kind]);
+        assert_eq!(out.plan.statements, [left], "{from} -> {to}, {kind} skipped: {:?}", shown(&out.skipped));
+        assert_eq!(out.skipped.len(), 1, "{from} -> {to}, {kind} skipped: {:?}", shown(&out.skipped));
+    }
+}
+
+/// A replica identity is reset for its changed index only if it is set again.
+#[test]
+fn a_kept_index_keeps_the_replica_identity() {
+    let schema = |columns: &str| {
+        format!(
+            "CREATE TABLE t (a int NOT NULL, b int NOT NULL); \
+             CREATE UNIQUE INDEX t_i ON t ({columns}); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_i;"
+        )
+    };
+    for kind in [ChangeKind::DropIndex, ChangeKind::CreateIndex, ChangeKind::AlterReplicaIdentity] {
+        let out = diff(&schema("a"), &schema("a, b"), &[kind]);
+        let sql = out.plan.to_sql();
+        assert!(!sql.contains("REPLICA IDENTITY"), "{kind} skipped:\n{sql}");
+    }
+}
+
+/// The plan from `from` to `to` with `kinds` skipped, the names of the constraints and
+/// indexes it leaves, and whether the replica identity is an index. It is planned and applied twice.
+fn left_after(from: &str, to: &str, kinds: &[ChangeKind]) -> (String, Vec<String>, bool) {
+    let t = Tmp::new();
+    let db = TestDb::new();
+    db.connect().batch(from).expect("load target");
+    let (shadow, _keep) = shadow();
+    let desired = t.sql("to.sql", to);
+    let req = PlanApplyRequest { target: db.conninfo.clone(), desired, shadow, options: skipping(kinds), verify: false };
+    let sql = api::schema_plan_apply(&req).expect("plan").plan.to_sql();
+    for _ in 0..2 {
+        let out = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{kinds:?} skipped: {e}\n{sql}"));
+        pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{kinds:?} skipped: {e}\n{sql}"));
+    }
+    let query = "SELECT conname FROM pg_constraint WHERE conrelid = 'public.t'::regclass AND contype <> 'n' \
+                 UNION SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'public.t'::regclass ORDER BY 1";
+    let names = db.connect().query(query).expect("names").into_iter().filter_map(|mut r| r.remove(0)).collect();
+    let identity = "SELECT relreplident::text FROM pg_class WHERE oid = 'public.t'::regclass";
+    let identity = db.connect().query(identity).expect("identity") == [[Some("i".to_owned())]];
+    (sql, names, identity)
+}
+
+/// A table has one primary key: a new one waits for the old one to go.
+#[test]
+fn a_primary_key_is_not_added_beside_a_kept_one() {
+    let schema = |result: &str, key: &str, partitioned: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int NOT NULL, n int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL, CONSTRAINT {key}) {partitioned};"
+        )
+    };
+    let (old, new) = ("p PRIMARY KEY (id, g)", "p2 PRIMARY KEY (id)");
+    for partitioned in ["", "PARTITION BY RANGE (id)"] {
+        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction, ChangeKind::DropConstraint] {
+            let (sql, names, _) = left_after(&schema("int", old, partitioned), &schema("bigint", new, partitioned), &[kind]);
+            assert_eq!(names, ["p"], "{kind} skipped:\n{sql}");
+        }
+        let (sql, names, _) = left_after(&schema("int", old, partitioned), &schema("bigint", new, partitioned), &[]);
+        assert_eq!(names, ["p2"], "{sql}");
+        // No function: the key moves to another column.
+        let (sql, names, _) = left_after(&schema("int", old, partitioned), &schema("int", new, partitioned), &[ChangeKind::DropConstraint]);
+        assert_eq!(names, ["p"], "{sql}");
+    }
+}
+
+/// A key, check or index that did not use the recreated function stays when the one that replaces it, which does, is
+/// skipped.
+#[test]
+fn what_starts_to_use_a_recreated_function_does_not_lose_the_old_one() {
+    let schema = |result: &str, table: &str, rest: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int NOT NULL, n int, m int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL{table}); {rest}"
+        )
+    };
+    // What the target has, what is desired, in the table and after it, and the names before and after.
+    let cases = [
+        (", CONSTRAINT p PRIMARY KEY (id)", "", ", CONSTRAINT p2 PRIMARY KEY (id, g)", "", "p", "p2"),
+        (", CHECK (n > 0)", "", ", CHECK (f(n) > m)", "", "t_n_check", "t_check"),
+        ("", "CREATE UNIQUE INDEX i ON t (id);", "", "CREATE UNIQUE INDEX i2 ON t (id, g);", "i", "i2"),
+    ];
+    for (table, rest, new_table, new_rest, old, new) in cases {
+        let (from, to) = (schema("int", table, rest), schema("bigint", new_table, new_rest));
+        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+            let (sql, names, _) = left_after(&from, &to, &[kind]);
+            assert_eq!(names, [old], "{kind} skipped:\n{sql}");
+        }
+        let (sql, names, _) = left_after(&from, &to, &[]);
+        assert_eq!(names, [new], "{sql}");
+    }
+}
+
+/// A function given another argument type or name is another function: what called the old one stays while the new
+/// one is not created, and so does the old one.
+#[test]
+fn what_calls_a_replaced_function_is_not_lost_to_a_rename() {
+    let schema = |function: &str, rest: &str| {
+        format!("CREATE FUNCTION {function} RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE TABLE t (n int); {rest}")
+    };
+    let check = |name: &str, call: &str| format!("ALTER TABLE t ADD CONSTRAINT {name} CHECK ({call}(n) > 0);");
+    let index = |name: &str, call: &str| format!("CREATE UNIQUE INDEX {name} ON t ({call}(n));");
+    for (function, call) in [("f(x bigint)", "f"), ("h(x int)", "h")] {
+        for (from, to, kept) in [(check("ck", "f"), check("ck2", call), "ck"), (index("i", "f"), index("i2", call), "i")] {
+            let (from, to) = (schema("f(x int)", &from), schema(function, &to));
+            let (sql, names, _) = left_after(&from, &to, &[ChangeKind::CreateFunction]);
+            assert_eq!(names, [kept], "{to}:\n{sql}");
+            assert!(!sql.contains("DROP "), "{to}:\n{sql}");
+            // The user's own skip of the add says nothing about the old one. Only with another name: pgmem prints
+            // the call of `f(bigint)` without its cast, so like that of `f(int)` (tinkworks/pgmem#413).
+            if call == "h" {
+                let sql = diff(&from, &to, &[ChangeKind::AddConstraint, ChangeKind::CreateIndex]).plan.to_sql();
+                assert!(sql.contains("DROP FUNCTION"), "{to}:\n{sql}");
+            }
+        }
+    }
+}
+
+/// The replica identity's index is renamed as the column it is on goes and comes back.
+#[test]
+fn a_renamed_replica_identity_index_of_a_recreated_column_is_set() {
+    let schema = |result: &str, index: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); \
+             CREATE UNIQUE INDEX {index} ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX {index};"
+        )
+    };
+    let (from, to) = (schema("int", "i"), schema("bigint", "i2"));
+    let (sql, names, identity) = left_after(&from, &to, &[]);
+    assert!(names == ["i2"] && identity, "{names:?}\n{sql}");
+    let kinds = [ChangeKind::DropFunction, ChangeKind::CreateFunction, ChangeKind::DropIndex, ChangeKind::CreateIndex];
+    for kind in kinds.into_iter().chain([ChangeKind::DropColumn, ChangeKind::AddColumn, ChangeKind::AlterReplicaIdentity]) {
+        let (sql, names, identity) = left_after(&from, &to, &[kind]);
+        assert!(names.contains(&"i".to_owned()) && identity, "{kind} skipped: {names:?}\n{sql}");
+    }
+}
+
+/// A check that goes for its function and comes back does not hide the rename of a key.
+#[test]
+fn a_key_is_renamed_beside_a_check_that_calls_a_recreated_function() {
+    let schema = |result: &str, key: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int CONSTRAINT {key} PRIMARY KEY, n int CONSTRAINT t_check CHECK (f(n) > 0));"
+        )
+    };
+    for skip in [&[][..], &[ChangeKind::DropFunction]] {
+        let sql = diff(&schema("int", "old_pk"), &schema("bigint", "new_pk"), skip).plan.to_sql();
+        assert!(sql.contains("RENAME CONSTRAINT old_pk TO new_pk"), "{skip:?} skipped:\n{sql}");
+        assert!(!sql.contains("PRIMARY KEY"), "{skip:?} skipped:\n{sql}");
+        assert_eq!(sql.contains("ADD CONSTRAINT t_check"), skip.is_empty(), "{skip:?} skipped:\n{sql}");
+    }
+}
+
+/// A check, default and index of a dropped table that go before it stay with it.
+#[test]
+fn a_kept_table_keeps_what_calls_a_dropped_function() {
+    let from = "CREATE TYPE pair AS (a int, b int); \
+                CREATE FUNCTION h(x pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; \
+                CREATE TABLE gone (a pair CONSTRAINT gone_check CHECK (h(a) > 0)); \
+                CREATE INDEX gone_h ON gone (h(a));";
+    let out = diff(from, "", &[ChangeKind::DropTable]);
+    assert!(out.plan.to_sql().is_empty(), "{}", out.plan.to_sql());
+    // They go with the table, whatever their kind.
+    let out = diff(from, "", &[ChangeKind::DropConstraint, ChangeKind::DropIndex]);
+    assert!(shown(&out.skipped).is_empty(), "{:?}", shown(&out.skipped));
+}

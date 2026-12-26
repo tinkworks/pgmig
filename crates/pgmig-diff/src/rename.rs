@@ -565,11 +565,23 @@ pub fn suggest(changes: &[Change], a: &Model) -> Vec<Suggestion> {
             });
         }
     }
+    let adds = |of: &QualName, name: &str| {
+        changes.iter().any(|c| matches!(c, Change::AddColumn { table, column } if table == of && column.name == name))
+    };
+    let drops = |of: &QualName, name: &str| {
+        changes.iter().any(|c| matches!(c, Change::DropColumn { table, column, .. } if table == of && column == name))
+    };
     for change in changes {
         let Change::DropColumn { table, column: old, .. } = change else { continue };
+        // One dropped and added again (it calls a dropped function) is no rename, from it or to it.
+        if adds(table, old) {
+            continue;
+        }
         let Some(type_name) = a.tables.get(table).and_then(|t| t.column(old)).map(|c| &c.type_name) else { continue };
         for added in changes.iter().filter_map(|c| match c {
-            Change::AddColumn { table: t, column } if t == table && column.type_name == *type_name => Some(column),
+            Change::AddColumn { table: t, column } if t == table && column.type_name == *type_name && !drops(t, &column.name) => {
+                Some(column)
+            }
             _ => None,
         }) {
             let rename = Rename::Column { table: table.clone(), from: old.clone(), to: added.name.clone() };
@@ -801,6 +813,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         a.tables.get_mut(&q("public", "t")).expect("t").indexes.push(index("old_idx"));
         b.tables.get_mut(&q("public", "u")).expect("u").indexes.push(index("new_idx"));
@@ -901,6 +914,26 @@ mod tests {
         let s = suggest(&crate::diff(&a, &b), &a);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].directive, "-- pgmig:rename column public.t.name full_name");
+    }
+
+    #[test]
+    fn a_column_dropped_and_added_again_is_not_suggested() {
+        let a = model(&[("t", &[("g", "integer"), ("old", "integer")])]);
+        let b = model(&[("t", &[("g", "integer"), ("new", "integer")])]);
+        let mut changes = crate::diff(&a, &b);
+        let table = q("public", "t");
+        changes.push(Change::DropColumn {
+            table: table.clone(),
+            column: "g".into(),
+            type_ref: None,
+            sequences: vec![],
+            owned_sequences: vec![],
+            functions: vec![],
+            partitions: vec![],
+        });
+        changes.push(Change::AddColumn { table, column: column("g", "integer") });
+        let directives: Vec<String> = suggest(&changes, &a).into_iter().map(|s| s.directive).collect();
+        assert_eq!(directives, ["-- pgmig:rename column public.t.old new"]);
     }
 
     #[test]

@@ -1080,3 +1080,59 @@ fn a_function_that_stops_using_a_recreated_object_is_replaced(shard: usize) {
         }
     }
 }
+
+/// A function dropped and created again goes after the checks, defaults, indexes and generated columns that
+/// call it, which come back after it (tinkworks/pgmig#246).
+#[test]
+fn a_changed_return_type_takes_what_tables_call_the_function_from_along() {
+    let schema = |result: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE u (id int PRIMARY KEY, n int CHECK (f(n) > 0), m int DEFAULT f(1), \
+                             g int GENERATED ALWAYS AS (f(n)) STORED); \
+             CREATE INDEX u_f ON u (f(n)); \
+             CREATE UNIQUE INDEX u_g ON u (g);"
+        )
+    };
+    let desired = SqlFile::new(&schema("bigint"));
+    for all in [false, true] {
+        let db = target(&(schema("int") + "INSERT INTO u (id, n) VALUES (1, 4);"));
+        let (shadow, _shadow_db) = shadow_spec();
+        let options = Options { if_exists: all, not_valid_constraints: all, concurrent_indexes: all, ..Options::default() };
+        let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan");
+        apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("apply: {e}\n{}", plan.to_sql()));
+        let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
+        assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+        let mut conn = db.connect();
+        conn.batch("INSERT INTO u (id, n) VALUES (2, 7)").expect("insert");
+        let rows = conn.query("SELECT m, g FROM u ORDER BY id").expect("query");
+        let rows: Vec<Vec<Option<&str>>> = rows.iter().map(|r| r.iter().map(Option::as_deref).collect()).collect();
+        assert_eq!(rows, [[Some("2"), Some("5")], [Some("2"), Some("8")]]);
+        let refused = conn.batch("INSERT INTO u (id, n) VALUES (3, -7)").expect_err("the check is back");
+        assert!(refused.to_string().contains("u_n_check"), "{refused}");
+    }
+}
+
+/// The replica identity is reset while its index is gone, a partition's copy of its parent's index too.
+#[test]
+fn a_replica_identity_index_that_calls_a_recreated_function_is_set_again() {
+    let schema = |result: &str| {
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (id int NOT NULL, n int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); \
+             CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; \
+             CREATE TABLE p (id int NOT NULL, n int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL) PARTITION BY RANGE (id); \
+             CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (10); \
+             CREATE UNIQUE INDEX p_g ON p (id, g); \
+             ALTER TABLE p_1 REPLICA IDENTITY USING INDEX p_1_id_g_idx;"
+        )
+    };
+    let desired = SqlFile::new(&schema("bigint"));
+    let db = target(&schema("int"));
+    let (shadow, _shadow_db) = shadow_spec();
+    let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan");
+    apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("apply: {e}\n{}", plan.to_sql()));
+    let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again");
+    assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());
+}

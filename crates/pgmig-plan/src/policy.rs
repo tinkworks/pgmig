@@ -24,7 +24,20 @@
 //!   `drop_constraint` of its foreign keys and the `drop_default` that only cleared the way for the
 //!   drop are skipped, so a partition stays attached and the table keeps its foreign keys and defaults.
 //!   Such a `drop_default` is skipped only with the table, not by its own kind: the default goes with
-//!   the table either way;
+//!   the table either way. So is the `drop_constraint` or `drop_index` of what calls a dropped function;
+//! - a `drop_default` or `drop_domain_default` that only makes way for a function dropped and created again is skipped
+//!   when the default is not set again;
+//! - the drop of a constraint, domain check or index is skipped when the add or create of one with the same definition
+//!   on the same table or domain is, whatever its name: the old one stays under its old name, so the rows stay
+//!   guarded. An index and the constraint that has the same index count as one. It is also skipped when a skipped add
+//!   of the same kind there has another definition and uses something dropped and created again (a function, a
+//!   generated column that calls it), whether the old one uses it or not: the skipped one can be what replaces it.
+//!   And it is skipped when the skipped add calls a function whose create is skipped while the function the old one
+//!   calls goes (one given another argument type or name). This can keep one that was to go for good, which is
+//!   reported. A skipped drop does not hold back an add under another name, but for a primary key: a table has one;
+//! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
+//!   again (or one of another name) is skipped when the one that sets it to that index is: the table keeps its
+//!   replica identity;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
 //!   references, sub-partitions included: their `drop_table` is skipped, as Postgres refuses it;
 //! - with `drop_sequence` skipped, a `drop_column`, `drop_table` or `drop_identity` that would
@@ -97,10 +110,11 @@
 //! later diff finds it again and reports it as skipped again: with `drop_table` skipped, a table
 //! removed from the desired state stays in the database and in every report.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
-use pgmig_model::{ConstraintKind, QualName, quote_ident, quote_literal};
+use pgmig_model::{Constraint, ConstraintKind, Index, QualName, ReplicaIdentity, inherited_index, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
@@ -178,6 +192,7 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         d.requires.retain(|o| !named.contains(o));
     }
     let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c, opts)).then(|| statement(c, opts))).collect();
+    let remade = remade(changes, &deps);
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
     let mut skipped: Vec<Option<Option<Cause>>> =
@@ -193,12 +208,19 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         }
     }
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
-    while let Some(s) = work.pop() {
-        for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
-                skipped[c] = Some(Some(cause(s)));
-                work.push(c);
+    while !work.is_empty() {
+        while let Some(s) = work.pop() {
+            for c in 0..changes.len() {
+                if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade) {
+                    skipped[c] = Some(Some(cause(s)));
+                    work.push(c);
+                }
             }
+        }
+        let is_skipped: Vec<bool> = skipped.iter().map(Option::is_some).collect();
+        for (c, s) in kept_for_functions(changes, &deps, &is_skipped) {
+            skipped[c] = Some(Some(cause(s)));
+            work.push(c);
         }
     }
     let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
@@ -315,11 +337,16 @@ fn comes_with(c: &Change, drop: &Change) -> bool {
     }
 }
 
-/// Whether `c` drops a default of a table that `changes` drop: the default goes with the table
-/// whether or not `drop_default` is skipped, so it is not skipped by its kind, only with the table.
+/// Whether `c` drops a default of a table that `changes` drop, or a check or index of one that calls a function:
+/// it goes with the table whether or not its kind is skipped, so it is not skipped by its kind, only with the table.
 fn clears_way(c: &Change, changes: &[Change]) -> bool {
-    matches!(c, Change::DropDefault { table, .. }
-        if changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *table)))
+    let of = match c {
+        Change::DropDefault { table, .. } => table,
+        Change::DropConstraint { table, constraint } if !constraint.functions.is_empty() => table,
+        Change::DropIndex { table, index } if !index.functions.is_empty() => table,
+        _ => return false,
+    };
+    changes.iter().any(|d| matches!(d, Change::DropTable { table: dropped, .. } if dropped.name == *of))
 }
 
 /// The sequences Postgres drops with `c` without a `DROP SEQUENCE`: those a dropped column or
@@ -355,20 +382,66 @@ fn makes_view_or_routine(c: &Change) -> bool {
     )
 }
 
-/// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`.
-fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps) -> bool {
+/// The routines, columns, constraints and indexes that `changes` drop and create again under the same name.
+fn remade(changes: &[Change], deps: &[Deps]) -> BTreeSet<Object> {
+    use Change::*;
+    let (mut dropped, mut created) = (BTreeSet::new(), BTreeSet::new());
+    for (change, d) in changes.iter().zip(deps) {
+        match change {
+            DropFunction(_) | DropProcedure(_) | DropColumn { .. } | DropConstraint { .. } | DropIndex { .. } => dropped.extend(&d.drops),
+            CreateFunction(_) | CreateProcedure(_) | AddColumn { .. } | AddConstraint { .. } | CreateIndex { .. } => {
+                created.extend(&d.creates);
+            }
+            _ => {}
+        }
+    }
+    dropped.intersection(&created).map(|o| (*o).clone()).collect()
+}
+
+/// The kept drops, each with a skipped add of the same kind ([`same_kind`]), where the add calls a function whose
+/// create is skipped and the drop's goes in the same plan: a function given another argument type or name.
+fn kept_for_functions(changes: &[Change], deps: &[Deps], skipped: &[bool]) -> Vec<(usize, usize)> {
+    use Change::*;
+    let (mut created, mut dropped) = (BTreeSet::new(), BTreeSet::new());
+    for ((change, d), skipped) in changes.iter().zip(deps).zip(skipped) {
+        match change {
+            CreateFunction(_) | CreateProcedure(_) if *skipped => created.extend(d.creates.iter().cloned()),
+            DropFunction(_) | DropProcedure(_) => dropped.extend(d.drops.iter().cloned()),
+            _ => {}
+        }
+    }
+    if created.is_empty() || dropped.is_empty() {
+        return Vec::new();
+    }
+    let adds: Vec<usize> = (0..changes.len()).filter(|&s| skipped[s] && uses_any(&deps[s].requires, &created)).collect();
+    let drops = (0..changes.len()).filter(|&c| !skipped[c] && uses_any(&deps[c].releases, &dropped));
+    drops.filter_map(|c| Some((c, *adds.iter().find(|&&s| same_kind(&changes[s], &changes[c]))?))).collect()
+}
+
+/// Whether `s` drops and `c` adds a primary key of one table, which can have only one.
+fn second_primary_key(c: &Change, s: &Change) -> bool {
+    matches!((c, s), (Change::AddConstraint { table, constraint: new }, Change::DropConstraint { table: t, constraint: old })
+        if table == t && new.kind == ConstraintKind::PrimaryKey && old.kind == ConstraintKind::PrimaryKey)
+}
+
+/// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`. `remade` is what the
+/// changes drop and create again ([`remade`]).
+fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps, remade: &BTreeSet<Object>) -> bool {
     let meets = |a: &[Object], b: &[Object]| a.iter().any(|o| b.contains(o));
     if meets(&cd.drops, &sd.releases)
         || meets(&cd.creates, &sd.drops)
         || meets(&cd.drops, &sd.creates)
         || meets(&cd.requires, &sd.creates)
         || meets(&cd.alters, &sd.creates)
+        || adds_again(s, c)
+        || second_primary_key(c, s)
+        || (same_kind(s, c) && uses_any(&sd.requires, remade))
     {
         return true;
     }
     match s {
         // A table not dropped: what only cleared the way for its drop waits with it.
-        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
+        Change::DropTable { table: kept, .. } if matches!(c, Change::DetachPartition { table, .. } | Change::DropConstraint { table, .. } | Change::DropIndex { table, .. } | Change::DropDefault { table, .. } if *table == kept.name) =>
         {
             return true;
         }
@@ -388,6 +461,17 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
             if (!matches!(c, Change::DropConstraint { .. }) && uses(&column_type)) || (constraint && uses(&col)) {
                 return true;
             }
+        }
+        // A domain's default not set again after its function is made again: it stays.
+        Change::SetDomainDefault { name, .. } if matches!(c, Change::DropDomainDefault { name: n, functions } if n == name && !functions.is_empty()) =>
+        {
+            return true;
+        }
+        // A replica identity not set to its index again, or to the one that replaces it: it is not reset before the
+        // index goes.
+        Change::AlterReplicaIdentity { table, from: ReplicaIdentity::Default, to: ReplicaIdentity::Index(_) } if matches!(c, Change::AlterReplicaIdentity { table: t, from: ReplicaIdentity::Index(_), to: ReplicaIdentity::Default } if t == table) =>
+        {
+            return true;
         }
         // An identity not dropped keeps its sequence, whose name the new one may need.
         Change::DropIdentity { sequence, .. } if matches!(c, Change::CreateSequence(new) if new.name == *sequence) => return true,
@@ -435,11 +519,88 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         // A type change converting USING, with the default dropped before and set after.
         (AlterColumnType { using: Some(_), .. }, DropDefault { .. } | SetDefault { .. }) => true,
         (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
+        // A default that calls a function dropped and created again: with one not set again, it stays.
+        (SetDefault { .. }, DropDefault { functions, .. }) => !functions.is_empty(),
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
         (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. }) => true,
         _ => false,
     }
+}
+
+/// Whether `add` makes the constraint, domain check or index that `drop` drops again under any name, or the
+/// index of a constraint on its own (or the reverse). `NOT VALID` and deferrability make no difference: the old
+/// one guards the rows better than none.
+fn adds_again(add: &Change, drop: &Change) -> bool {
+    use Change::*;
+    let valid = |definition: &str| definition.trim_end_matches(" NOT VALID").to_owned();
+    match (add, drop) {
+        (AddDomainConstraint { domain: d, constraint: new }, DropDomainConstraint { domain, constraint: old }) => {
+            d == domain && valid(&new.definition) == valid(&old.definition)
+        }
+        (AddConstraint { table: t, constraint: new }, DropConstraint { table, constraint: old })
+            if t == table
+                && new.kind == old.kind
+                && valid(&new.definition_without_deferrability()) == valid(&old.definition_without_deferrability()) =>
+        {
+            true
+        }
+        _ => match (index_added(add), index_dropped(drop)) {
+            (Some((t, new)), Some((table, old))) => t == table && inherited_index(t, &new, table, &old),
+            _ => false,
+        },
+    }
+}
+
+/// Whether `add` adds what `drop` drops from the same table or domain: a constraint of the same kind, a domain
+/// check, or an index, a primary key's or unique constraint's included. When `add` uses something dropped and
+/// created again, it can be what replaces `drop`: with a definition the server prints differently (a cast to the
+/// function's new return type), or an edited one, which only now uses it.
+fn same_kind(add: &Change, drop: &Change) -> bool {
+    use Change::*;
+    match (add, drop) {
+        (AddDomainConstraint { domain: d, .. }, DropDomainConstraint { domain, .. }) => d == domain,
+        (AddConstraint { table: t, constraint: new }, DropConstraint { table, constraint: old }) if new.kind == old.kind => t == table,
+        _ => match (index_added(add), index_dropped(drop)) {
+            (Some((t, _)), Some((table, _))) => t == table,
+            _ => false,
+        },
+    }
+}
+
+fn uses_any(objects: &[Object], of: &BTreeSet<Object>) -> bool {
+    objects.iter().any(|o| of.contains(o))
+}
+
+/// The index that `c` creates, with its table: a primary key's or unique constraint's included.
+fn index_added(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
+    match c {
+        Change::CreateIndex { table, index, .. } => Some((table, Cow::Borrowed(index))),
+        Change::AddConstraint { table, constraint } => Some((table, Cow::Owned(index_of(constraint)?))),
+        _ => None,
+    }
+}
+
+/// The index that `c` drops, as [`index_added`].
+fn index_dropped(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
+    match c {
+        Change::DropIndex { table, index } => Some((table, Cow::Borrowed(index))),
+        Change::DropConstraint { table, constraint } => Some((table, Cow::Owned(index_of(constraint)?))),
+        _ => None,
+    }
+}
+
+/// The index of a primary key or unique constraint.
+fn index_of(constraint: &Constraint) -> Option<Index> {
+    Some(Index {
+        name: constraint.name.clone(),
+        definition: constraint.index_definition.clone()?,
+        unique: true,
+        columns: constraint.columns.clone(),
+        comment: None,
+        on_partitioned_table: constraint.on_partitioned_table,
+        functions: Vec::new(),
+    })
 }
 
 /// Whether `c` (printed as `statement`) is ordered after a [`Change::RecreateEnum`] of `name` on
@@ -742,6 +903,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "o_uid_fkey".into(),
@@ -845,6 +1007,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
@@ -926,6 +1089,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             recreate(),
@@ -970,6 +1134,8 @@ mod tests {
                 type_ref: None,
                 sequences: vec![seq.clone()],
                 owned_sequences: vec![seq.clone()],
+                functions: vec![],
+                partitions: vec![],
             },
             Change::DropIdentity {
                 table: t.clone(),
@@ -978,7 +1144,15 @@ mod tests {
                 continued_by: None,
             },
             Change::DropNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
-            Change::DropColumn { table: t, column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t,
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropSequence]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
@@ -1047,12 +1221,29 @@ mod tests {
             columns: vec!["x".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
             Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
-            Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
-            Change::DropColumn { table: t, column: "y".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+            Change::DropColumn {
+                table: t.clone(),
+                column: "x".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
+            Change::DropColumn {
+                table: t,
+                column: "y".into(),
+                type_ref: None,
+                sequences: vec![],
+                owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
+            },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropIndex]), &PlanOptions::default());
         assert_eq!(kept, changes[3..]);
@@ -1079,6 +1270,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fkey = Constraint {
             name: "c_pid_fkey".into(),
@@ -1092,6 +1284,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let changes = vec![
             Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
@@ -1143,6 +1336,7 @@ mod tests {
                 columns: vec!["id".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }],
             dependencies: Vec::new(),
             routine_dependencies: Vec::new(),
@@ -1236,8 +1430,15 @@ mod tests {
     #[test]
     fn a_kept_expression_keeps_what_it_uses_and_what_a_plain_column_would_get() {
         let t = QualName::new("public", "t");
-        let drop_column =
-            |c: &str| Change::DropColumn { table: t.clone(), column: c.into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };
+        let drop_column = |c: &str| Change::DropColumn {
+            table: t.clone(),
+            column: c.into(),
+            type_ref: None,
+            sequences: vec![],
+            owned_sequences: vec![],
+            functions: vec![],
+            partitions: vec![],
+        };
         let changes = vec![
             Change::DropExpression { table: t.clone(), column: "c".into(), columns: vec!["a".into()], functions: vec![] },
             Change::SetDefault {

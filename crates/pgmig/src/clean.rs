@@ -549,6 +549,7 @@ mod tests {
                 base_ref: Some(QualName::new("app", "mood")),
                 collation: None,
                 default: None,
+                default_functions: Vec::new(),
                 not_null: false,
                 constraints: vec![],
                 comment: None,
@@ -592,6 +593,7 @@ mod tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let mut full = model();
         let gone = QualName::new("public", "gone");
