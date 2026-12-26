@@ -96,6 +96,10 @@
 //! the plain statements stay: a column of both keys changes type or its generated expression, or
 //! declared rows of the table change (see [Reference data](#reference-data)), or a column of the new key changes type and is in a
 //! foreign key to another key that goes. They also stay on a partition the plan attaches or detaches.
+//! Another constraint that the plan drops and adds back (a changed `CHECK`, or a foreign key whose columns
+//! change type) is back before the first build, or goes and comes back with the keys when it needs a new one.
+//! When neither is possible, for example because it waits for declared rows or for a column that can only
+//! change once the old key is gone, the keys keep the plain statements too.
 //! Keys replaced with the plain statements go and come back in that transaction too, after the builds.
 //! So do the changes Postgres refuses while the old key or a foreign key to it is there: `SET LOGGED` and
 //! `SET UNLOGGED`, and `DROP NOT NULL`. A change of a partitioned table waits for the keys and foreign
@@ -1223,10 +1227,17 @@ impl Replaced {
                 created.extend(node.deps.drops.iter().cloned());
             }
         }
-        for (change, node) in changes.iter().zip(nodes.iter_mut()) {
+        let returning = Returning::of(
+            changes,
+            |i| uses(&nodes[i].deps.releases, &dropped),
+            |i| uses(&nodes[i].deps.creates, &created) || uses(&nodes[i].deps.requires, &created),
+        );
+        for (i, (change, node)) in changes.iter().zip(nodes.iter_mut()).enumerate() {
             match change {
                 Change::DropConstraint { table, constraint: c, ancestors }
-                    if uses(&node.deps.drops, &dropped) || c.kind == ConstraintKind::ForeignKey && uses(&node.deps.releases, &dropped) =>
+                    if uses(&node.deps.drops, &dropped)
+                        || c.kind == ConstraintKind::ForeignKey && uses(&node.deps.releases, &dropped)
+                        || returning.with_the_keys.contains(&i) =>
                 {
                     node.deps.after.push(Object::KeysBuilt);
                     // Only a type change and (for a primary key) `DROP NOT NULL` need the key gone:
@@ -1255,6 +1266,16 @@ impl Replaced {
                         node.deps.after.push(Object::KeysGone(table.clone()));
                     }
                 }
+                Change::AddConstraint { table, constraint } if returning.before_the_builds.contains(&i) => {
+                    // It waits for its columns as a build does, not for the keys that share them.
+                    node.deps.alters.retain(|o| !matches!(o, Object::Column(..)));
+                    columns.wait_for(table, constraint, &mut node.deps);
+                    node.deps.requires.extend(cast_targets(&constraint.definition, &table.schema).into_iter().map(Object::NewValues));
+                    node.deps.settles.push(Object::ConstraintsBack);
+                }
+                Change::AddDomainConstraint { .. } if returning.before_the_builds.contains(&i) => {
+                    node.deps.settles.push(Object::ConstraintsBack);
+                }
                 _ => {}
             }
         }
@@ -1265,6 +1286,7 @@ impl Replaced {
             let mut deps = Deps { requires: vec![Object::Table(table.clone())], settles: vec![Object::KeysBuilt], ..Deps::default() };
             columns.wait_for(table, constraint, &mut deps);
             deps.after.extend(columns.reached_through(table).map(|t| Object::Rows(t.clone())));
+            deps.after.push(Object::ConstraintsBack);
             nodes.push(Node { phase: KEY_PHASE, rank: KEY_RANK, turn: Turn::Build, deps });
         }
     }
@@ -1274,6 +1296,66 @@ impl Replaced {
         let builds = cycle.iter().filter_map(|i| self.keys.get(i.checked_sub(changes.len())?));
         builds.filter_map(|(i, _)| if let Change::AddConstraint { table, .. } = changes[*i] { Some(table) } else { None }).collect()
     }
+}
+
+/// The constraints other than keys that the plan drops and adds back, by their index in the changes. A
+/// build commits what ran before it, so none may come between the two: other sessions could write rows
+/// that break the constraint, and a failed build would leave the table without it.
+struct Returning {
+    /// Drops whose constraint comes back with the new keys, which it needs: they go with the old keys.
+    with_the_keys: BTreeSet<usize>,
+    /// Constraints added back before the builds start. When one can't be, there is a cycle, and the keys
+    /// of the builds keep the plain statements.
+    before_the_builds: BTreeSet<usize>,
+}
+
+impl Returning {
+    /// `late`: whether a foreign key goes with an old key. `swapped`: whether a constraint is added with
+    /// the new keys.
+    fn of(changes: &[&Change], late: impl Fn(usize) -> bool, swapped: impl Fn(usize) -> bool) -> Returning {
+        let mut out = Returning { with_the_keys: BTreeSet::new(), before_the_builds: BTreeSet::new() };
+        let mut added: BTreeMap<&QualName, Vec<(usize, &Constraint)>> = BTreeMap::new();
+        let mut checked_domains = BTreeSet::new();
+        for (i, &change) in changes.iter().enumerate() {
+            match change {
+                Change::AddConstraint { table, constraint } => added.entry(table).or_default().push((i, constraint)),
+                Change::DropDomainConstraint { domain, .. } => {
+                    checked_domains.insert(domain);
+                }
+                _ => {}
+            }
+        }
+        for (i, &change) in changes.iter().enumerate() {
+            match change {
+                Change::DropConstraint { table, constraint: old, .. }
+                    if !matches!(old.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) && !late(i) =>
+                {
+                    for (j, _) in added.get(table).into_iter().flatten().filter(|(_, new)| replaces(new, old)) {
+                        if swapped(*j) {
+                            out.with_the_keys.insert(i);
+                        } else {
+                            out.before_the_builds.insert(*j);
+                        }
+                    }
+                }
+                Change::AddDomainConstraint { domain, .. } if checked_domains.contains(domain) => {
+                    out.before_the_builds.insert(i);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Whether `new` takes the place of `old`, a constraint of the same table: it has its name or one of
+/// its columns, and does what it did (a key can replace an exclusion constraint).
+fn replaces(new: &Constraint, old: &Constraint) -> bool {
+    let kind = |c: &Constraint| match c.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => ConstraintKind::Exclusion,
+        other => other,
+    };
+    kind(new) == kind(old) && (new.name == old.name || new.columns.iter().any(|c| old.columns.contains(c)))
 }
 
 /// What the keys that go and come use: their columns, and the tables whose changes reach those.
@@ -1331,8 +1413,8 @@ impl<'a> KeyColumns<'a> {
 fn wait_for_late_drops(changes: &[&Change], nodes: &mut [Node]) {
     // The columns of the late drops by the table of the constraint, and by the tables it is a partition of.
     let (mut own, mut reached) = (BTreeSet::new(), BTreeSet::new());
-    // Those of a primary key, with its table, and the partitioned tables that lose a constraint.
-    let (mut primary, mut partitioned) = (Vec::new(), BTreeSet::new());
+    // Those of a key, with its table, and the partitioned tables that lose a constraint.
+    let (mut keys, mut partitioned) = (Vec::new(), BTreeSet::new());
     for (change, node) in changes.iter().zip(nodes.iter_mut()) {
         let Change::DropConstraint { table, constraint: c, ancestors } = change else { continue };
         if !node.deps.after.contains(&Object::KeysBuilt) {
@@ -1346,8 +1428,8 @@ fn wait_for_late_drops(changes: &[&Change], nodes: &mut [Node]) {
         // The declared rows of a partitioned table are rows of its partitions.
         node.deps.settles.extend(ancestors.iter().map(|t| Object::ReadyForRows(t.clone())));
         match c.kind {
-            ConstraintKind::PrimaryKey => {
-                primary.extend(ancestors.iter().flat_map(|t| c.columns.iter().map(move |column| (t, column, table))));
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+                keys.extend(ancestors.iter().flat_map(|t| c.columns.iter().map(move |column| (t, column, table))));
             }
             ConstraintKind::ForeignKey => {
                 let tables = std::iter::once(table).chain(c.references.as_ref().map(|r| &r.table));
@@ -1367,9 +1449,10 @@ fn wait_for_late_drops(changes: &[&Change], nodes: &mut [Node]) {
             Change::AddConstraint { constraint, .. } if constraint.kind == ConstraintKind::ForeignKey => {
                 deps.after.push(Object::Persistence);
             }
-            // On a partitioned table it reaches the partitions, whose primary key can be their own.
+            // On a partitioned table it reaches the partitions, whose primary key, or unique constraint used
+            // as the replica identity, can be their own.
             Change::DropNotNull { table, column, .. } => {
-                let keys = primary.iter().filter(|(t, c, _)| *t == table && *c == column);
+                let keys = keys.iter().filter(|(t, c, _)| *t == table && *c == column);
                 deps.after.extend(keys.map(|(_, _, partition)| Object::KeysGone((*partition).clone())));
             }
             // The new values are checked against a key that is still there, so this is ordered as a type

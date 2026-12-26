@@ -731,6 +731,37 @@ fn a_failed_build_of_a_replacing_key_leaves_the_key_another_table_replaces_plain
 }
 
 #[test]
+fn a_failed_build_of_a_replacing_key_leaves_no_other_constraint_dropped() {
+    let from = "CREATE TABLE r (k int UNIQUE);
+        CREATE TABLE t (id int CONSTRAINT t_key UNIQUE, y int, k int CONSTRAINT t_fk REFERENCES r (k), CONSTRAINT t_ck CHECK (id > 0));
+        CREATE TABLE u (x int, CONSTRAINT u_excl EXCLUDE (x WITH =));
+        CREATE DOMAIN d AS int CONSTRAINT d_ck CHECK (VALUE > 0);";
+    let db = target(&format!("{from} INSERT INTO t VALUES (1, 7), (2, 7); INSERT INTO u VALUES (1);"));
+    let t = Tmp::new();
+    let (spec, _keep) = shadow();
+    let desired = t.sql(
+        "CREATE TABLE r (k bigint UNIQUE);
+        CREATE TABLE t (id int, y int CONSTRAINT t_key UNIQUE, k bigint CONSTRAINT t_fk REFERENCES r (k), CONSTRAINT t_ck CHECK (id >= 0));
+        CREATE TABLE u (x int, CONSTRAINT u_excl EXCLUDE (x WITH =) WHERE (x > 0));
+        CREATE DOMAIN d AS int CONSTRAINT d_ck CHECK (VALUE >= 0);",
+    );
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &concurrent()).expect("plan");
+    let err = apply(&db.conninfo, &plan).expect_err("duplicates").to_string();
+    assert!(err.contains("23505") && err.contains("DROP INDEX CONCURRENTLY public.t_key_pgmig_new"), "{err}");
+    let mut c = db.connect();
+    for (sql, code) in [
+        ("INSERT INTO t VALUES (2, 8)", "23505"),
+        ("INSERT INTO t VALUES (-1, 8)", "23514"),
+        ("INSERT INTO t VALUES (3, 8, 1)", "23503"),
+        ("INSERT INTO u VALUES (1)", "23P01"),
+        ("SELECT (-1)::d", "23514"),
+    ] {
+        let refused = c.batch(sql).expect_err(sql);
+        assert_eq!(refused.code.as_deref(), Some(code), "{sql}: {refused}");
+    }
+}
+
+#[test]
 fn a_failed_key_build_says_how_to_remove_the_invalid_index_and_leaves_the_constraint_out() {
     let db = target("CREATE TABLE t (id int, a int); INSERT INTO t VALUES (1, 7), (2, 7);");
     let t = Tmp::new();
