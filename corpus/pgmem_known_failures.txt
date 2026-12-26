@@ -18,3 +18,6 @@ functions/generated_column_in_exclusion_expression  # tinkworks/pgmem#527
 functions/generated_column_with_deferred_foreign_key  # tinkworks/pgmem#282
 functions/generated_column_with_deferred_trigger  # tinkworks/pgmem#282
 functions/generated_column_with_attached_partitions  # tinkworks/pgmem#282
+columns/generated_expression_function  # tinkworks/pgmem#413
+partitions/generated_expression  # tinkworks/pgmem#540
+partitions/generated_to_plain  # tinkworks/pgmem#540

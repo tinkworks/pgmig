@@ -184,23 +184,22 @@ pub fn renamed_copy(current: &Model, renames: &[Change], shadow: &ShadowSpec) ->
 }
 
 /// What the hints say about `after` (a model of the current state), compared with `to`: the
-/// renames that apply, and `after` once they ran. Used where a plan is checked against the desired
+/// renames that apply, and a copy of `full` once they ran, if any does. Used where a plan is checked against the desired
 /// state (`--verify`): a plan that leaves a rename out (the policy skips `rename_table`, say)
 /// leaves it to find again.
 pub(crate) fn renamed_state(
     full: &Model,
-    after: Model,
+    after: &Model,
     to: &Model,
     renames: &[Rename],
     shadow: &ShadowSpec,
-    opts: &Options,
-) -> Result<(Vec<Change>, Model)> {
-    let resolution = resolve(&after, to, renames);
+) -> Result<(Vec<Change>, Option<Model>)> {
+    let resolution = resolve(after, to, renames);
     if resolution.applied.is_empty() {
-        return Ok((Vec::new(), after));
+        return Ok((Vec::new(), None));
     }
     let changes: Vec<Change> = resolution.applied.into_iter().map(|(_, c)| c).collect();
-    let copied = crate::clean::with_needs(full, &after);
-    let after = opts.managed(&renamed_copy(&copied, &changes, shadow)?);
-    Ok((changes, after))
+    let copied = crate::clean::with_needs(full, after);
+    let renamed = renamed_copy(&copied, &changes, shadow)?;
+    Ok((changes, Some(renamed)))
 }

@@ -12,6 +12,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Changes to generated columns that Postgres makes in place (#247). A stored generated column that becomes a
+  plain one plans `ALTER COLUMN ... DROP EXPRESSION`, which keeps its values. A new expression plans
+  `ALTER COLUMN ... SET EXPRESSION AS (...)` on Postgres 17 or later (18 for a virtual column), and is refused
+  otherwise with the version it needs and the server's. The version is that of the database compared from, or of
+  the Postgres shadow when there is none; with the embedded shadow alone it is not known, and the change is
+  refused. The new change kinds are `set_expression` and `drop_expression`, which `skip` takes in place of
+  `unsupported_generated_change` for these. A partition's expression of its own is now compared too: a new
+  partition is created with it, and a change to a parent's sets it again on the partitions below that keep
+  theirs. Library: `PlanOptions::server_version`.
 - `api::migrate_lint_files` lints migrations held in memory (#228): `(file name, bytes)` pairs, and the base
   branch's pairs in place of `--git-base`. The report is that of `migrate lint`, with no directory, no git and,
   with the crate feature `shadow`, no database server. Library: `api::lint_config` reads the rules' levels from a
@@ -174,6 +183,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
+  another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
+  plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:
+  `sequence_warnings`. Library: `SequenceWarning`, `sequence_warnings`.
+- A plan that turns an identity into a `serial` column locks the table before the identity's sequence, as an insert
+  does (#257): the two could deadlock. The lock is that of a `SET NOT NULL` on the identity column, which changes nothing.
+- With the pgmem shadow, a view made under another `search_path` had the column types of the wrong table when two
+  schemas have one of that name, so a changed type below the view could be missed (#257).
+- A view whose only change is a row type that pgmem leaves out of its text (`ROW(id)::s1.t`) was taken as the same (#257).
+- `--verify` compares a view over a table the options do not manage together with that table (#257). `verify_plan`
+  and `verify_migration_sql` take the whole desired model now; one with only the managed objects works as before.
 - A plan that changes a function also builds again the indexes and exclusion constraints that call it, after the function, and
   computes stored generated columns that call it again (`UPDATE t SET n = n`; the new change kind `recompute_generated`) (#243).
   They kept the values of the old function, so an index scan and a sequential scan found different rows. An index is also created
@@ -191,6 +211,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
   policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+- A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table
+  that references itself (`the changes depend on each other in a cycle`). The key is now added first, and the foreign
+  key dropped first (#251).
+- With `if_exists` and `concurrent_indexes`, a new index on a partitioned table was planned with `ALTER INDEX IF EXISTS
+  ... ATTACH PARTITION`, which Postgres refuses as a syntax error. The statement is now written without `IF EXISTS` (#253).
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its

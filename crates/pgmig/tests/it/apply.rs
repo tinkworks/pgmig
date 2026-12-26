@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use pgmig::{Error, Options, ShadowSpec, Source, apply, schema_plan_apply};
 
+use crate::locks::major;
 use crate::support::{TestDb, postgres_dsn};
 
 /// A desired-state file in a fresh temp directory, removed with the value.
@@ -135,4 +136,32 @@ fn backslash_literals_apply_with_standard_conforming_strings_off() {
 
     let rows = db.connect().query("SELECT obj_description('t'::regclass, 'pg_class')").expect("comment");
     assert_eq!(rows, vec![vec![Some("a\\b 'q' c:\\temp".to_owned())]]);
+}
+
+/// `schema apply` asks the target for its version; two files give none, and the default shadow's says nothing.
+#[test]
+fn a_new_generated_expression_is_planned_for_the_targets_version() {
+    let table = |expression: &str| format!("CREATE TABLE t (id int, a int, b int GENERATED ALWAYS AS ({expression}) STORED);");
+    let db = target(&(table("a * 2") + "INSERT INTO t (id, a) VALUES (1, 3);"));
+    let version = major(&mut db.connect());
+    let desired = Desired::new(&table("a * 3"));
+    let (shadow, _keep) = shadow_spec();
+    let planned = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default());
+    if version >= 17 {
+        let plan = planned.expect("plan");
+        assert_eq!(plan.statements, ["ALTER TABLE public.t ALTER COLUMN b SET EXPRESSION AS ((a * 3))"]);
+        apply(&db.conninfo, &plan).expect("apply");
+        assert_eq!(db.connect().query("SELECT b FROM t").expect("read"), [[Some("9".to_owned())]]);
+        assert!(schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &Options::default()).expect("plan again").is_empty());
+    } else {
+        let err = planned.expect_err("refused").to_string();
+        assert!(err.contains("Postgres 17 is the first") && err.contains(&format!("the server is Postgres {version}")), "{err}");
+    }
+
+    #[cfg(feature = "shadow")]
+    {
+        let from = Desired::new(&table("a * 2"));
+        let err = pgmig::schema_diff(&from.source(), &desired.source(), &ShadowSpec::Pgmem, &Options::default()).expect_err("no version");
+        assert!(err.to_string().contains("the version the plan runs on is not known"), "{err}");
+    }
 }

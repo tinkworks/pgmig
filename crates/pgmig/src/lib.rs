@@ -75,8 +75,8 @@ pub use pgmig_conn::postgres;
 #[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
-    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, SequenceWarning, Suggestion, UnknownKind,
+    column_order_warnings, diff, resolve, sequence_warnings, suggest,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -1123,6 +1123,8 @@ pub struct MigrateDiff {
     pub warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared ([`same_views`]).
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`SequenceWarning`]).
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// The plan from the replayed directory to the desired state.
     pub plan: Plan,
     /// The file's contents: [`Plan::to_sql`], or what the editor saved. For several files, the plan
@@ -1210,18 +1212,19 @@ fn migrate_diff_at(
     let to = Desired::read(to)?;
     // The replay's shadow is wiped (dropped) before `to`'s opens: a real Postgres shadow must start
     // empty. Verification starts from a fork of the replayed state so it does not replay it again.
-    let (current, a, rows, verify_shadow) = {
+    let (current, a, rows, version, verify_shadow) = {
         let mut sh = replay_or_empty(existing.as_ref(), shadow)?;
         let full = inspect(sh.conn())?;
         let a = opts.managed(&full);
         let rows = to.current_rows(sh.conn(), &full)?;
+        let version = if *shadow == ShadowSpec::Pgmem { None } else { server_version(sh.conn())? };
         let verify_shadow = if verify { Some(sh.fork()?) } else { None };
-        (clean::with_needs(&full, &a), a, rows, verify_shadow)
+        (clean::with_needs(&full, &a), a, rows, version, verify_shadow)
     };
     let Opened { model: full, mut loaded, hints, declared, prepared } = to.open(shadow)?;
     let wanted = reference_data::read_wanted(loaded.conn(), &full, &declared, opts)?;
     let b = opts.managed(&full);
-    let names = opts.qualified_plan_options();
+    let names = PlanOptions { server_version: version, ..opts.qualified_plan_options() };
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
     let mut found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
     let mut rows = reference_data::changes(&wanted, rows, &found.changes, &full)?;
@@ -1229,6 +1232,7 @@ fn migrate_diff_at(
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, &names)?;
     if editor.is_some() && !plan.non_transactional.is_empty() {
         return Err(Error::Options(
@@ -1250,9 +1254,9 @@ fn migrate_diff_at(
     if verify && statements > 0 {
         let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &full, &renames, shadow, opts)?;
         } else {
-            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &full, &renames, shadow, opts)?;
         }
     }
     let written =
@@ -1265,6 +1269,7 @@ fn migrate_diff_at(
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
         plan,
         sql,
         edited,
@@ -1583,8 +1588,8 @@ struct Diffed {
     /// What `--verify` copies ([`Current::Model`]): `from`'s managed objects and what they need
     /// ([`clean::with_needs`]).
     current: Model,
-    /// `to`'s model, as the options manage it: what `--verify` checks the result against.
-    to: Model,
+    /// `to`'s model, unmanaged objects included: what `--verify` checks the result against.
+    to_full: Model,
     /// The fingerprint of `from`'s managed objects, as inspected for this diff.
     from_fingerprint: String,
     /// The fingerprint of `to`, with the views `from` already has as `from`'s server prints them
@@ -1600,19 +1605,46 @@ struct Diffed {
     warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared.
     uncompared_views: Vec<UncomparedView>,
+    /// Identities the plan replaces with a sequence that does not go on from their position.
+    sequence_warnings: Vec<SequenceWarning>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
 /// their plan, naming them as `names` says.
 fn diff_sources(from: &Source, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
-    let (from_model, rows, opened) = open_both(from, to, shadow)?;
-    diff_opened(from_model, rows, opened, shadow, opts, names)
+    let (from, opened) = open_both(from, to, shadow)?;
+    diff_opened(from, opened, shadow, opts, names)
 }
 
-/// `from`'s model, its rows of the tables `to` declares, and `to` opened. Two embedded shadows are two
+/// What a diff reads of the state it starts from.
+struct Start {
+    model: Model,
+    /// Its rows of the tables the desired state declares.
+    rows: CurrentRows,
+    /// The Postgres version the plan is for ([`PlanOptions::server_version`]).
+    version: Option<u32>,
+}
+
+/// The major version of the server `conn` is on; `None` for one that does not say it as Postgres does.
+pub(crate) fn server_version(conn: &mut Conn) -> Result<Option<u32>> {
+    let rows = conn.query("SHOW server_version_num")?;
+    let number: Option<u32> = rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).and_then(|v| v.parse().ok());
+    Ok(number.map(|n| n / 10000))
+}
+
+/// The version a plan that starts from `loaded` is for: the database's own, or a Postgres shadow's, which is
+/// to be one of the target's version. The embedded shadow says nothing about the target.
+fn planned_version(loaded: &mut Loaded, shadow: &ShadowSpec) -> Result<Option<u32>> {
+    match (loaded.read_from(), shadow) {
+        (ReadFrom::Shadow, ShadowSpec::Pgmem) => Ok(None),
+        _ => server_version(loaded.conn()),
+    }
+}
+
+/// `from` read, with its rows of the tables `to` declares, and `to` opened. Two embedded shadows are two
 /// databases, so they are loaded at the same time. When both sources fail, the error is `from`'s.
-fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Model, CurrentRows, Opened)> {
+fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Start, Opened)> {
     let embedded = matches!(shadow, ShadowSpec::Pgmem);
     let one_by_one = !embedded || matches!(from, Source::Database(_)) || matches!(to, Source::Database(_));
     // Read one after the other: a source can be a command.
@@ -1620,21 +1652,21 @@ fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Model, 
     let to = Desired::read(to);
     if one_by_one {
         // `from`'s shadow is wiped before `to`'s opens: a real Postgres shadow must start empty.
-        let (from_model, rows, to) = {
+        let (from, to) = {
             let (model, mut loaded) = from.open(shadow)?;
             let to = to?;
             let rows = to.current_rows(loaded.conn(), &model)?;
-            (model, rows, to)
+            (Start { model, rows, version: planned_version(&mut loaded, shadow)? }, to)
         };
-        return Ok((from_model, rows, to.open(shadow)?));
+        return Ok((from, to.open(shadow)?));
     }
     std::thread::scope(|s| {
         let from = s.spawn(|| from.open(shadow));
         let to = to.and_then(|to| to.open(shadow));
-        let (from_model, mut loaded) = from.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let (model, mut loaded) = from.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         let to = to?;
-        let rows = reference_data::read_current(loaded.conn(), &from_model, &to.declared, to.hints.iter().map(|h| &h.rename))?;
-        Ok((from_model, rows, to))
+        let rows = reference_data::read_current(loaded.conn(), &model, &to.declared, to.hints.iter().map(|h| &h.rename))?;
+        Ok((Start { model, rows, version: planned_version(&mut loaded, shadow)? }, to))
     })
 }
 
@@ -1642,21 +1674,16 @@ fn open_both(from: &Source, to: &Source, shadow: &ShadowSpec) -> Result<(Model, 
 fn diff_from_conn(conn: &mut Conn, to: &Source, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
     opts.validate()?;
     let to = Desired::read(to)?;
-    let from_model = inspect(conn)?;
-    let rows = to.current_rows(conn, &from_model)?;
-    diff_opened(from_model, rows, to.open(shadow)?, shadow, opts, names)
+    let model = inspect(conn)?;
+    let rows = to.current_rows(conn, &model)?;
+    let from = Start { model, rows, version: server_version(conn)? };
+    diff_opened(from, to.open(shadow)?, shadow, opts, names)
 }
 
-/// [`diff_sources`] with `from`'s model, and its rows of the tables `to` declares, already read, and `to`
-/// open.
-fn diff_opened(
-    from_model: Model,
-    rows: CurrentRows,
-    to: Opened,
-    shadow: &ShadowSpec,
-    opts: &Options,
-    names: &PlanOptions,
-) -> Result<Diffed> {
+/// [`diff_sources`] with `from` already read, and `to` open.
+fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, names: &PlanOptions) -> Result<Diffed> {
+    let Start { model: from_model, rows, version } = from;
+    let names = &PlanOptions { server_version: version, ..names.clone() };
     let current = without_schema(&from_model, &opts.revisions_schema);
     let a = opts.managed(&current);
     let current = clean::with_needs(&current, &a);
@@ -1670,6 +1697,7 @@ fn diff_opened(
     found.changes.append(&mut rows.changes);
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, names)?;
     let renames = hints.into_iter().map(|h| h.rename).collect();
     Ok(Diffed {
@@ -1677,7 +1705,7 @@ fn diff_opened(
         skipped,
         plan,
         current,
-        to: b,
+        to_full: full,
         from_fingerprint,
         to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,
@@ -1685,6 +1713,7 @@ fn diff_opened(
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
     })
 }
 
@@ -1789,7 +1818,7 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let current = clean::with_needs(&full, &opts.managed(&full));
     let Opened { model: to, hints, .. } = Desired::read(desired)?.open(shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
-    verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
+    verify_plan_with(Current::Model(&current), plan, &to, &renames, shadow, opts)
 }
 
 /// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of

@@ -1,9 +1,13 @@
 //! Declarative partitioning: what a partition's model holds, refusals, and `schema clean`.
 
-use pgmig::{Filter, Model, Options, apply, diff, filter_model, inspect, plan, schema_plan_clean};
+use pgmig::{
+    Current, Filter, Model, Options, Source, apply, diff, filter_model, inspect, migrate_baseline, migrate_checkpoint, plan,
+    schema_inspect, schema_plan_clean, verify_plan,
+};
 use pgmig_model::{ConstraintKind, PartitionOf, QualName};
 
-use crate::support::{TestDb, shadow};
+use crate::locks::major;
+use crate::support::{TestDb, shadow, shadow_spec};
 
 fn q(name: &str) -> QualName {
     QualName::new("public", name)
@@ -362,4 +366,49 @@ fn a_leaf_partition_detaches_when_only_its_parent_excludes_a_root_index_column()
     apply(&db.conninfo, &p).expect("apply");
     let now = filter_model(&inspect(&mut db.connect()).expect("inspect"), &filter);
     assert!(diff(&now, &to).is_empty(), "{:?}", diff(&now, &to));
+}
+
+/// Partitions with generated expressions of their own, one below the other.
+const OWN_EXPRESSIONS: &str = "
+    CREATE TABLE g (id int, a int, b int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (id);
+    CREATE TABLE g_1 PARTITION OF g (b GENERATED ALWAYS AS (a * 5) STORED) FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id);
+    CREATE TABLE g_1_1 PARTITION OF g_1 (b GENERATED ALWAYS AS (a * 7) STORED) FOR VALUES FROM (0) TO (5);
+    CREATE TABLE g_2 PARTITION OF g FOR VALUES FROM (10) TO (20);
+";
+
+/// The commands that make a schema from its model write a partition's own expression where it is created: no
+/// server version is known there, and `SET EXPRESSION` needs one.
+#[test]
+fn a_schema_with_partitions_own_expressions_is_recreated() {
+    let db = TestDb::new();
+    if major(&mut db.connect()) < 16 {
+        return; // "generated columns are not supported on partitions"
+    }
+    db.connect().batch(OWN_EXPRESSIONS).expect("load");
+    let model = inspect(&mut db.connect()).expect("inspect");
+    let (shadow, _keep) = shadow_spec();
+    let opts = Options::default();
+
+    let made = schema_inspect(&Source::Database(db.conninfo.clone()), &shadow, &opts).expect("schema inspect");
+    let copy = TestDb::new();
+    copy.connect().batch(&made.to_sql()).expect("recreate");
+    assert_eq!(diff(&inspect(&mut copy.connect()).expect("inspect"), &model), []);
+    copy.connect().batch("INSERT INTO g (id, a) VALUES (1, 1), (6, 1), (11, 1)").expect_err("no partition for 6");
+    copy.connect().batch("INSERT INTO g (id, a) VALUES (1, 1), (11, 1)").expect("insert");
+    let values = copy.connect().query("SELECT b FROM g ORDER BY id").expect("read");
+    assert_eq!(values, [[Some("7".to_owned())], [Some("2".to_owned())]]);
+
+    let dir = std::env::temp_dir().join(format!("pgmig-own-expressions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let baseline = migrate_baseline(&dir, "baseline", &db.conninfo, &opts).map(|_| ());
+    let checkpoint = migrate_checkpoint(&dir, None, &shadow).map(|_| ());
+    let _ = std::fs::remove_dir_all(&dir);
+    baseline.expect("migrate baseline");
+    checkpoint.expect("migrate checkpoint");
+
+    // `--verify` of a change that has nothing to do with the partitions copies them too.
+    db.connect().batch("CREATE TABLE other (id int)").expect("change");
+    let to = inspect(&mut db.connect()).expect("inspect");
+    let planned = plan(&diff(&model, &to)).expect("plan");
+    verify_plan(Current::Model(&model), &planned, &to, &shadow, &opts).expect("verify");
 }

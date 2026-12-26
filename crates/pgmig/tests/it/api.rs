@@ -184,3 +184,26 @@ fn schema_diff_reports_column_order_warnings_without_planning_a_rewrite() {
     assert_eq!(warning.desired, ["b", "a"]);
     assert!(warning.to_string().contains("desired column order (b, a)"), "{warning}");
 }
+
+#[test]
+fn schema_diff_warns_when_a_sequence_does_not_go_on_from_an_identity() {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/sequences");
+    let warned = |case: &str| {
+        let (spec, _db) = shadow();
+        let res = api::schema_diff(&api::DiffRequest {
+            from: Source::Sql(corpus.join(case).join("from.sql")),
+            to: Source::Sql(corpus.join(case).join("to.sql")),
+            shadow: spec,
+            options: Options::default(),
+        })
+        .expect("diff");
+        res.sequence_warnings
+    };
+    let warnings = warned("identity_to_other_sequences");
+    let seen: Vec<_> = warnings.iter().map(|w| (w.table.name.as_str(), w.column.as_str(), w.sequence.name.as_str())).collect();
+    assert_eq!(seen, [("a", "id", "kept"), ("b", "id", "shared"), ("c", "id", "shared")]);
+    let message = warnings[0].to_string();
+    assert!(message.starts_with("column public.a.id: sequence public.kept does not go on from the position"), "{message}");
+    // Each new sequence goes on from its identity.
+    assert_eq!(warned("identity_to_serial_with_rows"), []);
+}
