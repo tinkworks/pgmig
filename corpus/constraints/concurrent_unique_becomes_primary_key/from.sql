@@ -1,0 +1,3 @@
+CREATE TABLE u (id int, CONSTRAINT u_id_key UNIQUE (id));
+CREATE TABLE k (id int PRIMARY KEY, old int);
+ALTER TABLE k DROP CONSTRAINT k_pkey, ADD PRIMARY KEY (id, old);

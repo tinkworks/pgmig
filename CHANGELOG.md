@@ -164,6 +164,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- With `--concurrent-indexes`, a primary key or unique constraint that replaces another key of its table no longer
+  builds its index under an `ACCESS EXCLUSIVE` lock (#248): the index is built `CONCURRENTLY` under a temporary name
+  (`<constraint>_pgmig_new`) while the old key is there, then one transaction drops the old key and the foreign keys to
+  it, and adds the new key `USING INDEX` and the foreign keys. `schema diff --help` says which changes of a key keep
+  the plain statements.
 - `schema inspect` and `schema diff` are faster on schemas with many `serial` columns (#223): their sequences are
   read with one query, not one each, and `schema diff` loads two sources that are not databases at the same
   time in embedded shadows, which takes more memory. 1,000 tables diff in 8.1 s, before 126 s

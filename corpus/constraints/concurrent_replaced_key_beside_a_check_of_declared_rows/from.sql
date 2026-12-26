@@ -1,0 +1,3 @@
+CREATE TABLE a (id int CONSTRAINT a_key UNIQUE, y int, CONSTRAINT a_ck CHECK (y > 0));
+CREATE TABLE b (id int CONSTRAINT b_key UNIQUE, y int);
+INSERT INTO a VALUES (1, 1);

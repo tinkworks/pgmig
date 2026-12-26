@@ -8,3 +8,5 @@ views/recreated_with_function  # tinkworks/pgmem#286
 views/replaced_away_from_recreated  # tinkworks/pgmem#286
 data/new_default_for_left_out_column  # tinkworks/pgmem#413
 columns/generated_expression_function  # tinkworks/pgmem#413
+constraints/concurrent_replaced_key_includes_new_column  # tinkworks/pgmem#413
+constraints/concurrent_replaced_key_with_new_expression  # tinkworks/pgmem#413

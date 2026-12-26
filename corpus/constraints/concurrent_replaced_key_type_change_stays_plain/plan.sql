@@ -1,0 +1,3 @@
+ALTER TABLE public.t DROP CONSTRAINT t_pkey;
+ALTER TABLE public.t ALTER COLUMN id TYPE bigint;
+ALTER TABLE public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id, k);
