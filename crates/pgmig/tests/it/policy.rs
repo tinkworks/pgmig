@@ -640,6 +640,38 @@ fn what_calls_a_kept_function_is_not_lost_to_a_rename() {
             format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g);"),
         ),
         (
+            "an index with a predicate",
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i ON t (n) WHERE f(n) > 0;".into(),
+            "CREATE TABLE t (n int); CREATE UNIQUE INDEX i2 ON t (n) WHERE f(n) > 0;".into(),
+        ),
+        (
+            "an edited check",
+            "CREATE TABLE t (n int, CONSTRAINT ck CHECK (f(n) > 0));".into(),
+            "CREATE TABLE t (n int, CONSTRAINT ck2 CHECK (f(n) > 1));".into(),
+        ),
+        (
+            "an edited check of a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck CHECK (g > 0);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck2 CHECK (g > 1);"),
+        ),
+        (
+            "a check of a generated column that calls the function instead",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck CHECK (g > 0);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT ck2 CHECK (f(n) > 0);"),
+        ),
+        (
+            "an index that becomes a constraint over more columns",
+            format!("{table} CREATE UNIQUE INDEX i ON t (g);"),
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g, id);"),
+        ),
+        (
+            "an edited foreign key to a generated column",
+            format!("{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g); CREATE TABLE r (g int CONSTRAINT fk REFERENCES t (g));"),
+            format!(
+                "{table} ALTER TABLE t ADD CONSTRAINT k UNIQUE (g); CREATE TABLE r (g int CONSTRAINT fk2 REFERENCES t (g) ON DELETE CASCADE);"
+            ),
+        ),
+        (
             "a key and a check that swap names",
             "CREATE TABLE t (id int CONSTRAINT a PRIMARY KEY, n int CONSTRAINT b CHECK (f(n) > 0));".into(),
             "CREATE TABLE t (id int CONSTRAINT b PRIMARY KEY, n int CONSTRAINT a CHECK (f(n) > 0));".into(),
@@ -649,14 +681,43 @@ fn what_calls_a_kept_function_is_not_lost_to_a_rename() {
     let exclusion = |name: &str| format!("CREATE TABLE t (n int, CONSTRAINT {name} EXCLUDE USING btree (f(n) WITH =));");
     let exclusion = postgres_dsn().map(|_| ("an exclusion constraint", exclusion("x"), exclusion("x2")));
     let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    // With `numeric` the server prints the constant that the result is compared with as `(0)::numeric`.
     for (name, from, to) in cases.iter().cloned().chain(exclusion) {
-        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
-            let out = diff(&[&function("int"), from.as_str()].concat(), &[&function("bigint"), to.as_str()].concat(), &[kind]);
-            let sql = out.plan.to_sql();
-            assert!(!sql.contains("DROP ") && !sql.contains("ADD "), "{name}, {kind} skipped:\n{sql}");
-            // Skipped as this change and not hidden: each is reported.
-            assert!(!out.skipped.is_empty(), "{name}, {kind} skipped");
+        for result in ["bigint", "numeric"] {
+            for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction] {
+                let out = diff(&[&function("int"), from.as_str()].concat(), &[&function(result), to.as_str()].concat(), &[kind]);
+                let sql = out.plan.to_sql();
+                assert!(!sql.contains("DROP ") && !sql.contains("ADD "), "{name}, {result}, {kind} skipped:\n{sql}");
+                // Skipped as this change and not hidden: each is reported.
+                assert!(!out.skipped.is_empty(), "{name}, {result}, {kind} skipped");
+            }
         }
+    }
+}
+
+/// A skipped drop does not hold back an index or key with the same columns, nor does a skipped add another add, or a
+/// skipped drop another drop.
+#[test]
+fn a_kept_index_or_key_does_not_hold_back_another() {
+    let table = |rest: &str| format!("CREATE TABLE t (n int NOT NULL); {rest}");
+    let index = |name: &str| format!("CREATE UNIQUE INDEX {name} ON t (n);");
+    let key = |name: &str, kind: &str| format!("ALTER TABLE t ADD CONSTRAINT {name} {kind} (n);");
+    let both = [index("i"), key("k", "UNIQUE")].concat();
+    // What the target has, what is desired, the skipped kind, and the only statement left.
+    let cases = [
+        (key("k", "UNIQUE"), key("p", "PRIMARY KEY"), ChangeKind::DropConstraint, "ALTER TABLE public.t ADD CONSTRAINT p PRIMARY KEY (n)"),
+        (key("p", "PRIMARY KEY"), key("k", "UNIQUE"), ChangeKind::DropConstraint, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (key("k", "UNIQUE"), index("i"), ChangeKind::DropConstraint, "CREATE UNIQUE INDEX i ON public.t USING btree (n)"),
+        (index("i"), key("k", "UNIQUE"), ChangeKind::DropIndex, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (String::new(), both.clone(), ChangeKind::AddConstraint, "CREATE UNIQUE INDEX i ON public.t USING btree (n)"),
+        (String::new(), both.clone(), ChangeKind::CreateIndex, "ALTER TABLE public.t ADD CONSTRAINT k UNIQUE (n)"),
+        (both.clone(), String::new(), ChangeKind::DropConstraint, "DROP INDEX public.i"),
+        (both, String::new(), ChangeKind::DropIndex, "ALTER TABLE public.t DROP CONSTRAINT k"),
+    ];
+    for (from, to, kind, left) in cases {
+        let out = diff(&table(&from), &table(&to), &[kind]);
+        assert_eq!(out.plan.statements, [left], "{from} -> {to}, {kind} skipped: {:?}", shown(&out.skipped));
+        assert_eq!(out.skipped.len(), 1, "{from} -> {to}, {kind} skipped: {:?}", shown(&out.skipped));
     }
 }
 

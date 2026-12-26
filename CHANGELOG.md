@@ -198,7 +198,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   and not set again. It is now left alone.
 - With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
   index, constraint or domain check that is dropped and added again under another name was dropped only. It now stays
-  under its old name.
+  under its old name, also when its definition changes and it calls a function that is dropped and created again.
 - `destructive/drop-table` no longer reports a table that is renamed or moved to another schema; `compat/rename-table` does.
 - Dropping a partition of a table that a foreign key references failed with `2BP01` (#254). The
   partition is now detached first when the key stays, and dropped after the key when the key, or its

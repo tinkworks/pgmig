@@ -29,7 +29,11 @@
 //!   when the default is not set again;
 //! - the drop of a constraint, domain check or index is skipped when the add or create of one with the same definition
 //!   on the same table or domain is, whatever its name: the old one stays under its old name, so the rows stay
-//!   guarded. An index and the constraint that has the same index count as one;
+//!   guarded. An index and the constraint that has the same index count as one. It is also skipped when a skipped add
+//!   of the same kind there has another definition and both use something dropped and created again (a function, a
+//!   generated column that calls it): the server can print the definition differently for the function's new return
+//!   type. This can keep one that was to go for good, which is reported. A skipped drop does not hold back an add
+//!   under another name;
 //! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
 //!   again is skipped when the one that sets it to the index again is: the table keeps its replica identity;
 //! - a foreign key whose `drop_constraint` is skipped keeps the partitions of the table it
@@ -105,7 +109,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_diff::{Change, ChangeKind, CommentTarget, EnumColumnUse};
-use pgmig_model::{ConstraintKind, Index, QualName, ReplicaIdentity, inherited_index, quote_ident, quote_literal};
+use pgmig_model::{Constraint, ConstraintKind, Index, QualName, ReplicaIdentity, inherited_index, quote_ident, quote_literal};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{Deps, Object};
@@ -183,6 +187,7 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         d.requires.retain(|o| !named.contains(o));
     }
     let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c)).then(|| statement(c, opts))).collect();
+    let remade = remade(changes, &deps);
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
     let mut skipped: Vec<Option<Option<Cause>>> =
@@ -200,7 +205,7 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
     while let Some(s) = work.pop() {
         for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
+            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade) {
                 skipped[c] = Some(Some(cause(s)));
                 work.push(c);
             }
@@ -365,8 +370,25 @@ fn makes_view_or_routine(c: &Change) -> bool {
     )
 }
 
-/// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`.
-fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps) -> bool {
+/// The routines, columns, constraints and indexes that `changes` drop and create again under the same name.
+fn remade(changes: &[Change], deps: &[Deps]) -> BTreeSet<Object> {
+    use Change::*;
+    let (mut dropped, mut created) = (BTreeSet::new(), BTreeSet::new());
+    for (change, d) in changes.iter().zip(deps) {
+        match change {
+            DropFunction(_) | DropProcedure(_) | DropColumn { .. } | DropConstraint { .. } | DropIndex { .. } => dropped.extend(&d.drops),
+            CreateFunction(_) | CreateProcedure(_) | AddColumn { .. } | AddConstraint { .. } | CreateIndex { .. } => {
+                created.extend(&d.creates);
+            }
+            _ => {}
+        }
+    }
+    dropped.intersection(&created).map(|o| (*o).clone()).collect()
+}
+
+/// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`. `remade` is what the
+/// changes drop and create again ([`remade`]).
+fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps, remade: &BTreeSet<Object>) -> bool {
     let meets = |a: &[Object], b: &[Object]| a.iter().any(|o| b.contains(o));
     if meets(&cd.drops, &sd.releases)
         || meets(&cd.creates, &sd.drops)
@@ -374,6 +396,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         || meets(&cd.requires, &sd.creates)
         || meets(&cd.alters, &sd.creates)
         || adds_again(s, c)
+        || (same_kind(s, c) && uses_any(&sd.requires, remade) && uses_any(&cd.releases, remade))
     {
         return true;
     }
@@ -481,31 +504,62 @@ fn adds_again(add: &Change, drop: &Change) -> bool {
         {
             true
         }
-        _ => match (index_of(add), index_of(drop)) {
+        _ => match (index_added(add), index_dropped(drop)) {
             (Some((t, new)), Some((table, old))) => t == table && inherited_index(t, &new, table, &old),
             _ => false,
         },
     }
 }
 
-/// The index that `c` creates or drops, with its table: a primary key's or unique constraint's included.
-fn index_of(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
+/// Whether `add` adds what `drop` drops from the same table or domain: a constraint of the same kind, a domain
+/// check, or an index, a primary key's or unique constraint's included. Between two of these that both use
+/// something dropped and created again, `drop` can be there only for `add` to follow, with a definition the server
+/// prints differently (a cast to the function's new return type) or one that is edited too.
+fn same_kind(add: &Change, drop: &Change) -> bool {
+    use Change::*;
+    match (add, drop) {
+        (AddDomainConstraint { domain: d, .. }, DropDomainConstraint { domain, .. }) => d == domain,
+        (AddConstraint { table: t, constraint: new }, DropConstraint { table, constraint: old }) if new.kind == old.kind => t == table,
+        _ => match (index_added(add), index_dropped(drop)) {
+            (Some((t, _)), Some((table, _))) => t == table,
+            _ => false,
+        },
+    }
+}
+
+fn uses_any(objects: &[Object], of: &BTreeSet<Object>) -> bool {
+    objects.iter().any(|o| of.contains(o))
+}
+
+/// The index that `c` creates, with its table: a primary key's or unique constraint's included.
+fn index_added(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
     match c {
-        Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => Some((table, Cow::Borrowed(index))),
-        Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint } => {
-            let index = Index {
-                name: constraint.name.clone(),
-                definition: constraint.index_definition.clone()?,
-                unique: true,
-                columns: constraint.columns.clone(),
-                comment: None,
-                on_partitioned_table: constraint.on_partitioned_table,
-                functions: Vec::new(),
-            };
-            Some((table, Cow::Owned(index)))
-        }
+        Change::CreateIndex { table, index, .. } => Some((table, Cow::Borrowed(index))),
+        Change::AddConstraint { table, constraint } => Some((table, Cow::Owned(index_of(constraint)?))),
         _ => None,
     }
+}
+
+/// The index that `c` drops, as [`index_added`].
+fn index_dropped(c: &Change) -> Option<(&QualName, Cow<'_, Index>)> {
+    match c {
+        Change::DropIndex { table, index } => Some((table, Cow::Borrowed(index))),
+        Change::DropConstraint { table, constraint } => Some((table, Cow::Owned(index_of(constraint)?))),
+        _ => None,
+    }
+}
+
+/// The index of a primary key or unique constraint.
+fn index_of(constraint: &Constraint) -> Option<Index> {
+    Some(Index {
+        name: constraint.name.clone(),
+        definition: constraint.index_definition.clone()?,
+        unique: true,
+        columns: constraint.columns.clone(),
+        comment: None,
+        on_partitioned_table: constraint.on_partitioned_table,
+        functions: Vec::new(),
+    })
 }
 
 /// Whether `c` (printed as `statement`) is ordered after a [`Change::RecreateEnum`] of `name` on
