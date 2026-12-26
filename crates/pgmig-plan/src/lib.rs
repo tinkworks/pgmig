@@ -31,7 +31,8 @@
 //! old one's position. The position is read when the plan runs, not when it is made: the old
 //! sequence is renamed out of the way (which also stops `nextval` on it), the new one is created
 //! under its own name, `setval` copies the position, and the old one is dropped. An identity's table is
-//! locked before its sequence, as an insert locks them: the other way round the two can deadlock. When the start
+//! locked before its sequence (by a `SET NOT NULL` that changes nothing), as an insert locks them: the other way
+//! round the two can deadlock. When the start
 //! changes, a position the new start is already past is not copied, so a new `START WITH` holds. A copied
 //! position outside the new sequence's bounds fails to apply. See [`Continued`].
 //!
@@ -600,6 +601,7 @@ pub(crate) struct Continued<'a> {
 #[derive(Clone, Copy)]
 struct FromIdentity<'a> {
     table: &'a QualName,
+    column: &'a str,
     sequence: &'a QualName,
     /// Whether both sequences have the same start.
     same_start: bool,
@@ -620,8 +622,8 @@ impl<'a> Continued<'a> {
                     new.insert(&s.name);
                 }
                 Change::AddIdentity { continues: Some(from), .. } => *added.entry(&from.name).or_default() += 1,
-                Change::DropIdentity { table, sequence, continued_by: Some(to), .. } => {
-                    created.insert(&to.name, FromIdentity { table, sequence, same_start: to.same_start });
+                Change::DropIdentity { table, column, sequence, continued_by: Some(to) } => {
+                    created.insert(&to.name, FromIdentity { table, column, sequence, same_start: to.same_start });
                 }
                 _ => {}
             }
@@ -725,8 +727,12 @@ impl<'a> Continued<'a> {
                 let from = *self.created.get(&s.name)?;
                 let old = self.renamed.get(from.sequence)?;
                 vec![
-                    // An insert locks the table and then the sequence.
-                    Step::new(StepKind::LockTable, format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", n(from.table))),
+                    // An insert locks the table and then the sequence. An identity column is `NOT NULL` already, so this
+                    // only locks, and unlike `LOCK TABLE` it is allowed outside a transaction (`--tx-mode none`).
+                    Step::new(
+                        StepKind::LockTable,
+                        format!("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL", n(from.table), quote_ident(from.column)),
+                    ),
                     on_sequence(rename(from.sequence, old)),
                     Step::of(change, opts),
                     on_sequence(copy(quote_literal(&n(&s.name)), &s.options, old, from.same_start)),

@@ -1,4 +1,4 @@
-LOCK TABLE public.v IN ACCESS EXCLUSIVE MODE;
+ALTER TABLE public.v ALTER COLUMN id SET NOT NULL;
 ALTER SEQUENCE public.v_id_seq RENAME TO v_id_seq_pgmig_old;
 CREATE SEQUENCE public.v_id_seq AS integer;
 SELECT setval('public.v_id_seq', last_value, is_called) FROM public.v_id_seq_pgmig_old;

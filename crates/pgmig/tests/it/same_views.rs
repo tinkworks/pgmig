@@ -87,6 +87,12 @@ fn a_view_two_servers_print_differently_is_the_same() {
             " SELECT c.id\n   FROM public.codes c\n     JOIN public.t ON t.id = c.id\n  WHERE c.m = ANY (ARRAY['a'::s1.mood, 'b'::s1.mood]);",
             &["integer"],
         ),
+        // Postgres drops a cast to the type the column has.
+        (
+            "SELECT c.id FROM codes c WHERE c.m::s1.mood IS NOT NULL",
+            " SELECT c.id\n   FROM public.codes c\n  WHERE (c.m IS NOT NULL);",
+            &["integer"],
+        ),
         (
             "WITH x AS (SELECT id FROM t) SELECT x.id FROM x",
             " WITH x AS (\n         SELECT t.id\n           FROM public.t\n        )\n SELECT x.id\n   FROM x;",

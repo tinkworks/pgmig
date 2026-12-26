@@ -188,8 +188,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:
   `sequence_warnings`. Library: `SequenceWarning`, `sequence_warnings`.
 - A plan that turns an identity into a `serial` column locks the table before the identity's sequence, as an insert
-  does (#257): the two could deadlock. It starts with `LOCK TABLE`, so it has to run in a transaction, as `schema apply`
-  and `migrate apply` run it.
+  does (#257): the two could deadlock. The lock is that of a `SET NOT NULL` on the identity column, which changes nothing.
 - With the pgmem shadow, a view made under another `search_path` had the column types of the wrong table when two
   schemas have one of that name, so a changed type below the view could be missed (#257).
 - A view whose only change is a row type that pgmem leaves out of its text (`ROW(id)::s1.t`) was taken as the same (#257).

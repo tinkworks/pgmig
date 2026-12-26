@@ -176,7 +176,8 @@ kinds! {
     AddIdentity,
     AlterIdentity,
     DropIdentity,
-    /// `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`, before a step that locks a sequence the table's inserts use.
+    /// `SET NOT NULL` of a column that is `NOT NULL` already, for its lock: before a step that locks a sequence the
+    /// table's inserts use.
     LockTable,
     /// `ALTER SEQUENCE ... OWNED BY`; the table is the owner's.
     SetSequenceOwner,
