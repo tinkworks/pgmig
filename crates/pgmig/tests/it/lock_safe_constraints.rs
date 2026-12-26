@@ -344,6 +344,69 @@ fn a_failed_plan_leaves_no_default_without_its_row_and_no_old_name_without_its_v
     }
 }
 
+/// Each write is one that both the old and the new schema accept.
+#[test]
+fn a_failed_plan_leaves_no_column_without_the_function_or_view_it_waits_for() {
+    let f = |value: &str| format!("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {value}';");
+    let ok = |values: &str| format!("CREATE FUNCTION ok(s text) RETURNS boolean LANGUAGE sql AS $$ SELECT s IN ({values}) $$;");
+    let o = |default: &str, rest: &str| format!("CREATE TABLE o (id int, status text DEFAULT '{default}'{rest});");
+    let view = |values: &str| format!("CREATE VIEW v AS SELECT id, status FROM o WHERE status = ANY (ARRAY[{values}]) WITH CHECK OPTION;");
+    let nested = |values: &str| {
+        format!(
+            "CREATE VIEW w AS SELECT id, status FROM o WHERE status = ANY (ARRAY[{values}]);
+             CREATE VIEW v AS SELECT id, status FROM w WITH CASCADED CHECK OPTION;"
+        )
+    };
+    let write_o = "INSERT INTO o (id) VALUES (1)";
+    let write_v = "INSERT INTO v (id) VALUES (1)";
+    let cases = [
+        // The function fills a column that becomes `NOT NULL` or gets a check.
+        (
+            format!("{} CREATE TABLE o (id int, y int DEFAULT f());", f("NULL::int")),
+            format!("{} CREATE TABLE o (id int, y int NOT NULL DEFAULT f());", f("1")),
+            write_o,
+        ),
+        (
+            format!("{} CREATE TABLE o (id int, y int DEFAULT f());", f("0")),
+            format!("{} CREATE TABLE o (id int, y int DEFAULT f() CHECK (y > 0));", f("1")),
+            write_o,
+        ),
+        // The function checks the column that gets another default.
+        (
+            format!("{} {}", ok("'a'"), o("a", " CHECK (ok(status))")),
+            format!("{} {}", ok("'a', 'b'"), o("b", " CHECK (ok(status))")),
+            write_o,
+        ),
+        // The check option of a view, or of a view over it, refuses the new default.
+        (format!("{} {}", o("a", ""), view("'a'")), format!("{} {}", o("b", ""), view("'a', 'b'")), write_v),
+        (format!("{} {}", o("a", ""), nested("'a'")), format!("{} {}", o("b", ""), nested("'a', 'b'")), write_v),
+        // The check option goes.
+        (format!("{} {}", o("a", ""), view("'a'")), format!("{} {}", o("b", ""), view("'a'").replace(" WITH CHECK OPTION", "")), write_v),
+    ];
+    for (from, to, write) in cases {
+        let db = target(&format!("{from} CREATE TABLE t (x int); INSERT INTO t VALUES (NULL);"));
+        let t = Tmp::new();
+        let (spec, _keep) = shadow_spec();
+        let desired = t.sql(&format!("{to}\nCREATE TABLE t (x int NOT NULL);"));
+        let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+        apply(&db.conninfo, &plan).expect_err("a null in x");
+        db.connect().batch(write).unwrap_or_else(|e| panic!("{e}\n{from}\n{}", plan.to_sql()));
+    }
+}
+
+/// The function fills the scanned column itself, and the old one left the rows that fail the scan.
+#[test]
+fn a_failed_not_null_waits_for_the_function_that_fills_its_column() {
+    let f = |value: &str| format!("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {value}';");
+    let db = target(&format!("{} CREATE TABLE t (z int, x int DEFAULT f()); INSERT INTO t (z) VALUES (0);", f("NULL::int")));
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql(&format!("{} CREATE TABLE t (z int, x int NOT NULL DEFAULT f());", f("1")));
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in x");
+    db.connect().batch("INSERT INTO t (z) VALUES (1)").unwrap_or_else(|e| panic!("{e}\n{}", plan.to_sql()));
+}
+
 /// The plan names only the table that has the constraint before and the one that has it after, not that one
 /// is a partition of the other.
 #[test]

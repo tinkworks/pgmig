@@ -135,7 +135,9 @@
 //! column are held together too, as a column that is `NOT NULL` with nothing to fill it refuses such an insert:
 //! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. So
 //! are a changed default and the declared rows, which a foreign key can look it up in, and a hinted rename and
-//! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. Other
+//! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. A routine
+//! replaced in place is held with every change to what fills or checks a column, because it can be what a default
+//! or check calls, and a view replaced in place with a changed default, which its `CHECK OPTION` can refuse. Other
 //! objects dropped and created again, such as a view, are not held together like this: they are missing during the scan, and after a failed one until the next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
@@ -1252,9 +1254,13 @@ enum Guard<'a> {
     RowsOfDefaults,
     /// The defaults that can refer to a declared row.
     DefaultsOfRows,
-    /// The bodies of routines, which name objects in text: a default or check that calls one fails until the
-    /// routine is replaced.
+    /// The bodies of routines. They name objects in text, so a default or check that calls one fails until the
+    /// routine is replaced. They also decide what such a default gives and such a check accepts, and the changes
+    /// do not say which column has one: any change to what fills or checks a column is held with them.
     Routines,
+    /// The queries and options of views replaced in place: a `CHECK OPTION` refuses a row, also one filled by a
+    /// default, that the query leaves out. The option can be that of another view over the one replaced.
+    Views,
 }
 
 /// What both a domain and a column can have.
@@ -1279,6 +1285,11 @@ fn changes_default(change: &Change) -> bool {
         Change::AlterColumnType { type_ref, old_type_ref, .. } => type_ref.is_some() || old_type_ref.is_some(),
         _ => false,
     }
+}
+
+/// Whether the options an `ALTER VIEW` sets and resets have the check option among them.
+fn changes_check_option(set: &[String], reset: &[String]) -> bool {
+    set.iter().chain(reset).any(|option| option.split('=').next() == Some("check_option"))
 }
 
 impl<'a> Guard<'a> {
@@ -1375,10 +1386,18 @@ impl<'a> Guard<'a> {
             | Change::RenameCompositeType { .. }
             | Change::RenameSequence { .. }
             | Change::RenameEnumValue { .. } => vec![Guard::Routines],
+            // A column that is new to a write that leaves it out.
+            Change::AddColumn { column, .. } if column.default.is_some() => vec![Guard::Routines],
+            // What the new query or option accepts can wait for a function that a default calls.
+            Change::ReplaceView { .. } => vec![Guard::Routines],
+            Change::AlterViewOptions { set, reset, .. } if changes_check_option(set, reset) => vec![Guard::Routines],
             _ => Vec::new(),
         };
         if changes_default(change) {
-            guards.push(Guard::RowsOfDefaults);
+            guards.extend([Guard::RowsOfDefaults, Guard::Routines, Guard::Views]);
+        }
+        if guards.iter().any(|g| matches!(g, Guard::Default(_) | Guard::DomainDefault(_))) {
+            guards.push(Guard::Routines);
         }
         Guard::across_domains(&mut guards, Guard::ToDomain);
         guards
@@ -1424,6 +1443,8 @@ impl<'a> Guard<'a> {
             Change::CreateMaterializedView(view) => vec![Guard::Table(&view.name)],
             Change::InsertRows { .. } | Change::UpdateRow { .. } => vec![Guard::RowsOfDefaults],
             Change::ReplaceFunction { .. } | Change::ReplaceProcedure { .. } => vec![Guard::Routines],
+            Change::ReplaceView { .. } => vec![Guard::Views],
+            Change::AlterViewOptions { set, reset, .. } if changes_check_option(set, reset) => vec![Guard::Views],
             _ => Vec::new(),
         };
         if changes_default(change) {
@@ -5976,6 +5997,7 @@ mod tests {
         assert_eq!(order(&[drop("u", fk("y")), set_not_null(), alter_type("d")]), [false, true, false]);
         // The bound of a partition replaced by a check, and a type's limit replaced by the bound.
         let of = |column: &str| vec![column.to_owned()];
+        let names = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
         let detach_of = |column: &str| Change::DetachPartition {
             table: q("u"),
             parent: q("p"),
@@ -6074,7 +6096,24 @@ mod tests {
         };
         let replace = || Change::ReplaceFunction { from: function(), to: function() };
         assert_eq!(validates(&[rename("users"), set_not_null(), replace()]), 0);
-        assert_eq!(validates(&[set_not_null(), replace()]), 1);
+        // A replaced function and what fills or checks a column: a default or check can call it.
+        assert_eq!(validates(&[set_not_null(), replace()]), 0);
+        assert_eq!(order(&[replace(), set_not_null()]), [false, false]);
+        assert_eq!(order(&[add_constraint("u", over(&["y"])), replace()]), [true, false]);
+        assert_eq!(order(&[default_of("y"), set_not_null(), replace()]), [false, true, false]);
+        assert_eq!(order(&[new_domain_default(), set_not_null(), replace()]), [false, true, false]);
+        assert_eq!(order(&[replace(), set_not_null(), replace()]), [false, true, false]);
+        // A changed default and a view replaced in place, whose check option can refuse it. Not a `NOT NULL` alone,
+        // nor an option that refuses no row.
+        let view = || view_change("v", " SELECT 1 AS id;", &[]);
+        let replace_view = || Change::ReplaceView { from: view(), to: view() };
+        let options = |set: &[&str], reset: &[&str]| Change::AlterViewOptions { view: q("v"), set: names(set), reset: names(reset) };
+        assert_eq!(validates(&[default_of("y"), set_not_null(), replace_view()]), 0);
+        assert_eq!(validates(&[default_of("y"), set_not_null(), options(&["check_option=local"], &[])]), 0);
+        assert_eq!(validates(&[default_of("y"), set_not_null(), options(&[], &["check_option"])]), 0);
+        assert_eq!(validates(&[default_of("y"), set_not_null(), options(&["security_barrier=true"], &[])]), 1);
+        assert_eq!(validates(&[set_not_null(), replace_view()]), 1);
+        assert_eq!(order(&[replace_view(), add_constraint("t", check_constraint()), replace()]), [false, true, false]);
         // A renamed column and the one that gets its old name.
         let rename_column = Change::RenameColumn { table: q("u"), from: "y".into(), to: "z".into() };
         let add_column = |column: &str| Change::AddColumn { table: q("u"), column: col(column, None) };

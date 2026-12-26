@@ -142,7 +142,10 @@ and the `NOT NULL` or check of its column, so no committed state refuses an inse
 when the old and the new schema both accept it: a column that becomes an identity, for example, gets a plain
 `SET NOT NULL`. A changed default is held with changes to declared rows, one of which a foreign key can need for
 it, and a renamed table or column with a view, table or column that gets its old name and with replaced
-functions, whose bodies can use it. pgmig matches columns by name here, also across tables, so
+functions, whose bodies can use it. A function replaced in place is also held with a changed default, a `NOT NULL`,
+a check and any other change to what fills or checks a column, because a default or check can call it, and a view
+replaced in place with a changed default, which its `CHECK OPTION` can refuse. pgmig does not look at which column
+calls the function or which view has the option. It matches columns by name here, also across tables, so
 a plan can keep a plain statement that did not need it. Other objects the plan drops and creates again,
 such as a view, are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is
 applied.
