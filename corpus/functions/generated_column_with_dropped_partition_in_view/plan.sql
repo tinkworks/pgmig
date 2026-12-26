@@ -9,10 +9,12 @@ ALTER TABLE public.p2 REPLICA IDENTITY FULL;
 UPDATE public.p SET n = n;
 ALTER TABLE public.p1 REPLICA IDENTITY DEFAULT;
 ALTER TABLE public.p2 REPLICA IDENTITY DEFAULT;
-CREATE MATERIALIZED VIEW public.m AS SELECT n,
-    g
-   FROM public.p1 WITH DATA;
-CREATE OR REPLACE VIEW public.v AS SELECT n,
-    g
-   FROM public.m;
+CREATE MATERIALIZED VIEW public.m AS SELECT p1.n,
+    p1.g
+   FROM public.p1,
+    public.one WITH DATA;
+CREATE OR REPLACE VIEW public.v AS SELECT m.n,
+    m.g
+   FROM public.m,
+    public.one;
 DROP TABLE public.p2;
