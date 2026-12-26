@@ -152,6 +152,21 @@ fn a_failed_plan_that_swaps_a_partition_leaves_the_old_one() {
 }
 
 #[test]
+fn a_failed_plan_that_replaces_a_check_by_not_null_leaves_the_check() {
+    let db = target(
+        "CREATE TABLE t (a int, b int, CONSTRAINT t_b_check CHECK (b IS NOT NULL));
+         INSERT INTO t VALUES (NULL, 1);",
+    );
+    let t = Tmp::new();
+    let (spec, _keep) = shadow_spec();
+    let desired = t.sql("CREATE TABLE t (a int NOT NULL, b int NOT NULL);");
+    let plan = schema_plan_apply(&db.conninfo, &desired, &spec, &lock_safe()).expect("plan");
+    apply(&db.conninfo, &plan).expect_err("a null in a");
+    let err = db.connect().batch("INSERT INTO t VALUES (1, NULL)").expect_err("b still refuses nulls");
+    assert_eq!(err.code.as_deref(), Some("23514"), "{err}");
+}
+
+#[test]
 fn a_failed_validate_file_resumes_once_the_rows_are_mended() {
     let t = Tmp::new();
     let (spec, _keep) = shadow_spec();

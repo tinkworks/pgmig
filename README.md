@@ -134,9 +134,9 @@ of its own, and `--edit` is refused there. When a `VALIDATE` fails, its constrai
 mend the rows and plan again or, with migration files, run `migrate apply` again, which resumes at the
 `VALIDATE`. A change planned between the drop and the add of something writes rely on (a constraint,
 unique index, default, identity, `NOT NULL`, column, replica identity or partition, also when the new
-one has another name) keeps its plain statement, so the replacement stays in one transaction. Other
-objects the plan drops and creates again, such as a view, are missing during the scan, and stay
-missing after a failed `VALIDATE` until the rest is applied.
+one has another name, or a `NOT NULL` takes the place of a `CHECK`) keeps its plain statement, so the
+replacement stays in one transaction. Other objects the plan drops and creates again, such as a view,
+are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is applied.
 
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`

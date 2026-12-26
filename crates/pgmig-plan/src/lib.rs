@@ -1159,14 +1159,16 @@ enum Guard<'a> {
     Unique(&'a QualName),
     /// A check or a foreign key, by its name.
     Named(&'a QualName, &'a str),
-    /// A check, or (`true`) a foreign key, by its columns: one with another name can take its place.
-    Over(&'a QualName, bool, &'a [String]),
-    /// The checks of a domain.
+    /// What the values of a column are checked by: a check over it, its `NOT NULL`, or its type, which can be
+    /// a domain. By column: each can take the place of another.
+    Values(&'a QualName, &'a str),
+    /// A foreign key, by each of its columns: one with another name can take its place.
+    ForeignKey(&'a QualName, &'a str),
+    /// The checks and `NOT NULL` of a domain.
     Domain(&'a QualName),
     /// The value of a column a write leaves out: its default or identity.
     Default(&'a QualName, &'a str),
     DomainDefault(&'a QualName),
-    NotNull(&'a QualName, &'a str),
     /// The column itself.
     Column(&'a QualName, &'a str),
     /// What logical replication finds a row by: without one, a published table refuses `UPDATE` and `DELETE`.
@@ -1183,7 +1185,8 @@ impl<'a> Guard<'a> {
         match c.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => vec![Guard::Unique(table)],
             ConstraintKind::Check | ConstraintKind::ForeignKey => {
-                vec![Guard::Named(table, &c.name), Guard::Over(table, c.kind == ConstraintKind::ForeignKey, &c.columns)]
+                let over = if c.kind == ConstraintKind::Check { Guard::Values } else { Guard::ForeignKey };
+                std::iter::once(Guard::Named(table, &c.name)).chain(c.columns.iter().map(|column| over(table, column))).collect()
             }
         }
     }
@@ -1198,6 +1201,7 @@ impl<'a> Guard<'a> {
             Change::DropConstraint { table, constraint } => Guard::of_constraint(table, constraint),
             Change::DropIndex { table, index } if index.unique => vec![Guard::Unique(table)],
             Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain)],
+            Change::DropDomainNotNull { name } => vec![Guard::Domain(name)],
             // A new default reaches the table's partitions, and replaces the one a partition has of its own.
             Change::DropDefault { table, column, .. }
             | Change::SetDefault { table, column, .. }
@@ -1205,7 +1209,9 @@ impl<'a> Guard<'a> {
                 vec![Guard::Default(table, column)]
             }
             Change::DropDomainDefault { name } => vec![Guard::DomainDefault(name)],
-            Change::DropNotNull { table, column, .. } => vec![Guard::NotNull(table, column)],
+            Change::DropNotNull { table, column, .. } | Change::AlterColumnType { table, column, old_type_ref: Some(_), .. } => {
+                vec![Guard::Values(table, column)]
+            }
             Change::DropColumn { table, column, .. } => vec![Guard::Column(table, column)],
             Change::AlterReplicaIdentity { table, to: ReplicaIdentity::Default, .. } => vec![Guard::ReplicaIdentity(table)],
             Change::DetachPartition { parent, .. } => vec![Guard::Partitions(parent)],
@@ -1224,10 +1230,12 @@ impl<'a> Guard<'a> {
             Change::AddConstraint { table, constraint } => Guard::of_constraint(table, constraint),
             Change::CreateIndex { table, index, .. } if index.unique => vec![Guard::Unique(table)],
             Change::AddDomainConstraint { domain, .. } => vec![Guard::Domain(domain)],
+            Change::SetDomainNotNull { name } => vec![Guard::Domain(name)],
             Change::SetDefault { table, column, ancestors, .. } => with_ancestors(Guard::Default, table, column, ancestors),
             Change::AddIdentity { table, column, .. } => vec![Guard::Default(table, column)],
             Change::SetDomainDefault { name, .. } => vec![Guard::DomainDefault(name)],
-            Change::SetNotNull { table, column, ancestors } => with_ancestors(Guard::NotNull, table, column, ancestors),
+            Change::SetNotNull { table, column, ancestors } => with_ancestors(Guard::Values, table, column, ancestors),
+            Change::AlterColumnType { table, column, type_ref: Some(_), .. } => vec![Guard::Values(table, column)],
             Change::AddColumn { table, column } => vec![Guard::Column(table, &column.name)],
             Change::AlterReplicaIdentity { table, .. } => vec![Guard::ReplicaIdentity(table)],
             Change::AttachPartition { partition_of, .. } => vec![Guard::Partitions(&partition_of.parent)],
@@ -1237,20 +1245,68 @@ impl<'a> Guard<'a> {
     }
 }
 
+/// The parent of each partition the changes name: before the plan (detached, dropped) and after it
+/// (attached, created).
+#[derive(Default)]
+struct Parents<'a> {
+    before: BTreeMap<&'a QualName, &'a QualName>,
+    after: BTreeMap<&'a QualName, &'a QualName>,
+}
+
+impl<'a> Parents<'a> {
+    fn new(changes: &[&'a Change]) -> Parents<'a> {
+        let mut parents = Parents::default();
+        for change in changes {
+            match change {
+                Change::DetachPartition { table, parent, .. } => {
+                    parents.before.insert(table, parent);
+                }
+                Change::DropTable { table, .. } => {
+                    parents.before.extend(table.partition_of.iter().map(|p| (&table.name, &p.parent)));
+                }
+                Change::AttachPartition { table, partition_of, .. } => {
+                    parents.after.insert(table, &partition_of.parent);
+                }
+                Change::CreateTable(table) => {
+                    parents.after.extend(table.partition_of.iter().map(|p| (&table.name, &p.parent)));
+                }
+                _ => {}
+            }
+        }
+        parents
+    }
+
+    /// `guards`, with [`Guard::Partitions`] of a table also given for the tables it is a partition of in
+    /// `parents`: writes to those are routed through it.
+    fn routed(parents: &BTreeMap<&'a QualName, &'a QualName>, mut guards: Vec<Guard<'a>>) -> Vec<Guard<'a>> {
+        let mut next = guards.iter().find_map(|g| if let Guard::Partitions(t) = g { parents.get(t) } else { None });
+        while let Some(parent) = next {
+            let guard = Guard::Partitions(parent);
+            if guards.contains(&guard) {
+                break;
+            }
+            guards.push(guard);
+            next = parents.get(parent);
+        }
+        guards
+    }
+}
+
 /// For each of `ordered`, whether it runs between the drop of a [`Guard`] and the change that adds its
 /// replacement. A commit there would leave the table without it during a scan, and for good when the
 /// scan fails (see the module doc).
 fn replacing(ordered: &[&Change]) -> Vec<bool> {
+    let parents = Parents::new(ordered);
     let mut last_add = BTreeMap::new();
     for (i, c) in ordered.iter().enumerate() {
-        last_add.extend(Guard::added(c).into_iter().map(|guard| (guard, i)));
+        last_add.extend(Parents::routed(&parents.after, Guard::added(c)).into_iter().map(|guard| (guard, i)));
     }
     // Where the last replacement of what was dropped so far is added.
     let mut until = 0;
     let mut out = Vec::with_capacity(ordered.len());
     for (i, c) in ordered.iter().enumerate() {
         out.push(i < until);
-        for add in Guard::dropped(c).iter().filter_map(|guard| last_add.get(guard)) {
+        for add in Parents::routed(&parents.before, Guard::dropped(c)).iter().filter_map(|guard| last_add.get(guard)) {
             until = until.max(*add);
         }
     }
@@ -5452,7 +5508,41 @@ mod tests {
             columns: vec![],
         };
         assert_eq!(validates(&[detach.clone(), set_not_null(), attach("p")]), 0);
-        assert_eq!(validates(&[detach, set_not_null(), attach("other")]), 1);
+        assert_eq!(validates(&[detach.clone(), set_not_null(), attach("other")]), 1);
+        // Another table attached to a new partition of `p`, which takes the place.
+        let mut sub = table("public", "p_sub", vec![]);
+        sub.partition_key = Some("RANGE (id)".into());
+        sub.partition_of = Some(pgmig_model::PartitionOf { parent: q("p"), bound: "FOR VALUES FROM (1) TO (100)".into() });
+        assert_eq!(validates(&[detach.clone(), Change::CreateTable(sub), set_not_null(), attach("p_sub")]), 0);
+        // A check of a column replaced by its NOT NULL, whose own VALIDATE stays, and the reverse.
+        let over = |columns: &[&str]| Constraint {
+            name: "u_check".into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            ..check_constraint()
+        };
+        let not_null = |column: &str| Change::SetNotNull { table: q("u"), column: column.into(), ancestors: vec![] };
+        let planned = plan_with(&[drop("u", over(&["y"])), set_not_null(), not_null("y")], &lock_safe()).expect("plan");
+        let validated: Vec<&String> = planned.statements.iter().filter(|s| validates_constraint(s)).collect();
+        assert_eq!(validated, ["ALTER TABLE public.u VALIDATE CONSTRAINT pgmig_not_null_y"]);
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), not_null("z")]), 2);
+        let nullable = Change::DropNotNull { table: q("u"), column: "y".into(), ancestors: vec![] };
+        let planned = plan_with(&[nullable, set_not_null(), add_constraint("u", over(&["y"]))], &lock_safe()).expect("plan");
+        let validated: Vec<&String> = planned.statements.iter().filter(|s| validates_constraint(s)).collect();
+        assert_eq!(validated, ["ALTER TABLE public.u VALIDATE CONSTRAINT u_check"]);
+        // A check replaced by one of another name that shares a column with it.
+        let wider = Constraint { name: "u_check2".into(), ..over(&["y", "z"]) };
+        assert_eq!(validates(&[drop("u", over(&["y"])), set_not_null(), add_constraint("u", wider)]), 1);
+        // The same for a domain.
+        let domain_check = Change::DropDomainConstraint {
+            domain: q("d"),
+            constraint: pgmig_model::DomainConstraint {
+                name: "d_check".into(),
+                definition: "CHECK (VALUE IS NOT NULL)".into(),
+                validated: true,
+                comment: None,
+            },
+        };
+        assert_eq!(validates(&[domain_check, set_not_null(), Change::SetDomainNotNull { name: q("d") }]), 0);
         // A foreign key replaced by one of another name over the same column.
         let old = || drop("u", fkey("u", "pid", "p"));
         let new = |column: &str| add_constraint("u", Constraint { name: "u_fk2".into(), ..fkey("u", column, "p") });
