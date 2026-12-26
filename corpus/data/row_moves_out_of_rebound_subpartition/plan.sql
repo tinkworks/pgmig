@@ -1,0 +1,4 @@
+CREATE TABLE public.s_2 PARTITION OF public.s FOR VALUES FROM (50) TO (100);
+UPDATE public.t SET k = '60' WHERE id = '1';
+ALTER TABLE public.s DETACH PARTITION public.s_1;
+ALTER TABLE public.s ATTACH PARTITION public.s_1 FOR VALUES FROM (0) TO (10);

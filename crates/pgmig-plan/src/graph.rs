@@ -16,7 +16,7 @@
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
 //! joins, so the graph never sees a cycle between tables. The planner breaks four kinds before
-//! giving up (`release_generated`, `release_bound`, `release_named`, `release_detach`).
+//! giving up (`release_generated`, `release_bound`, `release_named`, `release_leaving`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -102,7 +102,8 @@ pub enum Object {
     /// the new rows is gone. Only in [`Deps::settles`] and [`Deps::after`].
     ReadyForRows(QualName),
     /// A table's declared rows: settled by the steps that insert, update and delete them, and waited
-    /// for by the steps that check or read them. Only in [`Deps::settles`] and [`Deps::after`].
+    /// for by the steps that check or read them, and by the detach or drop of the partitions they can leave.
+    /// Only in [`Deps::settles`] and [`Deps::after`].
     Rows(QualName),
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].

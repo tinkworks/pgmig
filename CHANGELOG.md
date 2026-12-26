@@ -194,6 +194,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   JSON: `detach_partition` has `ancestors`.
 - A dropped or re-bound partition that a foreign key still references is detached after the declared rows that are
   updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
+- A declared row that an update moves out of a dropped partition is moved before the partition is dropped, and declared
+  rows leave a re-bound partition further down before it is attached again (#252).
 - An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
   another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
   plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:
