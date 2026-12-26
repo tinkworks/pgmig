@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::migrate_status::{StatusIssue, read_status};
 use crate::same_views::same_views_in;
 use crate::{
-    Change, Conn, Desired, MigrationDir, Opened, Options, Plan, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView,
+    Change, Conn, Desired, MigrationDir, Opened, Options, Plan, PlanOptions, Result, Shadow, ShadowSpec, Skipped, Source, UncomparedView,
     check_no_imports, diff_with_casts, inspect, migrate_apply, plan_with, reference_data, split_migration,
 };
 
@@ -122,7 +122,7 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
     };
     let same = same_views_in(conn.read_from(), &live_full, &model, &opts.managed(&model), shadow)?;
     let model = same.to;
-    let names = opts.qualified_plan_options();
+    let names = PlanOptions { server_version: crate::server_version(&mut target_conn)?, ..opts.qualified_plan_options() };
     let mut changes = diff_with_casts(&live, &model, conn.conn());
     if let Some((wanted, rows, full)) = declared_rows {
         // Rows that hold a removed enum value are drift to report, not a plan to refuse.

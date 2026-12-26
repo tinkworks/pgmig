@@ -68,6 +68,9 @@
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
 //!   `drop_not_null` are skipped with a skipped `drop_identity`;
+//! - a generated column cannot take a default or an identity, or convert its type `USING` an
+//!   expression: `set_default`, `add_identity` and such a type change are skipped with a skipped
+//!   `drop_expression`;
 //! - a primary key column cannot drop `NOT NULL`: `drop_not_null` is skipped with the primary
 //!   key's skipped `drop_constraint`;
 //! - the lock-safe sequences the [`PlanOptions::not_valid_constraints`] and
@@ -174,7 +177,7 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     for (_, d) in changes.iter().zip(&mut deps).filter(|(c, _)| makes_view_or_routine(c)) {
         d.requires.retain(|o| !named.contains(o));
     }
-    let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c)).then(|| statement(c, opts))).collect();
+    let statements: Vec<Option<String>> = changes.iter().map(|c| (!is_unsupported(c, opts)).then(|| statement(c, opts))).collect();
     let cause = |j: usize| Cause { kind: changes[j].kind(), object: changes[j].object() };
     // For each change: None (kept), or Some(None) (skipped by kind), or Some(Some(cause)).
     let mut skipped: Vec<Option<Option<Cause>>> =
@@ -434,6 +437,7 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
+        (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. }) => true,
         _ => false,
     }
 }
@@ -526,6 +530,8 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | DropDefault { table, .. }
         | SetColumnStorage { table, .. }
         | SetColumnCompression { table, .. }
+        | SetExpression { table, .. }
+        | DropExpression { table, .. }
         | UnsupportedGeneratedChange { table, .. }
         | SetTablePersistence { table, .. }
         | AlterTableOptions { table, .. }
@@ -620,6 +626,8 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
         | Change::DropDefault { table, column, .. }
         | Change::SetColumnStorage { table, column, .. }
         | Change::SetColumnCompression { table, column, .. }
+        | Change::SetExpression { table, column, .. }
+        | Change::DropExpression { table, column, .. }
         | Change::UnsupportedGeneratedChange { table, column, .. }
         | Change::AddIdentity { table, column, .. }
         | Change::AlterIdentity { table, column, .. }
@@ -1227,5 +1235,30 @@ mod tests {
         assert_eq!(skipped[1].kind, ChangeKind::DropMaterializedView);
         assert_eq!(skipped[2].kind, ChangeKind::CreateMaterializedView);
         assert_eq!(skipped[3].kind, ChangeKind::CreateIndex);
+    }
+
+    #[test]
+    fn a_kept_expression_keeps_what_it_uses_and_what_a_plain_column_would_get() {
+        let t = QualName::new("public", "t");
+        let drop_column =
+            |c: &str| Change::DropColumn { table: t.clone(), column: c.into(), type_ref: None, sequences: vec![], owned_sequences: vec![] };
+        let changes = vec![
+            Change::DropExpression { table: t.clone(), column: "c".into(), columns: vec!["a".into()], functions: vec![] },
+            Change::SetDefault {
+                table: t.clone(),
+                column: "c".into(),
+                default: "1".into(),
+                sequences: vec![],
+                old_sequences: vec![],
+                functions: vec![],
+                ancestors: vec![],
+            },
+            drop_column("a"),
+            drop_column("other"),
+        ];
+        let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropExpression]), &PlanOptions::default());
+        assert_eq!(kept, [drop_column("other")]);
+        assert_eq!(skipped[0].statement.as_deref(), Some("ALTER TABLE public.t ALTER COLUMN c DROP EXPRESSION"));
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
     }
 }

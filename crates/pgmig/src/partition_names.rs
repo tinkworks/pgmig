@@ -76,9 +76,15 @@ pub(crate) fn name_new(m: &Model, changes: &mut Vec<Change>, write: Write) {
                 continue;
             }
             written.insert((t.name.clone(), c.name.clone()));
+            let not_null_name = to_write(&t.name, &c.name, name);
+            // The table lists the column already when its generated expression is its own.
+            if let Some(own) = t.columns.iter_mut().find(|own| own.name == c.name) {
+                (own.not_null, own.not_null_name) = (true, not_null_name);
+                continue;
+            }
             // Only the name and `NOT NULL` are written here, so the table waits for nothing else of the column's.
             t.columns.push(Column {
-                not_null_name: to_write(&t.name, &c.name, name),
+                not_null_name,
                 default: None,
                 default_sequences: Vec::new(),
                 default_functions: Vec::new(),
