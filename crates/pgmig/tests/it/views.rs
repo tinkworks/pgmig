@@ -209,3 +209,39 @@ fn a_pgmem_shadow_leaves_unchanged_views_and_their_grants_alone() {
     let granted = conn.query("SELECT count(*) FROM pg_class WHERE relname = 'v' AND relacl IS NOT NULL").expect("grants");
     assert_eq!(granted[0][0].as_deref(), Some("1"));
 }
+
+/// pgmem works out the types when they are read, on the reader's `search_path`: not the one the view was made on.
+#[test]
+fn view_column_types_are_those_of_the_relations_the_view_was_made_over() {
+    let db = target(
+        "CREATE SCHEMA app; CREATE SCHEMA zed; \
+         CREATE TABLE public.t (id text, n text); CREATE TABLE app.t (id int, n numeric(10,2)); \
+         CREATE TABLE public.u (id bigint); CREATE TABLE app.u (id text); \
+         CREATE FUNCTION public.g(int) RETURNS text LANGUAGE sql AS 'SELECT $1::text'; \
+         CREATE FUNCTION app.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; \
+         CREATE TABLE zed.only_here (id int); \
+         SET search_path = app; \
+         CREATE VIEW v AS SELECT id, n FROM t; \
+         CREATE VIEW mixed AS SELECT t.id, u.id AS uid FROM t, public.u; \
+         CREATE VIEW over_v AS SELECT id FROM v; \
+         CREATE VIEW calls AS SELECT g(id) AS x FROM zed.only_here; \
+         SET search_path = public; \
+         CREATE VIEW public.unqualified AS SELECT id FROM t; \
+         CREATE VIEW zed.unqualified AS SELECT id FROM t; \
+         CREATE VIEW public.qualified AS SELECT id FROM app.t;",
+    );
+    let mut conn = db.connect();
+    conn.batch("SET search_path = public").expect("set the path");
+    let m = inspect(&mut conn).expect("inspect");
+    let types = |schema: &str, view: &str| -> Vec<String> {
+        m.views[&QualName::new(schema, view)].columns.iter().map(|c| c.type_name.clone()).collect()
+    };
+    assert_eq!(types("app", "v"), ["integer", "numeric(10,2)"]);
+    assert_eq!(types("app", "mixed"), ["integer", "bigint"]);
+    assert_eq!(types("app", "over_v"), ["integer"]);
+    assert_eq!(types("app", "calls"), ["integer"]);
+    assert_eq!(types("public", "unqualified"), ["text"]);
+    assert_eq!(types("zed", "unqualified"), ["text"]);
+    assert_eq!(types("public", "qualified"), ["integer"]);
+    assert_eq!(conn.query("SHOW search_path").expect("show"), [[Some("public".to_owned())]]);
+}
