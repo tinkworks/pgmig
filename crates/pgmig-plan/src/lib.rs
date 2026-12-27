@@ -134,7 +134,8 @@
 //! scan, and for good when the scan fails. A default, identity or expression and the `NOT NULL` or check of its
 //! column are held together too, as a column that is `NOT NULL` with nothing to fill it refuses such an insert:
 //! a `SET NOT NULL` before the `ADD GENERATED ... AS IDENTITY` of its column keeps its plain statement. So
-//! are a changed default and the declared rows, which a foreign key can look it up in, and a hinted rename and
+//! are every change to what fills or checks a column and the declared rows inserted or updated after it, which a
+//! foreign key can look a default up in and a function that a default calls can read, and a hinted rename and
 //! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. A routine
 //! replaced in place is held with every change to what fills or checks a column, because it can be what a default
 //! or check calls, and a view replaced in place with a changed default, which its `CHECK OPTION` can refuse. Other
@@ -1249,8 +1250,8 @@ enum Guard<'a> {
     Inherited(&'a QualName),
     /// The table itself, or a view with its name: writes can go through either.
     Table(&'a QualName),
-    /// The declared rows a default can refer to. The changes to rows and defaults do not say which refers to
-    /// which, so any of one is held with any of the other.
+    /// The declared rows a default can refer to, or read in a function it calls. The changes do not say which
+    /// default has which row, so any change to what fills or checks a column is held with any row.
     RowsOfDefaults,
     /// The defaults that can refer to a declared row.
     DefaultsOfRows,
@@ -1327,12 +1328,12 @@ impl<'a> Guard<'a> {
             }
             Change::DropDomainConstraint { domain, .. } => vec![Guard::Domain(domain), Guard::FromDomain(Held::Values)],
             Change::DropDomainNotNull { name } => vec![Guard::Domain(name), Guard::FromDomain(Held::Values)],
-            Change::DropDefault { column, .. } | Change::DropIdentity { column, .. } => {
+            // A new default reaches the table's partitions, and replaces the one a partition has of its own. It can
+            // be null, as `NULL::numeric` is, which its column then refuses until it is not `NOT NULL` either.
+            Change::DropDefault { column, .. } | Change::DropIdentity { column, .. } | Change::SetDefault { column, .. } => {
                 vec![Guard::Default(column), Guard::Optional(column)]
             }
-            // A new default reaches the table's partitions, and replaces the one a partition has of its own.
-            Change::SetDefault { column, .. } => vec![Guard::Default(column)],
-            Change::DropDomainDefault { name } => {
+            Change::DropDomainDefault { name } | Change::SetDomainDefault { name, .. } => {
                 vec![Guard::DomainDefault(name), Guard::FromDomain(Held::Default), Guard::FromDomain(Held::Optional)]
             }
             Change::DropNotNull { column, .. } => vec![Guard::Values(column)],
@@ -1396,8 +1397,9 @@ impl<'a> Guard<'a> {
         if changes_default(change) {
             guards.extend([Guard::RowsOfDefaults, Guard::Routines, Guard::Views]);
         }
+        // A default that stays can call a function too, which can read a declared row.
         if guards.iter().any(|g| matches!(g, Guard::Default(_) | Guard::DomainDefault(_))) {
-            guards.push(Guard::Routines);
+            guards.extend([Guard::Routines, Guard::RowsOfDefaults]);
         }
         Guard::across_domains(&mut guards, Guard::ToDomain);
         guards
@@ -6065,10 +6067,21 @@ mod tests {
         assert_eq!(validates(&[default_of("y"), set_not_null(), insert()]), 0);
         assert_eq!(validates(&[new_domain_default(), set_not_null(), insert()]), 0);
         assert_eq!(order(&[to_domain, set_not_null(), insert()]), [false, true, false]);
-        assert_eq!(order(&[alter_type("text"), set_not_null(), insert()]), [false, false, false]);
         assert_eq!(order(&[delete(), set_not_null(), default_of("y")]), [false, true, false]);
         assert_eq!(order(&[default_of("y"), set_not_null(), delete()]), [false, false, false]);
-        assert_eq!(validates(&[set_not_null(), insert()]), 1);
+        // A `NOT NULL`, check or type too: the default of its column can read the row in a function. Not once the row
+        // is there.
+        assert_eq!(validates(&[set_not_null(), insert()]), 0);
+        assert_eq!(order(&[add_constraint("u", over(&["y"])), insert()]), [true, false]);
+        assert_eq!(order(&[alter_type("text"), set_not_null(), insert()]), [false, true, false]);
+        assert_eq!(order(&[insert(), set_not_null()]), [false, false]);
+        // A default that becomes null before its column, or the domain of it, is not `NOT NULL`.
+        let nullable = |column: &str| Change::DropNotNull { table: q("u"), column: column.into(), ancestors: vec![] };
+        assert_eq!(order(&[default_of("y"), set_not_null(), nullable("y")]), [false, true, false]);
+        assert_eq!(order(&[default_of("y"), set_not_null(), nullable("z")]), [false, false, false]);
+        assert_eq!(order(&[default_of("y"), set_not_null(), domain_nullable()]), [false, true, false]);
+        assert_eq!(order(&[new_domain_default(), set_not_null(), domain_nullable()]), [false, true, false]);
+        assert_eq!(order(&[new_domain_default(), set_not_null(), nullable("y")]), [false, true, false]);
         // A renamed table and the view that gets its old name, and a routine that names it.
         let rename = |from: &str| Change::RenameTable { from: q(from), to: "accounts".into() };
         assert_eq!(validates(&[rename("users"), set_not_null(), Change::CreateView(view_change("users", " SELECT 1 AS id;", &[]))]), 0);
