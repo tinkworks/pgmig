@@ -183,6 +183,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `--not-valid-constraints` and `--set-not-null-via-check` no longer scan under the lock that added the
+  constraint (#245). `ADD ... NOT VALID` is committed before `VALIDATE CONSTRAINT`, which runs outside a
+  transaction as a unit of its own, listed in the plan's `non_transactional`; `migrate diff` writes it as a
+  file of its own and refuses `--edit` for such a plan. A failed `VALIDATE` leaves the constraint `NOT VALID`,
+  and the next plan (or the next `migrate apply`) starts from there. A change planned while something writes
+  rely on (a constraint, unique index, default, identity, column type, function or view, for example) is being
+  replaced keeps its plain statement, so the replacement stays in one transaction. The README names what is held
+  this way. Other combinations, above all what a function's body reads or calls, can refuse some writes during
+  the scan and after a failed `VALIDATE`.
 - An identity that becomes the `nextval` of a sequence that is there already, or that shares one new sequence with
   another identity, loses its position, and the next insert can hit a duplicate key (#257). `schema diff`, `schema
   plan`, `schema apply`, `migrate diff` and `migrate down` now warn and name the column and the sequence. JSON:
