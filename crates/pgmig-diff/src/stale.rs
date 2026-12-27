@@ -256,7 +256,11 @@ impl Stale {
         // One that only becomes an identity does so after it.
         let was_identity =
             |c: &Column| a.table_columns(table).is_some_and(|cs| cs.iter().any(|o| o.name == c.name && o.identity.is_some()));
-        let always = |c: &Column| c.identity.as_ref().is_some_and(|i| i.generated == Generated::Always) && was_identity(c);
+        // Not from `desired`: a partition's column with a comment of its own is listed there without the identity,
+        // which its topmost parent has.
+        let compared = b.table_columns(table).unwrap_or_default();
+        let identity = |c: &Column| compared.iter().find(|o| o.name == c.name).and_then(|o| o.identity.as_ref());
+        let always = |c: &Column| identity(c).is_some_and(|i| i.generated == Generated::Always) && was_identity(c);
         let partition_tree = partition_tree(a, b, table);
         let dropped = dropped_partitions(a, b, table);
         let added = moved_partitions(a, desired, table);
