@@ -63,7 +63,7 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 | DIF-3 | Drop and recreate dependent views, functions, policies and triggers when an object they depend on must change. | M3 |
 | DIF-4 | Column type changes with an explicit `USING` cast when there is no implicit cast. | M1 |
 | DIF-5 | Enum changes: add values at a position and rename values; removing a value swaps in a new type. | M3 |
-| DIF-6 | Function and procedure diffs by signature (overloads), with `CREATE OR REPLACE` when allowed and drop/create when the return type or arguments change. | M3 |
+| DIF-6 | Function and procedure diffs by signature (overloads), with `CREATE OR REPLACE` when allowed and drop/create when the return type or arguments change. Indexes, exclusion constraints and stored generated columns that hold a changed function's results are made again after it. | M3 |
 | DIF-7 | Policy: skip chosen kinds of change (for example never drop tables or columns). | M2 |
 | DIF-8 | Policy: create and drop indexes `CONCURRENTLY`, and put those statements in their own non-transactional unit. | M3 |
 | DIF-9 | Policy: add constraints as `NOT VALID` then `VALIDATE` in a separate step. | M3 |

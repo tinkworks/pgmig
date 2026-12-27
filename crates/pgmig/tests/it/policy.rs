@@ -340,6 +340,146 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             ],
         ),
         (
+            "kept unique index keeps the generated column's values",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g)); \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g));",
+            &[ChangeKind::DropIndex],
+            &[
+                "add_constraint public.c.c_g_fkey (because create_index public.t_g is skipped)",
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_g is skipped)",
+                "create_index public.t_g (because drop_index public.t_g is skipped)",
+                "drop_constraint public.c.c_g_fkey (because add_constraint public.c.c_g_fkey is skipped)",
+                "drop_index public.t_g (policy)",
+                "recompute_generated public.t.g (because drop_index public.t_g is skipped)",
+            ],
+        ),
+        (
+            "a kept function keeps the unique index over its generated column",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g)); \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g));",
+            &[ChangeKind::ReplaceFunction],
+            &[
+                "add_constraint public.c.c_g_fkey (because recompute_generated public.t.g is skipped)",
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_g is skipped)",
+                "create_index public.t_g (because recompute_generated public.t.g is skipped)",
+                "drop_constraint public.c.c_g_fkey (because add_constraint public.c.c_g_fkey is skipped)",
+                "drop_index public.t_g (because drop_constraint public.c.c_g_fkey is skipped)",
+                "recompute_generated public.t.g (because replace_function public.f(integer) is skipped)",
+                "replace_function public.f(integer) (policy)",
+            ],
+        ),
+        (
+            "generated column not computed again keeps its unique index",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g)); \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g));",
+            &[ChangeKind::RecomputeGenerated],
+            &[
+                "add_constraint public.c.c_g_fkey (because recompute_generated public.t.g is skipped)",
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_g is skipped)",
+                "create_index public.t_g (because recompute_generated public.t.g is skipped)",
+                "drop_constraint public.c.c_g_fkey (because add_constraint public.c.c_g_fkey is skipped)",
+                "drop_index public.t_g (because drop_constraint public.c.c_g_fkey is skipped)",
+                "recompute_generated public.t.g (policy)",
+            ],
+        ),
+        (
+            "kept unique constraint keeps the generated column's values",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL, CONSTRAINT t_key UNIQUE (g, n)); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g)); \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL, CONSTRAINT t_key UNIQUE (g, n)); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; CREATE TABLE c (g int REFERENCES t (g));",
+            &[ChangeKind::DropConstraint],
+            &[
+                "add_constraint public.c.c_g_fkey (because drop_constraint public.c.c_g_fkey is skipped)",
+                "add_constraint public.t.t_key (because drop_constraint public.t.t_key is skipped)",
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_g is skipped)",
+                "create_index public.t_g (because drop_index public.t_g is skipped)",
+                "drop_constraint public.c.c_g_fkey (policy)",
+                "drop_constraint public.t.t_key (policy)",
+                "drop_index public.t_g (because drop_constraint public.c.c_g_fkey is skipped)",
+                "recompute_generated public.t.g (because drop_constraint public.t.t_key is skipped)",
+            ],
+        ),
+        (
+            "replica identity not moved to another index stays",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_g ON t (g); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_g; \
+             INSERT INTO t (n) SELECT generate_series(1, 20);",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int NOT NULL, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL); CREATE UNIQUE INDEX t_n ON t (n); \
+             ALTER TABLE t REPLICA IDENTITY USING INDEX t_n;",
+            &[ChangeKind::CreateIndex, ChangeKind::ReplaceFunction],
+            &[
+                "alter_replica_identity public.t (because alter_replica_identity public.t is skipped)",
+                "alter_replica_identity public.t (because create_index public.t_n is skipped)",
+                "create_index public.t_n (policy)",
+                "drop_index public.t_g (because alter_replica_identity public.t is skipped)",
+                "recompute_generated public.t.g (because replace_function public.f(integer) is skipped)",
+                "replace_function public.f(integer) (policy)",
+            ],
+        ),
+        (
+            "kept partition's generated column is computed again too",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); \
+             INSERT INTO p (id, n) SELECT 100 * k + i, i FROM generate_series(0, 1) k, generate_series(0, 19) i;",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);",
+            &[ChangeKind::DropTable],
+            &["drop_table public.p2 (policy)"],
+        ),
+        (
+            "kept partition's own unique index keeps the generated column's values",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200); CREATE UNIQUE INDEX p2_g ON p2 (g); \
+             INSERT INTO p (id, n) SELECT 100 * k + i, i FROM generate_series(0, 1) k, generate_series(0, 19) i;",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE p (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);",
+            &[ChangeKind::DropTable],
+            &["drop_table public.p2 (policy)", "recompute_generated public.p.g (because drop_table public.p2 is skipped)"],
+        ),
+        (
+            "a function kept as it is keeps what stores its results",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
+            "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 2'; \
+             CREATE TABLE t (n int, g int GENERATED ALWAYS AS (f(n)) STORED); CREATE INDEX t_f ON t (f(n));",
+            &[ChangeKind::ReplaceFunction],
+            &[
+                "drop_index public.t_f (because create_index public.t_f is skipped)",
+                "create_index public.t_f (because replace_function public.f(integer) is skipped)",
+                "replace_function public.f(integer) (policy)",
+                "recompute_generated public.t.g (because replace_function public.f(integer) is skipped)",
+            ],
+        ),
+        (
             "replaced unique constraint under a kept foreign key",
             "CREATE TABLE p (id int CONSTRAINT p_id_key UNIQUE); CREATE TABLE c (pid int REFERENCES p (id));",
             "CREATE TABLE p (id int CONSTRAINT p_id_key UNIQUE NULLS NOT DISTINCT); CREATE TABLE c (pid int REFERENCES p (id));",
@@ -395,7 +535,12 @@ fn plans_with_skipped_changes_apply(shard: usize) {
             .unwrap_or_else(|e| panic!("{name}: apply {:?}: {e}", res.plan.statements));
         let again = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{name}: plan again: {e}"));
         assert!(again.plan.is_empty(), "{name}: left to change: {:?}", again.plan.statements);
-        assert!(!again.skipped.is_empty(), "{name}: the skipped difference stays and is reported again");
+        // Old values of a generated column are no difference between schemas once the function is the new one.
+        // A table that was not dropped still is one.
+        let skipped = |kind| res.skipped.iter().any(|s| s.kind == kind);
+        let differs = skipped(ChangeKind::ReplaceFunction) || skipped(ChangeKind::DropTable);
+        let forgotten = skipped(ChangeKind::RecomputeGenerated) && !differs;
+        assert_eq!(again.skipped.is_empty(), forgotten, "{name}: a skipped difference stays and is reported again: {:?}", again.skipped);
         assert!(again.skipped.iter().all(|s| res.skipped.contains(s)), "{name}: {:?}", again.skipped);
     }
 }

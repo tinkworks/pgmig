@@ -108,7 +108,8 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
 }
 
 /// Runs one case. A desired state that pgmem sees differently does not fail it: it is added to `drifting`.
-fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<(), String> {
+/// Whether the server could load it: one older than its `min_version` may not.
+fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<bool, String> {
     let target = TestDb::new();
     let mut conn = target.connect();
     let mut opts = case_options(dir)?;
@@ -120,7 +121,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     {
         // Such a server cannot hold the schema, so there is no plan to refuse.
         if too_old_for.is_some() && e.code.as_deref() == Some("0A000") {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!("loading from.sql into the target: {e}"));
     }
@@ -142,7 +143,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     changes.extend(rows);
     if let Some(min_version) = too_old_for {
         return match plan_with(&changes, &opts) {
-            Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(()),
+            Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(true),
             other => Err(format!("Postgres {version} is older than min_version, but the plan is not refused for it: {other:?}")),
         };
     }
@@ -182,7 +183,8 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     if !diff(&b, &b).is_empty() {
         return Err("diff of the desired state with itself is not empty".into());
     }
-    conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+    conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))?;
+    Ok(true)
 }
 
 /// `to_sql` rewritten by `schema fmt` still describes `b`, the schema it described before.
@@ -294,15 +296,22 @@ fn run_shard(shard: usize) {
     let mut failed = BTreeSet::new();
     let mut drifting = BTreeMap::new();
     let mut report = String::new();
+    // Without those the server cannot load: whether pgmem sees them differently is not checked there.
+    let mut mine_names: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     for (name, dir) in &mine {
         println!("corpus case: {name}");
-        if let Err(e) = run_case(name, dir, &known, &mut drifting) {
-            report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
-            failed.insert(name.clone());
+        match run_case(name, dir, &known, &mut drifting) {
+            Ok(true) => {}
+            Ok(false) => {
+                mine_names.remove(name);
+            }
+            Err(e) => {
+                report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
+                failed.insert(name.clone());
+            }
         }
     }
 
-    let mine_names: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     if postgres_dsn().is_some() {
         assert!(failed.is_empty(), "corpus cases fail on Postgres:{report}");
         if cfg!(feature = "shadow") {

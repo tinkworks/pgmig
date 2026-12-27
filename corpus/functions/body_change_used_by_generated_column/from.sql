@@ -1,0 +1,13 @@
+CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+CREATE TABLE t (
+    id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    n int,
+    g int GENERATED ALWAYS AS (f(n)) STORED,
+    code int GENERATED ALWAYS AS (f(id)) STORED,
+    CONSTRAINT t_g_key UNIQUE (g)
+);
+CREATE UNIQUE INDEX t_code ON t (code);
+CREATE INDEX t_g_n ON t (g, n);
+CREATE TABLE child (n int, g int GENERATED ALWAYS AS (f(n)) STORED, CONSTRAINT child_g_fkey FOREIGN KEY (g) REFERENCES t (g));
+INSERT INTO t (n) SELECT i FROM generate_series(1, 5000) i;
+INSERT INTO child VALUES (7);

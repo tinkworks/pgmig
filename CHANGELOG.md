@@ -194,6 +194,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A view whose only change is a row type that pgmem leaves out of its text (`ROW(id)::s1.t`) was taken as the same (#257).
 - `--verify` compares a view over a table the options do not manage together with that table (#257). `verify_plan`
   and `verify_migration_sql` take the whole desired model now; one with only the managed objects works as before.
+- A plan that changes a function also builds again the indexes and exclusion constraints that call it, after the function, and
+  computes stored generated columns that call it again (`UPDATE t SET n = n`; the new change kind `recompute_generated`) (#243).
+  They kept the values of the old function, so an index scan and a sequential scan found different rows. An index is also created
+  after a new function it calls.
 - A plan that changes a column's type, recreates an enum, or drops and creates a domain, view or function again failed
   when a view, materialized view or function that stayed used it (`cannot alter type of a column used by a view or
   rule`, `2BP01`), or did not plan at all (`the changes depend on each other in a cycle`). What is in the way is now
