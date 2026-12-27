@@ -353,6 +353,10 @@ fn keeps(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
         return true;
     }
     let nullable = a.not_null_constraint(table, column).is_none();
+    // A child that the plan sets `NOT NULL` by itself, maybe before `table`, which then does not name the child's.
+    if nullable && reached(a, table).any(|t| t.partition_of.is_none() && is_set(a, b, &t.name, column)) {
+        return true;
+    }
     a.tables.values().any(|t| {
         t.partition_of.is_some()
             && (t.inherited.not_null.contains_key(column) || (nullable && a.not_null_constraint(&t.name, column).is_some()))
@@ -374,8 +378,8 @@ fn meets_on_reached(a: &Model, b: &Model, table: &QualName, column: &str) -> boo
 }
 
 /// Whether the name `column` of `table` is to have meets that of another column's constraint which does not move out
-/// of its way: on a partition, one it has from its parent, or is given while its parents' change; on a partitioned
-/// table, one of a partition's, as the rename reaches it.
+/// of its way: on a partition, one it has from its parent, is made with, or is given while its parents' change; on a
+/// partitioned table, one a partition has or is given, as the rename reaches it.
 fn meets_another(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
     // Only the names of partitions and of what they are partitions of can meet.
     if b.tables.get(table).is_none_or(|t| t.partition_of.is_none() && t.partition_key.is_none()) {
@@ -400,8 +404,21 @@ fn meets_another(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
             inherited && a.not_null_constraint(t, c).as_ref() == Some(&to)
         })
     };
-    b.tables.get(table).is_some_and(|t| t.partition_of.is_some()) && on_partition(table, false)
-        || b.tables.values().any(|t| b.partition_ancestors(&t.name).iter().any(|p| p.name == *table) && on_partition(&t.name, true))
+    // A new partition is made with the columns its parent has, also with those that go after.
+    let made_with = || {
+        !a.tables.contains_key(table)
+            && b.partition_ancestors(table).iter().any(|p| a.not_null_columns_named(&p.name, &to).iter().any(|c| c != column))
+    };
+    // `SET NOT NULL` on a partition gives a name of its own.
+    let is_given = |t: &QualName| {
+        partitions_own(b, t, false).iter().any(|(c, name)| {
+            c != column && name.is_some() && a.not_null_constraint(t, c).is_none() && default_not_null_name(&t.name, c) == to
+        })
+    };
+    b.tables.get(table).is_some_and(|t| t.partition_of.is_some()) && (on_partition(table, false) || made_with())
+        || b.tables.values().any(|t| {
+            b.partition_ancestors(&t.name).iter().any(|p| p.name == *table) && (on_partition(&t.name, true) || is_given(&t.name))
+        })
         // One that is dropped goes after its parent's changes, which reach it.
         || reached(a, table).any(|t| !b.tables.contains_key(&t.name) && on_partition(&t.name, true))
 }

@@ -941,6 +941,103 @@ fn a_name_is_freed_for_a_new_column_while_partitions_come_and_go() {
     }
 }
 
+/// A column that is added takes the name a renamed one has, and a new constraint uses both: the rename comes first,
+/// then the column, then the constraint.
+#[test]
+fn a_new_constraint_uses_a_renamed_column_and_its_replacement() {
+    let rename = "ALTER TABLE t RENAME COLUMN id TO old_id;\n";
+    let plain = format!("CREATE TABLE t (id int NOT NULL);\n{rename}");
+    let keyed = format!("CREATE TABLE t (id int PRIMARY KEY);\n{rename}");
+    let by = " PARTITION BY RANGE (old_id)";
+    let part = "CREATE TABLE c PARTITION OF t FOR VALUES FROM (1) TO (10);\n";
+    let parts = format!("CREATE TABLE t (id int NOT NULL) PARTITION BY RANGE (id);\n{part}{rename}");
+    for (name, from, constraint, partitioned) in [
+        ("unique", &plain, "UNIQUE (id, old_id)", false),
+        ("primary key", &plain, "PRIMARY KEY (id, old_id)", false),
+        ("another primary key", &keyed, "PRIMARY KEY (id, old_id)", false),
+        ("check", &plain, "CHECK (id > old_id)", false),
+        ("unique, partitioned", &parts, "UNIQUE (id, old_id)", true),
+        ("check, partitioned", &parts, "CHECK (id > old_id)", true),
+    ] {
+        println!("{name}");
+        // A target on pgmem would still have the old name on the partitions (tinkworks/pgmem#528).
+        if partitioned && postgres_dsn().is_none() {
+            continue;
+        }
+        let (by, part) = if partitioned { (by, part) } else { ("", "") };
+        let to = File::new(&format!("CREATE TABLE t (old_id int NOT NULL, id int NOT NULL, {constraint}){by};\n{part}"));
+        let db = target(from);
+        let (copy, _keep) = shadow();
+        save_and_apply(&db, &to, &copy);
+        if names(&db, "t").0 {
+            assert_eq!(names(&db, "t").1, ["t_id_not_null", "t_old_id_not_null"], "{name}");
+        }
+    }
+}
+
+/// With `SET NOT NULL` or the column's rename skipped, the rename of the constraint is too: it would not be there, or
+/// not be the renamed column's.
+#[test]
+fn a_rename_is_skipped_with_what_it_needs() {
+    for (name, from, to, kind) in [
+        ("set not null", "CREATE TABLE t (a int);", "CREATE TABLE t (a int CONSTRAINT x NOT NULL);", ChangeKind::SetNotNull),
+        (
+            "rename column",
+            "CREATE TABLE t (a int NOT NULL);",
+            "-- pgmig:rename column public.t.a b\nCREATE TABLE t (b int NOT NULL);",
+            ChangeKind::RenameColumn,
+        ),
+    ] {
+        let db = target(from);
+        let (copy, _keep) = shadow();
+        let options = Options { skip: [kind].into(), ..Options::default() };
+        let plan = diff(&db, &File::new(to), &copy, options).plan;
+        assert!(plan.statements.is_empty(), "{name}: {:?}", plan.statements);
+    }
+}
+
+/// `SET NOT NULL` on a child or partition, or a partition that is made with what its parent still has, puts a name in
+/// the way of a rename: the rename waits, and every statement runs.
+#[test]
+fn a_rename_waits_for_a_name_on_a_child_or_partition() {
+    let q = |set: &str| format!("CREATE TABLE q (y int{set});\n");
+    let required = " CONSTRAINT y_required NOT NULL";
+    let p = |columns: &str| format!("CREATE TABLE p (id int{columns}) PARTITION BY RANGE (id);\n");
+    let c = |columns: &str| format!("CREATE TABLE c PARTITION OF p{columns} FOR VALUES FROM (1) TO (10);\n");
+    let k = "CREATE TABLE k (m int) INHERITS (q);\n";
+    let z = "CREATE TABLE z (m int) INHERITS (q);\n";
+    for (name, from, to) in [
+        ("a child set before its parent", format!("{}{k}", q("")), format!("{}{k}", q(required))),
+        ("a child set after its parent", format!("{}{z}", q("")), format!("{}{z}", q(required))),
+        (
+            "a grandchild",
+            format!("{}{z}CREATE TABLE g () INHERITS (z);\n", q("")),
+            format!("{}{z}CREATE TABLE g () INHERITS (z);\n", q(required)),
+        ),
+        ("a new child", q(""), format!("{}{k}", q(required))),
+        ("a new partition has a column that goes", p(", x int, y int NOT NULL"), {
+            format!("{}{}", p(", x int"), c(" (x CONSTRAINT p_y_not_null NOT NULL)"))
+        }),
+        (
+            "a partition's own is given the name",
+            format!("{}{}", p(", x int"), c("")),
+            format!("{}{}", p(" CONSTRAINT c_x_not_null NOT NULL, x int"), c(" (x NOT NULL)")),
+        ),
+        (
+            "a new partition's own is given the name",
+            p(", x int"),
+            format!("{}{}", p(" CONSTRAINT c_x_not_null NOT NULL, x int"), c(" (x NOT NULL)")),
+        ),
+    ] {
+        println!("{name}");
+        // tinkworks/pgmem#542, and tinkworks/pgmem#528: a child's or partition's names are not its parent's there.
+        if postgres_dsn().is_none() {
+            continue;
+        }
+        plans_converge(0, &from, &to, &target(&from));
+    }
+}
+
 /// A column is to have the name that `SET NOT NULL` gives another one: it goes to that one first, and from there
 /// to the name it is to have, or the column waits for the next plan.
 #[test]
@@ -1213,7 +1310,8 @@ fn added_columns_get_a_name_that_is_free() {
 }
 
 /// A table with three columns, `NOT NULL` or not, each with the server's name or one that can be another's, and in
-/// some a table that has one of those names too, or one whose default name is that of a column of the first.
+/// some a table that has one of those names too, or one whose default name is that of a column of the first. Some have
+/// a constraint over two of the columns.
 fn random_table(seed: u64) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut pick = |n: usize| {
@@ -1241,7 +1339,17 @@ fn random_table(seed: u64) -> String {
     // The default names of `t.x_y` and `t_x.y` are the same.
     let column = ["x_y int", "x_y int NOT NULL", "x_y int CONSTRAINT n2 NOT NULL"][pick(3)];
     let same = ["", "CREATE TABLE t_x (n int);\n", "CREATE TABLE t_x (y int);\n", "CREATE TABLE t_x (y int NOT NULL);\n"][pick(4)];
-    let t = format!("CREATE TABLE t ({}, {column});\n", sql.join(", "));
+    // A constraint over two columns.
+    let over = [("a", "b"), ("b", "c"), ("c", "a")][pick(3)];
+    let has = |c: &str| sql.iter().any(|s| s.starts_with(c));
+    let constraint = match pick(5) {
+        _ if !has(over.0) || !has(over.1) => String::new(),
+        0 => format!(", UNIQUE ({}, {})", over.0, over.1),
+        1 => format!(", PRIMARY KEY ({}, {})", over.0, over.1),
+        2 => format!(", CHECK ({} > {})", over.0, over.1),
+        _ => String::new(),
+    };
+    let t = format!("CREATE TABLE t ({}, {column}{constraint});\n", sql.join(", "));
     // The one that is made first has the name.
     if pick(2) == 0 { format!("{t}{other}{same}") } else { format!("{same}{t}{other}") }
 }

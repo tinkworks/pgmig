@@ -320,7 +320,9 @@ the table, of a partition or of a child gets the next free one, written out
 partitioned table keeps its own name for it while the dropped one's cannot be renamed out of the way; the next
 diff plans the rename. So does a column whose new name `SET NOT NULL` gives to another column in the same plan, when
 that one cannot be renamed first: on a partitioned table or a partition, when the plan also adds a column to the
-table, or when another constraint in the schema has the name or is to have it.
+table, or when another constraint in the schema has the name or is to have it. So does a rename that would meet a
+name on a partition which the same plan makes or sets `NOT NULL`. A column of an `INHERITS` parent that becomes
+`NOT NULL` keeps the server's name when a child's column is set `NOT NULL` first, as the child has a name of its own then.
 
 `migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
 that was written or left by a rename, one that another constraint in the schema has too, and those its partitions

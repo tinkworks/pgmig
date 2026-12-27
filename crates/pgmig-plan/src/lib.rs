@@ -1867,12 +1867,13 @@ fn object_deps(change: &Change) -> Deps {
             after: vec![column(table, c)],
             ..Deps::default()
         },
-        // After `SET NOT NULL`, which makes the constraint.
+        // After `SET NOT NULL`, which makes the constraint. It does not alter the column: a new constraint over it can
+        // wait for a new column, and that one for the name.
         Change::RenameNotNull { table, column: c, from, to } => Deps {
             drops: vec![constraint(table, from)],
             creates: vec![constraint(table, to)],
-            alters: vec![column(table, c)],
-            requires: vec![in_table(table)],
+            requires: vec![in_table(table), column(table, c)],
+            after: vec![column(table, c)],
             ..Deps::default()
         },
         Change::AlterConstraint { table, to } => {

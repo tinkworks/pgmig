@@ -64,6 +64,7 @@
 //!
 //! - a type change converting `USING`, the `drop_default` before it and the `set_default` after
 //!   it (see `pgmig_diff::add_casts`) go together: skipping one skips the others;
+//! - `rename_not_null` of the constraint a `set_not_null` makes is skipped with it;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
@@ -436,6 +437,8 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         (AlterColumnType { using: Some(_), .. }, DropDefault { .. } | SetDefault { .. }) => true,
         (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
+        // The constraint that `SET NOT NULL` would have made.
+        (SetNotNull { .. }, RenameNotNull { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
         (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. }) => true,
         _ => false,
@@ -621,6 +624,7 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
     match c {
         Change::AlterColumnType { table, column, .. }
         | Change::SetNotNull { table, column, .. }
+        | Change::RenameNotNull { table, column, .. }
         | Change::DropNotNull { table, column, .. }
         | Change::SetDefault { table, column, .. }
         | Change::DropDefault { table, column, .. }
