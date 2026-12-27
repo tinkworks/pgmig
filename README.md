@@ -138,8 +138,7 @@ its plain statement, so the replacement stays in one transaction. The new one ca
 of another kind (a `CHECK` for a `NOT NULL`, a foreign key, the limit of a `varchar(n)`, the bound of a
 partition or a value removed from an enum; a unique index for a case-insensitive type or collation), or
 be on the partition, parent or domain instead. The same goes for a default, identity or generated expression
-and the `NOT NULL` or check of its column, so no committed state refuses an insert that leaves the column out
-when the old and the new schema both accept it: a column that becomes an identity, for example, gets a plain
+and the `NOT NULL` or check of its column: a column that becomes an identity, for example, gets a plain
 `SET NOT NULL`. A changed default, a `NOT NULL`, a check and any other change to what fills or checks a column are held
 with declared rows inserted or updated after them, because a foreign key can need such a row for a default, and a
 function that a default calls can read it. A renamed table or column is held with a view, table or column that
@@ -147,9 +146,22 @@ gets its old name and with replaced functions, whose bodies can use it. A functi
 a check and any other change to what fills or checks a column, because a default or check can call it, and a view
 replaced in place with a changed default, which its `CHECK OPTION` can refuse. pgmig does not look at which column
 calls the function or which view has the option. It matches columns by name here, also across tables, so
-a plan can keep a plain statement that did not need it. Other objects the plan drops and creates again,
-such as a view, are missing during the scan, and stay missing after a failed `VALIDATE` until the rest is
-applied.
+a plan can keep a plain statement that did not need it.
+
+Only the combinations above are held together. With others, some writes that the old and the new schema both
+accept can be refused during the scan, and after a failed `VALIDATE` until the rest is applied. This is above
+all so for what a function's body reads or calls, which pgmig does not look into. Two examples, where a column
+gets a `NOT NULL` and keeps a default that calls a function `f()`:
+
+- `f()` calls a function that the plan drops and creates again, because its return type or a parameter name
+  changes. Until it is created again, `f()` gives what the old one gave (a null, for example, which the
+  temporary check refuses). When its old body names a table that the plan has renamed by then, inserts that
+  use `f()` fail in any table, whether or not a column gets a `NOT NULL`.
+- `f()` reads a view that the plan replaces in place. Until then, it reads the old view.
+
+Other objects the plan drops and creates again, such as a view, are missing during the scan, and stay missing
+after a failed `VALIDATE` until the rest is applied. When every write has to succeed throughout, plan such
+changes without these flags, or change the function or view first, in a migration of its own.
 
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`

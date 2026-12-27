@@ -1053,7 +1053,9 @@ struct PolicyArg {
     /// is committed before the VALIDATE, which runs on its own outside a transaction (`migrate diff`
     /// writes it as a file of its own): when it fails, the constraint stays, NOT VALID, and the next
     /// plan drops it and adds it again. Plain when the plan has it between the drop and the add of
-    /// something writes rely on (a constraint, unique index, default, identity). Constraints that are NOT VALID
+    /// something writes rely on (a constraint, unique index, default, identity). Not every combination is
+    /// recognized: some writes can be refused during the scan and after a failed VALIDATE, above all because
+    /// of what a function's body reads or calls (see the README). Constraints that are NOT VALID
     /// in the desired state, primary keys, uniques and exclusions, constraints on partitioned
     /// tables, and constraints on tables the plan creates or drops keep the plain statement.
     #[arg(long, overrides_with = "no_not_valid_constraints")]
@@ -1067,7 +1069,9 @@ struct PolicyArg {
     /// exclusive lock. The check is committed before it is validated, which runs on its own outside a
     /// transaction (`migrate diff` writes it as a file of its own): when it fails, the check stays, NOT
     /// VALID, and the next plan drops it. Plain when the plan has it between the drop and the add of
-    /// something writes rely on (a constraint, unique index, default, identity). Tables the plan creates or
+    /// something writes rely on (a constraint, unique index, default, identity). Not every combination is
+    /// recognized: some writes can be refused during the scan and after a failed VALIDATE, above all because
+    /// of what a function's body reads or calls (see the README). Tables the plan creates or
     /// drops, and a partition's own column, keep the plain SET NOT NULL.
     #[arg(long, overrides_with = "no_set_not_null_via_check")]
     set_not_null_via_check: bool,

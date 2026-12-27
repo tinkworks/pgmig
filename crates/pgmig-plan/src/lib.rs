@@ -138,8 +138,15 @@
 //! foreign key can look a default up in and a function that a default calls can read, and a hinted rename and
 //! what depends on the old name: a view, table or column that gets it, or a routine whose body has it. A routine
 //! replaced in place is held with every change to what fills or checks a column, because it can be what a default
-//! or check calls, and a view replaced in place with a changed default, which its `CHECK OPTION` can refuse. Other
-//! objects dropped and created again, such as a view, are not held together like this: they are missing during the scan, and after a failed one until the next plan is applied.
+//! or check calls, and a view replaced in place with a changed default, which its `CHECK OPTION` can refuse.
+//!
+//! That list is what is held, not everything a write can depend on. Other combinations can refuse some writes
+//! during the scan and after a failed one, above all through what a function's body reads or calls, which the
+//! changes do not say. Two known ones, both with a `SET NOT NULL` on a column that keeps a default calling a
+//! function: that function calls a routine that is dropped and created again (only one replaced in place is
+//! held), or reads a view replaced in place (held with a changed default only). Other objects dropped and created
+//! again, such as a view, are not held either: they are missing during the scan, and after a failed one until the
+//! next plan is applied.
 //!
 //! Neither policy touches what needs no such care. A constraint that is itself `NOT VALID` in
 //! the desired state keeps its plain add (nobody validates it), as do primary keys, uniques and
