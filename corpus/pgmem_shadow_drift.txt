@@ -32,4 +32,5 @@ functions/generated_column_with_attached_partition_and_rows  # tinkworks/pgmem#2
 functions/generated_column_with_detached_partitions  # tinkworks/pgmem#282
 functions/generated_column_of_partition_with_own_expression  # tinkworks/pgmem#282
 functions/generated_column_with_new_expression  # tinkworks/pgmem#282
+functions/generated_column_of_partition_from_identity  # tinkworks/pgmem#282
 columns/generated_expression_function  # tinkworks/pgmem#413

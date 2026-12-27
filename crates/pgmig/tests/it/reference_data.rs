@@ -324,3 +324,38 @@ fn rows_that_defer_their_checks_go_before_a_generated_column_is_computed_again()
     let rows = conn.query("SELECT string_agg(id || ':' || y_id || ':' || g, ',' ORDER BY id) FROM x").expect("query");
     assert_eq!(rows, [[Some("1:1:3,2:2:4".to_owned())]]);
 }
+
+/// Rows of `p` wait for the attach of `p2`, whose `SET NOT NULL` waits for the `UPDATE` of `p2`. That goes before
+/// all rows then, and leaves the checks of `q` and `r`, declared around `p`, deferred until both have theirs.
+#[test]
+fn rows_that_defer_their_checks_go_after_an_attached_table_is_computed_again() {
+    let (shadow, _keep) = shadow();
+    let (tmp, db, opts) = (Tmp::new(), TestDb::new(), Options::default());
+    let tables = |k: u8, p2: &str| {
+        format!(
+            "CREATE FUNCTION f(v int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT v + {k}'; \
+             CREATE TABLE p (id int NOT NULL, n int, g int GENERATED ALWAYS AS (f(n)) STORED) PARTITION BY RANGE (id); \
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); \
+             CREATE TABLE p2 {p2}; \
+             CREATE TABLE q (id int PRIMARY KEY, r_id int); \
+             CREATE TABLE r (id int PRIMARY KEY, q_id int REFERENCES q (id) DEFERRABLE INITIALLY DEFERRED); \
+             ALTER TABLE q ADD CONSTRAINT q_r FOREIGN KEY (r_id) REFERENCES r (id) DEFERRABLE INITIALLY DEFERRED;"
+        )
+    };
+    let mut conn = db.connect();
+    let standalone = tables(1, "(id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED)");
+    conn.batch(&format!("{standalone} INSERT INTO p (id, n) VALUES (1, 1); INSERT INTO p2 (id, n) VALUES (101, 1);")).expect("target");
+    let to = tmp.sql(
+        "to.sql",
+        &format!(
+            "-- pgmig:data insert public.q\n-- pgmig:data insert public.p (id, n) key (id)\n-- pgmig:data insert public.r\n{} \
+             INSERT INTO q VALUES (1, NULL); INSERT INTO r VALUES (1, 1); UPDATE q SET r_id = 1; INSERT INTO p (id, n) VALUES (102, 2);",
+            tables(2, "PARTITION OF p FOR VALUES FROM (100) TO (200)")
+        ),
+    );
+    let request = PlanApplyRequest { target: db.conninfo.clone(), desired: to, shadow, options: opts, verify: false };
+    let planned = api::schema_plan_apply(&request).expect("plan");
+    pgmig::apply(&db.conninfo, &planned.plan).unwrap_or_else(|e| panic!("{e}\n{}", planned.plan.to_sql()));
+    let rows = conn.query("SELECT string_agg(id || ':' || g, ',' ORDER BY id), (SELECT count(*) FROM q JOIN r ON r.id = q.r_id) FROM p");
+    assert_eq!(rows.expect("query"), [[Some("1:3,101:3,102:4".to_owned()), Some("1".to_owned())]]);
+}

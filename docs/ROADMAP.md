@@ -111,6 +111,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#527](https://github.com/tinkworks/pgmem/issues/527) Dependencies on functions of an exclusion constraint's index and of a SQL-standard body | M3: functions (known failures `functions/body_change_used_by_exclusion`, `functions/generated_column_in_exclusion_expression` and `functions/body_change_behind_sql_body`) |
 | [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |
 | [tinkworks/pgmem#540](https://github.com/tinkworks/pgmem/issues/540) `SET EXPRESSION` and `DROP EXPRESSION` do not reach partitions | M3: generated columns, [#247](https://github.com/tinkworks/pgmig/issues/247) (known failures `partitions/generated_expression` and `partitions/generated_to_plain`) |
+| [tinkworks/pgmem#563](https://github.com/tinkworks/pgmem/issues/563) `SET GENERATED` of an identity does not reach partitions | M3: functions (known failure `functions/generated_column_of_partition_from_identity`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
 [#204](https://github.com/tinkworks/pgmig/issues/204), and known failures of indexes that do, [#243](https://github.com/tinkworks/pgmig/issues/243)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and

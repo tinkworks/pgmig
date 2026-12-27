@@ -274,8 +274,10 @@
 //! partition that the plan has created or attached by then. The partitions the plan drops go before it, as it would
 //! write their rows for nothing, and could fail on them. Where that is a cycle, they are only detached before it. A table
 //! the plan attaches is updated before that, as what the attach needs (a `NOT NULL`, a check) waits for its new
-//! values, and its parent is updated after it. Where declared rows of the parent wait for the attach, they go after the
-//! `UPDATE` of that table. An
+//! values, and its parent is updated after it. Where declared rows of the parent wait for the attach, all declared rows go
+//! after the `UPDATE` of that table, between `SET CONSTRAINTS ALL DEFERRED` and `SET CONSTRAINTS ALL IMMEDIATE`: rows that
+//! reference each other need the deferral. A partition with an expression of its own has its own `UPDATE`, and its
+//! identities are those of the partitioned table at the top, so that is what is altered around it. An
 //! expression that uses no column cannot be computed again: [`Error::Unsupported`].
 //!
 //! # Locks
@@ -813,10 +815,11 @@ impl<'a> Defaulted<'a> {
             d.settles.push(Object::NewColumn(table.clone(), column.clone()));
         }
         match change {
-            Change::RecomputeGenerated { table, through, .. } => {
-                let identity = |c: &&String| self.identities.contains_key(&(table, c.as_str()));
+            Change::RecomputeGenerated { table, through, identities_of, .. } => {
+                let of = identities_of.as_ref().unwrap_or(table);
+                let identity = |c: &&String| self.identities.contains_key(&(of, c.as_str()));
                 for c in through.iter().filter(identity) {
-                    d.settles.retain(|o| *o != Object::OldColumn(table.clone(), c.clone()));
+                    d.settles.retain(|o| *o != Object::OldColumn(of.clone(), c.clone()));
                 }
             }
             Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. }
@@ -1242,13 +1245,15 @@ fn set_not_null_via_check(change: &Change, opts: &PlanOptions, tables: &Tables) 
 /// A [`Change::RecomputeGenerated`]: the `UPDATE`, and around it what lets it run (see the module doc,
 /// "Functions and stored values"). `before` are the changes that run before it, of `changes`.
 fn recompute_steps(change: &Change, opts: &PlanOptions, defaulted: &Defaulted, changes: &[&Change], before: &[&Change]) -> Vec<Step> {
-    let Change::RecomputeGenerated { table, through, always_identities, without_identity, added, detached, .. } = change else {
+    let Change::RecomputeGenerated { table, through, always_identities, identities_of, without_identity, added, detached, .. } = change
+    else {
         return Vec::new();
     };
-    let becomes_always = |c: &String| defaulted.identities.get(&(table, c.as_str())) == Some(&Generated::Always);
+    let of = identities_of.as_ref().unwrap_or(table);
+    let becomes_always = |c: &String| defaulted.identities.get(&(of, c.as_str())) == Some(&Generated::Always);
     let always: Vec<&String> = through.iter().filter(|c| always_identities.contains(c) || becomes_always(c)).collect();
     let set = |generated: &str| {
-        let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(table), quote_ident(c));
+        let sql = |c: &String| format!("ALTER TABLE {} ALTER COLUMN {} SET GENERATED {generated}", opts.name(of), quote_ident(c));
         always.iter().map(|c| Step::new(StepKind::AlterIdentity, sql(c))).collect::<Vec<_>>()
     };
     let identity = |full: bool| {
@@ -1320,9 +1325,14 @@ fn sorted(changes: &[&Change], opts: &PlanOptions, tables: &Tables) -> Result<Ve
         match graph::sort(&nodes) {
             Ok(order) => {
                 let order: Vec<&Change> = order.into_iter().map(|i| changes[i]).collect();
-                let steps = |(at, change): (usize, &&Change)| match change {
-                    Change::RecomputeGenerated { .. } => recompute_steps(change, opts, &tables.defaulted, changes, &order[..at]),
-                    _ => steps(change, opts, tables),
+                let last_rows = order.iter().rposition(|c| changes_rows(c));
+                let steps = |(at, change): (usize, &&Change)| {
+                    let mut steps = match change {
+                        Change::RecomputeGenerated { .. } => recompute_steps(change, opts, &tables.defaulted, changes, &order[..at]),
+                        _ => steps(change, opts, tables),
+                    };
+                    steps.extend(deferral_step(&order, at, last_rows));
+                    steps
                 };
                 return Ok(order.iter().enumerate().map(steps).collect());
             }
@@ -1454,8 +1464,30 @@ fn release_dropped(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> 
     false
 }
 
-/// Lets the `UPDATE` of a table go before declared rows of others, when those rows going first is part of `cycle`: the
+/// Whether `change` changes declared rows.
+fn changes_rows(change: &Change) -> bool {
+    matches!(change, Change::InsertRows { .. } | Change::UpdateRow { .. } | Change::DeleteRows { .. })
+}
+
+/// What follows the change at `at` where an `UPDATE` goes before the declared rows ([`release_rows`]), whose last change
+/// is at `last_rows`. The `UPDATE` made checks immediate, and rows that reference each other need them deferred. After the
+/// rows they are immediate again, as steps that alter a table could not run while a check of its rows waits.
+fn deferral_step(order: &[&Change], at: usize, last_rows: Option<usize>) -> Option<Step> {
+    let last_rows = last_rows?;
+    let recomputes = |c: &&Change| matches!(c, Change::RecomputeGenerated { .. });
+    let mode = if at < last_rows && recomputes(&order[at]) {
+        "DEFERRED"
+    } else if at == last_rows && order[..at].iter().any(recomputes) && !order.get(at + 1).is_some_and(recomputes) {
+        "IMMEDIATE"
+    } else {
+        return None;
+    };
+    Some(Step::new(StepKind::NoTable, format!("SET CONSTRAINTS ALL {mode}")))
+}
+
+/// Lets the `UPDATE` of a table go before the declared rows, when those of another going first is part of `cycle`: the
 /// rows of a partitioned table wait for a table the plan attaches, whose `SET NOT NULL`, say, waits for the `UPDATE`.
+/// It then goes before every declared row, as the checks of some may have to wait for others ([`deferral_step`]).
 /// Whether it changed `nodes`, as for [`release_generated`].
 fn release_rows(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
     let next = cycle.iter().cycle().skip(1);
@@ -1465,7 +1497,16 @@ fn release_rows(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> boo
             let after = &mut nodes[update].deps.after;
             let before = after.len();
             after.retain(|o| *o != Object::DeclaredRows);
-            return after.len() < before;
+            if after.len() == before {
+                return false;
+            }
+            nodes[update].deps.settles.push(Object::UpdatedBeforeRows);
+            for node in nodes.iter_mut().filter(|n| n.deps.settles.contains(&Object::DeclaredRows)) {
+                if !node.deps.after.contains(&Object::UpdatedBeforeRows) {
+                    node.deps.after.push(Object::UpdatedBeforeRows);
+                }
+            }
+            return true;
         }
     }
     false
@@ -2258,7 +2299,7 @@ fn object_deps(change: &Change) -> Deps {
             d
         }
         Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
-        Change::RecomputeGenerated { table, columns, through, partition_tree, added, detached, .. } => {
+        Change::RecomputeGenerated { table, columns, through, identities_of, partition_tree, added, detached, .. } => {
             let mut d = rows_deps(table, columns.iter().chain(through).map(String::as_str));
             // It has no order with the `UPDATE` of another table but the one below: a table the plan attaches may have
             // to be updated before the attach (its `SET NOT NULL` waits for that), and its parent only after it.
@@ -2267,8 +2308,9 @@ fn object_deps(change: &Change) -> Deps {
             d.after.push(Object::DeclaredRows);
             d.after.extend(added.iter().map(|p| Object::Rows(p.table.clone())));
             // An identity it goes through has changed, and a column that becomes one has not.
-            d.after.extend(through.iter().map(|c| Object::NewColumn(table.clone(), c.clone())));
-            d.settles.extend(through.iter().map(|c| Object::OldColumn(table.clone(), c.clone())));
+            let of = identities_of.as_ref().unwrap_or(table);
+            d.after.extend(through.iter().map(|c| Object::NewColumn(of.clone(), c.clone())));
+            d.settles.extend(through.iter().map(|c| Object::OldColumn(of.clone(), c.clone())));
             d.after.extend(partition_tree.iter().cloned().map(Object::ReadyForRows));
             d.settles.extend(partition_tree.iter().cloned().map(Object::Rows));
             // It would write the rows of a partition about to go, and could fail on them.

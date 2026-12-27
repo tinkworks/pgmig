@@ -955,6 +955,10 @@ pub enum Change {
         through: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         always_identities: Vec<String>,
+        /// For a partition with an expression of its own: the partitioned table at the top, which has the identities of
+        /// its columns. Postgres alters them there only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identities_of: Option<QualName>,
         /// The tables `table` is a partition of, and its partitions, at any depth, new ones among them: what is
         /// dropped and made again around the `UPDATE` may be on them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4240,6 +4244,7 @@ mod tests {
                 columns: vec!["g".into()],
                 through: vec!["id".into()],
                 always_identities: vec!["id".into()],
+                identities_of: Some(QualName::new("public", "p")),
                 partition_tree: vec![QualName::new("public", "p")],
                 rebuilds: vec![Rebuild::Index { table: QualName::new("public", "t"), name: "t_g".into() }],
                 without_identity: vec![(QualName::new("public", "t"), ReplicaIdentity::Default)],

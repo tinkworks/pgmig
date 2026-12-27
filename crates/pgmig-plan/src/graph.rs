@@ -122,6 +122,9 @@ pub enum Object {
     /// Every declared row, before generated columns are computed again: settled by the steps changing rows.
     /// Only in [`Deps::settles`] and [`Deps::after`].
     DeclaredRows,
+    /// A table whose generated columns are computed again before every declared row instead: settled by the `UPDATE`,
+    /// and waited for by the steps changing rows. Only in [`Deps::settles`] and [`Deps::after`].
+    UpdatedBeforeRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those
     /// uses by phase (see `pgmig_plan`), not by this object, whose edges only tie an

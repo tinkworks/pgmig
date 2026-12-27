@@ -143,6 +143,8 @@ A partition the plan drops goes before the `UPDATE`, or is detached before it wh
 or a replica identity that uses its copy of a parent's index, could refuse that: then the `UPDATE` is left out.
 A partition that `--skip detach_partition` keeps is updated with its parent.
 A table the plan attaches is updated before the attach, and again with its new parent, so its `UPDATE` triggers fire twice.
+Declared rows that wait for that attach go after the first of those, with `SET CONSTRAINTS ALL DEFERRED` before them, as they may reference each
+other, and `SET CONSTRAINTS ALL IMMEDIATE` after them: meanwhile checks that are `DEFERRABLE INITIALLY IMMEDIATE` wait too.
 That is reported once: later runs compare schemas and do not see old values. `--skip replace_function` leaves out the function's
 change with all of it. An expression that uses no column cannot be computed again, so its plan is refused.
 A function called by another one is only seen when the caller has a SQL-standard body (`RETURN ...` or `BEGIN ATOMIC`):
