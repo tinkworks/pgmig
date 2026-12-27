@@ -1001,6 +1001,57 @@ fn a_name_that_set_not_null_gives_is_passed_on() {
     }
 }
 
+/// The name `SET NOT NULL` would give a column is the default one of a column that the same plan makes, or sets `NOT
+/// NULL`, in another table. That one may get it first, so the plan does not rename the constraint from that name.
+#[test]
+fn a_default_name_that_another_table_gets_is_not_renamed() {
+    let user = |role: &str| format!("CREATE TABLE \"user\" (id int PRIMARY KEY, role_id int{role});\n");
+    let numbered = " CONSTRAINT user_role_id_not_null1 NOT NULL";
+    let role = "CREATE TABLE user_role (id int PRIMARY KEY);\n";
+    let by = " PARTITION BY RANGE (id)";
+    let part = "CREATE TABLE user_part PARTITION OF user_role FOR VALUES FROM (1) TO (10);\n";
+    // The state, the desired one, and whether one plan is enough.
+    for (name, from, to, once) in [
+        ("a new table", user(""), format!("{role}{}", user(" NOT NULL REFERENCES user_role")), true),
+        ("a new table, both names written", user(""), format!("{role}{}", user(numbered)), true),
+        ("a new partitioned table", user(""), format!("CREATE TABLE user_role (id int NOT NULL){by};\n{part}{}", user(numbered)), true),
+        (
+            "a new column",
+            format!("CREATE TABLE user_role (n int);\n{}", user("")),
+            format!("CREATE TABLE user_role (n int, id int NOT NULL);\n{}", user(numbered)),
+            true,
+        ),
+        (
+            "a column that is set too",
+            format!("CREATE TABLE user_role (id int);\n{}", user("")),
+            format!("CREATE TABLE user_role (id int NOT NULL);\n{}", user(numbered)),
+            false,
+        ),
+        (
+            "a column of the table is to have it",
+            "CREATE TABLE \"user\" (role_id int, b int NOT NULL);\n".to_owned(),
+            format!("{role}CREATE TABLE \"user\" (role_id int CONSTRAINT x NOT NULL, b int CONSTRAINT user_role_id_not_null NOT NULL);\n"),
+            false,
+        ),
+    ] {
+        println!("{name}");
+        let (db, to) = (target(&from), File::new(&to));
+        if once {
+            let (copy, _keep) = shadow();
+            save_and_apply(&db, &to, &copy);
+            continue;
+        }
+        for _ in 0..2 {
+            let (copy, _keep) = shadow();
+            let plan = diff(&db, &to, &copy, Options::default()).plan;
+            pgmig::apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("{name}: {e}\n{plan:?}"));
+        }
+        let (copy, _keep) = shadow();
+        let left = diff(&db, &to, &copy, Options::default()).changes;
+        assert!(left.is_empty(), "{name}: {left:?}");
+    }
+}
+
 /// `migrate diff` without the renames writes no name either that the same file gives to a partition's check.
 #[test]
 fn a_migration_does_not_give_a_name_twice() {
@@ -1162,7 +1213,7 @@ fn added_columns_get_a_name_that_is_free() {
 }
 
 /// A table with three columns, `NOT NULL` or not, each with the server's name or one that can be another's, and in
-/// some a table that has one of those names too.
+/// some a table that has one of those names too, or one whose default name is that of a column of the first.
 fn random_table(seed: u64) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut pick = |n: usize| {
@@ -1187,15 +1238,20 @@ fn random_table(seed: u64) -> String {
         1 => "CREATE TABLE z (n int CONSTRAINT t_b_not_null NOT NULL);\n",
         _ => "",
     };
-    format!("CREATE TABLE t ({});\n{other}", sql.join(", "))
+    // The default names of `t.x_y` and `t_x.y` are the same.
+    let column = ["x_y int", "x_y int NOT NULL", "x_y int CONSTRAINT n2 NOT NULL"][pick(3)];
+    let same = ["", "CREATE TABLE t_x (n int);\n", "CREATE TABLE t_x (y int);\n", "CREATE TABLE t_x (y int NOT NULL);\n"][pick(4)];
+    let t = format!("CREATE TABLE t ({}, {column});\n", sql.join(", "));
+    // The one that is made first has the name.
+    if pick(2) == 0 { format!("{t}{other}{same}") } else { format!("{same}{t}{other}") }
 }
 
 /// `SET NOT NULL`, new columns and renames give each other's names: every statement runs.
 #[test]
 fn the_names_of_a_table_trade_places() {
     let count = std::env::var("PGMIG_NAMES_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
-    // The last one found a bug.
-    for seed in (1..=count).chain([31]) {
+    // The last two found bugs.
+    for seed in (1..=count).chain([31, 34]) {
         let (from, wanted) = (random_table(seed), random_table(seed + 100_000));
         let (db, desired) = (TestDb::new(), TestDb::new());
         // A name the server picks can be one that is written later.

@@ -39,7 +39,7 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
             }
         }
         for c in columns.iter_mut().filter(|c| c.not_null && c.not_null_name.is_none()) {
-            c.not_null_name = Some(default_not_null_name(&table.name, &c.name)).filter(|name| is_taken(&table, name));
+            c.not_null_name = Some(default_not_null_name(&table.name, &c.name)).filter(|name| taken.is_written(&table, name));
         }
     }
     for table in b.tables.keys() {
@@ -52,18 +52,28 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
 
 /// The constraint names that a plan from `a` to `b` may meet, by schema. The plan may have made those of `b` by the
 /// time it gets to a table.
-struct Taken(BTreeSet<(String, String)>);
+struct Taken {
+    /// Those `a` has, and those of `b` that the plan writes.
+    written: BTreeSet<(String, String)>,
+    /// Every name `b` has: also the default ones, which the server gives.
+    wanted: BTreeSet<(String, String)>,
+}
 
 impl Taken {
     fn new(a: &Model, b: &Model) -> Taken {
-        let mut names = constraint_names(a);
-        names.extend(written_names(b));
-        Taken(names)
+        let mut written = constraint_names(a);
+        written.extend(written_names(b));
+        Taken { written, wanted: constraint_names(b) }
     }
 
-    /// Whether the server would not give a constraint of `table` this name.
+    /// Whether the server might not give a constraint of `table` this name, which is not the one it has in `b`.
     fn has(&self, table: &QualName, name: &str) -> bool {
-        self.0.contains(&(table.schema.clone(), name.to_owned()))
+        self.is_written(table, name) || self.wanted.contains(&(table.schema.clone(), name.to_owned()))
+    }
+
+    /// [`Taken::has`] for the default name of a constraint that has it in `b`, so that it does not count itself.
+    fn is_written(&self, table: &QualName, name: &str) -> bool {
+        self.written.contains(&(table.schema.clone(), name.to_owned()))
     }
 }
 
@@ -312,8 +322,12 @@ fn moves_on(a: &Model, b: &Model, table: &QualName, column: &str, given: &str) -
     let Some(new) = b.tables.get(table).filter(|t| t.partition_of.is_none()) else { return false };
     let elsewhere = || {
         let is_named = |t: &Table| {
+            // What a partition of `table` has from it is what the rename gives it.
+            let from_table = || b.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
+            let names = || if from_table() { partitions_own(b, &t.name, false) } else { own_or_all(b, t) };
             t.constraints.iter().any(|c| c.name == given)
                 || (t.name != *table && t.columns.iter().any(|c| c.not_null_name.as_deref() == Some(given)))
+                || (t.name != *table && names().into_values().flatten().any(|name| name == given))
         };
         let name = (table.schema.clone(), given.to_owned());
         constraint_names(a).contains(&name)
