@@ -10,7 +10,7 @@ This file and `.github/workflows/release.yml` follow the tinkworks release templ
 of crates and seven CLI targets: keep them in step with the other tinkworks tools.
 
 The workflow reads GitHub and writes to it; [release-plan](https://github.com/tinkworks/release-plan) makes its
-decisions, at the version `main`'s `ci/tools.txt` pins (0.4.4 or later): `gather` the lock, tag and CI facts
+decisions, at the version `main`'s `ci/tools.txt` pins (0.4.9 or later): `gather` the lock, tag and CI facts
 from GitHub, `lock` what to do about a lock, `pick` which commit to release, `bump --open-pr` the version `main`
 moves to and its pull request, and, in `ci.yml`, `scope` whether the bump pull request only moves versions.
 `scripts/publish.sh` publishes every workspace crate on crates.io with trusted publishing. Its README says exactly
