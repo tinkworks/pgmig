@@ -50,7 +50,8 @@ to the new version's heading before dispatching the release.
    be above every tag. The release notes list the merges after C that are left out.
 2. **It takes the lock.** The lock is the branch `release-in-progress`, on a commit of its own: a child of C,
    with C's files, whose message names the run (`release lock: run <id>`). Creating it fails if it exists, so only
-   one release runs at a time. Every later job first checks that its run still holds the lock, and stops if not.
+   one release runs at a time. Every later job, but the two for Homebrew, first checks that its run still holds
+   the lock, and stops if not.
    A lock that is there already is first put to `release-plan lock` (see "When a release fails").
 3. **It checks C again, under the lock**, with `pick` on C alone and the tags GitHub has then. If a newer release
    went out in the meantime, the run deletes its lock and stops.
@@ -70,6 +71,13 @@ to the new version's heading before dispatching the release.
    README's pins written `<name>@X.Y.Z` below the version just released. Its `ci` checks only that the diff moves
    versions (`release-plan scope`, run from `main`'s pin), so it can merge while `main` is red; anything else in
    it, or a `main` whose release-plan has no `scope`, gets a full CI run.
+
+Beside steps 6 and 7, once the GitHub release is out, two jobs update `pgmig` in
+[tinkworks/homebrew-tap](https://github.com/tinkworks/homebrew-tap), for a stable version only. `formula` renders the
+formula with `release-plan brew` from the published archives' checksums and runs the tap's own check on it. `homebrew`
+pushes it to the tap's `main`, with the token `HOMEBREW_TAP_TOKEN` from the environment `release`; it leaves a newer
+version alone. The release doesn't depend on them: when one fails, the run is green all the same, with an error on the
+job.
 
 The lock stays until `main` carries a version above the released one. Merge the bump pull request; the next
 dispatch sees that and deletes the lock. A release whose bump changes nothing deletes it at once.
@@ -110,6 +118,8 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
   the failed jobs of that run (`gh run rerun <run id> --failed`), or dispatch again, which does the same. The tag
   step counts a tag that names its run as done, the GitHub release gets its files again, and crates.io skips a
   version it has.
+- **`formula` or `homebrew` failed:** the release is out and the tap still has the version before. Fix the cause and
+  re-run that job: `gh run rerun --job <job id>`, with the id from `gh run view <run id> --json jobs`.
 - **The bump pull request conflicts, or `main` moved under it:** re-run that run's `bump` job, or dispatch again,
   which does it while the lock is held. It is written again on the new tip.
 - **A runner died, or a run was cancelled:** the next dispatch finds the finished run's lock. Without its tag, it
@@ -123,8 +133,8 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
 - **A bad version is out:** release a fixed one. The owner can `cargo yank` the bad one, which keeps new projects
   from picking it up.
 
-A pull request that changes `release.yml` runs it as a dry run: it builds everything at the pull request and
-takes no lock, makes no tag and publishes nothing.
+A pull request that changes `release.yml` runs it as a dry run: it builds everything at the pull request, renders the
+Homebrew formula and checks it, takes no lock, makes no tag and publishes nothing.
 
 ## Setting up a new tool
 
@@ -142,7 +152,7 @@ Once, by the owner:
 3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
    makes annotated tags; don't tag a version by hand.
 4. Add an environment called `crates-io` that only `main` can use.
-5. Pin release-plan 0.4.4 or later in `ci/tools.txt` (`releases.py pin`).
+5. Pin release-plan 0.4.9 or later in `ci/tools.txt` (`releases.py pin`).
 6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24).
 7. Before the first release, publish every publishable crate's first version by hand, with a crates.io token that
    can only publish new crates and expires in a day (trusted publishing cannot create a crate). At v0.2.x these
@@ -151,5 +161,9 @@ Once, by the owner:
 8. In each crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.
-9. Merge the release files with version 0.2.0 and dispatch Release: it builds the archives, makes the GitHub
-   release, publishes any crate not yet on crates.io and opens the bump pull request.
+9. For Homebrew, add an environment called `release` that only `main` can use, without required reviewers or a wait
+   timer, with the secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with contents read and write on
+   tinkworks/homebrew-tap only. Not in the repository's or the organization's secrets, which a workflow on any
+   branch can read.
+10. Merge the release files with version 0.2.0 and dispatch Release: it builds the archives, makes the GitHub
+    release, publishes any crate not yet on crates.io and opens the bump pull request.
