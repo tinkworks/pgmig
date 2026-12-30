@@ -49,6 +49,14 @@
 //! composite type to a domain over it (or the reverse): no order ends the use, so that is
 //! [`Change::UnsupportedCompositeChange`] too.
 //!
+//! # A type replaced by one of another kind
+//!
+//! An enum, a domain, a composite type and the row type of a table or view can have one another's
+//! names. When the desired state has another kind of type under a name, the old one is dropped and
+//! the new one created. As for a domain's base type, that only works when nothing that stays uses
+//! it: otherwise there is also a [`Change::UnsupportedTypeChange`], which the planner refuses. A
+//! column that keeps using it has no change of its own, since both types' names print the same.
+//!
 //! # Sequences
 //!
 //! Sequences are compared by type, options and `OWNED BY`, never by current value. A sequence
@@ -782,6 +790,16 @@ pub enum Change {
         to: String,
         used_by: Vec<String>,
     },
+    /// The type is of another kind in the desired state, `to` instead of `from` (`enum`, `domain`,
+    /// `composite type`, `table`, `view`, `materialized view`), while the objects `used_by` (as in
+    /// [`Change::UnsupportedDomainChange`]) keep using it (see the module doc); the planner reports
+    /// it as an error.
+    UnsupportedTypeChange {
+        name: QualName,
+        from: String,
+        to: String,
+        used_by: Vec<String>,
+    },
     /// `ALTER TABLE ... ADD CONSTRAINT`.
     AddConstraint {
         table: QualName,
@@ -1034,6 +1052,7 @@ change_kinds! {
     DropAttribute => "drop_attribute",
     AlterAttributeType => "alter_attribute_type",
     UnsupportedCompositeChange => "unsupported_composite_change",
+    UnsupportedTypeChange => "unsupported_type_change",
     AddConstraint => "add_constraint",
     DropConstraint => "drop_constraint",
     RenameConstraint => "rename_constraint",
@@ -1134,7 +1153,8 @@ impl Change {
             | Change::DropDomainDefault { name }
             | Change::SetDomainNotNull { name }
             | Change::DropDomainNotNull { name }
-            | Change::UnsupportedDomainChange { name, .. } => name.to_string(),
+            | Change::UnsupportedDomainChange { name, .. }
+            | Change::UnsupportedTypeChange { name, .. } => name.to_string(),
             Change::AddDomainConstraint { domain, constraint } | Change::DropDomainConstraint { domain, constraint } => {
                 col(domain, &constraint.name)
             }
@@ -1239,7 +1259,7 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
         let answer = match cast(&from, type_name) {
             // The server denied a cast between other types than the target's: there may be one between those.
             Cast::None if another || uses_unmanaged(old_type) || uses_unmanaged(new_type) => Cast::Explicit,
-            Cast::None if has_user_cast(old_type, new_type) => Cast::Explicit,
+            Cast::None if has_user_cast(old_type, new_type) || partition_row_to_ancestor(old_type, new_type) => Cast::Explicit,
             answer => answer,
         };
         match answer {
@@ -1317,7 +1337,8 @@ fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>)
     if a.enums.contains_key(name) && !b.enums.contains_key(name) {
         return gone_type(CastFrom::GoneEnum { array });
     }
-    if a.composites.contains_key(name) && !b.composites.contains_key(name) {
+    // The row type of a table or view is a composite type too.
+    if type_kind(a, name).is_some_and(|kind| !matches!(kind, "enum" | "domain") && type_kind(b, name) != Some(kind)) {
         return gone_type(CastFrom::GoneComposite { array });
     }
     match a.domains.get(name) {
@@ -1362,14 +1383,45 @@ fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
     }
 }
 
+/// Whether `old` is the row type of a partition in the old model, or a domain over it, and `new` that of a
+/// table it is a partition of, at any depth: Postgres converts those, but not arrays of them, nor to a domain.
+/// A server that lacks the partition cannot say so. The old model is the prepared one
+/// ([`partitions::prepare`]), where a partition detached before the type change has no parent; a partition
+/// the plan drops is still attached then.
+fn partition_row_to_ancestor(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, Some(old_ref)), (b, new_name, Some(new_ref))) = (old, new) else { return false };
+    if old_name.ends_with("[]") || new_name.ends_with("[]") {
+        return false;
+    }
+    if let Some(d) = a.domains.get(old_ref) {
+        return partition_row_to_ancestor((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    b.tables.contains_key(new_ref) && a.partition_ancestors(old_ref).iter().any(|t| t.name == *new_ref)
+}
+
 /// Whether the type is a user-defined one that its model does not have (one a filter left out, or of a kind
 /// pgmig does not model), or an array or a domain of one.
 fn uses_unmanaged((m, _, type_ref): TypeIn) -> bool {
     let Some(name) = type_ref else { return false };
     match m.domains.get(name) {
         Some(d) => uses_unmanaged((m, &d.base_type, d.base_ref.as_ref())),
-        None => !(m.enums.contains_key(name) || m.composites.contains_key(name) || m.tables.contains_key(name)),
+        None => type_kind(m, name).is_none(),
     }
+}
+
+/// What the type `name` is in `m`, as messages say it: the row type of a table or view is that
+/// relation. `None` for a type `m` does not have.
+fn type_kind(m: &Model, name: &QualName) -> Option<&'static str> {
+    [
+        ("enum", m.enums.contains_key(name)),
+        ("domain", m.domains.contains_key(name)),
+        ("composite type", m.composites.contains_key(name)),
+        ("table", m.tables.contains_key(name)),
+        ("view", m.views.contains_key(name)),
+        ("materialized view", m.materialized_views.contains_key(name)),
+    ]
+    .into_iter()
+    .find_map(|(kind, has)| has.then_some(kind))
 }
 
 /// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for
@@ -1650,6 +1702,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     }
     diff_domains(a, b, &mut changes);
     diff_composites(a, b, &mut changes);
+    diff_type_kinds(a, b, &mut changes);
 
     for (name, seq) in &b.sequences {
         let old = a.sequences.get(name);
@@ -2521,8 +2574,27 @@ fn diff_domain(a: &Domain, b: &Domain, changes: &mut Vec<Change>) {
     set_comment(CommentTarget::Type(name()), a.comment.as_ref(), b.comment.as_ref(), changes);
 }
 
+/// The types that are of another kind in `b` while something keeps using them.
+fn diff_type_kinds(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    // Only what a column, an attribute or a domain uses can be kept.
+    let columns = a.tables.values().flat_map(|t| t.columns.iter().filter_map(|c| c.type_ref.as_ref()));
+    let attributes = a.composites.values().flat_map(|c| c.attributes.iter().filter_map(|at| at.type_ref.as_ref()));
+    let used: BTreeSet<&QualName> = columns.chain(attributes).chain(a.domains.values().filter_map(|d| d.base_ref.as_ref())).collect();
+    for name in used {
+        let (Some(from), Some(to)) = (type_kind(a, name), type_kind(b, name)) else { continue };
+        if from == to {
+            continue;
+        }
+        let used_by = kept_users(a, b, name);
+        if !used_by.is_empty() {
+            changes.push(Change::UnsupportedTypeChange { name: name.clone(), from: from.to_owned(), to: to.to_owned(), used_by });
+        }
+    }
+}
+
 /// What in `a` uses type `ty` directly and keeps using it in `b`: table columns, composite type
-/// attributes and domains over it, as messages name them.
+/// attributes and domains over it, as messages name them. A domain that gets another base type
+/// ([`other_base`]) is dropped and created again, so it does not keep `ty`.
 fn kept_users(a: &Model, b: &Model, ty: &QualName) -> Vec<String> {
     let uses = |r: &Option<QualName>| r.as_ref() == Some(ty);
     let mut out = Vec::new();
@@ -2541,7 +2613,7 @@ fn kept_users(a: &Model, b: &Model, ty: &QualName) -> Vec<String> {
         }
     }
     for d in a.domains.values().filter(|d| uses(&d.base_ref)) {
-        if b.domains.get(&d.name).is_some_and(|n| uses(&n.base_ref)) {
+        if b.domains.get(&d.name).is_some_and(|n| uses(&n.base_ref) && !other_base(d, n)) {
             out.push(format!("domain {}", d.name));
         }
     }
@@ -4357,6 +4429,12 @@ mod tests {
                 old_type_ref: None,
                 holders: Vec::new(),
             },
+            Change::UnsupportedTypeChange {
+                name: d.clone(),
+                from: "enum".into(),
+                to: "domain".into(),
+                used_by: vec!["column public.t.id".into()],
+            },
             Change::UnsupportedCompositeChange {
                 name: p.clone(),
                 attribute: "a".into(),
@@ -4612,6 +4690,7 @@ mod tests {
             Change::UnsupportedGeneratedChange { .. } => 62,
             Change::SetExpression { .. } => 81,
             Change::DropExpression { .. } => 82,
+            Change::UnsupportedTypeChange { .. } => 83,
             Change::SetTablePersistence { .. } => 63,
             Change::AlterTableOptions { .. } => 64,
             Change::AlterReplicaIdentity { .. } => 65,
@@ -4637,7 +4716,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..83).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..84).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4814,6 +4893,40 @@ mod tests {
             matches!(&changed[..], [Change::UnsupportedDomainChange { to, .. }] if to == "text COLLATE pg_catalog.\"C\""),
             "{changed:?}"
         );
+    }
+
+    #[test]
+    fn a_type_of_another_kind_under_the_same_name_is_unsupported_while_it_is_used() {
+        let ty = QualName::new("public", "d");
+        let with_enum = |mut m: Model| {
+            m.enums.insert(ty.clone(), Enum { name: ty.clone(), labels: vec!["a".into()], comment: None });
+            m
+        };
+        let refused = |a: &Model, b: &Model| -> Vec<Change> {
+            diff(a, b).into_iter().filter(|c| matches!(c, Change::UnsupportedTypeChange { .. })).collect()
+        };
+        let over =
+            |base: &str| Domain { name: QualName::new("public", "over"), base_type: base.into(), base_ref: Some(ty.clone()), ..posint() };
+        let holder =
+            Composite { name: QualName::new("public", "h"), attributes: vec![attr("x", "public.d", Some(ty.clone()))], comment: None };
+        let user = column_of(&ty, "public.d");
+        let label = format!("column public.t.{}", user.name);
+        let a = with_enum(with_domains(vec![over("public.d")], vec![holder.clone()], vec![user.clone()]));
+        let b = with_domains(vec![posint(), over("public.d")], vec![holder], vec![user.clone()]);
+        let change = |from: &str, to: &str| Change::UnsupportedTypeChange {
+            name: ty.clone(),
+            from: from.into(),
+            to: to.into(),
+            used_by: vec![label.clone(), "attribute public.h.x".into(), "domain public.over".into()],
+        };
+        assert_eq!(refused(&a, &b), [change("enum", "domain")]);
+        assert_eq!(refused(&b, &a), [change("domain", "enum")]);
+        assert_eq!(refused(&a, &a), []);
+
+        // What goes, stops using the type or is created again itself does not keep it.
+        let a = with_enum(with_domains(vec![over("public.d")], vec![], vec![user]));
+        let b = with_domains(vec![posint(), over("public.d[]")], vec![], vec![]);
+        assert_eq!(refused(&a, &b), []);
     }
 
     #[test]
