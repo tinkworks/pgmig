@@ -623,6 +623,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | DropDomainConstraint { .. }
         | ValidateDomainConstraint { .. }
         | UnsupportedDomainChange { .. }
+        | UnsupportedTypeChange { .. }
         | CreateCompositeType(_)
         | DropCompositeType(_)
         | AddAttribute { .. }

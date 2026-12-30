@@ -2210,6 +2210,13 @@ fn unsupported(change: &Change, opts: &PlanOptions) -> Option<String> {
             used_by.join(", "),
             if used_by.len() == 1 { "uses" } else { "use" }
         )),
+        Change::UnsupportedTypeChange { name, from, to, used_by } => Some(format!(
+            "type {name}: it cannot change from {} {from} to {} {to}; Postgres cannot change it in place, and it cannot be dropped and created again while {} {} it",
+            if from == "enum" { "an" } else { "a" },
+            if to == "enum" { "an" } else { "a" },
+            used_by.join(", "),
+            if used_by.len() == 1 { "uses" } else { "use" }
+        )),
         Change::UnsupportedCompositeChange { name, attribute, from, to, used_by } => Some(format!(
             "composite type {name}: attribute {} cannot change type from {from} to {to} while {} {} the type",
             quote_ident(attribute),
@@ -2292,6 +2299,7 @@ fn phase(change: &Change, partitions: &Partitions) -> u8 {
         // Planned on their own, before everything else (see the module doc).
         Change::AddEnumValue { .. } | Change::UnsupportedEnumChange { .. } => 0,
         Change::UnsupportedDomainChange { .. }
+        | Change::UnsupportedTypeChange { .. }
         | Change::UnsupportedCompositeChange { .. }
         | Change::UnsupportedPartitionChange { .. }
         | Change::UnsupportedGeneratedChange { .. } => 0,
@@ -2677,6 +2685,7 @@ fn object_deps(change: &Change) -> Deps {
         }
         Change::UnsupportedEnumChange { .. }
         | Change::UnsupportedDomainChange { .. }
+        | Change::UnsupportedTypeChange { .. }
         | Change::UnsupportedCompositeChange { .. }
         | Change::UnsupportedPartitionChange { .. }
         | Change::UnsupportedGeneratedChange { .. } => Deps::default(),
@@ -4127,6 +4136,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
         change @ Change::RecreateEnum { .. } => recreate_steps(change, opts).into_iter().map(|s| s.sql).collect::<Vec<_>>().join("\n"),
         Change::UnsupportedEnumChange { name, .. } => format!("-- unsupported change to enum {}", n(name)),
         Change::UnsupportedDomainChange { name, .. } => format!("-- unsupported change to domain {}", n(name)),
+        Change::UnsupportedTypeChange { name, .. } => format!("-- unsupported change to type {}", n(name)),
         Change::UnsupportedCompositeChange { name, .. } => format!("-- unsupported change to composite type {}", n(name)),
         Change::CreateDomain(d) => {
             let mut s = format!("CREATE DOMAIN {} AS {}", n(&d.name), d.base_type_clause());
@@ -5809,6 +5819,12 @@ mod tests {
                 to: "bigint".into(),
                 used_by: vec!["column public.t.a".into(), "domain public.e".into()],
             },
+            Change::UnsupportedTypeChange {
+                name: QualName::new("public", "k"),
+                from: "enum".into(),
+                to: "domain".into(),
+                used_by: vec!["column public.t.k".into()],
+            },
             Change::UnsupportedCompositeChange {
                 name: QualName::new("public", "p"),
                 attribute: "x".into(),
@@ -5822,6 +5838,8 @@ mod tests {
             err.to_string(),
             "unsupported changes: domain public.d: the base type cannot change from integer to bigint; Postgres cannot change it in place, \
              and the domain cannot be dropped and created again while column public.t.a, domain public.e use it; \
+             type public.k: it cannot change from an enum to a domain; Postgres cannot change it in place, and it cannot be dropped and \
+             created again while column public.t.k uses it; \
              composite type public.p: attribute x cannot change type from integer to text while column public.t.p uses the type"
         );
     }

@@ -645,6 +645,7 @@ fn irreversible(d: &MigrationDir, rolled: &[&Stored], wanted: &Model, live: &Mod
             | Change::DropDomainConstraint { .. }
             | Change::ValidateDomainConstraint { .. }
             | Change::UnsupportedDomainChange { .. }
+            | Change::UnsupportedTypeChange { .. }
             | Change::CreateCompositeType(..)
             | Change::DropCompositeType(..)
             | Change::AddConstraint { .. }
@@ -1218,6 +1219,7 @@ fn probes_for(changes: &[Change], live: &Model, wanted: &Model) -> Vec<Probe> {
             | Change::DropDomainConstraint { .. }
             | Change::ValidateDomainConstraint { .. }
             | Change::UnsupportedDomainChange { .. }
+            | Change::UnsupportedTypeChange { .. }
             | Change::CreateCompositeType(..)
             | Change::DropCompositeType(..)
             | Change::AddAttribute { .. }

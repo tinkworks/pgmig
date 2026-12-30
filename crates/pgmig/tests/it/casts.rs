@@ -234,6 +234,66 @@ fn a_change_to_or_from_an_extensions_type_is_planned() {
     assert!(reasons[0].contains("cannot change from bigint to timestamp with time zone"), "{reasons:?}");
 }
 
+/// A table's row type goes with the table, and so does a view's: the server that holds the desired state lacks it.
+#[test]
+fn a_change_from_the_row_type_of_a_dropped_relation_is_refused_or_converted() {
+    let new = "CREATE TABLE r2 (a integer); CREATE TYPE pair AS (a integer);";
+    for (relation, from, to) in [
+        ("CREATE TABLE r (a integer);", "public.r", "public.r2"),
+        ("CREATE TABLE r (a integer);", "public.r[]", "public.r2[]"),
+        ("CREATE TABLE r (a integer);", "public.r", "public.pair"),
+        ("CREATE TABLE r (a integer);", "public.r", "integer"),
+        ("CREATE MATERIALIZED VIEW r AS SELECT 1 AS a;", "public.r", "public.r2"),
+        ("CREATE VIEW r AS SELECT 1 AS a;", "public.r", "public.r2"),
+    ] {
+        // pgmem 0.2.2 has no row types of views (tinkworks/pgmem#286).
+        if relation.starts_with("CREATE VIEW") && postgres_dsn().is_none() {
+            continue;
+        }
+        // The same when the desired state has another type of that name.
+        for other in ["", "CREATE TYPE r AS ENUM ('a');"] {
+            let reasons = plan(&format!("{relation} CREATE TABLE t (c {from});"), &format!("{other} {new} CREATE TABLE t (c {to});"))
+                .expect_err(&format!("{relation} {from} -> {to} is refused"));
+            let [reason] = reasons.as_slice() else { panic!("{reasons:?}") };
+            assert!(reason.starts_with(&format!("column public.t.c: the type cannot change from {from} to {to}: ")), "{reason}");
+        }
+    }
+    let from = "CREATE TABLE r (a integer); CREATE TABLE t (c r);";
+    let sql = plan(from, "CREATE TABLE t (c text);").expect("planned");
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch(&format!("{from} INSERT INTO t VALUES ('(7)')")).expect("load");
+    conn.batch(&sql).unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    assert_eq!(conn.query("SELECT c FROM t").expect("query"), [[Some("(7)".to_owned())]], "{sql}");
+}
+
+/// Both types print the same name, so the column that keeps it has no type change to plan.
+#[test]
+fn a_type_replaced_by_one_of_another_kind_is_refused_while_it_is_used() {
+    let (mood, word, pair) = ("CREATE TYPE e AS ENUM ('a');", "CREATE DOMAIN e AS text;", "CREATE TYPE e AS (a integer);");
+    let table = "CREATE TABLE e (a integer);";
+    for (old, new, kinds, from, to) in [
+        (mood, word, "an enum to a domain", "e DEFAULT 'a'", "e DEFAULT 'b'"),
+        (mood, word, "an enum to a domain", "e[]", "e[]"),
+        (word, mood, "a domain to an enum", "e", "e"),
+        (mood, pair, "an enum to a composite type", "e", "e"),
+        (table, pair, "a table to a composite type", "e", "e"),
+    ] {
+        let reasons = plan(&format!("{old} CREATE TABLE t (c {from});"), &format!("{new} CREATE TABLE t (c {to});"))
+            .expect_err(&format!("{kinds} is refused"));
+        let [reason] = reasons.as_slice() else { panic!("{reasons:?}") };
+        assert!(reason.starts_with(&format!("type public.e: it cannot change from {kinds}; ")), "{reason}");
+        assert!(reason.ends_with("while column public.t.c uses it"), "{reason}");
+        // A column that leaves the type lets it be replaced.
+        let from = format!("{old} CREATE TABLE t (c {from});");
+        let sql = plan(&from, &format!("{new} CREATE TABLE t (c text);")).unwrap_or_else(|e| panic!("{kinds}: {e:?}"));
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&from).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{kinds}: {e}\n{sql}"));
+    }
+}
+
 /// The desired state's domain of the same name says nothing about the old one, which the plan drops.
 #[test]
 fn a_change_from_a_domain_whose_base_type_changes_asks_about_the_old_base_type() {
