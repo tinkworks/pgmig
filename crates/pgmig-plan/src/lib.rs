@@ -2189,14 +2189,16 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
     false
 }
 
-/// Lets an index be created before the type of its column changes, when the change going first is part of
-/// `cycle`: the replica identity moves to the index from a key that has to go before the change. The type
-/// change rebuilds the index, which has no expression or predicate, as a replica identity's never has.
+/// Lets an index be created before the type of its column changes, or the column's enum is recreated, when
+/// the change going first is part of `cycle`: the replica identity moves to the index from a key that has to
+/// go before the change. The type change rebuilds the index, which has no expression or predicate, as a
+/// replica identity's never has.
 /// Whether it changed `nodes`: each time it takes away a requirement, as `release_generated` does.
 fn release_new_columns(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
     let next = cycle.iter().cycle().skip(1);
     for (&retyped, &index) in cycle.iter().zip(next) {
-        if !matches!(changes[retyped], Change::AlterColumnType { .. }) || !matches!(changes[index], Change::CreateIndex { .. }) {
+        let retypes = matches!(changes[retyped], Change::AlterColumnType { .. } | Change::RecreateEnum { .. });
+        if !retypes || !matches!(changes[index], Change::CreateIndex { .. }) {
             continue;
         }
         let created = nodes[retyped].deps.creates.clone();
