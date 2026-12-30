@@ -332,9 +332,40 @@ fn a_cast_only_the_target_has_converts_an_unmanaged_domain() {
         conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
         assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{from} -> {to}");
     }
-    // No cast is to this type, whatever the domain is over.
-    let reasons = plan_managed(&state(CASTS, "x.da"), &state(&functions, "date"), &opts).expect_err("x.da -> date is refused");
-    assert!(reasons[0].contains("cannot change from x.da to date"), "{reasons:?}");
+}
+
+/// A type a filter leaves out stays as the target has it, and the desired state can define it differently:
+/// that server's "no cast" is about another type.
+#[test]
+fn a_change_from_or_to_an_unmanaged_type_defined_differently_is_planned() {
+    let filter =
+        |patterns: &[&str]| Options { filter: pgmig::Filter::parse::<&str, _>(&[], patterns).expect("filter"), ..Options::default() };
+    let one_schema = Options { schema: Some("public".into()), ..Options::default() };
+    let state = |base: &str, column: &str| {
+        format!("CREATE SCHEMA x; CREATE DOMAIN x.d AS {base}; CREATE DOMAIN k AS x.d; CREATE TABLE t (c {column});")
+    };
+    for ((base, column), (new_base, new_column), value, expected) in [
+        (("text", "x.d"), ("bigint", "date"), "2026-01-02", "2026-01-02"),
+        (("text", "x.d[]"), ("bigint", "date[]"), "{2026-01-02}", "{2026-01-02}"),
+        (("bigint", "integer"), ("timestamptz", "x.d"), "7", "7"),
+        // A managed domain over it.
+        (("text", "k"), ("bigint", "date"), "2026-01-02", "2026-01-02"),
+        (("bigint", "integer"), ("timestamptz", "k"), "7", "7"),
+    ] {
+        let (from, to) = (state(base, column), state(new_base, new_column));
+        for opts in [filter(&["x"]), filter(&["domain:x.*"]), one_schema.clone()] {
+            let sql = plan_managed(&from, &to, &opts).unwrap_or_else(|e| panic!("{base} {column} -> {new_column}: {e:?}"));
+            let db = TestDb::new();
+            let mut conn = db.connect();
+            conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+            conn.batch(&sql).unwrap_or_else(|e| panic!("{base} {column} -> {new_column}: {e}\n{sql}"));
+            assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(expected.to_owned())]], "{sql}");
+        }
+        // Between types that are managed, the filter changes nothing.
+        let managed = |ty: &str| format!("{} CREATE TABLE u (c {ty});", state(base, "text"));
+        let reasons = plan_managed(&managed("bigint"), &managed("timestamptz"), &filter(&["x"])).expect_err("refused");
+        assert!(reasons[0].contains("column public.u.c: the type cannot change from bigint"), "{reasons:?}");
+    }
 }
 
 /// The copy that rename hints are run on has no casts either.

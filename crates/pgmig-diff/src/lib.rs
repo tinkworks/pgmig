@@ -1211,6 +1211,9 @@ pub enum CastFrom {
 /// A cast only `a` has ([`Model::casts`]) counts too: the server holding `b` does not know it, since
 /// pgmig does not manage casts, but the plan runs where it is.
 ///
+/// The server's [`Cast::None`] refuses a change only between types pgmig manages: a type it does not
+/// (a filter left it out, say) stays as the target has it, which need not be how `b`'s server has it.
+///
 /// A change with an assignment cast from a type `b` lacks has no `USING` either, but its default is
 /// moved the same way: it may name the type, which is dropped after.
 pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
@@ -1226,8 +1229,9 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
         let AskedType { from, gone, another } = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
         let (old_type, new_type) = ((a, &*old.type_name, old.type_ref.as_ref()), (b, &*new.type_name, new.type_ref.as_ref()));
         let answer = match cast(&from, type_name) {
-            // The server denied a cast from another type: there may be one from the old type.
-            Cast::None if another || has_user_cast(old_type, new_type) => Cast::Explicit,
+            // The server denied a cast between other types than the target's: there may be one between those.
+            Cast::None if another || uses_unmanaged(old_type) || uses_unmanaged(new_type) => Cast::Explicit,
+            Cast::None if has_user_cast(old_type, new_type) => Cast::Explicit,
             answer => answer,
         };
         match answer {
@@ -1327,10 +1331,8 @@ fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>)
 type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
 
 /// Whether the old model has a user-defined cast that converts `old` to `new`, found as Postgres finds
-/// one: a domain has the casts of its base type, and an array those of its elements.
-///
-/// A type its model lacks (a filter left it out) can be a domain over any type, so any cast that fits the
-/// other type counts: the change is planned, and fails when applied if the cast is not for it.
+/// one: a domain has the casts of its base type, and an array those of its elements. Both types are ones
+/// pgmig manages ([`uses_unmanaged`]).
 fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
     let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
     if a.casts.is_empty() {
@@ -1346,24 +1348,20 @@ fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
     if a.casts.contains(&UserCast { source: without_modifier(old_name), target: without_modifier(new_name) }) {
         return true;
     }
-    if let (Some(x), Some(y)) = (old_array, new_array) {
-        return has_user_cast((a, x, old_ref), (b, y, new_ref));
+    match (old_array, new_array) {
+        (Some(x), Some(y)) => has_user_cast((a, x, old_ref), (b, y, new_ref)),
+        _ => false,
     }
-    let (any_old, any_new) = (is_unmanaged(a, old_ref), is_unmanaged(b, new_ref));
-    // The type left out can be a domain over an array.
-    let element = |name: &str| without_modifier(name.strip_suffix("[]").unwrap_or(name));
-    (any_old || any_new)
-        && a.casts
-            .iter()
-            .any(|c| (any_old || element(&c.source) == element(old_name)) && (any_new || element(&c.target) == element(new_name)))
 }
 
-/// Whether `name` is a user-defined type that `m` does not have: one a filter left out, or of a kind
-/// pgmig does not model.
-fn is_unmanaged(m: &Model, name: Option<&QualName>) -> bool {
-    name.is_some_and(|n| {
-        !(m.enums.contains_key(n) || m.domains.contains_key(n) || m.composites.contains_key(n) || m.tables.contains_key(n))
-    })
+/// Whether the type is a user-defined one that its model does not have (one a filter left out, or of a kind
+/// pgmig does not model), or an array or a domain of one.
+fn uses_unmanaged((m, _, type_ref): TypeIn) -> bool {
+    let Some(name) = type_ref else { return false };
+    match m.domains.get(name) {
+        Some(d) => uses_unmanaged((m, &d.base_type, d.base_ref.as_ref())),
+        None => !(m.enums.contains_key(name) || m.composites.contains_key(name) || m.tables.contains_key(name)),
+    }
 }
 
 /// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for
