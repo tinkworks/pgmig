@@ -125,6 +125,44 @@ first). Such a plan cannot be combined with `--edit`. `-- pgmig:notx` belongs to
 (`schema diff` output, `--edit`); a migration file holding it is refused, so save such a plan with
 `migrate diff` rather than from `schema diff`.
 
+`--not-valid-constraints` and `--set-not-null-via-check` (same commands and `schema plan`, off by
+default) keep the scan of an existing table from blocking writes: a `CHECK` or `FOREIGN KEY` is added
+`NOT VALID` and then validated, and `SET NOT NULL` is proven by a temporary check added and validated
+the same way. The `VALIDATE CONSTRAINT` is a unit of its own outside a transaction, as a concurrent
+statement is, so the lock of the `ADD` is released before the scan; `migrate diff` writes it as a file
+of its own, and `--edit` is refused there. When a `VALIDATE` fails, its constraint stays, `NOT VALID`:
+mend the rows and plan again or, with migration files, run `migrate apply` again, which resumes at the
+`VALIDATE`. A change planned between the drop and the add of something writes rely on (a constraint,
+unique index, default, identity, `NOT NULL`, column, column type, replica identity or partition) keeps
+its plain statement, so the replacement stays in one transaction. The new one can have another name, be
+of another kind (a `CHECK` for a `NOT NULL`, a foreign key, the limit of a `varchar(n)`, the bound of a
+partition or a value removed from an enum; a unique index for a case-insensitive type or collation), or
+be on the partition, parent or domain instead. The same goes for a default, identity or generated expression
+and the `NOT NULL` or check of its column: a column that becomes an identity, for example, gets a plain
+`SET NOT NULL`. A changed default, a `NOT NULL`, a check and any other change to what fills or checks a column are held
+with declared rows inserted or updated after them, because a foreign key can need such a row for a default, and a
+function that a default calls can read it. A renamed table or column is held with a view, table or column that
+gets its old name and with replaced functions, whose bodies can use it. A function replaced in place is also held with a changed default, a `NOT NULL`,
+a check and any other change to what fills or checks a column, because a default or check can call it, and a view
+replaced in place with a changed default, which its `CHECK OPTION` can refuse. pgmig does not look at which column
+calls the function or which view has the option. It matches columns by name here, also across tables, so
+a plan can keep a plain statement that did not need it.
+
+Only the combinations above are held together. With others, some writes that the old and the new schema both
+accept can be refused during the scan, and after a failed `VALIDATE` until the rest is applied. This is above
+all so for what a function's body reads or calls, which pgmig does not look into. Two examples, where a column
+gets a `NOT NULL` and keeps a default that calls a function `f()`:
+
+- `f()` calls a function that the plan drops and creates again, because its return type or a parameter name
+  changes. Until it is created again, `f()` gives what the old one gave (a null, for example, which the
+  temporary check refuses). When its old body names a table that the plan has renamed by then, inserts that
+  use `f()` fail in any table, whether or not a column gets a `NOT NULL`.
+- `f()` reads a view that the plan replaces in place. Until then, it reads the old view.
+
+Other objects the plan drops and creates again, such as a view, are missing during the scan, and stay missing
+after a failed `VALIDATE` until the rest is applied. When every write has to succeed throughout, plan such
+changes without these flags, or change the function or view first, in a migration of its own.
+
 `--if-exists` and `--cascade` (on `schema diff`, `schema apply`, `schema plan` and `migrate diff`;
 config: `[diff] if_exists = true` and `[diff] cascade = true`; `--no-if-exists` and `--no-cascade`
 override the config) change the statements a plan writes, and are off by default. With
