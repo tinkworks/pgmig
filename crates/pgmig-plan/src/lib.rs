@@ -104,7 +104,8 @@
 //! that is back before the first build; one that may use a key that changes (its query has a `GROUP BY`,
 //! say) always goes and comes back with the keys. And the same goes for a default or identity that the plan
 //! replaces, or drops with the column's `NOT NULL`: a build between the two would commit a column that is
-//! `NOT NULL` with nothing to fill it, so inserts that leave it out would fail.
+//! `NOT NULL` with nothing to fill it, so inserts that leave it out would fail. A sequence that goes on from
+//! an identity is created, and takes over its position, on the same side of the builds as the identity's drop.
 //! A new key that takes over the replica identity from an old one is added before that one goes.
 //! Keys replaced with the plain statements go and come back in that transaction too, after the builds.
 //! So do the changes Postgres refuses while the old key or a foreign key to it is there: `SET LOGGED` and
@@ -1468,14 +1469,22 @@ impl Recreated {
 
     /// Orders each drop and create on one side of the builds. The indexes of a materialized view go and
     /// come back on the side it does, and the comments on what is back before the builds come before them too.
+    /// A sequence that goes on from an identity is created on the side that goes: until then, inserts take
+    /// numbers from the identity, which a copied position would give out again.
     fn order(&self, changes: &[&Change], nodes: &mut [Node]) {
-        let mut late_views = BTreeSet::new();
+        let (mut late_views, mut late_sequences) = (BTreeSet::new(), BTreeSet::new());
         for (create, drops) in &self.drops {
             if self.behind.contains(create) {
                 for &i in drops {
                     nodes[i].deps.after.push(Object::KeysBuilt);
-                    if let Change::DropMaterializedView(view) = changes[i] {
-                        late_views.insert(&view.name);
+                    match changes[i] {
+                        Change::DropMaterializedView(view) => {
+                            late_views.insert(&view.name);
+                        }
+                        Change::DropIdentity { continued_by: Some(to), .. } => {
+                            late_sequences.insert(&to.name);
+                        }
+                        _ => {}
                     }
                 }
             } else {
@@ -1485,7 +1494,12 @@ impl Recreated {
         let back = nodes.iter().filter(|n| n.deps.settles.contains(&Object::ReplacedBack));
         let back: BTreeSet<Object> = back.flat_map(|n| n.deps.creates.iter().cloned()).collect();
         for (change, node) in changes.iter().zip(nodes.iter_mut()) {
-            if matches!(change, Change::DropIndex { table, .. } if late_views.contains(table)) {
+            let late = match change {
+                Change::DropIndex { table, .. } => late_views.contains(table),
+                Change::CreateSequence(s) => late_sequences.contains(&s.name),
+                _ => false,
+            };
+            if late {
                 node.deps.after.push(Object::KeysBuilt);
             }
             let follows = match change {
