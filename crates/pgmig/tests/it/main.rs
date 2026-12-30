@@ -23,6 +23,7 @@ mod inspect;
 mod library;
 mod lint_files;
 mod load;
+mod lock_safe_constraints;
 mod locks;
 mod many_tables;
 mod migrate;

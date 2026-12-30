@@ -93,7 +93,7 @@ jobs:
     steps:
       # The code, the pinned toolchain and the dependency cache, at the same time; the last steps
       # save what it missed.
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
@@ -133,13 +133,13 @@ jobs:
       matrix:
         part: ["1/4", "2/4", "3/4", "4/4"]
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
           # `rust` and `postgres` need the same dependencies, so they share one entry.
           deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
       # A filter that matches no test fails the run.
@@ -189,7 +189,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable # the runner's own: cargo only reads metadata here, so don't download the pinned one
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
@@ -205,7 +205,7 @@ jobs:
       - name: ci-verdict plan
         if: github.event_name == 'pull_request'
         run: ci-verdict plan --base HEAD^1
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
@@ -216,6 +216,30 @@ jobs:
         run: 'lock-rules --base HEAD^1 --warn duplicate --warn source --github'
       - name: repo-rules
         run: repo-rules check
+      # Advisory: clippy's lints without compiling, for what the change adds. The clippy step decides: nagz also reads code
+      # that clippy's build leaves out. This step never fails the job, also when nagz can't be downloaded.
+      - name: nagz (advisory)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          code=0
+          nagz=$(scripts/pinned-binary.sh tinkworks/nagz) || code=$?
+          if [[ $code != 0 ]]; then
+            echo "::warning title=nagz::nothing was checked: the pinned binary wasn't fetched (exit $code; 3: the download failed)"
+            exit 0
+          fi
+          "$nagz" . -D warnings --base HEAD^1 >"$RUNNER_TEMP/nagz.txt" 2>&1 || code=$?
+          # The output has file names and code of the pull request: none of it is a command to the runner.
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          cat "$RUNNER_TEMP/nagz.txt"
+          printf '\n::%s::\n' "$token"
+          case $code in
+            0) ;;
+            1) echo "::warning title=nagz::it found something in this change; this step's log has it, and names any file it couldn't check" ;;
+            *) echo "::warning title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
+          esac
       - run: cargo shear
       # The library for a service that brings its own connection and TLS: no TLS stack of pgmig's
       # own without `tls`, and no aws-lc anywhere.
@@ -249,7 +273,7 @@ jobs:
         version: ["15", "16", "17", "18"]
         part: ["1/4", "2/4", "3/4", "4/4"]
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
@@ -268,7 +292,7 @@ jobs:
           -c join_collapse_limit=1 -c from_collapse_limit=1
         env:
           VERSION: ${{ matrix.version }}
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test || matrix.part == '1/4' }}
@@ -314,11 +338,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
       - name: Start Postgres 18 with TLS
@@ -373,11 +397,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
       # With the server's own settings, so `fsync` is on: the harness then creates its databases the other way.
@@ -432,7 +456,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
