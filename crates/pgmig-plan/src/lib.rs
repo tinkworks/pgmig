@@ -1048,7 +1048,7 @@ fn steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Vec<Step> {
 /// (see the module doc). `None` when the plain `CREATE INDEX ... ON <parent>` stands: the parent
 /// or partition is created, attached or dropped by the plan, or the change has no partitions.
 fn partitioned_index_steps(change: &Change, opts: &PlanOptions, tables: &Tables) -> Option<Vec<Step>> {
-    let Change::CreateIndex { table, index, partitions } = change else { return None };
+    let Change::CreateIndex { table, index, partitions, .. } = change else { return None };
     if !index.on_partitioned_table
         || partitions.is_empty()
         || tables.whole.contains(table)
@@ -2831,7 +2831,7 @@ fn object_deps(change: &Change) -> Deps {
         Change::AlterConstraint { table, to } => {
             Deps { alters: vec![constraint(table, &to.name)], requires: vec![in_table(table)], ..Deps::default() }
         }
-        Change::CreateIndex { table, index, partitions } => {
+        Change::CreateIndex { table, index, partitions, ancestors } => {
             let columns = index.columns.iter().map(|col| column(table, col));
             // An index whose definition casts to a type binds that type as it stands when the
             // index is created: requiring its new values orders it after whatever recreates the
@@ -2842,6 +2842,13 @@ fn object_deps(change: &Change) -> Deps {
             let mut requires: Vec<Object> =
                 std::iter::once(in_table(table)).chain(std::iter::once(Object::MaterializedView(table.clone()))).chain(columns).collect();
             requires.extend(cast_targets(&index.definition, &table.schema).into_iter().map(Object::NewValues));
+            // Its expressions and predicate are written for the columns' new types, and a type change can
+            // wait for a view's drop, past the phase of the index. A partition's columns change with its
+            // ancestors'.
+            for col in &index.columns {
+                requires.extend(of_ancestors(ancestors, col));
+                requires.extend(std::iter::once(table).chain(ancestors).map(|t| Object::NewColumn(t.clone(), col.clone())));
+            }
             let mut creates = vec![index_object(table, &index.name)];
             for p in partitions {
                 requires.push(in_table(&p.table));
@@ -3812,7 +3819,10 @@ fn recreate_steps(change: &Change, opts: &PlanOptions) -> Vec<Step> {
         }
     }
     for i in indexes {
-        out.push(Step::of(&Change::CreateIndex { table: i.table.clone(), index: i.index.clone(), partitions: Vec::new() }, opts));
+        out.push(Step::of(
+            &Change::CreateIndex { table: i.table.clone(), index: i.index.clone(), partitions: Vec::new(), ancestors: Vec::new() },
+            opts,
+        ));
         if i.index.comment.is_some() {
             out.push(Step::of(
                 &Change::SetComment {
@@ -4843,7 +4853,12 @@ mod tests {
         let mood = QualName::new("app", "mood");
         let t = QualName::new("public", "t");
         let changes = vec![
-            Change::CreateIndex { table: t.clone(), index: index("t", "t_cast_idx", "((m::app.mood))", &["m"]), partitions: Vec::new() },
+            Change::CreateIndex {
+                table: t.clone(),
+                index: index("t", "t_cast_idx", "((m::app.mood))", &["m"]),
+                partitions: Vec::new(),
+                ancestors: Vec::new(),
+            },
             Change::RecreateEnum {
                 name: mood.clone(),
                 from: vec!["sad".into(), "ok".into(), "happy".into()],
@@ -5434,12 +5449,13 @@ mod tests {
         let i = index("t", "t_x_idx", "(lower(x))", &["x"]);
         let changes = [
             Change::SetComment { target: CommentTarget::Index { table: t.clone(), name: i.name.clone() }, comment: Some("it's".into()) },
-            Change::CreateIndex { table: t.clone(), index: i, partitions: Vec::new() },
+            Change::CreateIndex { table: t.clone(), index: i, partitions: Vec::new(), ancestors: Vec::new() },
             Change::AddColumn { table: t.clone(), column: col("x", None) },
             Change::CreateIndex {
                 table: QualName::new("public", "n"),
                 index: index("n", "n_idx", "(id)", &["id"]),
                 partitions: Vec::new(),
+                ancestors: Vec::new(),
             },
             Change::CreateTable(table("public", "n", vec![col("id", None)])),
         ];
@@ -5463,7 +5479,12 @@ mod tests {
     fn an_index_is_dropped_before_its_columns_change_or_go_and_before_its_name_is_reused() {
         let t = QualName::new("public", "t");
         let changes = [
-            Change::CreateIndex { table: t.clone(), index: index("t", "t_idx", "(y)", &["y"]), partitions: Vec::new() },
+            Change::CreateIndex {
+                table: t.clone(),
+                index: index("t", "t_idx", "(y)", &["y"]),
+                partitions: Vec::new(),
+                ancestors: Vec::new(),
+            },
             Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -5506,7 +5527,7 @@ mod tests {
         let unique = pgmig_model::Index { unique: true, ..index("p", "p_id_idx", "(id)", &["id"]) };
         let changes = [
             Change::DropIndex { table: p.clone(), index: unique.clone() },
-            Change::CreateIndex { table: p, index: unique, partitions: Vec::new() },
+            Change::CreateIndex { table: p, index: unique, partitions: Vec::new(), ancestors: Vec::new() },
             Change::AddConstraint { table: t.clone(), constraint: f.clone() },
             Change::DropConstraint { table: t, constraint: f, ancestors: vec![] },
         ];
@@ -5526,7 +5547,7 @@ mod tests {
         let t = QualName::new("public", "t");
         let foo = || index("t", "foo", "(id)", &["id"]);
         let drop_index = || Change::DropIndex { table: t.clone(), index: foo() };
-        let create_index = || Change::CreateIndex { table: t.clone(), index: foo(), partitions: Vec::new() };
+        let create_index = || Change::CreateIndex { table: t.clone(), index: foo(), partitions: Vec::new(), ancestors: Vec::new() };
         // Index `foo` dropped, a table or sequence `foo` created.
         assert_eq!(
             sql(&[drop_index(), Change::CreateTable(table("public", "foo", vec![col("id", None)]))]),
@@ -5832,7 +5853,12 @@ mod tests {
     }
 
     fn create_index(table: &str, name: &str) -> Change {
-        Change::CreateIndex { table: QualName::new("public", table), index: index(table, name, "(x)", &["x"]), partitions: Vec::new() }
+        Change::CreateIndex {
+            table: QualName::new("public", table),
+            index: index(table, name, "(x)", &["x"]),
+            partitions: Vec::new(),
+            ancestors: Vec::new(),
+        }
     }
 
     fn drop_index(table: &str, name: &str) -> Change {
@@ -5868,8 +5894,8 @@ mod tests {
         let t = QualName::new("public", "t");
         let planned = plan_with(
             &[
-                Change::CreateIndex { table: t.clone(), index: unique, partitions: Vec::new() },
-                Change::CreateIndex { table: t, index: odd, partitions: Vec::new() },
+                Change::CreateIndex { table: t.clone(), index: unique, partitions: Vec::new(), ancestors: Vec::new() },
+                Change::CreateIndex { table: t, index: odd, partitions: Vec::new(), ancestors: Vec::new() },
             ],
             &concurrent(),
         )
@@ -5910,7 +5936,7 @@ mod tests {
         let p = QualName::new("public", "p");
         let planned = plan_with(
             &[
-                Change::CreateIndex { table: p.clone(), index: partitioned("p_new"), partitions: Vec::new() },
+                Change::CreateIndex { table: p.clone(), index: partitioned("p_new"), partitions: Vec::new(), ancestors: Vec::new() },
                 Change::DropIndex { table: p, index: partitioned("p_old") },
             ],
             &concurrent(),
@@ -5946,7 +5972,7 @@ mod tests {
             comment: None,
             on_partitioned_table: true,
         };
-        Change::CreateIndex { table: QualName::new("public", "p"), index, partitions }
+        Change::CreateIndex { table: QualName::new("public", "p"), index, partitions, ancestors: Vec::new() }
     }
 
     #[test]
@@ -6607,7 +6633,8 @@ mod tests {
             comment: None,
             on_partitioned_table: false,
         };
-        let create = |column: &str| Change::CreateIndex { table: q("u"), index: unique_index(column), partitions: vec![] };
+        let create =
+            |column: &str| Change::CreateIndex { table: q("u"), index: unique_index(column), partitions: vec![], ancestors: vec![] };
         assert_eq!(validates(&[alter_type("text"), set_not_null(), create("y")]), 0);
         assert_eq!(validates(&[alter_type("text"), set_not_null(), create("z")]), 1);
         let drop_index = |column: &str| Change::DropIndex { table: q("u"), index: unique_index(column) };
@@ -7242,7 +7269,7 @@ mod tests {
             ..index("p", "p_x_idx", "(x)", &["x"])
         };
         assert_eq!(
-            sql(&[Change::CreateIndex { table: QualName::new("public", "p"), index: i, partitions: Vec::new() }]),
+            sql(&[Change::CreateIndex { table: QualName::new("public", "p"), index: i, partitions: Vec::new(), ancestors: Vec::new() }]),
             ["CREATE INDEX p_x_idx ON public.p USING btree (x)"]
         );
     }
@@ -7500,7 +7527,7 @@ mod tests {
             from: ReplicaIdentity::Default,
             to: ReplicaIdentity::Index("t_id_idx".into()),
         };
-        let create = Change::CreateIndex { table: t.clone(), index: idx.clone(), partitions: Vec::new() };
+        let create = Change::CreateIndex { table: t.clone(), index: idx.clone(), partitions: Vec::new(), ancestors: Vec::new() };
         // Even when the diff lists the identity change first, the index is created before it.
         assert_eq!(
             sql(&[set.clone(), create.clone()]),
@@ -7696,7 +7723,7 @@ mod tests {
             plan_with(
                 &[
                     Change::CreateMaterializedView(populated.clone()),
-                    Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![] }
+                    Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![], ancestors: vec![] }
                 ],
                 &opts
             )
@@ -7715,7 +7742,7 @@ mod tests {
                     target: CommentTarget::Index { table: populated.name.clone(), name: idx.name.clone() },
                     comment: Some("by id".into())
                 },
-                Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![] },
+                Change::CreateIndex { table: populated.name.clone(), index: idx.clone(), partitions: vec![], ancestors: vec![] },
             ]),
             [
                 "CREATE MATERIALIZED VIEW public.mv WITH (fillfactor=70) AS SELECT 1 AS id WITH DATA",
@@ -7744,7 +7771,7 @@ mod tests {
         let old = mv_change("mv", " SELECT id\n   FROM public.t;", true, vec![idx.clone()]);
         let new = mv_change("mv", " SELECT id + 1 AS id\n   FROM public.t;", true, vec![idx.clone()]);
         let changes = vec![
-            Change::CreateIndex { table: new.name.clone(), index: idx.clone(), partitions: vec![] },
+            Change::CreateIndex { table: new.name.clone(), index: idx.clone(), partitions: vec![], ancestors: vec![] },
             Change::CreateMaterializedView(new.clone()),
             Change::DropMaterializedView(old.clone()),
             Change::DropIndex { table: old.name.clone(), index: idx.clone() },

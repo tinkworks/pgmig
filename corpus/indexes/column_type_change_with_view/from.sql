@@ -1,0 +1,3 @@
+CREATE TABLE t (c integer);
+CREATE INDEX i ON t (c) WHERE c > 1;
+CREATE VIEW v AS SELECT c FROM t;
