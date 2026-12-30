@@ -2129,7 +2129,7 @@ fn sorted<'a>(changes: &[&'a Change], renames: &[&Change], opts: &PlanOptions, t
                     // Tried first: the keys can still be built concurrently.
                 } else if !waiting.is_empty() {
                     plain.extend(waiting);
-                } else if !release_generated(changes, &mut own, &cycle) {
+                } else if !release_generated(changes, &mut own, &cycle) && !release_new_columns(changes, &mut own, &cycle) {
                     return Err(Error::Cycle(cycle.into_iter().map(|i| statement(changes[i], opts)).collect()));
                 }
             }
@@ -2184,6 +2184,27 @@ fn release_generated(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -
             let before = releases.len();
             releases.retain(|o| *o != Object::Routine(id.clone()));
             return releases.len() < before;
+        }
+    }
+    false
+}
+
+/// Lets an index be created before the type of its column changes, when the change going first is part of
+/// `cycle`: the replica identity moves to the index from a key that has to go before the change. The type
+/// change rebuilds the index, which has no expression or predicate, as a replica identity's never has.
+/// Whether it changed `nodes`: each time it takes away a requirement, as `release_generated` does.
+fn release_new_columns(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&retyped, &index) in cycle.iter().zip(next) {
+        if !matches!(changes[retyped], Change::AlterColumnType { .. }) || !matches!(changes[index], Change::CreateIndex { .. }) {
+            continue;
+        }
+        let created = nodes[retyped].deps.creates.clone();
+        let requires = &mut nodes[index].deps.requires;
+        let before = requires.len();
+        requires.retain(|o| !(matches!(o, Object::NewColumn(..)) && created.contains(o)));
+        if requires.len() < before {
+            return true;
         }
     }
     false
