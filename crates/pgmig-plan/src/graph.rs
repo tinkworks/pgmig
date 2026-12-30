@@ -103,7 +103,7 @@ pub enum Object {
     /// waited for by the drops of the old keys and of the foreign keys to them. Only in
     /// [`Deps::settles`] and [`Deps::after`].
     KeysBuilt,
-    /// The constraints other than keys, the views and the routines that the plan drops and adds back:
+    /// The constraints other than keys, the views, routines, defaults and identities that the plan drops and adds back:
     /// settled by the steps that do, and waited for by the builds of the keys that replace others, so that
     /// no build commits a schema without them. Only in [`Deps::settles`] and [`Deps::after`].
     ReplacedBack,

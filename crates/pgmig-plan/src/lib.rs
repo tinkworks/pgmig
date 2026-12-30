@@ -102,7 +102,9 @@
 //! change once the old key is gone, the keys keep the plain statements too. The same goes for a view,
 //! materialized view or routine that the plan drops and creates again, with the indexes and comments of one
 //! that is back before the first build; one that may use a key that changes (its query has a `GROUP BY`,
-//! say) always goes and comes back with the keys.
+//! say) always goes and comes back with the keys. And the same goes for a default or identity that the plan
+//! replaces, or drops with the column's `NOT NULL`: a build between the two would commit a column that is
+//! `NOT NULL` with nothing to fill it, so inserts that leave it out would fail.
 //! A new key that takes over the replica identity from an old one is added before that one goes.
 //! Keys replaced with the plain statements go and come back in that transaction too, after the builds.
 //! So do the changes Postgres refuses while the old key or a foreign key to it is there: `SET LOGGED` and
@@ -1406,8 +1408,9 @@ impl Returning {
     }
 }
 
-/// The views, materialized views and routines that the plan drops and creates again. As with
-/// [`Returning`], no build may commit the drop alone: a query that uses one would fail until the build
+/// The views, materialized views and routines that the plan drops and creates again, and what fills a
+/// column that a write leaves out ([`refills`]). As with [`Returning`], no build may commit the drop
+/// alone: a query that uses the view, or an insert that leaves the column out, would fail until the build
 /// ends, and for good when it fails.
 struct Recreated {
     /// The index in the changes of each create, with those of the drops it follows.
@@ -1438,6 +1441,9 @@ impl Recreated {
                 }
             }
         }
+        for (drop, refill) in refills(changes) {
+            drops.entry(refill).or_insert_with(Vec::new).push(drop);
+        }
         let rekeyed: BTreeSet<&QualName> = changes
             .iter()
             .filter_map(|c| match c {
@@ -1460,13 +1466,17 @@ impl Recreated {
         self.behind.len() > before
     }
 
-    /// Orders each drop and create on one side of the builds. The indexes of a materialized view that is
-    /// back before them, and the comments on what is, come before them too.
+    /// Orders each drop and create on one side of the builds. The indexes of a materialized view go and
+    /// come back on the side it does, and the comments on what is back before the builds come before them too.
     fn order(&self, changes: &[&Change], nodes: &mut [Node]) {
+        let mut late_views = BTreeSet::new();
         for (create, drops) in &self.drops {
             if self.behind.contains(create) {
                 for &i in drops {
                     nodes[i].deps.after.push(Object::KeysBuilt);
+                    if let Change::DropMaterializedView(view) = changes[i] {
+                        late_views.insert(&view.name);
+                    }
                 }
             } else {
                 nodes[*create].deps.settles.push(Object::ReplacedBack);
@@ -1475,6 +1485,9 @@ impl Recreated {
         let back = nodes.iter().filter(|n| n.deps.settles.contains(&Object::ReplacedBack));
         let back: BTreeSet<Object> = back.flat_map(|n| n.deps.creates.iter().cloned()).collect();
         for (change, node) in changes.iter().zip(nodes.iter_mut()) {
+            if matches!(change, Change::DropIndex { table, .. } if late_views.contains(table)) {
+                node.deps.after.push(Object::KeysBuilt);
+            }
             let follows = match change {
                 Change::SetComment { .. } => node.deps.requires.iter().any(|o| back.contains(o)),
                 Change::CreateIndex { table, .. } => back.contains(&Object::MaterializedView(table.clone())),
@@ -1485,6 +1498,58 @@ impl Recreated {
             }
         }
     }
+}
+
+/// The changes after which a write that leaves a column out can fail, each with a change that ends that, by
+/// their index: the default or identity (or generated expression) goes, or the column becomes `NOT NULL`, and
+/// it gets a default or identity. Without a new one, it ends when the column is no longer `NOT NULL`, or gone.
+fn refills(changes: &[&Change]) -> Vec<(usize, usize)> {
+    // By the name of the column: an identity or default, and a dropped `NOT NULL` or column.
+    let (mut fills, mut frees): (BTreeMap<&str, Vec<_>>, BTreeMap<&str, Vec<_>>) = Default::default();
+    for (i, change) in changes.iter().enumerate() {
+        match change {
+            Change::SetDefault { table, column, .. } | Change::AddIdentity { table, column, .. } => {
+                fills.entry(column).or_default().push((table, i));
+            }
+            Change::DropNotNull { table, column, .. } | Change::DropColumn { table, column, .. } => {
+                frees.entry(column).or_default().push((table, i));
+            }
+            _ => {}
+        }
+    }
+    let filled = |table: &QualName, column: &str| -> Vec<usize> {
+        fills.get(column).into_iter().flatten().filter(|(t, _)| *t == table).map(|(_, i)| *i).collect()
+    };
+    let mut out = Vec::new();
+    for (i, &change) in changes.iter().enumerate() {
+        let ends = match change {
+            Change::DropDefault { table, column, .. }
+            | Change::DropIdentity { table, column, .. }
+            | Change::DropExpression { table, column, .. } => {
+                // A partition has the `NOT NULL` of its parent.
+                let ancestors = if let Change::DropDefault { ancestors, .. } = change { ancestors.as_slice() } else { &[] };
+                let mut ends = filled(table, column);
+                if ends.is_empty() {
+                    let of = frees.get(column.as_str()).into_iter().flatten();
+                    ends.extend(of.filter(|(t, _)| *t == table || ancestors.contains(t)).map(|(_, i)| *i));
+                }
+                ends
+            }
+            Change::SetNotNull { table, column, .. } => filled(table, column),
+            // The old type can be a domain with a default.
+            Change::AlterColumnType { table, column, old_type_ref: Some(_), .. } => filled(table, column),
+            // It drops a default that changes.
+            Change::RecreateEnum { columns, .. } => {
+                let dropped = columns.iter().filter(|c| c.default.is_some() && !c.preserve_default);
+                dropped.flat_map(|c| filled(&c.table, &c.column)).collect()
+            }
+            // The change does not say which columns have the domain.
+            Change::DropDomainDefault { .. } => fills.values().flatten().map(|(_, i)| *i).collect(),
+            _ => continue,
+        };
+        out.extend(ends.into_iter().map(|end| (i, end)));
+    }
+    out
 }
 
 /// Whether the view or routine that `change` creates may depend on a key of one of `tables`, which the
@@ -2044,7 +2109,7 @@ fn sorted<'a>(changes: &[&'a Change], renames: &[&Change], opts: &PlanOptions, t
             Ok(order) => return Ok(in_order(&order, changes, renames, replaced, opts, tables)),
             Err(graph::Cycle(cycle)) => {
                 // A key that can only be built once the old one is gone is replaced with the plain
-                // statements. Each round has fewer builds, or fewer views before them, so this ends.
+                // statements. Each round has fewer builds, or fewer views and defaults before them, so this ends.
                 let waiting = replaced.on_cycle(&cycle, changes);
                 if !waiting.is_empty() && recreated.move_behind_the_builds(&cycle) {
                     // Tried first: the keys can still be built concurrently.

@@ -14,3 +14,5 @@ partitions/generated_to_plain  # tinkworks/pgmem#540
 constraints/concurrent_replaced_key_includes_new_column  # tinkworks/pgmem#413
 constraints/concurrent_replaced_key_with_new_expression  # tinkworks/pgmem#413
 constraints/concurrent_replaced_key_of_a_partition_generated_expression  # tinkworks/pgmem#540
+constraints/concurrent_replaced_key_beside_a_replaced_identity  # tinkworks/pgmem#413
+constraints/concurrent_replaced_key_beside_a_retyped_default  # tinkworks/pgmem#413
