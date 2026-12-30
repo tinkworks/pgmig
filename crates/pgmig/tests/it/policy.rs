@@ -840,7 +840,7 @@ fn a_kept_check_keeps_the_type_of_its_columns() {
         // What needs the new type waits with it.
         (
             "CREATE TABLE t (n int DEFAULT 1, m int, CONSTRAINT ck CHECK (n > 0));",
-            "CREATE TABLE t (n text STORAGE EXTERNAL DEFAULT 'q', m int, CONSTRAINT ck2 CHECK (f(m) > 0));",
+            "CREATE TABLE t (n text DEFAULT 'q', m int, CONSTRAINT ck2 CHECK (f(m) > 0)); ALTER TABLE t ALTER n SET STORAGE EXTERNAL;",
             DropConstraint,
             "ck",
             held,
