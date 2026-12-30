@@ -10,13 +10,14 @@ fn the_server_says_how_a_type_change_converts() {
     let (mut sh, _db) = shadow();
     sh.load(
         "CREATE TYPE mood AS ENUM ('a'); CREATE TYPE other AS ENUM ('a'); CREATE DOMAIN d AS integer; CREATE DOMAIN word AS text;
-         CREATE TYPE pair AS (a integer);",
+         CREATE TYPE pair AS (a integer); CREATE DOMAIN short AS varchar(3); CREATE DOMAIN shorts AS varchar(3)[];
+         CREATE DOMAIN shorter AS short;",
     )
     .expect("load");
     let named = |name: &str| CastFrom::Type(name.to_owned());
     let (gone_enum, gone_enums) = (CastFrom::GoneEnum { array: false }, CastFrom::GoneEnum { array: true });
     let gone_composite = CastFrom::GoneComposite { array: false };
-    let cases = [
+    let mut cases = vec![
         (named("integer"), "bigint", Assignment),
         (named("bigint"), "integer", Assignment),
         (named("character varying(40)"), "character varying(10)", Assignment),
@@ -39,6 +40,20 @@ fn the_server_says_how_a_type_change_converts() {
         (named("public.other[]"), "public.mood[]", Cast::None),
         // A type the server does not have: there may be a cast.
         (named("public.gone"), "integer", Explicit),
+        (named("public.gone"), "text", Explicit),
+        (named("public.gone"), "character varying", Explicit),
+        (named("public.gone"), "numeric(10,2)", Explicit),
+        (named("public.gone[]"), "integer[]", Explicit),
+        (named("public.gone"), "public.word", Explicit),
+        // But not one that cuts a value too long.
+        (named("public.gone"), "character varying(3)", Assignment),
+        (named("public.gone"), "character(3)", Assignment),
+        (named("public.gone"), "bit(3)", Assignment),
+        (named("public.gone"), "bit varying(3)", Assignment),
+        (named("public.gone"), "public.short", Assignment),
+        (named("public.gone"), "public.shorter", Assignment),
+        (named("public.gone[]"), "public.short[]", Assignment),
+        (named("public.gone[]"), "public.shorts", Assignment),
         // Its schema is not there either: an explicit cast could cut values.
         (named("gone.gone"), "integer", Assignment),
         // Unless what it was is known.
@@ -50,6 +65,10 @@ fn the_server_says_how_a_type_change_converts() {
         (gone_composite.clone(), "text", Assignment),
         (gone_composite, "public.pair", Cast::None),
     ];
+    // pgmem loses the length of an array column's elements (tinkworks/pgmem#298).
+    if postgres_dsn().is_some() {
+        cases.push((named("public.gone[]"), "character varying(3)[]", Assignment));
+    }
     let wrong: Vec<String> = cases
         .iter()
         .map(|(from, to, expected)| (from, to, expected, pgmig::cast_between(sh.conn(), from, to)))
@@ -140,7 +159,7 @@ fn a_change_from_a_dropped_type_does_not_cut_values() {
     }
 }
 
-/// Neither does one from a type pgmig does not manage, when the desired state lacks its schema.
+/// Neither does one from a type pgmig does not manage, when the desired state lacks it, with or without its schema.
 #[test]
 fn a_change_from_an_unmanaged_type_does_not_cut_values() {
     let exclude = || Options { filter: pgmig::Filter::parse::<&str, _>(&[], &["x"]).expect("filter"), ..Options::default() };
@@ -158,15 +177,17 @@ fn a_change_from_an_unmanaged_type_does_not_cut_values() {
         if from.contains("EXTENSION") && postgres_dsn().is_none() {
             continue;
         }
-        let sql = plan_managed(from, "CREATE TABLE t (c varchar(3));", &opts).unwrap_or_else(|e| panic!("{from}: {e:?}"));
-        assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{from}: {sql}");
-        let db = TestDb::new();
-        let mut conn = db.connect();
-        conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
-        let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
-        assert_eq!(err.code.as_deref(), Some("22001"), "{from}: {err}");
-        conn.batch("ROLLBACK").expect("rollback");
-        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]]);
+        for to in ["CREATE TABLE t (c varchar(3));", "CREATE SCHEMA x; CREATE TABLE t (c varchar(3));"] {
+            let sql = plan_managed(from, to, &opts).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+            assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{from} -> {to}: {sql}");
+            let db = TestDb::new();
+            let mut conn = db.connect();
+            conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+            let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
+            assert_eq!(err.code.as_deref(), Some("22001"), "{from} -> {to}: {err}");
+            conn.batch("ROLLBACK").expect("rollback");
+            assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]]);
+        }
     }
 }
 
