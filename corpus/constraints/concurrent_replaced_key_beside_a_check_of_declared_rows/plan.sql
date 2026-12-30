@@ -1,0 +1,7 @@
+ALTER TABLE public.a DROP CONSTRAINT a_ck;
+ALTER TABLE public.a DROP CONSTRAINT a_key;
+ALTER TABLE public.b DROP CONSTRAINT b_key;
+UPDATE public.a SET y = '0' WHERE id = '1';
+ALTER TABLE public.a ADD CONSTRAINT a_key UNIQUE (y);
+ALTER TABLE public.b ADD CONSTRAINT b_key UNIQUE (y);
+ALTER TABLE public.a ADD CONSTRAINT a_ck CHECK ((y >= 0));

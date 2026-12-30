@@ -1,0 +1,2 @@
+CREATE TABLE r (a int CONSTRAINT r_a_key UNIQUE, b int, c int CONSTRAINT r_key UNIQUE);
+CREATE TABLE t (x int CONSTRAINT t_fk REFERENCES r (a));

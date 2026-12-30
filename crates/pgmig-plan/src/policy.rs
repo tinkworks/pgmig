@@ -547,7 +547,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | UpdateRow { table, .. }
         | DeleteRows { table, .. }
         | RenameIndex { table, .. } => vec![table],
-        AddConstraint { table, constraint } | DropConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
+        AddConstraint { table, constraint } | DropConstraint { table, constraint, .. } | AlterConstraint { table, to: constraint } => {
             let mut out = vec![table];
             out.extend(references(constraint));
             out
@@ -638,7 +638,9 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
 /// The table and columns of a dropped primary key.
 fn primary_key_columns(c: &Change) -> Option<(&QualName, &[String])> {
     match c {
-        Change::DropConstraint { table, constraint } if constraint.kind == ConstraintKind::PrimaryKey => Some((table, &constraint.columns)),
+        Change::DropConstraint { table, constraint, .. } if constraint.kind == ConstraintKind::PrimaryKey => {
+            Some((table, &constraint.columns))
+        }
         _ => None,
     }
 }
@@ -752,7 +754,7 @@ mod tests {
         };
         let changes = vec![
             Change::RenameTable { from: users, to: "accounts".into() },
-            Change::DropConstraint { table: accounts.clone(), constraint: check },
+            Change::DropConstraint { table: accounts.clone(), constraint: check, ancestors: vec![] },
             Change::DetachPartition {
                 table: QualName::new("public", "p1"),
                 parent: accounts.clone(),
@@ -847,7 +849,7 @@ mod tests {
             on_partitioned_table: false,
         };
         let changes = vec![
-            Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
+            Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)"), ancestors: vec![] },
             Change::AddConstraint { table: t.clone(), constraint: check("CHECK (id > 1)") },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropConstraint]), &PlanOptions::default());
@@ -1094,7 +1096,7 @@ mod tests {
             on_partitioned_table: false,
         };
         let changes = vec![
-            Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
+            Change::DropConstraint { table: c.clone(), constraint: fkey.clone(), ancestors: vec![] },
             Change::DropIndex { table: p.clone(), index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id)") },
             Change::CreateIndex {
                 table: p,

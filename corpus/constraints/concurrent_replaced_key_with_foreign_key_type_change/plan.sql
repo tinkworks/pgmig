@@ -1,0 +1,10 @@
+ALTER TABLE public.b DROP CONSTRAINT b_a_id_fkey;
+ALTER TABLE public.a DROP CONSTRAINT a_pkey;
+ALTER TABLE public.b DROP CONSTRAINT b_pkey;
+ALTER TABLE public.a ALTER COLUMN id TYPE bigint;
+ALTER TABLE public.b ALTER COLUMN a_id TYPE bigint;
+ALTER TABLE public.a ALTER COLUMN id DROP NOT NULL;
+ALTER TABLE public.a ADD CONSTRAINT a_pkey PRIMARY KEY (k);
+ALTER TABLE public.a ADD CONSTRAINT a_id_key UNIQUE (id);
+ALTER TABLE public.b ADD CONSTRAINT b_pkey PRIMARY KEY (id, a_id);
+ALTER TABLE public.b ADD CONSTRAINT b_a_id_fkey FOREIGN KEY (a_id) REFERENCES public.a(id);
