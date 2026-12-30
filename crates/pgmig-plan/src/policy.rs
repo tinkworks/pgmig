@@ -480,7 +480,7 @@ fn uses_converted(c: &Change, statement: Option<&str>, name: &QualName, columns:
         AddConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
             converted(table, &constraint.columns) || statement.is_some_and(|st| mentions_type(st, name))
         }
-        CreateIndex { table, index, partitions } => {
+        CreateIndex { table, index, partitions, .. } => {
             converted(table, &index.columns)
                 || statement.is_some_and(|st| mentions_type(st, name))
                 || partitions.iter().any(|p| converted(&p.table, &p.index.columns) || mentions_type(&p.index.definition, name))
@@ -1076,7 +1076,12 @@ mod tests {
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
-            Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
+            Change::CreateIndex {
+                table: t.clone(),
+                index: index("CREATE INDEX t_idx ON public.t USING hash (x)"),
+                partitions: Vec::new(),
+                ancestors: Vec::new(),
+            },
             Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::DropColumn { table: t, column: "y".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
         ];
@@ -1126,6 +1131,7 @@ mod tests {
                 table: p,
                 index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id) NULLS NOT DISTINCT"),
                 partitions: Vec::new(),
+                ancestors: Vec::new(),
             },
             Change::AddConstraint { table: c, constraint: fkey },
         ];
@@ -1248,7 +1254,7 @@ mod tests {
             Change::DropIndex { table: old.name.clone(), index: idx.clone() },
             Change::DropMaterializedView(old.clone()),
             Change::CreateMaterializedView(new.clone()),
-            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![] },
+            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![], ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropMaterializedView]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");

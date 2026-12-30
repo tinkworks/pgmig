@@ -268,6 +268,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   the next insert repeated a key. The new sequence now goes on from the old one's position, read when
   the plan runs (#242). If the plan also changes the sequence's start, a position that the new start is already
   past is not copied.
+- An index is created after the type changes of the columns it uses, also when a change waits for a view on the
+  column to be dropped (#322). The plan had the index first, which failed when its expression or predicate needs the
+  new type. A partition's own index waits for the type changes of the partitioned tables above it too. Library:
+  `Change::CreateIndex` has a new `ancestors` field.
 
 ## [0.2.1] - 2026-12-16
 
