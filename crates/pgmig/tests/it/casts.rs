@@ -267,6 +267,53 @@ fn a_change_from_the_row_type_of_a_dropped_relation_is_refused_or_converted() {
     assert_eq!(conn.query("SELECT c FROM t").expect("query"), [[Some("(7)".to_owned())]], "{sql}");
 }
 
+/// Postgres converts a partition's row type to that of a table above it, while the partition is attached.
+#[test]
+fn a_change_from_a_dropped_partitions_row_type_to_its_ancestors_is_planned() {
+    let parent = "CREATE TABLE p (a integer PRIMARY KEY) PARTITION BY LIST (a);";
+    let middle = "CREATE TABLE m PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST (a);";
+    let direct = format!("{parent} CREATE TABLE r PARTITION OF p FOR VALUES IN (1);");
+    let nested = format!("{parent} {middle} CREATE TABLE r PARTITION OF m FOR VALUES IN (1);");
+    let domain = format!("{direct} CREATE DOMAIN d AS r;");
+    // The foreign key makes the plan detach the partition before it drops it, but after the type change.
+    let referenced = format!("{direct} CREATE TABLE f (a integer REFERENCES p);");
+    let still_referenced = format!("{parent} CREATE TABLE f (a integer REFERENCES p);");
+    let with_middle = format!("{parent} {middle}");
+    for (old, new, from, to) in [
+        (&direct, parent, "r", "p"),
+        (&nested, parent, "r", "p"),
+        (&nested, &with_middle, "r", "m"),
+        (&domain, parent, "d", "p"),
+        (&referenced, &still_referenced, "r", "p"),
+    ] {
+        let from = format!("{old} CREATE TABLE t (c {from});");
+        let sql = plan(&from, &format!("{new} CREATE TABLE t (c {to});")).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        assert!(sql.contains(&format!("TYPE public.{to} USING c::public.{to};")), "{sql}");
+        // pgmem 0.2.2 cannot convert it (tinkworks/pgmem#769).
+        if postgres_dsn().is_none() {
+            continue;
+        }
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO t VALUES ('(1)')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c FROM t").expect("query"), [[Some("(1)".to_owned())]], "{sql}");
+    }
+    let detached = format!("{parent} CREATE TABLE m (a integer PRIMARY KEY) PARTITION BY LIST (a);");
+    let over_parent = format!("{parent} CREATE DOMAIN d AS p;");
+    for (old, new, from, to) in [
+        (&direct, parent, "public.r[]", "public.p[]"),
+        (&direct, &over_parent, "public.r", "public.d"),
+        // The table between them is detached before the type change.
+        (&nested, &detached, "public.r", "public.p"),
+    ] {
+        let reasons = plan(&format!("{old} CREATE TABLE t (c {from});"), &format!("{new} CREATE TABLE t (c {to});"))
+            .expect_err(&format!("{from} -> {to} is refused"));
+        let expected = format!("column public.t.c: the type cannot change from {from} to {to}: ");
+        assert!(reasons.iter().any(|r| r.starts_with(&expected)), "{reasons:?}");
+    }
+}
+
 /// Both types print the same name, so the column that keeps it has no type change to plan.
 #[test]
 fn a_type_replaced_by_one_of_another_kind_is_refused_while_it_is_used() {

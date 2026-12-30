@@ -1255,7 +1255,7 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn 
         let answer = match cast(&from, type_name) {
             // The server denied a cast between other types than the target's: there may be one between those.
             Cast::None if another || uses_unmanaged(old_type) || uses_unmanaged(new_type) => Cast::Explicit,
-            Cast::None if has_user_cast(old_type, new_type) => Cast::Explicit,
+            Cast::None if has_user_cast(old_type, new_type) || partition_row_to_ancestor(old_type, new_type) => Cast::Explicit,
             answer => answer,
         };
         match answer {
@@ -1377,6 +1377,22 @@ fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
         (Some(x), Some(y)) => has_user_cast((a, x, old_ref), (b, y, new_ref)),
         _ => false,
     }
+}
+
+/// Whether `old` is the row type of a partition in the old model, or a domain over it, and `new` that of a
+/// table it is a partition of, at any depth: Postgres converts those, but not arrays of them, nor to a domain.
+/// A server that lacks the partition cannot say so. The old model is the prepared one
+/// ([`partitions::prepare`]), where a partition detached before the type change has no parent; a partition
+/// the plan drops is still attached then.
+fn partition_row_to_ancestor(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, Some(old_ref)), (b, new_name, Some(new_ref))) = (old, new) else { return false };
+    if old_name.ends_with("[]") || new_name.ends_with("[]") {
+        return false;
+    }
+    if let Some(d) = a.domains.get(old_ref) {
+        return partition_row_to_ancestor((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    b.tables.contains_key(new_ref) && a.partition_ancestors(old_ref).iter().any(|t| t.name == *new_ref)
 }
 
 /// Whether the type is a user-defined one that its model does not have (one a filter left out, or of a kind

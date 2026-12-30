@@ -200,7 +200,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   A change to or from a type pgmig does not manage is not refused either: the target can define it differently from the
   desired state, so it is planned `USING` a cast and fails when applied if there is none.
 - Two more type changes are refused when planning, not when applied (#323). A column that leaves the row type of a table
-  or view the plan drops, for a type nothing converts it to, was planned `USING` a cast Postgres does not have. An
+  or view the plan drops, for a type nothing converts it to, was planned `USING` a cast Postgres does not have (a
+  dropped partition's row type still converts to that of a table above it). An
   enum, domain, composite type, table or view replaced by another of these under the same name, while a column, an
   attribute or a domain keeps using it, was planned as a drop that Postgres refuses: the new change kind is
   `unsupported_type_change`. A domain that itself gets another base type no longer counts as such a use, so a domain
