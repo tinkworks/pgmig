@@ -494,7 +494,9 @@ pub enum Change {
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
     /// `collation` is the column's new `COLLATE` when it has one different from its type's
     /// default; a change only to the collation is emitted with the same type name. Absent from
-    /// older JSON, and left out of it when `None`.
+    /// older JSON, and left out of it when `None`. `partitions` are the partitions of `table`, at any depth and in
+    /// either state, whose column changes with it: a check or index of one can be in the way. Absent from older
+    /// JSON, and left out of it when empty.
     AlterColumnType {
         table: QualName,
         column: String,
@@ -504,6 +506,8 @@ pub enum Change {
         using: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collation: Option<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<QualName>,
     },
     /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
     /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
@@ -849,11 +853,15 @@ pub enum Change {
         inherited_constraints: Vec<String>,
     },
     /// `ALTER TABLE <parent> ATTACH PARTITION <table> <bound>`. `columns` are the partition's (its
-    /// parent's): the changes that make the table's columns match go first.
+    /// parent's): the changes that make the table's columns match go first. `ancestors` are the tables the parent is
+    /// a partition of, directly or through others, whose checks the table must have too. Absent from older JSON, and
+    /// left out of it when empty.
     AttachPartition {
         table: QualName,
         partition_of: PartitionOf,
         columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// A change to the table's partitioning that cannot be planned (see the module doc), said in
     /// `detail`; the planner reports it as an error.
@@ -1291,8 +1299,10 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
     let (prepared, mut changes) = diff_prepared(a, b);
     for change in &mut changes {
-        if let Change::CreateIndex { table, index, partitions } = change {
-            *partitions = partition_indexes(b, table, index);
+        match change {
+            Change::CreateIndex { table, index, partitions } => *partitions = partition_indexes(b, table, index),
+            Change::AlterColumnType { table, partitions, .. } => *partitions = partitions_under(a, b, table),
+            _ => {}
         }
     }
     changes.extend(prepared.changes);
@@ -1313,6 +1323,15 @@ fn diff_prepared(a: &Model, b: &Model) -> (partitions::Prepared, Vec<Change>) {
             return (prepared, changes);
         }
     }
+}
+
+/// The partitions of `table` in `a` or `b`, at any depth.
+fn partitions_under(a: &Model, b: &Model, table: &QualName) -> Vec<QualName> {
+    let under = |m: &Model| {
+        let names = m.tables.values().filter(|t| t.partition_of.is_some()).map(|t| t.name.clone());
+        names.filter(|t| partitions::ancestor_names(m, t).contains(table)).collect::<BTreeSet<_>>()
+    };
+    under(a).union(&under(b)).cloned().collect()
 }
 
 /// The desired partitions' copies of `index` on partitioned table `table`, shallowest first:
@@ -2541,6 +2560,8 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 old_type_ref: old.type_ref.clone(),
                 using: None,
                 collation: col.collation.clone(),
+                // Given by [`diff`], which has the other tables.
+                partitions: Vec::new(),
             });
         }
         let mut generated = generated::change(table, (old, &a.columns), (col, &b.columns), &[]);
@@ -2818,6 +2839,7 @@ mod tests {
             using: using.map(Into::into),
 
             collation: None,
+            partitions: vec![],
         };
         let set = |column: &str, default: &str| Change::SetDefault {
             table: t.clone(),
@@ -2882,6 +2904,7 @@ mod tests {
                     using: None,
 
                     collation: None,
+                    partitions: vec![]
                 },
                 Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
@@ -3757,6 +3780,7 @@ mod tests {
             using: None,
 
             collation: None,
+            partitions: vec![],
         };
         let fk_changes =
             [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
@@ -4020,6 +4044,7 @@ mod tests {
                 using: Some("id::bigint".into()),
 
                 collation: None,
+                partitions: vec![],
             },
             Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
             Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
@@ -4159,6 +4184,7 @@ mod tests {
                 table: QualName::new("public", "c"),
                 partition_of: PartitionOf { parent: QualName::new("public", "p"), bound: "FOR VALUES FROM (1) TO (10)".into() },
                 columns: vec!["id".into()],
+                ancestors: vec![],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },
             Change::RenameTable { from: QualName::new("public", "t"), to: "u".into() },
@@ -4821,7 +4847,12 @@ mod tests {
                     inherited_indexes: vec![],
                     inherited_constraints: vec![],
                 },
-                Change::AttachPartition { table: c, partition_of: PartitionOf { parent: p, bound: high.into() }, columns },
+                Change::AttachPartition {
+                    table: c,
+                    partition_of: PartitionOf { parent: p, bound: high.into() },
+                    columns,
+                    ancestors: vec![]
+                },
             ]
         );
     }
@@ -5191,6 +5222,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                partitions: vec![]
             }]
         );
         // Changing type and collation together is one ALTER COLUMN TYPE.

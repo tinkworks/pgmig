@@ -1540,7 +1540,7 @@ fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
             releases: [vec![Object::Table(parent.clone())], of(parent, columns)].concat(),
             ..Deps::default()
         }),
-        Change::AttachPartition { table, partition_of, columns } => {
+        Change::AttachPartition { table, partition_of, columns, .. } => {
             let parent = &partition_of.parent;
             // A re-bound partition's attach follows its detach (`Object::Partition`), which follows
             // the changes to the parent.
@@ -3535,6 +3535,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                partitions: vec![],
             },
             Change::AddColumn { table: t, column: col("added", row_type("public", "znew")) },
             Change::CreateTable(new),
@@ -3573,6 +3574,7 @@ mod tests {
                 using: Some("n::integer".into()),
 
                 collation: None,
+                partitions: vec![],
             },
             Change::DropDefault { table: t, column: "n".into(), sequences: vec![], functions: vec![], ancestors: vec![] },
         ];
@@ -4379,6 +4381,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                partitions: vec![],
             },
             Change::DropConstraint { table: t.clone(), constraint: pkey("t") },
             Change::AddColumn { table: t.clone(), column: col("x", None) },
@@ -4412,6 +4415,7 @@ mod tests {
             using: None,
 
             collation: None,
+            partitions: vec![],
         };
         let changes = [
             alter(&p, "id"),
@@ -4554,6 +4558,7 @@ mod tests {
                 using: None,
 
                 collation: None,
+                partitions: vec![],
             },
             // A constraint taking the index's name waits for the drop too.
             Change::AddConstraint {
@@ -4820,6 +4825,7 @@ mod tests {
             using: None,
 
             collation: None,
+            partitions: vec![],
         };
         assert_eq!(sql(&[retyped, retype_pair(vec![])]), [RETYPE_PAIR, "ALTER TABLE public.u ALTER COLUMN p TYPE public.pair[]"]);
     }
@@ -5141,6 +5147,7 @@ mod tests {
             table: QualName::new("public", "c"),
             partition_of: pgmig_model::PartitionOf { parent: QualName::new("public", "p"), bound: "FOR VALUES FROM (1) TO (10)".into() },
             columns: vec!["id".into(), "x".into()],
+            ancestors: vec![],
         };
         let attached = plan_with(&[attach, partitioned_index("p_x_idx", partitions())], &concurrent()).expect("plan");
         assert!(attached.statements.iter().any(|s| s == base), "{:?}", attached.statements);
@@ -5493,6 +5500,7 @@ mod tests {
             table: QualName::new("public", "c"),
             partition_of: pgmig_model::PartitionOf { parent: t.clone(), bound: "FOR VALUES FROM (1) TO (10)".into() },
             columns: vec![],
+            ancestors: vec![],
         };
         let planned = plan_with(&[attach, set_not_null], &lock_safe()).expect("plan");
         assert_eq!(planned.statements[..4], sequence, "{:?}", planned.statements);
@@ -5735,7 +5743,7 @@ mod tests {
         let columns = vec!["id".to_owned()];
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "FOR VALUES FROM (1) TO (20)".into() };
         let changes = [
-            Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone() },
+            Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone(), ancestors: vec![] },
             Change::DetachPartition { table: c, parent: p, columns, inherited_indexes: vec![], inherited_constraints: vec![] },
         ];
         assert_eq!(
@@ -5819,8 +5827,12 @@ mod tests {
             inherited_indexes: vec![],
             inherited_constraints: vec![],
         };
-        let attach =
-            Change::AttachPartition { table: c.clone(), partition_of: of.clone(), columns: [columns.clone(), vec!["w".into()]].concat() };
+        let attach = Change::AttachPartition {
+            table: c.clone(),
+            partition_of: of.clone(),
+            columns: [columns.clone(), vec!["w".into()]].concat(),
+            ancestors: vec![],
+        };
         // The parent's changes, which reach the partition while it is attached.
         let parent = [
             Change::AddColumn { table: p.clone(), column: col("w", None) },
@@ -5873,7 +5885,7 @@ mod tests {
         let (c, p) = (QualName::new("public", "c"), QualName::new("public", "p"));
         let columns = vec!["id".to_owned()];
         let of = pgmig_model::PartitionOf { parent: p.clone(), bound: "DEFAULT".into() };
-        let attach = Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone() };
+        let attach = Change::AttachPartition { table: c.clone(), partition_of: of, columns: columns.clone(), ancestors: vec![] };
         let add = Change::AddColumn { table: c.clone(), column: col("id", None) };
         let not_null = Change::SetNotNull { table: c.clone(), column: "id".into(), ancestors: vec![] };
         assert_eq!(
@@ -6162,6 +6174,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                partitions: vec![]
             }]),
             ["ALTER TABLE public.t ALTER COLUMN c TYPE text COLLATE pg_catalog.\"C\""]
         );

@@ -810,6 +810,148 @@ fn what_starts_to_use_a_recreated_function_does_not_lose_the_old_one() {
     }
 }
 
+/// What a kept constraint or index is in the way of: `from`, `to`, the kind that drops it, its name, and the statement
+/// that Postgres refuses while it is there.
+type InTheWay<'a> = (&'a str, &'a str, ChangeKind, &'a str, &'a str);
+
+/// With the function's change skipped, or the drop of what is in the way, that stays and so does what needs it gone.
+fn what_is_in_the_way_holds_back(cases: &[InTheWay]) {
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    for (from, to, dropped, kept, held) in cases {
+        let (from, to) = (function("int") + from, function("bigint") + to);
+        for kind in [ChangeKind::DropFunction, ChangeKind::CreateFunction, *dropped] {
+            let (sql, names, _) = left_after(&from, &to, &[kind]);
+            assert!(names.iter().any(|n| n == kept), "{kind} skipped, {names:?}:\n{to}\n{sql}");
+            assert!(!sql.contains(held), "{kind} skipped:\n{to}\n{sql}");
+        }
+        let (sql, names, _) = left_after(&from, &to, &[]);
+        assert!(!names.iter().any(|n| n == kept) && sql.contains(held), "{names:?}:\n{to}\n{sql}");
+    }
+}
+
+#[test]
+fn a_kept_check_keeps_the_type_of_its_columns() {
+    use ChangeKind::DropConstraint;
+    let held = "ALTER COLUMN n TYPE";
+    let to = "CREATE TABLE t (n text, m int, CONSTRAINT ck2 CHECK (f(m) > 0));";
+    what_is_in_the_way_holds_back(&[
+        ("CREATE TABLE t (n int, m int, CONSTRAINT ck CHECK (n > 0));", to, DropConstraint, "ck", held),
+        ("CREATE TABLE t (n int, m int, CONSTRAINT ck CHECK (f(n) > 0));", to, DropConstraint, "ck", held),
+        // What needs the new type waits with it.
+        (
+            "CREATE TABLE t (n int DEFAULT 1, m int, CONSTRAINT ck CHECK (n > 0));",
+            "CREATE TABLE t (n text STORAGE EXTERNAL DEFAULT 'q', m int, CONSTRAINT ck2 CHECK (f(m) > 0));",
+            DropConstraint,
+            "ck",
+            held,
+        ),
+    ]);
+}
+
+#[test]
+fn a_kept_index_keeps_the_type_of_its_columns() {
+    use ChangeKind::DropIndex;
+    let (held, to_index) = ("ALTER COLUMN n TYPE", "CREATE TABLE t (n text, m int); CREATE INDEX i2 ON t (f(m));");
+    what_is_in_the_way_holds_back(&[
+        ("CREATE TABLE t (n int, m int); CREATE INDEX i ON t (m) WHERE n > 0;", to_index, DropIndex, "i", held),
+        ("CREATE TABLE t (n int, m int); CREATE INDEX i ON t ((n + 1));", to_index, DropIndex, "i", held),
+    ]);
+    // Postgres builds a plain index again.
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    let from = function("int") + "CREATE TABLE t (n int, m int); CREATE INDEX i ON t (n);";
+    let (sql, names, _) = left_after(&from, &(function("bigint") + to_index), &[ChangeKind::DropFunction]);
+    assert!(names == ["i"] && sql.contains(held), "{names:?}\n{sql}");
+}
+
+#[test]
+fn a_kept_check_or_index_keeps_the_enum_it_uses() {
+    use ChangeKind::{DropConstraint, DropIndex};
+    let (held, to) = ("DROP TYPE public.mood", "CREATE TABLE t (n mood, m int, CONSTRAINT ck2 CHECK (f(m) > 0));");
+    let to = format!("CREATE TYPE mood AS ENUM ('a'); {to}");
+    let from = |rest: &str| format!("CREATE TYPE mood AS ENUM ('a', 'b'); {rest}");
+    let check = from("CREATE TABLE t (n mood, m int, CONSTRAINT ck CHECK (n <> 'b'));");
+    let index = from("CREATE TABLE t (n mood, m int); CREATE INDEX i ON t (m) WHERE n = 'b';");
+    let alone = from("CREATE TABLE t (s text, m int, CONSTRAINT ck CHECK (s::mood <> 'b'));");
+    what_is_in_the_way_holds_back(&[
+        (&check, &to, DropConstraint, "ck", held),
+        (&index, "CREATE TYPE mood AS ENUM ('a'); CREATE TABLE t (n mood, m int); CREATE INDEX i2 ON t (f(m));", DropIndex, "i", held),
+        // Used by the check alone.
+        (&alone, "CREATE TABLE t (s text, m int, CONSTRAINT ck2 CHECK (f(m) > 0));", DropConstraint, "ck", held),
+    ]);
+}
+
+#[test]
+fn a_kept_foreign_key_or_exclusion_holds_back_what_it_refuses() {
+    use ChangeKind::DropConstraint;
+    let from = "CREATE TABLE o (a int PRIMARY KEY, b int UNIQUE); \
+                CREATE TABLE t (n int, m int, g int GENERATED ALWAYS AS (f(m)) STORED, CONSTRAINT k FOREIGN KEY (n) REFERENCES o (a));";
+    what_is_in_the_way_holds_back(&[
+        (
+            from,
+            "CREATE TABLE o (a text PRIMARY KEY, b int UNIQUE); \
+             CREATE TABLE t (n int, m int, g int GENERATED ALWAYS AS (f(m)) STORED, CONSTRAINT k2 FOREIGN KEY (g) REFERENCES o (b));",
+            DropConstraint,
+            "k",
+            "ALTER COLUMN a TYPE",
+        ),
+        (
+            from,
+            "CREATE UNLOGGED TABLE o (a int PRIMARY KEY, b int UNIQUE); CREATE TABLE o2 (b int UNIQUE); \
+             CREATE TABLE t (n int, m int, g int GENERATED ALWAYS AS (f(m)) STORED, CONSTRAINT k2 FOREIGN KEY (g) REFERENCES o2 (b));",
+            DropConstraint,
+            "k",
+            "SET UNLOGGED",
+        ),
+    ]);
+    // pgmem does not say which functions an exclusion constraint calls (tinkworks/pgmem#527).
+    if postgres_dsn().is_some() {
+        what_is_in_the_way_holds_back(&[(
+            "CREATE TABLE t (n int, m int, CONSTRAINT x EXCLUDE (m WITH =) WHERE (n > 0));",
+            "CREATE TABLE t (n text, m int, CONSTRAINT x2 EXCLUDE (f(m) WITH =));",
+            DropConstraint,
+            "x",
+            "ALTER COLUMN n TYPE",
+        )]);
+    }
+}
+
+#[test]
+fn a_kept_check_holds_back_partitions_and_their_parents() {
+    use ChangeKind::DropConstraint;
+    let attach = "ATTACH PARTITION";
+    what_is_in_the_way_holds_back(&[
+        (
+            "CREATE TABLE t (id int, m int, CONSTRAINT ck CHECK (id > 0)) PARTITION BY RANGE (id); CREATE TABLE p (id int, m int);",
+            "CREATE TABLE t (id int, m int, CONSTRAINT ck2 CHECK (f(m) > 0)) PARTITION BY RANGE (id); \
+             CREATE TABLE p PARTITION OF t FOR VALUES FROM (1) TO (10);",
+            DropConstraint,
+            "ck",
+            attach,
+        ),
+        // To a partition of the table.
+        (
+            "CREATE TABLE t (id int, m int, CONSTRAINT ck CHECK (id > 0)) PARTITION BY RANGE (id); \
+             CREATE TABLE s PARTITION OF t FOR VALUES FROM (1) TO (99) PARTITION BY RANGE (id); CREATE TABLE p (id int, m int);",
+            "CREATE TABLE t (id int, m int, CONSTRAINT ck2 CHECK (f(m) > 0)) PARTITION BY RANGE (id); \
+             CREATE TABLE s PARTITION OF t FOR VALUES FROM (1) TO (99) PARTITION BY RANGE (id); \
+             CREATE TABLE p PARTITION OF s FOR VALUES FROM (1) TO (10);",
+            DropConstraint,
+            "ck",
+            attach,
+        ),
+        // The check is the partition's, the type its parent's.
+        (
+            "CREATE TABLE r (id int, n int, m int) PARTITION BY RANGE (id); \
+             CREATE TABLE t PARTITION OF r (CONSTRAINT ck CHECK (n > 0)) FOR VALUES FROM (1) TO (10);",
+            "CREATE TABLE r (id int, n text, m int) PARTITION BY RANGE (id); \
+             CREATE TABLE t PARTITION OF r (CONSTRAINT ck2 CHECK (f(m) > 0)) FOR VALUES FROM (1) TO (10);",
+            DropConstraint,
+            "ck",
+            "ALTER COLUMN n TYPE",
+        ),
+    ]);
+}
+
 /// A function given another argument type or name is another function: what called the old one stays while the new
 /// one is not created, and so does the old one.
 #[test]

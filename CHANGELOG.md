@@ -211,6 +211,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   under its old name, also when its definition changes and the new one uses a function that is dropped and created again
   or a generated column that calls it, or when it calls a function replaced by one with another name or other argument
   types that is not created.
+- With the drop of a check, exclusion constraint, foreign key, domain check or index skipped, by its own kind or with a
+  function, a plan failed when it also gave a column of it another type, removed an enum value or type it uses, attached
+  a partition to the check's table, or made a table of the foreign key logged or unlogged. Those changes are now skipped
+  too, with what needs the new type: the column's default, storage, compression and identity, declared rows with a
+  value for it, and the attach of its table. In the JSON changes, `alter_column_type` has `partitions` and
+  `attach_partition` has `ancestors`.
 - With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
   one to the table failed with `42P16`. The new key is now skipped too.
 - A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table

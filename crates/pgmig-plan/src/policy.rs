@@ -35,6 +35,14 @@
 //!   And it is skipped when the skipped add calls a function whose create is skipped while the function the old one
 //!   calls goes (one given another argument type or name). This can keep one that was to go for good, which is
 //!   reported. A skipped drop does not hold back an add under another name, but for a primary key: a table has one;
+//! - a constraint, domain check or index that stays holds back what Postgres refuses while it is there. A check,
+//!   exclusion constraint, foreign key or index (but a plain btree one, which Postgres builds again) keeps the type of
+//!   the columns it uses or references: their `alter_column_type` and `recreate_enum` are skipped, also when it is on
+//!   a partition and the change is to its parent, and even where Postgres would take the new type. A type its
+//!   definition casts to is not dropped or recreated. A partitioned table's check skips the `attach_partition` of a
+//!   table to it or to a partition of it, but not of one attached again with a new bound. A foreign key skips the
+//!   `set_table_persistence` that makes the table it references unlogged, or its own logged. Declared rows that a
+//!   constraint that stays refuses are not looked at;
 //! - the `alter_replica_identity` that resets a table's replica identity before its index is dropped and created
 //!   again (or one of another name) is skipped when the one that sets it to that index is: the table keeps its
 //!   replica identity;
@@ -45,7 +53,10 @@
 //!   with that sequence's `drop_sequence` as the cause;
 //! - a column whose type change is skipped keeps its old type: a constraint added or altered over
 //!   the column, an index created over it, and a change ordered against its type (a foreign key
-//!   referencing it), is skipped;
+//!   referencing it), is skipped. So are its new default, expression, storage, compression and identity (a
+//!   partition's own too), the declared rows inserted or updated with a value for it, and the `attach_partition` of
+//!   its table, or of another one to it;
+//! - a table whose `set_table_persistence` to logged is skipped takes no new foreign key from another table;
 //! - an enum value whose `add_enum_value` (or `rename_enum_value`, by the new label) is skipped
 //!   does not exist: a change whose statement names it as a literal of that type
 //!   (`'label'::type`, as the server prints a default or a check) is skipped. The match is on
@@ -211,7 +222,10 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     while !work.is_empty() {
         while let Some(s) = work.pop() {
             for c in 0..changes.len() {
-                if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade) {
+                if skipped[c].is_none()
+                    && (depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade)
+                        || in_the_way(&changes[s], &changes[c], &partitions.rebound))
+                {
                     skipped[c] = Some(Some(cause(s)));
                     work.push(c);
                 }
@@ -422,6 +436,113 @@ fn kept_for_functions(changes: &[Change], deps: &[Deps], skipped: &[bool]) -> Ve
 fn second_primary_key(c: &Change, s: &Change) -> bool {
     matches!((c, s), (Change::AddConstraint { table, constraint: new }, Change::DropConstraint { table: t, constraint: old })
         if table == t && new.kind == ConstraintKind::PrimaryKey && old.kind == ConstraintKind::PrimaryKey)
+}
+
+/// Whether Postgres refuses `c` while what `s` leaves in place is there: a constraint, domain check or index not
+/// dropped, or a column not given its new type (see the module doc). `rebound` are the partitions
+/// attached again with a new bound: they have their parent's checks and columns already.
+fn in_the_way(s: &Change, c: &Change, rebound: &BTreeSet<&QualName>) -> bool {
+    use Change::*;
+    let attaches_under = |t: &QualName| {
+        matches!(c, AttachPartition { table, partition_of, ancestors, .. }
+            if !rebound.contains(table) && (partition_of.parent == *t || ancestors.contains(t)))
+    };
+    match s {
+        DropConstraint { table, constraint } => match constraint.kind {
+            // Built again with the column's new type.
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique => false,
+            ConstraintKind::Check => {
+                attaches_under(table) || converts(c, table, &among(&constraint.columns)) || replaces_type_in(c, &constraint.definition)
+            }
+            // Its columns are those of its keys alone, without what an expression or the predicate uses.
+            ConstraintKind::Exclusion => {
+                let used = |column: &str| constraint.columns.iter().any(|c| c == column) || mentions_column(&constraint.definition, column);
+                converts(c, table, &used) || replaces_type_in(c, &constraint.definition)
+            }
+            ConstraintKind::ForeignKey => {
+                converts(c, table, &among(&constraint.columns))
+                    || constraint
+                        .references
+                        .as_ref()
+                        .is_some_and(|r| converts(c, &r.table, &among(&r.columns)) || unlogs(c, table, &r.table))
+            }
+        },
+        DropDomainConstraint { constraint, .. } => replaces_type_in(c, &constraint.definition),
+        DropIndex { table, index } if !is_plain(index) => {
+            converts(c, table, &among(&index.columns)) || replaces_type_in(c, &index.definition)
+        }
+        AlterColumnType { table, column, partitions, .. } => match c {
+            AttachPartition { table: t, columns, .. } => columns.contains(column) && (t == table || attaches_under(table)),
+            // What is only valid for the new type.
+            SetDefault { table: t, column: c, .. }
+            | SetExpression { table: t, column: c, .. }
+            | SetColumnStorage { table: t, column: c, .. }
+            | SetColumnCompression { table: t, column: c, .. }
+            | AddIdentity { table: t, column: c, .. } => c == column && (t == table || partitions.contains(t)),
+            InsertRows { table: t, columns, .. } => columns.contains(column) && (t == table || partitions.contains(t)),
+            UpdateRow { table: t, key, set } => {
+                key.iter().chain(set).any(|v| v.column == *column) && (t == table || partitions.contains(t))
+            }
+            _ => false,
+        },
+        // A foreign key of a logged table cannot reference a table that stays unlogged.
+        SetTablePersistence { table, unlogged: false } => {
+            matches!(c, AddConstraint { table: t, constraint } if t != table && constraint.references.as_ref().is_some_and(|r| r.table == *table))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `c` gives a column of `table` that is `used` another type, its own or with a table it is a partition of.
+fn converts(c: &Change, table: &QualName, used: &dyn Fn(&str) -> bool) -> bool {
+    match c {
+        Change::AlterColumnType { table: t, column, partitions, .. } => used(column) && (t == table || partitions.contains(table)),
+        Change::RecreateEnum { columns: converted, .. } => converted.iter().any(|u| u.table == *table && used(&u.column)),
+        _ => false,
+    }
+}
+
+/// Whether a name is one of `columns`, for [`converts`].
+fn among(columns: &[String]) -> impl Fn(&str) -> bool {
+    |column| columns.iter().any(|c| c == column)
+}
+
+/// Whether `definition` holds `column` as a name, as the server prints it. Conservative like [`mentions_label`].
+fn mentions_column(definition: &str, column: &str) -> bool {
+    let name = quote_ident(column);
+    let part = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '"';
+    definition
+        .match_indices(name.as_str())
+        .any(|(i, _)| !definition[..i].ends_with(part) && !definition[i + name.len()..].starts_with(part))
+}
+
+/// Whether `c` drops a type, or puts another in its place, that `definition` casts to.
+fn replaces_type_in(c: &Change, definition: &str) -> bool {
+    match c {
+        Change::RecreateEnum { name, .. } => mentions_type(definition, name),
+        Change::DropEnum(t) => mentions_type(definition, &t.name),
+        Change::DropDomain(t) => mentions_type(definition, &t.name),
+        Change::DropCompositeType(t) => mentions_type(definition, &t.name),
+        _ => false,
+    }
+}
+
+/// Whether `c` makes the persistence of `table`, or of the table `referenced` by a foreign key of it, one that
+/// Postgres refuses for the two: a logged table cannot reference an unlogged one.
+fn unlogs(c: &Change, table: &QualName, referenced: &QualName) -> bool {
+    let Change::SetTablePersistence { table: t, unlogged } = c else { return false };
+    table != referenced && t == if *unlogged { referenced } else { table }
+}
+
+/// Whether Postgres builds `index` again for any other type of its columns: a btree index of columns alone, with no
+/// expression, predicate or operator class. Conservative: read from the definition's text.
+fn is_plain(index: &Index) -> bool {
+    let Some((_, rest)) = index.definition.split_once(" USING ") else { return false };
+    let nested = rest.chars().scan(0, |depth, ch| {
+        *depth += i32::from(ch == '(') - i32::from(ch == ')');
+        Some(*depth)
+    });
+    rest.starts_with("btree ") && !rest.contains(" WHERE ") && !rest.contains("_ops") && nested.max().unwrap_or(0) < 2
 }
 
 /// Whether kept change `c` (printed as `statement`) cannot run without skipped change `s`. `remade` is what the
@@ -1032,6 +1153,7 @@ mod tests {
                 using: Some("c::integer".into()),
 
                 collation: None,
+                partitions: vec![],
             },
             Change::SetDefault {
                 table: t.clone(),
@@ -1389,6 +1511,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: None,
+                partitions: vec![],
             },
             Change::DropView(v.clone()),
             Change::CreateView(v),

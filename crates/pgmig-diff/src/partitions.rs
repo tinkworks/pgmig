@@ -167,7 +167,7 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
         inherited_indexes: Vec::new(),
         inherited_constraints: Vec::new(),
     });
-    out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
+    out.changes.push(attach_change(b, name, n));
     if let Some(t) = out.a.tables.get_mut(name) {
         t.partition_of = Some(n.clone());
     }
@@ -194,6 +194,12 @@ fn detach_before_drop(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &
 /// The names of the partitioned tables `table` is a partition of, directly or through others.
 pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> {
     m.partition_ancestors(table).into_iter().map(|t| t.name.clone()).collect()
+}
+
+/// The attach of table `name` as the partition `of` that it is in `b`.
+fn attach_change(b: &Model, name: &QualName, of: &PartitionOf) -> Change {
+    let ancestors = b.partition_ancestors(&of.parent).into_iter().map(|t| t.name.clone()).collect();
+    Change::AttachPartition { table: name.clone(), partition_of: of.clone(), columns: column_names(b, name), ancestors }
 }
 
 /// Whether a foreign key of `table` references one of `tables`.
@@ -552,6 +558,6 @@ fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepar
     }
     attached.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     attached.indexes.sort_by(|x, y| x.name.cmp(&y.name));
-    out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
+    out.changes.push(attach_change(b, name, n));
     out.b.tables.insert(name.clone(), attached);
 }
