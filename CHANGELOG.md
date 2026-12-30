@@ -193,7 +193,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   names either, so a directory still matches its desired state after a rename. For the same reason `drift check`
   and `migrate down` do not take a difference between the names in the database and those of its migrations for
   drift. A new column is not given a name that another constraint of the table, a partition or an `INHERITS` child
-  keeps, or is given by the same plan: it gets the next free one. A saved plan or fingerprint of a schema with such names changes. Library:
+  keeps, or is given by the same plan: it gets the next free one. A name that has to wait for the next diff does not
+  fail `--verify` or `schema apply --plan`; a saved plan lists its column in `unnamed_not_null`. A saved plan or
+  fingerprint of a schema with such names changes. Library:
   `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Table::children`, `Model::names_not_null` and
   `with_reachable_names` are new, and
   `PlanOptions::not_null_names` is gone.

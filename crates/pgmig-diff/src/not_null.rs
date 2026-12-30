@@ -38,8 +38,17 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
                 c.not_null_name = Some(name.clone());
             }
         }
+        let mut written: BTreeSet<String> = columns.iter().filter(|c| c.not_null).filter_map(|c| c.not_null_name.clone()).collect();
         for c in columns.iter_mut().filter(|c| c.not_null && c.not_null_name.is_none()) {
-            c.not_null_name = Some(default_not_null_name(&table.name, &c.name)).filter(|name| taken.is_written(&table, name));
+            let default = default_not_null_name(&table.name, &c.name);
+            // Another column of the table can be to have it: a child's, whose inherited column has its parent's name.
+            c.not_null_name = if written.contains(&default) {
+                let mut names = (1..).map(|n| numbered_not_null_name(&table.name, &c.name, n));
+                names.find(|name| !written.contains(name) && !taken.has(&table, name))
+            } else {
+                Some(default).filter(|name| taken.is_written(&table, name))
+            };
+            written.extend(c.not_null_name.clone());
         }
     }
     for table in b.tables.keys() {
@@ -55,7 +64,8 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
 struct Taken {
     /// Those `a` has, and those of `b` that the plan writes.
     written: BTreeSet<(String, String)>,
-    /// Every name `b` has: also the default ones, which the server gives.
+    /// Every name `b` has: also the default ones, which the server gives. And those `SET NOT NULL` would give to two
+    /// tables, of which one gets it.
     wanted: BTreeSet<(String, String)>,
 }
 
@@ -63,7 +73,16 @@ impl Taken {
     fn new(a: &Model, b: &Model) -> Taken {
         let mut written = constraint_names(a);
         written.extend(written_names(b));
-        Taken { written, wanted: constraint_names(b) }
+        let (mut wanted, mut given) = (constraint_names(b), BTreeSet::new());
+        for t in b.tables.values() {
+            for (_, name) in set_columns(a, b, t) {
+                let name = (t.name.schema.clone(), name);
+                if !given.insert(name.clone()) {
+                    wanted.insert(name);
+                }
+            }
+        }
+        Taken { written, wanted }
     }
 
     /// Whether the server might not give a constraint of `table` this name, which is not the one it has in `b`.
@@ -211,11 +230,14 @@ fn compared(a: &Model, b: &Model, prepared: &Prepared, table: &QualName) -> Opti
     let new = &b.tables[table];
     let old = a.tables.get(table);
     if new.partition_of.is_some() && old.is_none_or(|t| t.partition_of.is_some()) {
-        // A new partition starts with its parent's columns, so its own `NOT NULL` is set on it.
-        return Some((
-            old.map_or_else(|| partitions_own(b, table, true), |_| partitions_own(a, table, false)),
-            partitions_own(b, table, false),
-        ));
+        // A partition is made with its parent's columns, and gets those the parent does: its own `NOT NULL` on a
+        // column that is new to it is set after.
+        let mut names = partitions_own(b, table, true);
+        if old.is_some() {
+            names.retain(|column, _| !has_column(a, table, column));
+            names.extend(partitions_own(a, table, false));
+        }
+        return Some((names, partitions_own(b, table, false)));
     }
     let standing = |t: &Table| -> Names {
         let name = |c: &Column| c.not_null.then(|| c.not_null_name.clone().unwrap_or_else(|| default_not_null_name(&table.name, &c.name)));
@@ -320,24 +342,63 @@ fn is_set(a: &Model, b: &Model, table: &QualName, column: &str) -> bool {
 /// the server may give another one: a new column of the table with it, or a constraint elsewhere in the schema.
 fn moves_on(a: &Model, b: &Model, table: &QualName, column: &str, given: &str) -> bool {
     let Some(new) = b.tables.get(table).filter(|t| t.partition_of.is_none()) else { return false };
-    let elsewhere = || {
-        let is_named = |t: &Table| {
-            // What a partition of `table` has from it is what the rename gives it.
-            let from_table = || b.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
-            let names = || if from_table() { partitions_own(b, &t.name, false) } else { own_or_all(b, t) };
-            t.constraints.iter().any(|c| c.name == given)
-                || (t.name != *table && t.columns.iter().any(|c| c.not_null_name.as_deref() == Some(given)))
-                || (t.name != *table && names().into_values().flatten().any(|name| name == given))
-        };
-        let name = (table.schema.clone(), given.to_owned());
-        constraint_names(a).contains(&name)
-            || domain_names(b).contains(&name)
-            || b.tables.values().any(|t| t.name.schema == table.schema && is_named(t))
+    !new.columns.iter().any(|c| !has_column(a, table, &c.name)) && !is_elsewhere(a, b, table, column, given)
+}
+
+/// Whether something but `column` of `table` has or may get the name `given`, the server's for its constraint, by the
+/// time `SET NOT NULL` runs, so that the server may pick another one. Not for a new column of `table`.
+fn is_elsewhere(a: &Model, b: &Model, table: &QualName, column: &str, given: &str) -> bool {
+    let is_named = |t: &Table| {
+        // What a partition of `table` has from it is what the rename gives it.
+        let from_table = || b.partition_ancestors(&t.name).iter().any(|p| p.name == *table);
+        let names = || if from_table() { partitions_own(b, &t.name, false) } else { own_or_all(b, t) };
+        t.constraints.iter().any(|c| c.name == given)
+            || (t.name != *table && t.columns.iter().any(|c| c.not_null_name.as_deref() == Some(given)))
+            || (t.name != *table && names().into_values().flatten().any(|name| name == given))
     };
-    let is_added = |c: &Column| !has_column(a, table, &c.name);
-    let is_given_too =
-        |c: &Column| c.name != column && default_not_null_name(&table.name, &c.name) == given && is_set(a, b, table, &c.name);
-    !new.columns.iter().any(|c| is_added(c) || is_given_too(c)) && !elsewhere()
+    // Also one that `SET NOT NULL` gives first and a rename takes away.
+    let is_given_too = |t: &Table| set_columns(a, b, t).any(|(c, name)| name == given && (c != column || t.name != *table));
+    let name = (table.schema.clone(), given.to_owned());
+    constraint_names(a).contains(&name)
+        || domain_names(b).contains(&name)
+        || b.tables.values().any(|t| t.name.schema == table.schema && (is_named(t) || is_given_too(t)))
+}
+
+/// The columns of `t`, a table of `b`, that the plan sets `NOT NULL`, with the server's names for the constraints.
+fn set_columns<'a>(a: &'a Model, b: &'a Model, t: &'a Table) -> impl Iterator<Item = (&'a str, String)> {
+    let set = t.columns.iter().filter(|c| c.not_null && is_set(a, b, &t.name, &c.name));
+    set.map(|c| (c.name.as_str(), default_not_null_name(&t.name.name, &c.name)))
+}
+
+/// The columns, by table, that the plan sets `NOT NULL` and whose constraint may have another name than in `b` once it
+/// ran: the server picks the name, and [`table_renames`] leaves the rename to the next diff.
+fn left_to_the_next(a: &Model, b: &Model, prepared: &Prepared, taken: &Taken) -> BTreeMap<QualName, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for table in b.tables.keys() {
+        let Some((old, new)) = compared(a, b, prepared, table) else { continue };
+        // A partition's own that had its parent's: it is set too, unless the partition had one of its own all along,
+        // which keeps its name. `old` does not list it.
+        let is_partition = |m: &Model| m.tables.get(table).is_some_and(|t| t.partition_of.is_some());
+        let had_parents = is_partition(a) && is_partition(b);
+        let is_set = |column: &String| old.get(column).map_or(had_parents, Option::is_none);
+        let set: Vec<(&String, &String)> = new.iter().filter_map(|(c, to)| Some((c, to.as_ref()?))).filter(|(c, _)| is_set(c)).collect();
+        if set.is_empty() {
+            continue;
+        }
+        let renames = table_renames(a, b, table, &old, &new, &|name| taken.has(table, name));
+        let is_left = |column: &str, to: &str| {
+            let given = default_not_null_name(&table.name, column);
+            if !old.contains_key(column) {
+                return true;
+            }
+            if to == given { is_elsewhere(a, b, table, column, &given) } else { !renames.iter().any(|(c, _, _)| c == column) }
+        };
+        let left: BTreeSet<String> = set.into_iter().filter(|(c, to)| is_left(c, to)).map(|(c, _)| c.clone()).collect();
+        if !left.is_empty() {
+            out.insert(table.clone(), left);
+        }
+    }
+    out
 }
 
 fn has_column(m: &Model, table: &QualName, column: &str) -> bool {
@@ -445,20 +506,28 @@ fn break_cycles(renames: &mut Vec<(String, String, String)>) {
 
 /// `b` with the names of `NOT NULL` constraints that a database like `a` has once `diff(a, b)` ran on it:
 /// `a`'s where they are not planned, because one of the two servers does not name them or because
-/// Postgres cannot rename them.
+/// Postgres cannot rename them. A constraint whose name is the server's to pick, and is left to the next diff, is
+/// in [`Table::kept_not_null`], so that its name is not compared.
 pub fn with_reachable_names(a: &Model, b: &Model) -> Model {
     let mut out = b.clone();
     out.names_not_null = a.names_not_null && b.names_not_null;
-    let other = if out.names_not_null { other_names(a, b, &crate::partitions::prepare(a, b), &Taken::new(a, b)) } else { BTreeMap::new() };
+    let (mut other, mut left) = (BTreeMap::new(), BTreeMap::new());
+    if out.names_not_null {
+        let (prepared, taken) = (crate::partitions::prepare(a, b), Taken::new(a, b));
+        other = other_names(a, b, &prepared, &taken);
+        left = left_to_the_next(a, b, &prepared, &taken);
+    }
     for t in out.tables.values_mut() {
         let table = t.name.clone();
         let old = a.tables.get(&table);
         let is_added = |c: &str| old.is_some_and(|t| t.partition_of.is_none() && t.column(c).is_none());
         // No plan changes what a table inherits, but for the columns it adds.
         if let Some(old) = old {
-            t.kept_not_null.retain(|c| is_added(c));
+            // `b` can be what this function returned: what is left to the next diff stays so.
+            t.kept_not_null.retain(|c| is_added(c) || is_set(a, b, &table, c));
             t.kept_not_null.extend(old.kept_not_null.iter().cloned());
         }
+        t.kept_not_null.extend(left.remove(&table).into_iter().flatten());
         for c in t.columns.iter_mut().filter(|c| c.not_null) {
             if !a.names_not_null {
                 c.not_null_name = None;

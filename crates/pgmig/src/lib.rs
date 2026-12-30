@@ -98,7 +98,9 @@ pub use reference_data::{DeclaredData, declared_data, reference_data_changes};
 pub use remote::{is_remote, open_migrations};
 pub use rollout::{DatabaseReport, MigrateRollout, RolloutDatabase, RolloutEvent, RolloutStage, StageReport, StageStatus, migrate_rollout};
 pub use same_views::{SameViews, UncomparedView, same_views};
-pub use saved_plan::{PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, apply_saved, check_saved, schema_plan_saved};
+pub use saved_plan::{
+    PartitionCopy, PartitionCopyKind, SavedApplied, SavedPlan, UnnamedNotNull, apply_saved, check_saved, schema_plan_saved,
+};
 pub use schema_diagram::{DiagramSyntax, schema_diagram};
 pub use schema_fmt::{FormattedFile, SchemaFmt, schema_fmt};
 pub use schema_stats::{IndexSize, ObjectCount, SchemaStats, Sizes, TableSize, schema_stats};
@@ -1662,6 +1664,8 @@ struct Diffed {
     uncompared_views: Vec<UncomparedView>,
     /// Identities the plan replaces with a sequence that does not go on from their position.
     sequence_warnings: Vec<SequenceWarning>,
+    /// The `NOT NULL` constraints whose name the plan leaves to the next one ([`with_reachable_names`]).
+    unnamed_not_null: Vec<UnnamedNotNull>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
@@ -1759,6 +1763,7 @@ fn diff_opened(from: Start, compare_names: bool, to: Opened, shadow: &ShadowSpec
     let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, names)?;
     let renames = hints.into_iter().map(|h| h.rename).collect();
+    let unnamed_not_null = saved_plan::unnamed_not_null(&current, &found.to);
     Ok(Diffed {
         changes,
         skipped,
@@ -1773,6 +1778,7 @@ fn diff_opened(from: Start, compare_names: bool, to: Opened, shadow: &ShadowSpec
         warnings: found.warnings,
         uncompared_views: found.uncompared,
         sequence_warnings,
+        unnamed_not_null,
     })
 }
 

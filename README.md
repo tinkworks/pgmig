@@ -352,8 +352,9 @@ names with a migration directory's, alone or merged with other sources, and
 rename them: on a partitioned table while a partition attached with a name of its own stays, and on tables that
 share a column through `INHERITS` under different names. When another constraint in the schema already has the
 name that `SET NOT NULL` would give, or the same plan makes one that gets it, the server picks another one: the
-name is then a difference of its own, which the next diff plans (and `--verify` reports). A new column whose name for it stays with another constraint of
-the table, of a partition or of a child gets the next free one, written out
+name is then a difference of its own, which the next diff plans. `--verify` and `schema apply --plan` accept a
+name that is left to the next diff. A new column whose name for it stays with another constraint of the table, of a
+partition or of a child gets the next free one, written out
 (`ADD COLUMN name text CONSTRAINT users_name_not_null1 NOT NULL`). A column that replaces a dropped one of a
 partitioned table keeps its own name for it while the dropped one's cannot be renamed out of the way; the next
 diff plans the rename. So does a column whose new name `SET NOT NULL` gives to another column in the same plan, when

@@ -1149,6 +1149,89 @@ fn a_default_name_that_another_table_gets_is_not_renamed() {
     }
 }
 
+/// A plan that leaves a name to the next one is verified, and applied as saved: the difference is not taken for a
+/// mistake. So is the plan for the name.
+#[test]
+fn a_name_left_to_the_next_plan_is_not_a_failure() {
+    let user = |role: &str| format!("CREATE TABLE \"user\" (id int PRIMARY KEY, role_id int{role});\n");
+    let role = "CREATE TABLE user_role (id int PRIMARY KEY);\n";
+    for (name, from, to) in [
+        ("another table has it", format!("{role}{}", user("")), format!("{}{role}", user(" NOT NULL"))),
+        (
+            "two tables are given it",
+            "CREATE TABLE t (x_y int);\nCREATE TABLE t_x (y int);\n".to_owned(),
+            "CREATE TABLE t (x_y int CONSTRAINT n1 NOT NULL);\nCREATE TABLE t_x (y int CONSTRAINT n2 NOT NULL);\n".to_owned(),
+        ),
+        (
+            "a column of the table is to have it",
+            "CREATE TABLE t (a int, b int);\n".to_owned(),
+            "CREATE TABLE t (a int CONSTRAINT n1 NOT NULL, b int CONSTRAINT t_a_not_null NOT NULL, d int);\n".to_owned(),
+        ),
+    ] {
+        println!("{name}");
+        let (db, desired) = (target(&from), File::new(&to));
+        let (copy, _keep) = shadow();
+        let plan = apply_verified(&db, &desired, &copy);
+        assert!(!plan.is_empty());
+        let next = apply_verified(&db, &desired, &copy);
+        if names(&db, "%").0 {
+            assert!(!next.is_empty() && next.iter().all(|s| s.contains("RENAME CONSTRAINT")), "{next:?}");
+        }
+        assert!(diff(&db, &desired, &copy, Options::default()).changes.is_empty());
+
+        let dir = Migrations::new(&[("1_first.sql", &from)]);
+        let written = |name| pgmig::migrate_diff_with(&dir.0, name, &desired.source(), &copy, &renaming(), None, true).expect(name).written;
+        assert!(!written("second").is_empty());
+        written("third");
+        assert!(written("fourth").is_empty());
+        dir.apply(&TestDb::new());
+    }
+}
+
+/// The verification still finds a rename that is missing from a plan.
+#[test]
+fn a_rename_that_is_missing_fails_the_verification() {
+    let db = target("CREATE TABLE t (a int, b int)");
+    if !names(&db, "%").0 {
+        return;
+    }
+    let to = File::new("CREATE TABLE t (a int CONSTRAINT n1 NOT NULL, b int);\n");
+    let (copy, _keep) = shadow();
+    let mut plan = diff(&db, &to, &copy, Options::default()).plan;
+    assert!(plan.statements.pop().is_some_and(|s| s.contains("RENAME CONSTRAINT")));
+    let err = pgmig::schema_verify(&db.conninfo, &to.source(), &plan, &copy, &Options::default()).expect_err("not renamed");
+    assert!(err.to_string().contains("rename_not_null public.t.t_a_not_null"), "{err}");
+}
+
+/// A partition's own name for a column that the plan adds to its parent is in the first plan.
+#[test]
+fn a_partitions_own_name_for_a_new_column_is_planned() {
+    let p = |b: &str| format!("CREATE TABLE p (id int{b}) PARTITION BY RANGE (id);\n");
+    let c = |own: &str| format!("CREATE TABLE c1 PARTITION OF p {own}FOR VALUES FROM (0) TO (10);\n");
+    let db = target(&format!("{}{}", p(""), c("")));
+    let to = File::new(&format!("{}{}", p(", b int"), c("(b CONSTRAINT zz NOT NULL) ")));
+    let (copy, _keep) = shadow();
+    let plan = save_and_apply(&db, &to, &copy);
+    let rename = "ALTER TABLE public.c1 RENAME CONSTRAINT c1_b_not_null TO zz";
+    assert_eq!(plan.iter().any(|s| s == rename), names(&db, "%").0, "{plan:?}");
+}
+
+/// A new child has a constraint with the default name of the one it has from its parent.
+#[test]
+fn a_new_table_is_not_given_one_name_twice() {
+    let db = target("CREATE TABLE q (a int)");
+    let to = File::new(
+        "CREATE TABLE q (a int NOT NULL);\n\
+         CREATE TABLE r (m int CONSTRAINT r_a_not_null NOT NULL) INHERITS (q);\n",
+    );
+    let (copy, _keep) = shadow();
+    apply_verified(&db, &to, &copy);
+    let (named, names) = names(&db, "r");
+    if named {
+        assert_eq!(names, ["r_a_not_null", "r_a_not_null1"]);
+    }
+}
+
 /// `migrate diff` without the renames writes no name either that the same file gives to a partition's check.
 #[test]
 fn a_migration_does_not_give_a_name_twice() {
@@ -1377,10 +1460,10 @@ fn plans_converge(seed: u64, sql: &str, wanted: &str, db: &TestDb) {
     for _ in 0..4 {
         let (shadow, _keep) = shadow();
         let request =
-            SchemaPlanRequest { target: db.conninfo.clone(), desired: to.source(), shadow, options: Options::default(), verify: false };
+            SchemaPlanRequest { target: db.conninfo.clone(), desired: to.source(), shadow, options: Options::default(), verify: true };
         let plan = match api::schema_plan(&request) {
             Ok(plan) => plan,
-            Err(e) if plans.is_empty() && !e.message.contains("cycle") => {
+            Err(e) if plans.is_empty() && !e.message.contains("cycle") && e.code != api::ErrorCode::VerifyFailed => {
                 println!("seed {seed} is not planned: {e:?}");
                 break;
             }
@@ -1390,7 +1473,8 @@ fn plans_converge(seed: u64, sql: &str, wanted: &str, db: &TestDb) {
         if plan.plan.statements.is_empty() {
             break;
         }
-        pgmig::apply(&db.conninfo, &plan.plan).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"));
+        let request = ApplySavedRequest { target: db.conninfo.clone(), plan, policy: Default::default() };
+        api::apply_saved(&request).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{sql}\n{wanted}\n{plans:#?}"));
     }
     assert!(plans.last().is_none_or(Vec::is_empty), "seed {seed}:\n{sql}\n{wanted}\n{plans:#?}");
 }
@@ -1447,27 +1531,6 @@ fn any_names_become_any_others() {
         if TestDb::new().connect().batch(&wanted).is_err() {
             continue;
         }
-        let to = File::new(&wanted);
-        let mut plans = Vec::new();
-        for _ in 0..4 {
-            let (shadow, _keep) = shadow();
-            let from = Source::Database(db.conninfo.clone());
-            let plan = match pgmig::schema_diff(&from, &to.source(), &shadow, &Options::default()) {
-                Ok(plan) => plan,
-                // A partition's column that would lose the `NOT NULL` of its parent, say.
-                Err(e) if plans.is_empty() => {
-                    println!("seed {seed} is not planned: {e}");
-                    break;
-                }
-                Err(e) => panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"),
-            };
-            let done = plan.is_empty();
-            plans.push(plan.to_sql());
-            pgmig::apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{sql}\n{wanted}\n{plans:#?}"));
-            if done {
-                break;
-            }
-        }
-        assert!(plans.last().is_none_or(String::is_empty), "seed {seed}:\n{sql}\n{wanted}\n{plans:#?}");
+        plans_converge(seed, &sql, &wanted, &db);
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use pgmig_diff::CommentTarget;
-use pgmig_model::QualName;
+use pgmig_model::{Model, QualName};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -73,6 +73,27 @@ pub struct SavedPlan {
     /// absent (hence unchecked) in files written before it was recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_copies: Vec<PartitionCopy>,
+    /// The `NOT NULL` constraints whose name `plan` leaves to the next one, as the server picks it: `to` does not
+    /// have their names, and [`apply_saved`] does not compare them. Left out where there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unnamed_not_null: Vec<UnnamedNotNull>,
+}
+
+/// One of [`SavedPlan::unnamed_not_null`]: a column and its table, as the plan leaves them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnnamedNotNull {
+    pub table: QualName,
+    pub column: String,
+}
+
+/// The columns of `to`, which a plan from `from` makes, whose names are not compared there but are in `from`.
+pub(crate) fn unnamed_not_null(from: &Model, to: &Model) -> Vec<UnnamedNotNull> {
+    let is_kept = |table: &QualName, column: &String| from.tables.get(table).is_some_and(|t| t.kept_not_null.contains(column));
+    let of = |t: &pgmig_model::Table| {
+        let columns = t.kept_not_null.iter().filter(|c| !is_kept(&t.name, c));
+        columns.map(|c| UnnamedNotNull { table: t.name.clone(), column: c.clone() }).collect::<Vec<_>>()
+    };
+    to.tables.values().flat_map(of).collect()
 }
 
 /// One of [`SavedPlan::partition_copies`]: a copy the plan renames, drops, alters or comments on
@@ -186,6 +207,7 @@ pub fn schema_plan_saved(target: &str, desired: &Source, shadow: &ShadowSpec, op
         sql: d.plan.to_sql(),
         plan: d.plan,
         partition_copies: partition_copies(&d.changes),
+        unnamed_not_null: d.unnamed_not_null,
     })
 }
 
@@ -260,18 +282,13 @@ fn partition_copies(changes: &[Change]) -> Vec<PartitionCopy> {
 }
 
 /// The model of the objects `opts` manages in the database at `target`.
-fn target_managed(target: &str, opts: &Options) -> Result<pgmig_model::Model> {
+fn target_managed(target: &str, opts: &Options) -> Result<Model> {
     Ok(opts.managed(&crate::load_model(&Source::Database(target.to_owned()), &ShadowSpec::default())?))
 }
 
 /// `s` as a SQL string literal.
 fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
-}
-
-/// The fingerprint of the objects `opts` manages in the database at `target`.
-fn target_fingerprint(target: &str, opts: &Options) -> Result<String> {
-    Ok(pgmig_model::fingerprint(&target_managed(target, opts)?))
 }
 
 /// Refuse `saved` unless it is consistent ([`Error::SavedPlan`]) and the managed schema of `target`
@@ -349,14 +366,20 @@ pub struct SavedApplied {
 
 /// `schema apply --plan`: [`check_saved`], then run the plan ([`crate::apply`]: its units, commit
 /// points and statements outside a transaction), then fingerprint the target again. When that is not
-/// the plan's `to` (and the policy skipped nothing) the changes stay applied and the result is
+/// the plan's `to`, but for the names in [`SavedPlan::unnamed_not_null`] (and the policy skipped nothing), the changes stay applied and the result is
 /// [`Error::PlanDiverged`], so that a caller notices.
 pub fn apply_saved(target: &str, saved: &SavedPlan) -> Result<SavedApplied> {
     check_saved(target, saved)?;
     let report = crate::apply(target, &saved.plan)?;
-    let fingerprint = target_fingerprint(target, &saved.options)?;
+    let mut made = target_managed(target, &saved.options)?;
+    let fingerprint = pgmig_model::fingerprint(&made);
     let compared = saved.skipped.is_empty();
-    if compared && fingerprint != saved.to {
+    for UnnamedNotNull { table, column } in &saved.unnamed_not_null {
+        if let Some(t) = made.tables.get_mut(table) {
+            t.kept_not_null.insert(column.clone());
+        }
+    }
+    if compared && pgmig_model::fingerprint(&made) != saved.to {
         return Err(Error::PlanDiverged { expected: saved.to.clone(), actual: fingerprint, statements: report.statements });
     }
     Ok(SavedApplied { report, fingerprint, compared })
@@ -383,6 +406,7 @@ mod tests {
             sql: plan.to_sql(),
             plan,
             partition_copies: Vec::new(),
+            unnamed_not_null: Vec::new(),
         }
     }
 
