@@ -78,6 +78,11 @@ pub enum Object {
     /// so a detach that leaves the partition standing alone runs before them, and an attach (or the
     /// detach of a partition attached again with a new bound) after them.
     Inherited(QualName),
+    /// A table above the parent of a re-bound partition, with its columns, constraints and indexes as the plan
+    /// leaves them: settled by each step that changes those, and waited for by the detach, so the changes reach
+    /// the partition while it is attached. The changes are not ordered among themselves, unlike those that alter
+    /// [`Object::Inherited`]. Only in [`Deps::settles`] and [`Deps::after`].
+    ChangedAbove(QualName),
     /// A partition standing alone once detached: its detach creates it, and the steps dropping,
     /// renaming or altering what the table has from its parent (its copies of the parent's indexes
     /// and keys, the parent's checks and foreign keys), which Postgres refuses on a partition,

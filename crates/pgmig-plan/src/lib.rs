@@ -206,7 +206,8 @@
 //! parent exist, the parent's changes are made, and the table's columns and checks are those of
 //! its parent. A re-bound partition (detached and attached again with a new bound) is detached
 //! after its parent's changes, which reach it while it is attached, and attached after
-//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]). Partitions that are detached or
+//! ([`graph::Object::Inherited`], [`graph::Object::Partition`]); so do the changes to the tables above its
+//! parent ([`graph::Object::ChangedAbove`]). Partitions that are detached or
 //! dropped leave before others are created or attached under the same parent, which may take their
 //! bounds ([`graph::Object::Bound`]), unless the plan has no such order. The rows declared on any table above
 //! such a new partition wait for it, and so do the SQL routines whose string body names it, or names
@@ -837,6 +838,8 @@ impl<'a> Defaulted<'a> {
 pub(crate) struct Partitions<'a> {
     /// Partitioned tables a partition is detached from or attached to.
     parents: BTreeSet<&'a QualName>,
+    /// The tables above the parent of each re-bound partition (see [`graph::Object::ChangedAbove`]).
+    above_rebound: BTreeSet<&'a QualName>,
     /// Partitioned tables a plan attaches a partition to or drops a partition of: a new index on
     /// one keeps the plain `CREATE INDEX ... ON <parent>` so the partition's table change and the
     /// index agree, and no partition is left without its copy when the parent index is attached.
@@ -909,10 +912,14 @@ impl<'a> Partitions<'a> {
         let after_rows = rows_before_leaving(changes, &rebound, &referenced);
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
         let changed_columns = changes.iter().filter_map(changed_column).collect();
-        // The changes to every table above a re-bound partition reach it while it is attached.
-        parents.extend(rebound.iter().filter_map(|t| parent_of.get(t)).filter_map(|p| above.get(p)).copied().flatten());
+        let above_rebound = rebound
+            .iter()
+            .filter_map(|t| parent_of.get(t))
+            .flat_map(|p| above.get(p).copied().into_iter().flatten().filter(move |t| t != p))
+            .collect();
         Partitions {
             parents,
+            above_rebound,
             attached_or_dropped,
             rebound,
             detached_to_drop,
@@ -2082,6 +2089,11 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
     {
         d.alters.push(Object::Inherited(t.clone()));
     }
+    if let Some(t) = inherited_by_partitions(change)
+        && partitions.above_rebound.contains(t)
+    {
+        d.settles.push(Object::ChangedAbove(t.clone()));
+    }
     if let Some(t) = partitions.copy_of(change) {
         d.requires.push(Object::Detached(t.clone()));
     }
@@ -2197,10 +2209,11 @@ fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
     match change {
         Change::DetachPartition { table, parent, ancestors, .. } if partitions.detached_late(table) => Some(Deps {
             drops: vec![Object::Partition(table.clone())],
-            alters: std::iter::once(parent).chain(ancestors.iter().filter(|t| *t != parent)).cloned().map(Object::Inherited).collect(),
+            alters: vec![Object::Inherited(parent.clone())],
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             // Before the table is dropped, when it is.
             releases: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
+            after: ancestors.iter().filter(|t| *t != parent).cloned().map(Object::ChangedAbove).collect(),
             ..Deps::default()
         }),
         Change::DetachPartition { table, parent, columns, .. } => Some(Deps {
