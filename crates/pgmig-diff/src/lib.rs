@@ -827,12 +827,16 @@ pub enum Change {
     },
     /// `CREATE INDEX` as the server printed it ([`Index::definition`]). For an index on a
     /// partitioned table, `partitions` lists its partitions' copies of it, shallowest first (see
-    /// [`PartitionIndex`]); empty otherwise, and absent from older JSON.
+    /// [`PartitionIndex`]); empty otherwise, and absent from older JSON. `ancestors` are the
+    /// partitioned tables above a partition, whose column changes reach it: the index is created
+    /// after them. Absent from older JSON, and left out of it when empty.
     CreateIndex {
         table: QualName,
         index: Index,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partitions: Vec<PartitionIndex>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `DROP INDEX`; `index` is the index as it was.
     DropIndex {
@@ -1513,8 +1517,9 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
     let prepared = partitions::prepare(a, b);
     let mut changes = diff_models(&prepared.a, &prepared.b);
     for change in &mut changes {
-        if let Change::CreateIndex { table, index, partitions } = change {
+        if let Change::CreateIndex { table, index, partitions, ancestors } = change {
             *partitions = partition_indexes(b, table, index);
+            *ancestors = b.partition_ancestors(table).iter().map(|t| t.name.clone()).collect();
         }
     }
     changes.extend(prepared.changes);
@@ -1753,7 +1758,12 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                     column_attributes(name, &col.name, col, &mut changes);
                 }
                 for i in &table.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: i.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: i.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, i), None, i.comment.as_ref(), &mut changes);
                 }
                 if !table.replica_identity.is_default() {
@@ -1923,7 +1933,12 @@ fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>,
             None => {
                 changes.push(Change::CreateMaterializedView(view.clone()));
                 for index in &view.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: index.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
@@ -1935,7 +1950,12 @@ fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>,
                 changes.push(Change::DropMaterializedView(old.clone()));
                 changes.push(Change::CreateMaterializedView(view.clone()));
                 for index in &view.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: index.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
@@ -1959,11 +1979,21 @@ fn matview_in_place(old: &MaterializedView, view: &MaterializedView, changes: &m
             }
             Some(o) => {
                 changes.push(Change::DropIndex { table: name.clone(), index: o.clone() });
-                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex {
+                    table: name.clone(),
+                    index: index.clone(),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new(),
+                });
                 set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
             }
             None => {
-                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex {
+                    table: name.clone(),
+                    index: index.clone(),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new(),
+                });
                 set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
             }
         }
@@ -2887,11 +2917,11 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             Some(o) if o.definition == i.definition => set_comment(index_target(table, i), o.comment.as_ref(), i.comment.as_ref(), changes),
             Some(o) => {
                 changes.push(Change::DropIndex { table: table.clone(), index: o.clone() });
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new(), ancestors: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
             None => {
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new(), ancestors: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
         }
@@ -4144,11 +4174,16 @@ mod tests {
             vec![
                 set(target("same"), Some("new")),
                 Change::DropIndex { table: t("t"), index: commented(idx("changed", "(n)"), "kept") },
-                Change::CreateIndex { table: t("t"), index: commented(idx("changed", "(n DESC)"), "kept"), partitions: Vec::new() },
+                Change::CreateIndex {
+                    table: t("t"),
+                    index: commented(idx("changed", "(n DESC)"), "kept"),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
+                },
                 set(target("changed"), Some("kept")),
-                Change::CreateIndex { table: t("t"), index: idx("added", "(n)"), partitions: Vec::new() },
+                Change::CreateIndex { table: t("t"), index: idx("added", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
                 // A rename is a drop and a create: the catalog cannot tell them apart.
-                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)"), partitions: Vec::new() },
+                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
                 Change::DropIndex { table: t("t"), index: idx("gone", "(n)") },
                 Change::DropIndex { table: t("t"), index: idx("old_name", "(n)") },
             ]
@@ -4170,7 +4205,8 @@ mod tests {
                 Change::CreateIndex {
                     table: t("t"),
                     index: Index { comment: Some("c".into()), ..idx("i", "(n)") },
-                    partitions: Vec::new()
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
                 },
                 set(CommentTarget::Index { table: t("t"), name: "i".into() }, Some("c")),
             ]
@@ -4199,7 +4235,12 @@ mod tests {
             diff(&with("(id)"), &with("(id) NULLS NOT DISTINCT")),
             vec![
                 Change::DropIndex { table: t("p"), index: unique_index("(id)") },
-                Change::CreateIndex { table: t("p"), index: unique_index("(id) NULLS NOT DISTINCT"), partitions: Vec::new() },
+                Change::CreateIndex {
+                    table: t("p"),
+                    index: unique_index("(id) NULLS NOT DISTINCT"),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
+                },
                 Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
@@ -4333,7 +4374,7 @@ mod tests {
             Change::DropConstraint { table: t.clone(), constraint: constraint.clone(), ancestors: vec![] },
             Change::RenameConstraint { table: t.clone(), from: "old".into(), to: constraint.clone() },
             Change::AlterConstraint { table: t.clone(), to: constraint },
-            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new() },
+            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
             Change::DropIndex { table: t.clone(), index: idx("t_n_idx", "(n)") },
             Change::SetComment { target: CommentTarget::Schema("app".into()), comment: Some("x".into()) },
             Change::SetComment { target: CommentTarget::Table(t.clone()), comment: None },
@@ -5788,7 +5829,12 @@ mod tests {
         b.materialized_views.insert(old.name.clone(), with_index.clone());
         assert_eq!(
             diff(&a, &b),
-            vec![Change::CreateIndex { table: old.name.clone(), index: with_index.indexes[0].clone(), partitions: vec![] }]
+            vec![Change::CreateIndex {
+                table: old.name.clone(),
+                index: with_index.indexes[0].clone(),
+                partitions: vec![],
+                ancestors: vec![]
+            }]
         );
         let mut redefined = with_index.clone();
         redefined.indexes[0].definition = "CREATE UNIQUE INDEX mv_id_idx ON public.mv USING btree (id)".into();
@@ -5799,7 +5845,7 @@ mod tests {
             diff(&a, &b),
             vec![
                 Change::DropIndex { table: old.name.clone(), index: with_index.indexes[0].clone() },
-                Change::CreateIndex { table: old.name.clone(), index: redefined.indexes[0].clone(), partitions: vec![] },
+                Change::CreateIndex { table: old.name.clone(), index: redefined.indexes[0].clone(), partitions: vec![], ancestors: vec![] },
             ]
         );
         // A body or storage-option change drops the indexes, drops the view, creates both again.
