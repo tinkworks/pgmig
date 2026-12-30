@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgmig::api::{self, ApiError};
 use pgmig::config::{Config, Settings, Vars};
 use pgmig::{
-    ChangeKind, ColumnOrderWarning, DriftWebhook, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, ShadowSpec, Skipped,
-    Source, StageStatus, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
+    ChangeKind, ColumnOrderWarning, DriftWebhook, Filter, Options, RolloutDatabase, RolloutEvent, RolloutStage, SequenceWarning,
+    ShadowSpec, Skipped, Source, StageStatus, StatementPolicy, Suggestion, UncomparedView, UnusedHint,
 };
 use serde::Serialize;
 
@@ -1049,8 +1049,13 @@ struct PolicyArg {
     #[arg(long)]
     no_cascade: bool,
     /// Add CHECK and FOREIGN KEY constraints to tables that already exist as NOT VALID, then
-    /// VALIDATE CONSTRAINT, so the validation scan does not block writes to the table. Both
-    /// statements run in a transaction with the rest of the plan. Constraints that are NOT VALID
+    /// VALIDATE CONSTRAINT, so the validation scan does not block writes to the table. The ADD
+    /// is committed before the VALIDATE, which runs on its own outside a transaction (`migrate diff`
+    /// writes it as a file of its own): when it fails, the constraint stays, NOT VALID, and the next
+    /// plan drops it and adds it again. Plain when the plan has it between the drop and the add of
+    /// something writes rely on (a constraint, unique index, default, identity). Not every combination is
+    /// recognized: some writes can be refused during the scan and after a failed VALIDATE, above all because
+    /// of what a function's body reads or calls (see the README). Constraints that are NOT VALID
     /// in the desired state, primary keys, uniques and exclusions, constraints on partitioned
     /// tables, and constraints on tables the plan creates or drops keep the plain statement.
     #[arg(long, overrides_with = "no_not_valid_constraints")]
@@ -1061,7 +1066,12 @@ struct PolicyArg {
     /// Set NOT NULL on a column of an existing table via a validated temporary CHECK constraint
     /// (add it NOT VALID, validate it — the scan that asserts no NULLs, without the exclusive
     /// lock — then SET NOT NULL, then drop the check), so large tables are not scanned under an
-    /// exclusive lock. The whole sequence runs in a transaction. Tables the plan creates or
+    /// exclusive lock. The check is committed before it is validated, which runs on its own outside a
+    /// transaction (`migrate diff` writes it as a file of its own): when it fails, the check stays, NOT
+    /// VALID, and the next plan drops it. Plain when the plan has it between the drop and the add of
+    /// something writes rely on (a constraint, unique index, default, identity). Not every combination is
+    /// recognized: some writes can be refused during the scan and after a failed VALIDATE, above all because
+    /// of what a function's body reads or calls (see the README). Tables the plan creates or
     /// drops, and a partition's own column, keep the plain SET NOT NULL.
     #[arg(long, overrides_with = "no_set_not_null_via_check")]
     set_not_null_via_check: bool,
@@ -1155,11 +1165,14 @@ fn print_hints(suggestions: &[Suggestion], unused: &[UnusedHint]) {
     }
 }
 
-/// On stderr: views that could not be compared, and column orders that differ (Postgres cannot reorder
-/// columns, so no change is planned).
-fn print_warnings(warnings: &[ColumnOrderWarning], uncompared: &[UncomparedView]) {
+/// On stderr: views that could not be compared, identities whose position the plan does not keep, and column
+/// orders that differ (Postgres cannot reorder columns, so no change is planned).
+fn print_warnings(warnings: &[ColumnOrderWarning], uncompared: &[UncomparedView], sequences: &[SequenceWarning]) {
     for v in uncompared {
         eprintln!("warning: {v}");
+    }
+    for s in sequences {
+        eprintln!("warning: {s}");
     }
     for w in warnings {
         eprintln!("warning: {w}");
@@ -1624,7 +1637,7 @@ fn run(cli: Cli, loaded: &Loaded, format: Format) -> anyhow::Result<ExitCode> {
                     std::io::stdout().flush()?;
                     print_skipped(&res.skipped);
                     print_hints(&res.hints, &res.unused_hints);
-                    print_warnings(&res.warnings, &res.uncompared_views);
+                    print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
                 }
                 Format::Json => print_json(&res)?,
             }
@@ -1976,7 +1989,7 @@ fn migrate_diff(req: &api::MigrateDiffRequest, format: Format) -> anyhow::Result
     }
     print_skipped(&res.skipped);
     print_hints(&res.hints, &res.unused_hints);
-    print_warnings(&res.warnings, &res.uncompared_views);
+    print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
     if req.verify && res.file.is_some() {
         eprintln!("verified: in the shadow database the migration makes the desired state");
     }
@@ -2263,7 +2276,7 @@ fn print_drift(res: &pgmig::DriftCheck, target: &Target) -> anyhow::Result<()> {
     print!("{}", res.sql);
     std::io::stdout().flush()?;
     print_skipped(&res.skipped);
-    print_warnings(&[], &res.uncompared_views);
+    print_warnings(&[], &res.uncompared_views, &[]);
     for u in &res.unsupported {
         eprintln!("cannot plan: {u}");
     }
@@ -2449,7 +2462,7 @@ fn schema_plan(req: &api::SchemaPlanRequest, target: &Target, out: Option<&Path>
     if format == Format::Text {
         print_skipped(&saved.skipped);
         print_hints(&saved.hints, &saved.unused_hints);
-        print_warnings(&saved.warnings, &saved.uncompared_views);
+        print_warnings(&saved.warnings, &saved.uncompared_views, &saved.sequence_warnings);
         if req.verify {
             eprintln!("verified: in the shadow database the plan makes the desired state");
         }
@@ -2568,7 +2581,7 @@ fn schema_apply(req: api::PlanApplyRequest, target: &Target, flags: ApplyFlags, 
     if !json {
         print_skipped(&res.skipped);
         print_hints(&res.hints, &res.unused_hints);
-        print_warnings(&res.warnings, &res.uncompared_views);
+        print_warnings(&res.warnings, &res.uncompared_views, &res.sequence_warnings);
     }
     if res.plan.is_empty() {
         if json {

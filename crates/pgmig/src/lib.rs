@@ -75,8 +75,8 @@ pub use pgmig_conn::postgres;
 #[cfg(feature = "tls")]
 pub use pgmig_conn::rustls;
 pub use pgmig_diff::{
-    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, Suggestion, UnknownKind, column_order_warnings, diff,
-    resolve, suggest,
+    Change, ChangeKind, ColumnOrderWarning, DataMode, DataSync, Rename, Resolution, SequenceWarning, Suggestion, UnknownKind,
+    column_order_warnings, diff, resolve, sequence_warnings, suggest,
 };
 pub use pgmig_inspect::inspect;
 /// The lint engine: the types of [`api::migrate_lint_files`], its rules and reporters.
@@ -200,7 +200,7 @@ pub enum Error {
     #[error("{path}: cannot resume after the statements an earlier run applied: {reason}")]
     Resume { path: PathBuf, reason: String },
     /// A migration statement failed; `pos` is where the server located the error.
-    #[error("{path}:{pos}: {source}\n{}{}", migrate_apply::outcome_message(*.outcome, *.applied_files), leftover_index_hint(.statement, .source))]
+    #[error("{path}:{pos}: {source}\n{}{}", migrate_apply::outcome_message(*.outcome, *.applied_files), migration_leftover_hint(.statement, .source, *.outcome))]
     MigrationFailed {
         path: PathBuf,
         pos: pgmig_sql::Pos,
@@ -435,8 +435,25 @@ fn apply_message(
             format!("{} committed and stay{} applied", parts.join(" and "), if *n == 0 && *m == 1 { "s" } else { "" })
         }
     };
-    let leftover = if *outside { leftover_index_hint(statement, source) } else { String::new() };
+    let leftover = match *outside {
+        true if pgmig_plan::validates_constraint(statement) => failed_validate_hint("plan again"),
+        true => leftover_index_hint(statement, source),
+        false => String::new(),
+    };
     format!("{what}: {statement}\n{source}\n{batch}; {committed}{leftover}")
+}
+
+/// What a `VALIDATE CONSTRAINT` that failed outside a transaction leaves, and what to do: `then`.
+fn failed_validate_hint(then: &str) -> String {
+    format!("\nthe constraint stays, NOT VALID, and new rows must satisfy it: mend the rows that do not, then {then}")
+}
+
+/// What a failed statement of a migration file leaves behind, when it ran outside a transaction.
+fn migration_leftover_hint(statement: &str, source: &pgmig_conn::Error, outcome: MigrationOutcome) -> String {
+    if outcome == MigrationOutcome::Partial && pgmig_plan::validates_constraint(statement) {
+        return failed_validate_hint("run apply again");
+    }
+    leftover_index_hint(statement, source)
 }
 
 /// For a `CREATE INDEX CONCURRENTLY` that failed while it ran (not one the server refused in a
@@ -630,7 +647,7 @@ pub struct Options {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cascade: bool,
     /// Add `CHECK` and `FOREIGN KEY` constraints to existing tables as `NOT VALID`, then
-    /// `VALIDATE CONSTRAINT` (see [`PlanOptions::not_valid_constraints`]). Applies where `skip`
+    /// `VALIDATE CONSTRAINT` once that is committed (see [`PlanOptions::not_valid_constraints`]). Applies where `skip`
     /// does, and is left out of the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub not_valid_constraints: bool,
@@ -1123,6 +1140,8 @@ pub struct MigrateDiff {
     pub warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared ([`same_views`]).
     pub uncompared_views: Vec<UncomparedView>,
+    /// Identities replaced by a sequence that does not go on from their position ([`SequenceWarning`]).
+    pub sequence_warnings: Vec<SequenceWarning>,
     /// The plan from the replayed directory to the desired state.
     pub plan: Plan,
     /// The file's contents: [`Plan::to_sql`], or what the editor saved. For several files, the plan
@@ -1142,7 +1161,8 @@ pub const EDITED_MIGRATION: &str = "edited migration";
 /// file rehashed. With no changes nothing is written.
 ///
 /// A plan with statements that cannot run in a transaction ([`Plan::non_transactional`], from
-/// [`Options::concurrent_indexes`]) is written as one file per unit ([`Plan::units`]) with
+/// [`Options::concurrent_indexes`], or a `VALIDATE CONSTRAINT` from
+/// [`Options::not_valid_constraints`] and [`Options::set_not_null_via_check`]) is written as one file per unit ([`Plan::units`]) with
 /// consecutive versions, named `<name>.sql`, `<name>_2.sql`, ...: a transactional unit as it is,
 /// a non-transactional statement after `-- pgmig:txmode none`. All are written under one lock and
 /// hashed together. Such a plan cannot be edited ([`migrate_diff_edited`] refuses it): the
@@ -1230,10 +1250,12 @@ fn migrate_diff_at(
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, &names)?;
     if editor.is_some() && !plan.non_transactional.is_empty() {
         return Err(Error::Options(
-            "--edit cannot be combined with concurrent_indexes when the plan has statements outside a transaction: \
+            "--edit cannot be combined with concurrent_indexes, not_valid_constraints or set_not_null_via_check \
+             when the plan has statements outside a transaction: \
              they are written as files of their own, and an edited script cannot be split again; \
              edit the migration files afterwards, or run without --edit"
                 .into(),
@@ -1251,9 +1273,9 @@ fn migrate_diff_at(
     if verify && statements > 0 {
         let sh = verify_shadow.expect("forked when verify is set");
         if edited {
-            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &b, &renames, shadow, opts)?;
+            verify::verify_migration_sql_on_loaded(sh, &sql, EDITED_MIGRATION, &full, &renames, shadow, opts)?;
         } else {
-            verify::verify_plan_on_loaded(sh, &plan, &b, &renames, shadow, opts)?;
+            verify::verify_plan_on_loaded(sh, &plan, &full, &renames, shadow, opts)?;
         }
     }
     let written =
@@ -1266,6 +1288,7 @@ fn migrate_diff_at(
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
         plan,
         sql,
         edited,
@@ -1285,7 +1308,9 @@ fn migration_files(plan: &Plan, description: &str, sql: &str) -> Vec<(String, St
             let name = if i == 0 { description.to_owned() } else { format!("{description}_{}", i + 1) };
             let mut text = plan.unit_sql(unit);
             if !unit.transactional {
-                text = format!("{NO_TRANSACTION_FILE_HEADER}{text}");
+                let validates = pgmig_plan::validates_constraint(&plan.statements[unit.statements.start]);
+                let header = if validates { VALIDATE_FILE_HEADER } else { NO_TRANSACTION_FILE_HEADER };
+                text = format!("{header}{text}");
             }
             (name, text)
         })
@@ -1295,6 +1320,10 @@ fn migration_files(plan: &Plan, description: &str, sql: &str) -> Vec<(String, St
 /// Starts a migration file that holds one statement Postgres refuses inside a transaction.
 const NO_TRANSACTION_FILE_HEADER: &str =
     "-- pgmig:txmode none\n-- Runs outside a transaction: Postgres refuses this statement inside one.\n";
+
+/// Starts a migration file that holds one `VALIDATE CONSTRAINT`.
+const VALIDATE_FILE_HEADER: &str =
+    "-- pgmig:txmode none\n-- Runs outside a transaction: the scan must not hold the lock that added the constraint.\n";
 
 /// `migrate new`: write an empty migration `<version>_<name>.sql` to the directory at `dir` (created
 /// when missing) and rehash the sum file. The directory is checked against its sum file first.
@@ -1584,8 +1613,8 @@ struct Diffed {
     /// What `--verify` copies ([`Current::Model`]): `from`'s managed objects and what they need
     /// ([`clean::with_needs`]).
     current: Model,
-    /// `to`'s model, as the options manage it: what `--verify` checks the result against.
-    to: Model,
+    /// `to`'s model, unmanaged objects included: what `--verify` checks the result against.
+    to_full: Model,
     /// The fingerprint of `from`'s managed objects, as inspected for this diff.
     from_fingerprint: String,
     /// The fingerprint of `to`, with the views `from` already has as `from`'s server prints them
@@ -1601,6 +1630,8 @@ struct Diffed {
     warnings: Vec<ColumnOrderWarning>,
     /// Views planned as changed because they could not be compared.
     uncompared_views: Vec<UncomparedView>,
+    /// Identities the plan replaces with a sequence that does not go on from their position.
+    sequence_warnings: Vec<SequenceWarning>,
 }
 
 /// The changes that turn `from` into `to` for the objects `opts` manages, under its policy, and
@@ -1691,6 +1722,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
     found.changes.append(&mut rows.changes);
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     rows.check_held(&changes)?;
+    let sequence_warnings = sequence_warnings(&changes);
     let plan = plan_with(&changes, names)?;
     let renames = hints.into_iter().map(|h| h.rename).collect();
     Ok(Diffed {
@@ -1698,7 +1730,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
         skipped,
         plan,
         current,
-        to: b,
+        to_full: full,
         from_fingerprint,
         to_fingerprint: pgmig_model::fingerprint(&found.to),
         renames,
@@ -1706,6 +1738,7 @@ fn diff_opened(from: Start, to: Opened, shadow: &ShadowSpec, opts: &Options, nam
         unused_hints: found.unused,
         warnings: found.warnings,
         uncompared_views: found.uncompared,
+        sequence_warnings,
     })
 }
 
@@ -1810,7 +1843,7 @@ pub fn schema_verify(target: &str, desired: &Source, plan: &Plan, shadow: &Shado
     let current = clean::with_needs(&full, &opts.managed(&full));
     let Opened { model: to, hints, .. } = Desired::read(desired)?.open(shadow)?;
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
-    verify_plan_with(Current::Model(&current), plan, &opts.managed(&to), &renames, shadow, opts)
+    verify_plan_with(Current::Model(&current), plan, &to, &renames, shadow, opts)
 }
 
 /// Refuses ([`Error::PolicyDenied`]) when a rule of `policy` denies `statements` now, by the clock of
@@ -1926,6 +1959,9 @@ mod tests {
         assert!(both(0, 2).contains("2 earlier statements outside a transaction committed and stay applied"), "{}", both(0, 2));
         assert!(msg.contains("INVALID index") && msg.contains("DROP INDEX CONCURRENTLY public.t_x_idx"), "{msg}");
         assert!(!apply_message(&Some(1), build, &server, &1, &0, &false).contains("INVALID"));
+        let validate = "ALTER TABLE public.t VALIDATE CONSTRAINT t_x_check";
+        assert!(apply_message(&Some(1), validate, &server, &1, &0, &true).contains("the constraint stays, NOT VALID"));
+        assert!(!apply_message(&Some(1), validate, &server, &1, &0, &false).contains("NOT VALID"));
     }
 
     #[test]

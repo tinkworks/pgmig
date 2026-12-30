@@ -70,7 +70,7 @@ use crate::down_statements::{Effect, classify, classify_plan};
 use crate::migrate_status::{IssueKind, status_with_conn};
 use crate::{
     ApplyReport, Conn, Error, MigrationDir, Options, Plan, PlanOptions, Result, ShadowSpec, apply_conn, diff_with_casts, inspect,
-    same_views,
+    same_views, sequence_warnings,
 };
 
 /// How far back a down goes.
@@ -408,6 +408,7 @@ fn locked(
     uncompared.sort_by(|x, y| x.view.cmp(&y.view));
     uncompared.dedup();
     out.warnings.extend(uncompared.iter().map(ToString::to_string));
+    out.warnings.extend(sequence_warnings(&changes).iter().map(ToString::to_string));
     if !drift.is_empty() {
         let kinds: BTreeSet<_> = drift.iter().map(|c| c.kind().as_str()).collect();
         let message = format!(
