@@ -1204,7 +1204,7 @@ pub enum CastFrom {
 /// Fills in `using` on the [`Change::AlterColumnType`]s of `diff(a, b)` whose old type has no
 /// assignment cast to the new one. `cast(from, to)` answers that, `to` being a type name `b` prints;
 /// the caller asks a server, and answers [`Cast::Explicit`] when it cannot tell, since `USING` is
-/// valid for any change an explicit cast can make.
+/// valid for any change an explicit cast can make; or [`Cast::Assignment`] when that cast could cut values.
 ///
 /// Such a change converts with `USING column::type`, or `USING column::text::type` where there is
 /// no cast but the text of a value means the same in both types ([`through_text`]). The column's

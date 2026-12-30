@@ -1755,12 +1755,12 @@ pub fn diff_with_casts(a: &Model, b: &Model, conn: &mut Conn) -> Vec<Change> {
 ///
 /// Only the server saying that there is no cast (42846) answers [`Cast::None`], except pgmem about a type
 /// of an extension ([`pgmem_lacks_casts`]): that answers [`Cast::Explicit`]. An old type `conn`
-/// does not have, in a schema it has (42704), answers [`Cast::Explicit`]: a cast may exist where the
-/// plan runs. When the probe cannot start for any other reason (no `TEMP` privilege, a read-only
-/// transaction, or 3F000: the old type's schema is not there either, as when a filter leaves it out),
-/// the answer is [`Cast::Assignment`]: the plan then has no `USING`, and an impossible change fails
-/// loudly when applied instead of an explicit cast silently truncating values (`varchar(40)` to
-/// `varchar(10)`).
+/// does not have, in a schema it has (42704), answers [`Cast::Explicit`] too, since a cast may exist where
+/// the plan runs, unless that cast could cut values ([`explicit_cast_cuts`]). Then, and when the probe
+/// cannot start for any other reason (no `TEMP` privilege, a read-only transaction, or 3F000: the old
+/// type's schema is not there either, as when a filter leaves it out), the answer is
+/// [`Cast::Assignment`]: the plan then has no `USING`, and an impossible change fails loudly when applied
+/// instead of an explicit cast silently truncating values (`varchar(40)` to `varchar(10)`).
 pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
     let suffix = |array: bool| if array { "[]" } else { "" };
     let (stand_in, from) = match from {
@@ -1778,12 +1778,30 @@ pub fn cast_between(conn: &mut Conn, from: &CastFrom, to: &str) -> Cast {
             Err(e) if e.code.as_deref() == Some("42846") && !pgmem_lacks_casts(conn, to) => Cast::None,
             _ => Cast::Explicit,
         },
-        Err(e) if matches!(e.code.as_deref(), Some("42704")) => Cast::Explicit,
+        Err(e) if e.code.as_deref() == Some("42704") && !explicit_cast_cuts(conn, to) => Cast::Explicit,
         Err(_) => Cast::Assignment,
     };
     // Also ends the transaction a failed statement left open.
     let _ = conn.batch("ROLLBACK");
     cast
+}
+
+/// Whether an explicit cast to type `to` cuts a value that is too long, where an assignment refuses it: `to` is a
+/// character or bit string type with a length, or an array or domain of one. Also when `conn` does not say.
+/// Asked in place of [`cast_between`]'s transaction, which has failed; the caller rolls this one back.
+fn explicit_cast_cuts(conn: &mut Conn, to: &str) -> bool {
+    let probe = format!("ROLLBACK; BEGIN; CREATE TEMPORARY TABLE pgmig_cast_probe (c {to})");
+    let with_length = "WITH RECURSIVE types (oid, typmod) AS (
+            SELECT atttypid, atttypmod FROM pg_attribute WHERE attrelid = 'pg_temp.pgmig_cast_probe'::regclass AND attnum > 0
+            UNION
+            SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END,
+                   CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE types.typmod END
+            FROM types JOIN pg_type t ON t.oid = types.oid
+            WHERE t.typtype = 'd' OR t.typelem <> 0
+        )
+        SELECT 1 FROM types WHERE typmod <> -1
+        AND oid IN ('bpchar'::regtype::oid, 'varchar'::regtype::oid, 'bit'::regtype::oid, 'varbit'::regtype::oid)";
+    conn.batch(&probe).is_err() || conn.query(with_length).map_or(true, |rows| !rows.is_empty())
 }
 
 /// Whether `conn` is pgmem and the cast it just denied, in [`cast_between`]'s transaction, is from or to an
