@@ -382,6 +382,50 @@ fn a_type_that_does_not_convert_back_stops_the_down() {
     assert_eq!(env.schema(), schema_after(&["CREATE TABLE t (id int, n int);"], 1));
 }
 
+/// An enum moved to another schema converts back through `text`, to a type the plan makes again.
+#[test]
+fn a_moved_enum_moves_back() {
+    let steps = [
+        "CREATE SCHEMA app; CREATE TYPE app.e AS ENUM ('a', 'b'); CREATE TABLE t (id int, c app.e, l app.e[]);",
+        "CREATE TYPE public.e AS ENUM ('a', 'b', 'new'); \
+         ALTER TABLE t ALTER COLUMN c TYPE public.e USING c::text::public.e, ALTER COLUMN l TYPE public.e[] USING l::text::public.e[]; \
+         DROP TYPE app.e;",
+    ];
+    let accept = |d: &mut DownOptions| d.allow_irreversible = true;
+    let empty = Env::new(&steps, true);
+    empty.down(DownTarget::Steps(1), accept).expect("an empty table");
+    assert_eq!(empty.schema(), schema_after(&steps, 1));
+
+    let env = Env::new(&steps, true);
+    for (row, column) in [("'new', NULL", "public.t.c"), ("'a', '{b,new}'", "public.t.l")] {
+        env.batch(&format!("DELETE FROM t; INSERT INTO t VALUES (1, {row})"));
+        let err = env.down(DownTarget::Steps(1), accept).expect_err("a value app.e lacks");
+        let Error::DownBlocked { blockers } = err else { panic!("expected a refusal") };
+        let [blocker] = blockers.as_slice() else { panic!("{blockers:?}") };
+        assert!(blocker.kind == BlockerKind::DataLoss && blocker.message.contains(column), "{blocker:?}");
+    }
+    env.batch("DELETE FROM t; INSERT INTO t VALUES (1, 'b', '{a,b}'), (2, NULL, NULL)");
+    env.down(DownTarget::Steps(1), accept).expect("app.e has every value");
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+    let rows = env.db.connect().query("SELECT c::text, l::text FROM t ORDER BY id").expect("query");
+    assert_eq!(rows, [[Some("b".to_owned()), Some("{a,b}".to_owned())], [None, None]]);
+}
+
+#[test]
+fn a_moved_composite_type_moves_back() {
+    let steps = [
+        "CREATE SCHEMA app; CREATE TYPE app.pair AS (a int, b text); CREATE TABLE t (c app.pair);",
+        "CREATE TYPE public.pair AS (a int, b text); \
+         ALTER TABLE t ALTER COLUMN c TYPE public.pair USING c::text::public.pair; DROP TYPE app.pair;",
+    ];
+    let env = Env::new(&steps, true);
+    env.batch("INSERT INTO t VALUES (ROW(1, 'x, y'))");
+    env.down(DownTarget::Steps(1), |d| d.allow_irreversible = true).expect("down");
+    assert_eq!(env.schema(), schema_after(&steps, 1));
+    let rows = env.db.connect().query("SELECT (c).a::text, (c).b FROM t").expect("query");
+    assert_eq!(rows, [[Some("1".to_owned()), Some("x, y".to_owned())]]);
+}
+
 #[test]
 fn an_enum_value_in_use_stops_the_down() {
     let steps = ["CREATE TYPE mood AS ENUM ('ok', 'sad'); CREATE TABLE t (m mood);", "ALTER TYPE mood ADD VALUE 'happy';"];

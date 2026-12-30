@@ -477,7 +477,7 @@ fn locked(
     if down.no_checks {
         out.warnings.push("data checks skipped (--no-checks): rows the plan destroys are destroyed".into());
     } else {
-        probes = probes_for(&out.changes, &live);
+        probes = probes_for(&out.changes, &live, &wanted);
         out.checks = run_probes(conn, &probes);
         let failed: Vec<_> = out.checks.iter().filter(|c| !c.passed).map(|c| format!("{} ({})", c.object, c.message)).collect();
         if !failed.is_empty() {
@@ -1052,7 +1052,18 @@ struct Probe {
     change: usize,
 }
 
-fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
+/// The labels of the enum that a type of `m` is, or is an array or domain of, and whether it is an array.
+fn enum_labels<'a>(m: &'a Model, type_name: &str, type_ref: Option<&QualName>) -> Option<(&'a [String], bool)> {
+    let name = type_ref?;
+    if let Some(d) = m.domains.get(name) {
+        return enum_labels(m, &d.base_type, d.base_ref.as_ref());
+    }
+    Some((&m.enums.get(name)?.labels, type_name.ends_with("[]")))
+}
+
+/// The probes of `changes`, which take the database from `live` to `wanted`. They run before the plan
+/// does, so they cannot name a type it creates.
+fn probes_for(changes: &[Change], live: &Model, wanted: &Model) -> Vec<Probe> {
     let mut probes = Vec::new();
     let column_type = |t: &QualName, c: &str| live.tables.get(t).and_then(|t| t.columns.iter().find(|x| x.name == c));
     for (change, c) in changes.iter().enumerate() {
@@ -1080,6 +1091,28 @@ fn probes_for(changes: &[Change], live: &Model) -> Vec<Probe> {
                         change,
                     });
                 }
+            }
+            // Through text (`pgmig_diff::add_casts`) no value changes: one the new type lacks fails the
+            // plan. For an enum the check says so first.
+            Change::AlterColumnType { table, column, type_name, type_ref, using: Some(using), .. }
+                if *using == format!("{}::text::{type_name}", quote_ident(column)) =>
+            {
+                let Some((labels, array)) = enum_labels(wanted, type_name, type_ref.as_ref()) else { continue };
+                let q = quote_ident(column);
+                let (from, value) = if array { (format!("{table}, unnest({q}) AS pgmig_v"), "pgmig_v") } else { (table.to_string(), &*q) };
+                let lacks = if labels.is_empty() {
+                    format!("{value} IS NOT NULL")
+                } else {
+                    format!("{value}::text NOT IN ({})", quoted(&labels.iter().collect::<Vec<_>>()))
+                };
+                probes.push(Probe {
+                    kind: "alter_column_type",
+                    object: format!("{table}.{q}"),
+                    message: format!("every value must be one {type_name} has"),
+                    expr: format!("EXISTS (SELECT 1 FROM {from} WHERE {lacks})"),
+                    tables: vec![table.clone()],
+                    change,
+                });
             }
             Change::AlterColumnType { table, column, type_name, using, .. } => {
                 let Some(old) = column_type(table, column).map(|c| c.type_name.clone()) else { continue };

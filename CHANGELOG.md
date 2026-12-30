@@ -164,6 +164,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- With `--concurrent-indexes`, a primary key or unique constraint that replaces another key of its table no longer
+  builds its index under an `ACCESS EXCLUSIVE` lock (#248): the index is built `CONCURRENTLY` under a temporary name
+  (`<constraint>_pgmig_new`) while the old key is there, then one transaction drops the old key and the foreign keys to
+  it, and adds the new key `USING INDEX` and the foreign keys. `schema diff --help` says which changes of a key keep
+  the plain statements.
 - `schema inspect` and `schema diff` are faster on schemas with many `serial` columns (#223): their sequences are
   read with one query, not one each, and `schema diff` loads two sources that are not databases at the same
   time in embedded shadows, which takes more memory. 1,000 tables diff in 8.1 s, before 126 s
@@ -183,6 +188,20 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A column type change between types Postgres has no cast for no longer plans a statement that fails when applied
+  (#250). Values of an enum convert to another enum through `text` (`USING c::text::public.e2`), as when the type
+  moves to another schema, and so do those of a composite type to one with the same attributes. Any other such
+  change (`bigint` to `timestamptz`) is refused when planning, with the column and both types. Library:
+  `cast_between` replaces `assignment_castable`, `add_casts` takes a `Cast` for a `CastFrom`, and
+  `AlterColumnType` has a new `no_cast_from` field. `migrate down` checks such a conversion by the values the enum
+  has, so moving a type to another schema can be undone. A cast made with `CREATE CAST` that only the target has is
+  used (`USING c::public.b`), though the desired state lacks it: `Model` has a new `casts` field, which is not compared.
+  A pgmem shadow lacks most casts of `citext` and `hstore`, so there a change to or from one is planned `USING` a cast.
+  A change to or from a type pgmig does not manage is not refused either: the target can define it differently from the
+  desired state, so it is planned `USING` a cast and fails when applied if there is none.
+- A column that changes from a type the plan drops to a shorter `varchar` no longer has its values cut (`USING
+  c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250). The same
+  goes for a type pgmig does not manage (left out by a filter, or an extension's) whose schema the desired state lacks.
 - `--not-valid-constraints` and `--set-not-null-via-check` no longer scan under the lock that added the
   constraint (#245). `ADD ... NOT VALID` is committed before `VALIDATE CONSTRAINT`, which runs outside a
   transaction as a unit of its own, listed in the plan's `non_transactional`; `migrate diff` writes it as a

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pgmig_model::{Column, Constraint, Index, Model, QualName, RoutineId};
 
 use crate::Change;
+use crate::partitions::ancestor_names;
 
 /// The functions and procedures a diff drops, for good or to create them again.
 #[derive(Debug, Default)]
@@ -64,7 +65,7 @@ impl Dropped {
             for c in t.constraints.extract_if(.., |c| constraint(&table, c)) {
                 gone.insert((table.clone(), c.name.clone()));
                 let first = if c.references.is_some() { &mut keys } else { &mut changes };
-                first.push(Change::DropConstraint { table: table.clone(), constraint: c });
+                first.push(Change::DropConstraint { table: table.clone(), constraint: c, ancestors: Vec::new() });
             }
             // A partition's copies go with its parent's.
             t.inherited.indexes.retain(|i| !index(&table, i));
@@ -77,7 +78,7 @@ impl Dropped {
                 index.is_some_and(|i| gone.contains(&i))
             };
             for c in t.constraints.extract_if(.., uses_gone) {
-                keys.push(Change::DropConstraint { table: t.name.clone(), constraint: c });
+                keys.push(Change::DropConstraint { table: t.name.clone(), constraint: c, ancestors: Vec::new() });
             }
         }
         for m in a.materialized_views.values_mut().filter(|m| b.materialized_views.contains_key(&m.name)) {
@@ -86,6 +87,11 @@ impl Dropped {
             }
         }
         keys.extend(changes);
+        for change in &mut keys {
+            if let Change::DropConstraint { table, ancestors, .. } = change {
+                *ancestors = ancestor_names(a, table).into_iter().collect();
+            }
+        }
         keys.extend(columns);
         keys
     }

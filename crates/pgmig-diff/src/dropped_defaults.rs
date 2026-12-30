@@ -23,7 +23,7 @@ pub(crate) fn drop_defaults_first(changes: &mut Vec<Change>) {
         .collect();
     let mut first = Vec::new();
     for change in changes.iter_mut() {
-        let Change::DropTable { table, .. } = change else { continue };
+        let Change::DropTable { table, ancestors, .. } = change else { continue };
         let calls = |functions: &[RoutineId]| functions.iter().any(|f| dropped.contains(f));
         for c in table.columns.iter_mut().filter(|c| c.generated.is_none() && calls(&c.default_functions)) {
             c.default = None;
@@ -37,7 +37,11 @@ pub(crate) fn drop_defaults_first(changes: &mut Vec<Change>) {
             });
         }
         let constraints = table.constraints.extract_if(.., |c| calls(&c.functions));
-        first.extend(constraints.map(|constraint| Change::DropConstraint { table: table.name.clone(), constraint }));
+        first.extend(constraints.map(|constraint| Change::DropConstraint {
+            table: table.name.clone(),
+            constraint,
+            ancestors: ancestors.clone(),
+        }));
         let indexes = table.indexes.extract_if(.., |i| calls(&i.functions));
         first.extend(indexes.map(|index| Change::DropIndex { table: table.name.clone(), index }));
     }

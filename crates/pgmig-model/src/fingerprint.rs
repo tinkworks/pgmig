@@ -85,8 +85,21 @@ pub fn fingerprint(model: &Model) -> String {
 /// Every struct is destructured with all its fields named (no `..`), so a field added to the model
 /// does not compile here until it is either written or listed as excluded with the reason.
 pub fn canonical(model: &Model) -> String {
-    let Model { schemas, tables, enums, sequences, domains, composites, extensions, views, materialized_views, functions, procedures } =
-        model;
+    let Model {
+        schemas,
+        tables,
+        enums,
+        sequences,
+        domains,
+        composites,
+        extensions,
+        views,
+        materialized_views,
+        functions,
+        procedures,
+        // Not managed: see `Model::casts`.
+        casts: _,
+    } = model;
     let mut w = Writer(format!("{FORMAT}\n"));
     // Only written when there are extensions, so a model without them keeps its fingerprint.
     for e in extensions.values() {
