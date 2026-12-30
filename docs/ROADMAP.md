@@ -117,7 +117,8 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
 [#204](https://github.com/tinkworks/pgmig/issues/204)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and
-`views/replaced_away_from_recreated`) and [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) (M8: range types, [#91](https://github.com/tinkworks/pgmig/issues/91)).
+`views/replaced_away_from_recreated`), [tinkworks/pgmem#298](https://github.com/tinkworks/pgmem/issues/298) (M1: column type changes, test in `casts.rs`)
+and [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) (M8: range types, [#91](https://github.com/tinkworks/pgmig/issues/91)).
 
 `scripts/check-pgmem-issues.sh` (CI job `policy`) fails when an issue cited here or in `corpus/` was closed
 before the pgmem release in `Cargo.lock`.

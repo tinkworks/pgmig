@@ -202,6 +202,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A column that changes from a type the plan drops to a shorter `varchar` no longer has its values cut (`USING
   c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250). The same
   goes for a type pgmig does not manage (left out by a filter, or an extension's) whose schema the desired state lacks.
+  When the desired state has the schema but not the type, a change to a character or bit string type with a length
+  (or an array or domain of one) has no `USING` either (#321).
 - `--not-valid-constraints` and `--set-not-null-via-check` no longer scan under the lock that added the
   constraint (#245). `ADD ... NOT VALID` is committed before `VALIDATE CONSTRAINT`, which runs outside a
   transaction as a unit of its own, listed in the plan's `non_transactional`; `migrate diff` writes it as a
