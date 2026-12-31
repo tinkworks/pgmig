@@ -81,8 +81,11 @@ fn hold_names(a: &Model, changes: &mut [Change]) {
         let mut held = BTreeSet::new();
         for on in &dropped {
             let Some(name) = a.not_null_constraint(on, column) else { continue };
-            let above = a.tables.keys().filter(|t| reached(a, t).any(|r| r.name == **on));
-            held.extend(above.chain([*on]).map(|t| HeldName { table: t.clone(), name: name.clone() }));
+            // The tables that reach `on` (see `reached`), looked up from it: asking each table what it reaches is cubic
+            // in the number of partitions.
+            let up = a.partition_ancestors(on).into_iter().map(|t| &t.name);
+            let parents = a.tables.values().filter(|t| t.children.contains(*on)).map(|t| &t.name);
+            held.extend(up.chain(parents).chain([*on]).map(|t| HeldName { table: t.clone(), name: name.clone() }));
         }
         if let Change::DropColumn { not_null_names, .. } = &mut changes[i] {
             *not_null_names = held.into_iter().collect();
