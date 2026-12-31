@@ -193,7 +193,7 @@ pub(crate) fn changes(wanted: &Wanted, current: CurrentRows, changes: &[Change],
     let mut current = renamed(current.0, changes);
     rename_enum_values(&mut current, changes, full);
     let held = held_values(wanted, &current, changes);
-    let changes = diff_rows(&wanted.rows, &current, full).map_err(|(i, message)| wanted.declared[i].error(message))?;
+    let changes = diff_rows(&wanted.rows, &current, full, changes).map_err(|(i, message)| wanted.declared[i].error(message))?;
     Ok(RowChanges { changes, held })
 }
 

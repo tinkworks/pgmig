@@ -288,7 +288,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - With `--skip`, a table's `delete_rows` that is skipped for another change now holds back what needs those rows gone (#333):
   the `delete_rows` of the tables its foreign keys reference, which failed, or with `ON DELETE CASCADE` deleted the row
   that was to stay, and the primary keys, unique and exclusion constraints and unique indexes added to the table, which
-  failed with `23505`. In the JSON changes, `delete_rows` has `references` and `partitions`.
+  failed with `23505`. A foreign key that stays because its drop is skipped counts too, also on a table in between. In the
+  JSON changes, `delete_rows` has `references`, `partitions` and `through_dropped`.
 - With `create_index` or `drop_index` skipped, a table whose replica identity index changed had its replica identity reset
   and not set again. It is now left alone.
 - With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an

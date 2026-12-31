@@ -6815,6 +6815,7 @@ mod tests {
             keys: vec![vec![Some("1".into())]],
             references: vec![],
             partitions: vec![],
+            through_dropped: vec![],
         };
         plain(&[rows, drop_constraint("t", on_x), add_constraint("t", unique_key("t"))]);
         // A key `USING INDEX` cannot take.
@@ -7274,8 +7275,14 @@ mod tests {
         // A new default and the declared row it can refer to, and a row that goes before the default that did.
         let row = || vec![vec![Some("a".to_owned())]];
         let insert = || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false };
-        let delete =
-            || Change::DeleteRows { table: q("r"), columns: vec!["name".into()], keys: row(), references: vec![], partitions: vec![] };
+        let delete = || Change::DeleteRows {
+            table: q("r"),
+            columns: vec!["name".into()],
+            keys: row(),
+            references: vec![],
+            partitions: vec![],
+            through_dropped: vec![],
+        };
         let to_domain = Change::AlterColumnType {
             table: q("u"),
             column: "y".into(),

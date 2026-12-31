@@ -1022,7 +1022,7 @@ struct HeldBack {
 /// A declared row's delete that waits holds back the delete of the row it references: that would fail, or cascade.
 #[test]
 fn a_waiting_delete_of_declared_rows_keeps_the_rows_they_reference() {
-    use ChangeKind::{AlterColumnType, DropConstraint, DropFunction};
+    use ChangeKind::{AlterColumnType, DropConstraint, DropFunction, DropTable};
     check_held_back(&[
         HeldBack {
             skip: &[AlterColumnType],
@@ -1074,6 +1074,61 @@ fn a_waiting_delete_of_declared_rows_keeps_the_rows_they_reference() {
              INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
             to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
              INSERT INTO c VALUES ('GB', 'B', 3), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // It stays, and the table in between cascades.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The one of the table in between is to go, and stays.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m (id int PRIMARY KEY); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO m VALUES (2); INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // Two that stay, with one between them that does not change.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m0 (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             CREATE TABLE m1 (id int PRIMARY KEY REFERENCES m0 ON DELETE CASCADE); \
+             CREATE TABLE m (id int PRIMARY KEY REFERENCES m1 ON DELETE CASCADE); \
+             INSERT INTO m0 VALUES (1), (2); INSERT INTO m1 VALUES (1), (2); INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m0 (id int PRIMARY KEY); \
+             CREATE TABLE m1 (id int PRIMARY KEY REFERENCES m0 ON DELETE CASCADE); \
+             CREATE TABLE m (id int PRIMARY KEY REFERENCES m1 ON DELETE CASCADE); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The table in between is to go, and stays with its foreign key.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint, DropTable],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
             parents: true,
             held: "delete_rows public.p",
         },
