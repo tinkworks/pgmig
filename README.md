@@ -345,6 +345,38 @@ ones are lower-cased, `"Mixed Case"` keeps its case. The new name is bare or qua
 same schema: a rename never moves an object to another schema. A constraint renamed with the same
 definition is already planned as `RENAME CONSTRAINT`; a schema cannot be renamed with a hint.
 
+Postgres 18 names `NOT NULL` constraints after the table and column (`users_id_not_null`), and a rename leaves
+those names behind. When both the current state and the shadow database have such names, the plan ends with
+`ALTER TABLE public.accounts RENAME CONSTRAINT users_id_not_null TO accounts_id_not_null;`, as it does for any
+name that differs (`CONSTRAINT id_required NOT NULL`). `schema plan`, `schema apply` and a `schema diff` from a
+database read the names there. `migrate diff` only knows those that replaying the migrations gives, and a database has
+others when it is older than Postgres 18, was upgraded to it (`pg_upgrade`), or was restored from an older
+server's dump: every table and partition then has the default names. The rename would fail there, so **`migrate
+diff` leaves these renames out unless you pass `--rename-not-null`**, which is for databases that ran every
+migration on Postgres 18 or later. Without it a new column whose written name another column's constraint may
+have gets the server's name. `schema diff` between a migration directory and another state that is not a database
+does not compare the names either, so it finds nothing after `migrate diff`. `drift check` does not compare the
+names with a migration directory's, alone or merged with other sources, and
+`migrate down` does not take a difference in them for drift. The names stay as they are where Postgres cannot
+rename them: on a partitioned table while a partition attached with a name of its own stays, and on tables that
+share a column through `INHERITS` under different names. When another constraint in the schema already has the
+name that `SET NOT NULL` would give, or the same plan makes one that gets it, the server picks another one: the
+name is then a difference of its own, which the next diff plans. `--verify` and `schema apply --plan` accept a
+name that is left to the next diff. A new column whose name for it stays with another constraint of the table, of a
+partition or of a child gets the next free one, written out
+(`ADD COLUMN name text CONSTRAINT users_name_not_null1 NOT NULL`). A column that replaces a dropped one of a
+partitioned table keeps its own name for it while the dropped one's cannot be renamed out of the way; the next
+diff plans the rename. So does a column whose new name `SET NOT NULL` gives to another column in the same plan, when
+that one cannot be renamed first: on a partitioned table or a partition, when the plan also adds a column to the
+table, or when another constraint in the schema has the name or is to have it. So does a rename that would meet a
+name on a partition which the same plan makes or sets `NOT NULL`. A column of an `INHERITS` parent that becomes
+`NOT NULL` keeps the server's name when a child's column is set `NOT NULL` first, as the child has a name of its own then.
+
+`migrate baseline` of a Postgres 18 database writes out each name that a new database might not give by itself: one
+that was written or left by a rename, one that another constraint in the schema has too, and those its partitions
+have (`CREATE TABLE c PARTITION OF p (id CONSTRAINT c_id_not_null NOT NULL) ...`). Replay such a directory with pgmem
+or a Postgres 18 shadow: an older server runs it, but has no names to compare.
+
 What else differs between the renamed object and its desired state is planned as usual, after the
 rename. A hint applies when the old object exists in the current state, the new one in the desired
 state, the new name is free in the current one and the old name is gone from the desired one.

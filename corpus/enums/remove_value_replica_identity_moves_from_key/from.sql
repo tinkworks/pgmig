@@ -1,0 +1,3 @@
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE t (m mood NOT NULL, CONSTRAINT t_key UNIQUE (m));
+ALTER TABLE t REPLICA IDENTITY USING INDEX t_key;

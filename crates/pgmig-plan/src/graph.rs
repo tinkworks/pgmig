@@ -8,6 +8,8 @@
 //!   it) runs before the step that drops it;
 //! - a step that drops an object runs before a step that creates an object of the same identity;
 //! - steps that alter the same object run in phase order, and within a phase in the order of their ranks;
+//! - steps that `reach` an object and those that alter it run in that order too; those that only reach it are not
+//!   ordered among themselves;
 //! - a step runs after the steps that settle an object it is `after`.
 //!
 //! Among steps whose dependencies are met, the lowest `(phase, turn, index)` runs first, so the order is
@@ -15,8 +17,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks one kind before giving
-//! up (`release_generated`).
+//! joins, so the graph never sees a cycle between tables. The planner breaks two kinds before
+//! giving up (`release_generated`, `release_new_columns`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -48,8 +50,8 @@ pub enum Object {
     /// and a view or routine that uses the column and goes before the change releases it. Postgres
     /// refuses the change while one uses the column. Nothing creates it.
     OldColumn(QualName, String),
-    /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view or routine
-    /// using the column requires it, so it is created after the change. Nothing drops it. A changed
+    /// The counterpart of [`Object::OldColumn`]: the type change creates it and a view, routine
+    /// or index using the column requires it, so it is created after the change. Nothing drops it. A changed
     /// generated expression settles it, for the keys built or added after it.
     NewColumn(QualName, String),
     /// A sequence, standalone or (by its implicit name) an identity column's.
@@ -66,9 +68,10 @@ pub enum Object {
     /// detached before it is attached again.
     Partition(QualName),
     /// What a partitioned table's partitions have from it: its columns, constraints and indexes.
-    /// When a plan detaches or attaches one of its partitions, the steps changing those alter it,
-    /// so a detach that leaves the partition standing alone runs before them, and an attach (or the
-    /// detach of a partition attached again with a new bound) after them.
+    /// When a plan detaches or attaches one of its partitions, that step alters it and the steps
+    /// changing those reach it ([`Deps::reaches`]), so a detach that leaves the partition standing alone
+    /// runs before them, and an attach (or the detach of a partition attached again with a new bound)
+    /// after them.
     Inherited(QualName),
     /// A partition standing alone once detached: its detach creates it, and the steps dropping,
     /// renaming or altering what the table has from its parent (its copies of the parent's indexes
@@ -139,6 +142,9 @@ pub struct Deps {
     pub drops: Vec<Object>,
     /// Objects altered in place; steps altering the same object keep their phase order.
     pub alters: Vec<Object>,
+    /// Objects the step has a part in: it keeps its phase order with the steps altering them, and has none
+    /// with the others that reach them.
+    pub reaches: Vec<Object>,
     /// Objects that must exist when the step runs.
     pub requires: Vec<Object>,
     /// Objects referenced before the step and not after it: they may only be dropped afterwards.
@@ -218,6 +224,7 @@ fn edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
         n.deps.alters.iter().for_each(|o| alterers.entry(o).or_default().push(i));
         n.deps.settles.iter().for_each(|o| settlers.entry(o).or_default().push(i));
     }
+    let order = |i: usize| (nodes[i].phase, nodes[i].rank, i);
     let all = |map: &BTreeMap<&Object, Vec<usize>>, o: &Object| map.get(o).cloned().unwrap_or_default();
 
     let mut edges = BTreeSet::new();
@@ -234,9 +241,12 @@ fn edges(nodes: &[Node]) -> BTreeSet<(usize, usize)> {
         for o in &n.deps.creates {
             edges.extend(all(&droppers, o).into_iter().map(|d| (d, i)));
         }
+        for o in &n.deps.reaches {
+            edges.extend(all(&alterers, o).into_iter().map(|a| if order(a) < order(i) { (a, i) } else { (i, a) }));
+        }
     }
     for steps in alterers.values_mut() {
-        steps.sort_by_key(|&i| (nodes[i].phase, nodes[i].rank, i));
+        steps.sort_by_key(|&i| order(i));
         edges.extend(steps.windows(2).map(|w| (w[0], w[1])));
     }
     edges.retain(|(a, b)| a != b);
@@ -328,6 +338,17 @@ mod tests {
         // Unrelated steps keep their index order whatever their rank.
         let unrelated = |rank| Node { phase: 5, rank, turn: Turn::Other, deps: Deps::default() };
         assert_eq!(sort(&[unrelated(2), unrelated(0)]), Ok(vec![0, 1]));
+    }
+
+    #[test]
+    fn steps_that_reach_an_object_are_ordered_with_those_that_alter_it_only() {
+        let reach = |phase| Node { phase, rank: 0, turn: Turn::Other, deps: Deps { reaches: vec![obj("t")], ..Deps::default() } };
+        let alter = |phase| Node { phase, rank: 0, turn: Turn::Other, deps: Deps { alters: vec![obj("t")], ..Deps::default() } };
+        // The phase-4 step needs what the phase-10 step makes; both stay between the two that alter the object.
+        let (mut early, mut late) = (reach(4), reach(10));
+        early.deps.requires.push(obj("x"));
+        late.deps.creates.push(obj("x"));
+        assert_eq!(sort(&[alter(12), early, late, alter(2)]), Ok(vec![3, 2, 1, 0]));
     }
 
     #[test]

@@ -89,6 +89,7 @@
 //! - a type change converting `USING`, or from a type the plan drops, the `drop_default` before it
 //!   and the `set_default` after it (see `pgmig_diff::add_casts`) go together: skipping one skips
 //!   the others;
+//! - `rename_not_null` of the constraint a `set_not_null` makes is skipped with it;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
@@ -642,6 +643,8 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         // A default that calls a function dropped and created again: with one not set again, it stays.
         (SetDefault { .. }, DropDefault { functions, .. }) => !functions.is_empty(),
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
+        // The constraint that `SET NOT NULL` would have made.
+        (SetNotNull { .. }, RenameNotNull { .. }) => true,
         (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
         (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. }) => true,
         _ => false,
@@ -760,7 +763,7 @@ fn uses_converted(c: &Change, statement: Option<&str>, name: &QualName, columns:
         AddConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
             converted(table, &constraint.columns) || statement.is_some_and(|st| mentions_type(st, name))
         }
-        CreateIndex { table, index, partitions } => {
+        CreateIndex { table, index, partitions, .. } => {
             converted(table, &index.columns)
                 || statement.is_some_and(|st| mentions_type(st, name))
                 || partitions.iter().any(|p| converted(&p.table, &p.index.columns) || mentions_type(&p.index.definition, name))
@@ -843,6 +846,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | AlterIdentity { table, .. }
         | DropIdentity { table, .. }
         | RenameConstraint { table, .. }
+        | RenameNotNull { table, .. }
         | CreateIndex { table, .. }
         | DropIndex { table, .. }
         | RenameColumn { table, .. }
@@ -903,6 +907,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | DropDomainConstraint { .. }
         | ValidateDomainConstraint { .. }
         | UnsupportedDomainChange { .. }
+        | UnsupportedTypeChange { .. }
         | CreateCompositeType(_)
         | DropCompositeType(_)
         | AddAttribute { .. }
@@ -923,6 +928,7 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
     match c {
         Change::AlterColumnType { table, column, .. }
         | Change::SetNotNull { table, column, .. }
+        | Change::RenameNotNull { table, column, .. }
         | Change::DropNotNull { table, column, .. }
         | Change::SetDefault { table, column, .. }
         | Change::DropDefault { table, column, .. }
@@ -959,6 +965,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
@@ -987,6 +994,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 
@@ -1371,7 +1380,12 @@ mod tests {
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
-            Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
+            Change::CreateIndex {
+                table: t.clone(),
+                index: index("CREATE INDEX t_idx ON public.t USING hash (x)"),
+                partitions: Vec::new(),
+                ancestors: Vec::new(),
+            },
             Change::DropColumn {
                 table: t.clone(),
                 column: "x".into(),
@@ -1439,6 +1453,7 @@ mod tests {
                 table: p,
                 index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id) NULLS NOT DISTINCT"),
                 partitions: Vec::new(),
+                ancestors: Vec::new(),
             },
             Change::AddConstraint { table: c, constraint: fkey },
         ];
@@ -1563,7 +1578,7 @@ mod tests {
             Change::DropIndex { table: old.name.clone(), index: idx.clone() },
             Change::DropMaterializedView(old.clone()),
             Change::CreateMaterializedView(new.clone()),
-            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![] },
+            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![], ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropMaterializedView]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");

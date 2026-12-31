@@ -10,13 +10,14 @@ fn the_server_says_how_a_type_change_converts() {
     let (mut sh, _db) = shadow();
     sh.load(
         "CREATE TYPE mood AS ENUM ('a'); CREATE TYPE other AS ENUM ('a'); CREATE DOMAIN d AS integer; CREATE DOMAIN word AS text;
-         CREATE TYPE pair AS (a integer);",
+         CREATE TYPE pair AS (a integer); CREATE DOMAIN short AS varchar(3); CREATE DOMAIN shorts AS varchar(3)[];
+         CREATE DOMAIN shorter AS short;",
     )
     .expect("load");
     let named = |name: &str| CastFrom::Type(name.to_owned());
     let (gone_enum, gone_enums) = (CastFrom::GoneEnum { array: false }, CastFrom::GoneEnum { array: true });
     let gone_composite = CastFrom::GoneComposite { array: false };
-    let cases = [
+    let mut cases = vec![
         (named("integer"), "bigint", Assignment),
         (named("bigint"), "integer", Assignment),
         (named("character varying(40)"), "character varying(10)", Assignment),
@@ -39,6 +40,20 @@ fn the_server_says_how_a_type_change_converts() {
         (named("public.other[]"), "public.mood[]", Cast::None),
         // A type the server does not have: there may be a cast.
         (named("public.gone"), "integer", Explicit),
+        (named("public.gone"), "text", Explicit),
+        (named("public.gone"), "character varying", Explicit),
+        (named("public.gone"), "numeric(10,2)", Explicit),
+        (named("public.gone[]"), "integer[]", Explicit),
+        (named("public.gone"), "public.word", Explicit),
+        // But not one that cuts a value too long.
+        (named("public.gone"), "character varying(3)", Assignment),
+        (named("public.gone"), "character(3)", Assignment),
+        (named("public.gone"), "bit(3)", Assignment),
+        (named("public.gone"), "bit varying(3)", Assignment),
+        (named("public.gone"), "public.short", Assignment),
+        (named("public.gone"), "public.shorter", Assignment),
+        (named("public.gone[]"), "public.short[]", Assignment),
+        (named("public.gone[]"), "public.shorts", Assignment),
         // Its schema is not there either: an explicit cast could cut values.
         (named("gone.gone"), "integer", Assignment),
         // Unless what it was is known.
@@ -50,6 +65,10 @@ fn the_server_says_how_a_type_change_converts() {
         (gone_composite.clone(), "text", Assignment),
         (gone_composite, "public.pair", Cast::None),
     ];
+    // pgmem loses the length of an array column's elements (tinkworks/pgmem#298).
+    if postgres_dsn().is_some() {
+        cases.push((named("public.gone[]"), "character varying(3)[]", Assignment));
+    }
     let wrong: Vec<String> = cases
         .iter()
         .map(|(from, to, expected)| (from, to, expected, pgmig::cast_between(sh.conn(), from, to)))
@@ -140,7 +159,7 @@ fn a_change_from_a_dropped_type_does_not_cut_values() {
     }
 }
 
-/// Neither does one from a type pgmig does not manage, when the desired state lacks its schema.
+/// Neither does one from a type pgmig does not manage, when the desired state lacks it, with or without its schema.
 #[test]
 fn a_change_from_an_unmanaged_type_does_not_cut_values() {
     let exclude = || Options { filter: pgmig::Filter::parse::<&str, _>(&[], &["x"]).expect("filter"), ..Options::default() };
@@ -158,15 +177,17 @@ fn a_change_from_an_unmanaged_type_does_not_cut_values() {
         if from.contains("EXTENSION") && postgres_dsn().is_none() {
             continue;
         }
-        let sql = plan_managed(from, "CREATE TABLE t (c varchar(3));", &opts).unwrap_or_else(|e| panic!("{from}: {e:?}"));
-        assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{from}: {sql}");
-        let db = TestDb::new();
-        let mut conn = db.connect();
-        conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
-        let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
-        assert_eq!(err.code.as_deref(), Some("22001"), "{from}: {err}");
-        conn.batch("ROLLBACK").expect("rollback");
-        assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]]);
+        for to in ["CREATE TABLE t (c varchar(3));", "CREATE SCHEMA x; CREATE TABLE t (c varchar(3));"] {
+            let sql = plan_managed(from, to, &opts).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+            assert!(sql.contains("ALTER COLUMN c TYPE character varying(3);"), "{from} -> {to}: {sql}");
+            let db = TestDb::new();
+            let mut conn = db.connect();
+            conn.batch(&format!("{from} INSERT INTO t VALUES ('{value}')")).expect("load");
+            let err = conn.batch(&format!("BEGIN; {sql}")).expect_err("too long");
+            assert_eq!(err.code.as_deref(), Some("22001"), "{from} -> {to}: {err}");
+            conn.batch("ROLLBACK").expect("rollback");
+            assert_eq!(conn.query("SELECT c::text FROM t").expect("query"), [[Some(value.to_owned())]]);
+        }
     }
 }
 
@@ -211,6 +232,113 @@ fn a_change_to_or_from_an_extensions_type_is_planned() {
     // An extension in the schema changes nothing for the other types, which pgmem is right about.
     let reasons = plan(&state("bigint"), &state("timestamptz")).expect_err("bigint -> timestamptz is refused");
     assert!(reasons[0].contains("cannot change from bigint to timestamp with time zone"), "{reasons:?}");
+}
+
+/// A table's row type goes with the table, and so does a view's: the server that holds the desired state lacks it.
+#[test]
+fn a_change_from_the_row_type_of_a_dropped_relation_is_refused_or_converted() {
+    let new = "CREATE TABLE r2 (a integer); CREATE TYPE pair AS (a integer);";
+    for (relation, from, to) in [
+        ("CREATE TABLE r (a integer);", "public.r", "public.r2"),
+        ("CREATE TABLE r (a integer);", "public.r[]", "public.r2[]"),
+        ("CREATE TABLE r (a integer);", "public.r", "public.pair"),
+        ("CREATE TABLE r (a integer);", "public.r", "integer"),
+        ("CREATE MATERIALIZED VIEW r AS SELECT 1 AS a;", "public.r", "public.r2"),
+        ("CREATE VIEW r AS SELECT 1 AS a;", "public.r", "public.r2"),
+    ] {
+        // pgmem 0.2.2 has no row types of views (tinkworks/pgmem#286).
+        if relation.starts_with("CREATE VIEW") && postgres_dsn().is_none() {
+            continue;
+        }
+        // The same when the desired state has another type of that name.
+        for other in ["", "CREATE TYPE r AS ENUM ('a');"] {
+            let reasons = plan(&format!("{relation} CREATE TABLE t (c {from});"), &format!("{other} {new} CREATE TABLE t (c {to});"))
+                .expect_err(&format!("{relation} {from} -> {to} is refused"));
+            let [reason] = reasons.as_slice() else { panic!("{reasons:?}") };
+            assert!(reason.starts_with(&format!("column public.t.c: the type cannot change from {from} to {to}: ")), "{reason}");
+        }
+    }
+    let from = "CREATE TABLE r (a integer); CREATE TABLE t (c r);";
+    let sql = plan(from, "CREATE TABLE t (c text);").expect("planned");
+    let db = TestDb::new();
+    let mut conn = db.connect();
+    conn.batch(&format!("{from} INSERT INTO t VALUES ('(7)')")).expect("load");
+    conn.batch(&sql).unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    assert_eq!(conn.query("SELECT c FROM t").expect("query"), [[Some("(7)".to_owned())]], "{sql}");
+}
+
+/// Postgres converts a partition's row type to that of a table above it, while the partition is attached.
+#[test]
+fn a_change_from_a_dropped_partitions_row_type_to_its_ancestors_is_planned() {
+    let parent = "CREATE TABLE p (a integer PRIMARY KEY) PARTITION BY LIST (a);";
+    let middle = "CREATE TABLE m PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST (a);";
+    let direct = format!("{parent} CREATE TABLE r PARTITION OF p FOR VALUES IN (1);");
+    let nested = format!("{parent} {middle} CREATE TABLE r PARTITION OF m FOR VALUES IN (1);");
+    let domain = format!("{direct} CREATE DOMAIN d AS r;");
+    // The foreign key makes the plan detach the partition before it drops it, but after the type change.
+    let referenced = format!("{direct} CREATE TABLE f (a integer REFERENCES p);");
+    let still_referenced = format!("{parent} CREATE TABLE f (a integer REFERENCES p);");
+    let with_middle = format!("{parent} {middle}");
+    for (old, new, from, to) in [
+        (&direct, parent, "r", "p"),
+        (&nested, parent, "r", "p"),
+        (&nested, &with_middle, "r", "m"),
+        (&domain, parent, "d", "p"),
+        (&referenced, &still_referenced, "r", "p"),
+    ] {
+        let from = format!("{old} CREATE TABLE t (c {from});");
+        let sql = plan(&from, &format!("{new} CREATE TABLE t (c {to});")).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        assert!(sql.contains(&format!("TYPE public.{to} USING c::public.{to};")), "{sql}");
+        // pgmem 0.2.2 cannot convert it (tinkworks/pgmem#769).
+        if postgres_dsn().is_none() {
+            continue;
+        }
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&format!("{from} INSERT INTO t VALUES ('(1)')")).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{from} -> {to}: {e}\n{sql}"));
+        assert_eq!(conn.query("SELECT c FROM t").expect("query"), [[Some("(1)".to_owned())]], "{sql}");
+    }
+    let detached = format!("{parent} CREATE TABLE m (a integer PRIMARY KEY) PARTITION BY LIST (a);");
+    let over_parent = format!("{parent} CREATE DOMAIN d AS p;");
+    for (old, new, from, to) in [
+        (&direct, parent, "public.r[]", "public.p[]"),
+        (&direct, &over_parent, "public.r", "public.d"),
+        // The table between them is detached before the type change.
+        (&nested, &detached, "public.r", "public.p"),
+    ] {
+        let reasons = plan(&format!("{old} CREATE TABLE t (c {from});"), &format!("{new} CREATE TABLE t (c {to});"))
+            .expect_err(&format!("{from} -> {to} is refused"));
+        let expected = format!("column public.t.c: the type cannot change from {from} to {to}: ");
+        assert!(reasons.iter().any(|r| r.starts_with(&expected)), "{reasons:?}");
+    }
+}
+
+/// Both types print the same name, so the column that keeps it has no type change to plan.
+#[test]
+fn a_type_replaced_by_one_of_another_kind_is_refused_while_it_is_used() {
+    let (mood, word, pair) = ("CREATE TYPE e AS ENUM ('a');", "CREATE DOMAIN e AS text;", "CREATE TYPE e AS (a integer);");
+    let table = "CREATE TABLE e (a integer);";
+    for (old, new, kinds, from, to) in [
+        (mood, word, "an enum to a domain", "e DEFAULT 'a'", "e DEFAULT 'b'"),
+        (mood, word, "an enum to a domain", "e[]", "e[]"),
+        (word, mood, "a domain to an enum", "e", "e"),
+        (mood, pair, "an enum to a composite type", "e", "e"),
+        (table, pair, "a table to a composite type", "e", "e"),
+    ] {
+        let reasons = plan(&format!("{old} CREATE TABLE t (c {from});"), &format!("{new} CREATE TABLE t (c {to});"))
+            .expect_err(&format!("{kinds} is refused"));
+        let [reason] = reasons.as_slice() else { panic!("{reasons:?}") };
+        assert!(reason.starts_with(&format!("type public.e: it cannot change from {kinds}; ")), "{reason}");
+        assert!(reason.ends_with("while column public.t.c uses it"), "{reason}");
+        // A column that leaves the type lets it be replaced.
+        let from = format!("{old} CREATE TABLE t (c {from});");
+        let sql = plan(&from, &format!("{new} CREATE TABLE t (c text);")).unwrap_or_else(|e| panic!("{kinds}: {e:?}"));
+        let db = TestDb::new();
+        let mut conn = db.connect();
+        conn.batch(&from).expect("load");
+        conn.batch(&sql).unwrap_or_else(|e| panic!("{kinds}: {e}\n{sql}"));
+    }
 }
 
 /// The desired state's domain of the same name says nothing about the old one, which the plan drops.

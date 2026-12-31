@@ -1,0 +1,11 @@
+ALTER TABLE public.t ALTER COLUMN id SET NOT NULL;
+ALTER SEQUENCE public.t_id_seq RENAME TO t_id_seq_pgmig_old;
+CREATE SEQUENCE public.t_id_seq;
+SELECT setval('public.t_id_seq', last_value, is_called) FROM public.t_id_seq_pgmig_old;
+ALTER TABLE public.t ADD COLUMN n bigint DEFAULT nextval('public.t_id_seq'::regclass) NOT NULL;
+ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY;
+ALTER TABLE public.t DROP CONSTRAINT t_pkey;
+ALTER TABLE public.t ALTER COLUMN id TYPE bigint;
+ALTER TABLE public.t ALTER COLUMN id SET DEFAULT nextval('public.t_id_seq'::regclass);
+ALTER TABLE public.t ADD CONSTRAINT t_pkey PRIMARY KEY (n);
+ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;
