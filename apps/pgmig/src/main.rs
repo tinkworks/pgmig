@@ -199,6 +199,12 @@ enum MigrateCommand {
         scope: ScopeArgs,
         #[command(flatten)]
         skip: PolicyArg,
+        /// Also rename NOT NULL constraints to the names the desired state has. Only for databases that
+        /// ran every migration on Postgres 18 or later: one that is older, was upgraded to 18, or was
+        /// restored from a dump of an older server does not have the names the migrations make, and
+        /// there the statement fails.
+        #[arg(long)]
+        rename_not_null: bool,
         /// Open the plan in $VISUAL, else $EDITOR, else vi (split on whitespace; no shell) before
         /// writing it: what you save is what is written (a file left without statements writes nothing), with no new diff. Needs a terminal; not with
         /// --format json.
@@ -1001,6 +1007,7 @@ impl ScopeArgs {
             cascade: false,
             not_valid_constraints: false,
             set_not_null_via_check: false,
+            rename_not_null: false,
         })
     }
 }
@@ -1020,8 +1027,17 @@ struct PolicyArg {
     /// statement (`-- pgmig:txmode none`) and cannot be combined with --edit. A failed build leaves
     /// an INVALID index to drop (DROP INDEX CONCURRENTLY). A primary key or unique constraint is
     /// added by building its index that way and then attaching it (ADD CONSTRAINT ... USING
-    /// INDEX). Indexes and keys on tables the plan creates or drops, and on partitioned tables,
-    /// keep the plain statement (config: `[diff] concurrent_indexes`).
+    /// INDEX). One that replaces another key of its table is built under a temporary name, and one
+    /// transaction then drops the old key and adds the new one. Indexes and keys on tables the plan
+    /// creates or drops, and on partitioned tables, keep the plain statement. So do these changes of
+    /// a key, which build its index with reads and writes blocked: a column of both the old and the
+    /// new key changes type or its generated expression, a column of the new key changes type and is
+    /// in a foreign key to another replaced key, declared rows of the table change (`-- pgmig:data`; for a partition,
+    /// these changes count on its partitioned table too), the table is a partition the
+    /// plan attaches or detaches, the new key is in a tablespace (USING INDEX TABLESPACE) or
+    /// WITHOUT OVERLAPS, or another constraint, a view or a routine that the plan drops and adds back,
+    /// or a column's default or identity that it replaces or drops with the NOT NULL,
+    /// must go before the build and can only come back after it (config: `[diff] concurrent_indexes`).
     #[arg(long, overrides_with = "no_concurrent_indexes")]
     concurrent_indexes: bool,
     /// Plain CREATE INDEX and DROP INDEX, whatever `[diff] concurrent_indexes` says.
@@ -1739,16 +1755,17 @@ fn migrate(command: MigrateCommand, s: &Settings, format: Format) -> anyhow::Res
                 Format::Json => print_json(&res)?,
             }
         }
-        MigrateCommand::Diff { name, dir: d, to, shadow, scope, skip, edit, verify, format: _ } => {
+        MigrateCommand::Diff { name, dir: d, to, shadow, scope, skip, rename_not_null, edit, verify, format: _ } => {
             if edit {
                 check_edit(format)?;
             }
+            let options = Options { rename_not_null, ..skip.add_to(scope.options(s)?, s)? };
             let req = api::MigrateDiffRequest {
                 dir: dir(d)?,
                 name,
                 to: sources(to, &s.to, "--to", "to")?,
                 shadow: shadow.spec(s),
-                options: skip.add_to(scope.options(s)?, s)?,
+                options,
                 editor: edit.then(editor),
                 verify: verify.on(s),
             };

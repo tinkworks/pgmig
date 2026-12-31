@@ -227,7 +227,8 @@ are two databases, which are compared by their text.
      scan does not hold the lock of the `ADD`;
    - `SET NOT NULL` → `CHECK (col IS NOT NULL)` added and validated the same way, `SET NOT NULL`, drop
      the check;
-   - `ADD PRIMARY KEY / UNIQUE` → concurrent unique index, then `ADD CONSTRAINT ... USING INDEX`;
+   - `ADD PRIMARY KEY / UNIQUE` → concurrent unique index, then `ADD CONSTRAINT ... USING INDEX`; a
+     key that replaces another is built under a temporary name, then swapped for it in one transaction;
    - index on a partitioned table → `ON ONLY` on the parent, concurrent index per partition,
      `ALTER INDEX ... ATTACH PARTITION`.
 4. **Group.** Statements that can't run in a transaction (`CONCURRENTLY`, `ALTER TYPE ... ADD VALUE`
@@ -398,9 +399,9 @@ lint, drift and down never see it; only `migrate apply` on a new database does.
   its effect (`IF NOT EXISTS` does not excuse the rest of the statement). Roles belong to the server and
   other sessions change them too, so they are found by the words of the code that runs, not by comparing. Rows are not copied into a checkpoint: values computed by a
   migration (`now()`, a random key) would be frozen in a file and shared by every database.
-- **`NOT NULL` names.** The model doesn't hold the names Postgres 18 gives these constraints. A replay
-  can leave others than a new table gets (written ones, or a table renamed since), so the checkpoint
-  writes those out (`CONSTRAINT x NOT NULL`, which older versions accept and ignore).
+- **`NOT NULL` names.** A replay can leave other names than Postgres 18 gives a new table's (written
+  ones, or a table renamed since), so the checkpoint writes those out (`CONSTRAINT x NOT NULL`, which
+  older versions accept and ignore), as every plan does.
 - **Sensitive.** When a covered migration has a statement marked `-- pgmig:sensitive`, which part of the
   schema came from it is not known, so every statement of the checkpoint is marked, and a refusal
   names what differs without its values.

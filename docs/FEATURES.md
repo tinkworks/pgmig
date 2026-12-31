@@ -60,8 +60,8 @@ semantics (defaults, type aliases, normalized expressions) come for free.
 |---|---|---|
 | DIF-1 | Diff any two states (file, directory, migration directory, live database) and print the plan as SQL. | M1 |
 | DIF-2 | Dependency-aware ordering: create types before tables, tables before foreign keys, views and functions after what they reference; drop in reverse. | M1 |
-| DIF-3 | Drop and recreate dependent views, functions, policies and triggers when an object they depend on must change. | M3 |
-| DIF-4 | Column type changes with an explicit `USING` cast when there is no implicit cast. | M1 |
+| DIF-3 | Drop and recreate dependent views, functions, checks, defaults, indexes, generated columns, policies and triggers when an object they depend on must change. | M3 |
+| DIF-4 | Column type changes with an explicit `USING` cast when there is no implicit cast; through `text` between enums, and between composite types with the same attributes; refused when nothing converts the values, unless one of the types is not managed. A type replaced by one of another kind under the same name (an enum by a domain) is refused while something keeps using it. A cast only the target has (`CREATE CAST`) is used. | M1 |
 | DIF-5 | Enum changes: add values at a position and rename values; removing a value swaps in a new type. | M3 |
 | DIF-6 | Function and procedure diffs by signature (overloads), with `CREATE OR REPLACE` when allowed and drop/create when the return type or arguments change. | M3 |
 | DIF-7 | Policy: skip chosen kinds of change (for example never drop tables or columns). | M2 |
@@ -239,7 +239,7 @@ Every object kind below is in scope. "Model" is when pgmig can inspect and diff 
 | Schemas | create, drop, owner, comment | M1 |
 | Tables | `UNLOGGED`, storage parameters, row-level security enable/force, replica identity | M1 |
 | Columns | type, collation, default, nullability, identity and its sequence options, serial, stored and virtual generated columns, storage and compression. Column order can't be altered; pgmig warns. | M1 |
-| Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX` | M1 |
+| Constraints | primary key, unique (`NULLS NOT DISTINCT`, `INCLUDE`), check (`NO INHERIT`, `NOT VALID`), foreign key (match type, actions, deferrable), exclusion, `USING INDEX`; the names of `NOT NULL` constraints (Postgres 18) | M1 |
 | Indexes | every method, expressions, partial, `INCLUDE`, operator classes, collation, ordering, storage parameters | M1 |
 | Sequences | type and options, `OWNED BY`; current value is never diffed; `serial` to identity and back keeps it, and pgmig warns where it can't | M1 |
 | Enums | add, position, rename values | M1 |

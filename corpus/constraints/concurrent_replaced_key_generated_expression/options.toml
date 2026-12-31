@@ -1,0 +1,2 @@
+concurrent_indexes = true
+min_version = 17

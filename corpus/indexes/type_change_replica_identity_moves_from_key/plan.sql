@@ -1,0 +1,4 @@
+CREATE UNIQUE INDEX t_id ON public.t USING btree (id);
+ALTER TABLE public.t REPLICA IDENTITY USING INDEX t_id;
+ALTER TABLE public.t DROP CONSTRAINT t_key;
+ALTER TABLE public.t ALTER COLUMN id TYPE bigint;

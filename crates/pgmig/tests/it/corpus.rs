@@ -19,6 +19,10 @@
 //! `-- pgmig:data` in `to.sql` declares rows as it does for `schema diff`: the plan gives the target the
 //! rows `to.sql` leaves in the shadow, and once applied no row is left to change either.
 //!
+//! Postgres before 18 does not name `NOT NULL` constraints, so a plan that renames one is another there:
+//! `plan.before-18.sql` holds it, and is there only when it differs from `plan.sql`. A run on a server that
+//! names them checks (and blesses) both.
+//!
 //! `options.toml` sets the case's plan options; a missing file is the defaults, and an unknown key
 //! or a value of the wrong type fails the case. The keys are those of [`pgmig::PlanOptions`]:
 //! `concurrent_indexes`, `if_exists`, `cascade`, `not_valid_constraints`, `set_not_null_via_check`
@@ -108,7 +112,8 @@ fn case_options(dir: &Path) -> Result<PlanOptions, String> {
 }
 
 /// Runs one case. A desired state that pgmem sees differently does not fail it: it is added to `drifting`.
-fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<(), String> {
+/// `Ok(false)` when the server is too old to hold the case, so nothing was compared.
+fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTreeMap<String, String>) -> Result<bool, String> {
     let target = TestDb::new();
     let mut conn = target.connect();
     let mut opts = case_options(dir)?;
@@ -120,7 +125,7 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     {
         // Such a server cannot hold the schema, so there is no plan to refuse.
         if too_old_for.is_some() && e.code.as_deref() == Some("0A000") {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!("loading from.sql into the target: {e}"));
     }
@@ -139,16 +144,20 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     let same = same_as(&a, &b)?;
     let mut changes = changes_with_hints(&a, &same, &to_sql, &mut sh)?;
     let rows = row_changes(&to_sql, &mut conn, &mut sh, &changes)?;
+    let changes_of_rows = rows.clone();
     changes.extend(rows);
     if let Some(min_version) = too_old_for {
         return match plan_with(&changes, &opts) {
-            Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(()),
+            Err(e) if e.to_string().contains(&format!("Postgres {min_version} is the first")) => Ok(true),
             other => Err(format!("Postgres {version} is older than min_version, but the plan is not refused for it: {other:?}")),
         };
     }
     let planned = plan_with(&changes, &opts).map_err(|e| format!("planning: {e}"))?;
     let sql = planned.to_sql();
     let plan_file = dir.join("plan.sql");
+    // A server that names no `NOT NULL` constraint has a plan of its own, if the case has one.
+    let unnamed_file = dir.join("plan.before-18.sql");
+    let plan_file = if !a.names_not_null && unnamed_file.exists() { unnamed_file.clone() } else { plan_file };
     let write = bless() && should_write_plan(postgres_dsn().is_some(), name, known);
     if bless() && !write {
         println!("bless: skipped {name} (known pgmem failure; its plan.sql is hand-written from Postgres)");
@@ -160,6 +169,15 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
         if expected != sql {
             return Err(format!("plan differs from plan.sql (PGMIG_BLESS=1 to update)\n--- expected\n{expected}--- actual\n{sql}"));
         }
+    }
+
+    if a.names_not_null {
+        let unnamed = Model { names_not_null: false, ..a.clone() };
+        // Such a shadow has none of the names that `to.sql` writes either.
+        let mut changes = changes_with_hints(&unnamed, &pgmig::with_reachable_names(&unnamed, &same), &to_sql, &mut sh)?;
+        changes.extend(changes_of_rows);
+        let unnamed = plan_with(&changes, &opts).map_err(|e| format!("planning for a server before 18: {e}"))?.to_sql();
+        check_unnamed_plan(&unnamed_file, (unnamed != sql).then_some(unnamed), write)?;
     }
 
     if postgres_dsn().is_some() {
@@ -182,7 +200,27 @@ fn run_case(name: &str, dir: &Path, known: &BTreeSet<String>, drifting: &mut BTr
     if !diff(&b, &b).is_empty() {
         return Err("diff of the desired state with itself is not empty".into());
     }
-    conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))
+    conn.batch(&read_opt(&dir.join("after.sql"))).map_err(|e| format!("running after.sql: {e}"))?;
+    Ok(true)
+}
+
+/// The case has `plan.before-18.sql` only when the plan for a server without names of `NOT NULL`
+/// constraints is another (`unnamed`), and it holds that plan; with `write` it is made so.
+fn check_unnamed_plan(file: &Path, unnamed: Option<String>, write: bool) -> Result<(), String> {
+    let found = file.exists().then(|| read_opt(file));
+    if found == unnamed {
+        return Ok(());
+    }
+    let done = match (&unnamed, write) {
+        (Some(sql), true) => fs::write(file, sql),
+        (None, true) => fs::remove_file(file),
+        (_, false) => {
+            let (expected, actual) =
+                (found.unwrap_or_default(), unnamed.unwrap_or_else(|| "(the same as plan.sql: remove the file)".into()));
+            return Err(format!("plan.before-18.sql differs (PGMIG_BLESS=1 to update)\n--- expected\n{expected}--- actual\n{actual}"));
+        }
+    };
+    done.map_err(|e| format!("updating plan.before-18.sql: {e}"))
 }
 
 /// `to_sql` rewritten by `schema fmt` still describes `b`, the schema it described before.
@@ -293,12 +331,19 @@ fn run_shard(shard: usize) {
     let known = known_failures();
     let mut failed = BTreeSet::new();
     let mut drifting = BTreeMap::new();
+    let mut compared: BTreeSet<&String> = mine.iter().map(|(name, _)| name).collect();
     let mut report = String::new();
     for (name, dir) in &mine {
         println!("corpus case: {name}");
-        if let Err(e) = run_case(name, dir, &known, &mut drifting) {
-            report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
-            failed.insert(name.clone());
+        match run_case(name, dir, &known, &mut drifting) {
+            Ok(true) => {}
+            Ok(false) => {
+                compared.remove(name);
+            }
+            Err(e) => {
+                report.push_str(&format!("\n== {name} ({})\n{e}\n", backend_name()));
+                failed.insert(name.clone());
+            }
         }
     }
 
@@ -306,7 +351,7 @@ fn run_shard(shard: usize) {
     if postgres_dsn().is_some() {
         assert!(failed.is_empty(), "corpus cases fail on Postgres:{report}");
         if cfg!(feature = "shadow") {
-            check_drift_list(&mine_names, &drifting);
+            check_drift_list(&compared, &drifting);
         }
         return;
     }
@@ -318,7 +363,7 @@ fn run_shard(shard: usize) {
     );
 }
 
-/// The cases of a shard (`mine`) whose desired state pgmem sees differently are its entries of
+/// The cases of a shard (`mine`, those the server can hold) whose desired state pgmem sees differently are its entries of
 /// `pgmem_shadow_drift.txt`.
 fn check_drift_list(mine: &BTreeSet<&String>, drifting: &BTreeMap<String, String>) {
     let known = listed("pgmem_shadow_drift.txt");

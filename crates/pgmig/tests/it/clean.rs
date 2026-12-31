@@ -2,7 +2,7 @@
 
 use pgmig::{Error, Filter, Model, Options, ShadowSpec, Source, apply, inspect, schema_fingerprint, schema_plan_clean};
 
-use crate::support::TestDb;
+use crate::support::{TestDb, new_database};
 
 const POPULATED: &str = "
     CREATE SCHEMA app;
@@ -47,7 +47,7 @@ fn a_cleaned_database_equals_a_new_one() {
     assert!(!c.database.is_empty());
     assert!(c.local, "the test database is on this machine (server address {:?})", c.server_address);
     assert!(c.kept.is_empty(), "{:?}", c.kept);
-    assert_eq!(managed(&db), Model::empty_database());
+    assert_eq!(managed(&db), new_database());
     assert_eq!(fingerprint(&db), fingerprint(&TestDb::new()));
     // Nothing is left to clean.
     assert!(schema_plan_clean(&db.conninfo, &Options::default()).expect("plan again").plan.is_empty());
@@ -60,7 +60,7 @@ fn the_revisions_schema_stays() {
     assert!(c.plan.to_sql().contains("DROP TABLE public.t"), "{}", c.plan.to_sql());
     let full = inspect(&mut db.connect()).expect("inspect");
     assert!(full.schemas.contains_key("pgmig") && full.tables.keys().any(|t| t.schema == "pgmig" && t.name == "history"));
-    assert_eq!(managed(&db), Model::empty_database());
+    assert_eq!(managed(&db), new_database());
 }
 
 #[test]

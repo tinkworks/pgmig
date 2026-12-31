@@ -164,6 +164,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Changed
 
+- With `--concurrent-indexes`, a primary key or unique constraint that replaces another key of its table no longer
+  builds its index under an `ACCESS EXCLUSIVE` lock (#248): the index is built `CONCURRENTLY` under a temporary name
+  (`<constraint>_pgmig_new`) while the old key is there, then one transaction drops the old key and the foreign keys to
+  it, and adds the new key `USING INDEX` and the foreign keys. `schema diff --help` says which changes of a key keep
+  the plain statements.
 - `schema inspect` and `schema diff` are faster on schemas with many `serial` columns (#223): their sequences are
   read with one query, not one each, and `schema diff` loads two sources that are not databases at the same
   time in embedded shadows, which takes more memory. 1,000 tables diff in 8.1 s, before 126 s
@@ -197,6 +202,45 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
 - A declared row that an update moves out of a dropped partition is moved before the partition is dropped, and declared
   rows leave a re-bound partition further down before it is attached again (#252).
+- The names Postgres 18 gives `NOT NULL` constraints are part of the schema (#244). A name left behind by a renamed
+  table or column or a detached partition, and a written one (`CONSTRAINT x NOT NULL`), are planned as `RENAME
+  CONSTRAINT`, with the new change kind `rename_not_null`; new tables and columns get the written name. They are
+  compared only when both servers name them. **`migrate diff` leaves the renames out unless you pass
+  `--rename-not-null`** (library: `Options::rename_not_null`): a database that is older than Postgres 18, was
+  upgraded to it or was restored from an older server's dump does not have the names a replay gives, and the
+  statement fails there. `schema diff` with a migration directory and no database as `--from` does not compare the
+  names either, so a directory still matches its desired state after a rename. For the same reason `drift check`
+  and `migrate down` do not take a difference between the names in the database and those of its migrations for
+  drift. A new column is not given a name that another constraint of the table, a partition or an `INHERITS` child
+  keeps, or is given by the same plan: it gets the next free one. A name that has to wait for the next diff does not
+  fail `--verify` or `schema apply --plan`; a saved plan lists its column in `unnamed_not_null`. A saved plan or
+  fingerprint of a schema with such names changes. Library:
+  `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Table::children`, `Model::names_not_null` and
+  `with_reachable_names` are new, and
+  `PlanOptions::not_null_names` is gone.
+- A column type change between types Postgres has no cast for no longer plans a statement that fails when applied
+  (#250). Values of an enum convert to another enum through `text` (`USING c::text::public.e2`), as when the type
+  moves to another schema, and so do those of a composite type to one with the same attributes. Any other such
+  change (`bigint` to `timestamptz`) is refused when planning, with the column and both types. Library:
+  `cast_between` replaces `assignment_castable`, `add_casts` takes a `Cast` for a `CastFrom`, and
+  `AlterColumnType` has a new `no_cast_from` field. `migrate down` checks such a conversion by the values the enum
+  has, so moving a type to another schema can be undone. A cast made with `CREATE CAST` that only the target has is
+  used (`USING c::public.b`), though the desired state lacks it: `Model` has a new `casts` field, which is not compared.
+  A pgmem shadow lacks most casts of `citext` and `hstore`, so there a change to or from one is planned `USING` a cast.
+  A change to or from a type pgmig does not manage is not refused either: the target can define it differently from the
+  desired state, so it is planned `USING` a cast and fails when applied if there is none.
+- Two more type changes are refused when planning, not when applied (#323). A column that leaves the row type of a table
+  or view the plan drops, for a type nothing converts it to, was planned `USING` a cast Postgres does not have (a
+  dropped partition's row type still converts to that of a table above it). An
+  enum, domain, composite type, table or view replaced by another of these under the same name, while a column, an
+  attribute or a domain keeps using it, was planned as a drop that Postgres refuses: the new change kind is
+  `unsupported_type_change`. A domain that itself gets another base type no longer counts as such a use, so a domain
+  under it can be dropped and created again.
+- A column that changes from a type the plan drops to a shorter `varchar` no longer has its values cut (`USING
+  c::character varying(3)`): the change has no `USING`, so a value that is too long fails when applied (#250). The same
+  goes for a type pgmig does not manage (left out by a filter, or an extension's) whose schema the desired state lacks.
+  When the desired state has the schema but not the type, a change to a character or bit string type with a length
+  (or an array or domain of one) has no `USING` either (#321).
 - `--not-valid-constraints` and `--set-not-null-via-check` no longer scan under the lock that added the
   constraint (#245). `ADD ... NOT VALID` is committed before `VALIDATE CONSTRAINT`, which runs outside a
   transaction as a unit of its own, listed in the plan's `non_transactional`; `migrate diff` writes it as a
@@ -229,7 +273,33 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   created again).
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
-  policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+  policies (#62), which pgmig does not manage yet.
+- A plan that drops a function, also to create it again with another return type, failed with `2BP01` when a check, column
+  default, index, exclusion constraint, generated column, domain check or domain default called it (#246). Those now go
+  before the function and come back after it. A generated column is dropped and added again, with the views, indexes, constraints and foreign
+  keys that need it: its values are computed again, it becomes the table's last column, and grants on it are lost. One
+  whose expression changes too is dropped and added again when the new expression also calls a recreated function.
+  `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
+  function is now created after the function. The model has the functions that checks, indexes and domain
+  defaults call (`functions`, `default_functions`).
+- With `--skip`, a declared row replaced under another key is no longer deleted while its replacement is left out: when
+  a table's `insert_rows` is skipped for another change, its `delete_rows` is skipped with it. With `insert_rows` itself
+  skipped, rows that are not declared are still deleted.
+- With `create_index` or `drop_index` skipped, a table whose replica identity index changed had its replica identity reset
+  and not set again. It is now left alone.
+- With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
+  index, constraint or domain check that is dropped and added again under another name was dropped only. It now stays
+  under its old name, also when its definition changes and the new one uses a function that is dropped and created again
+  or a generated column that calls it, or when it calls a function replaced by one with another name or other argument
+  types that is not created.
+- With the drop of a check, exclusion constraint, foreign key, domain check or index skipped, by its own kind or with a
+  function, a plan failed when it also gave a column of it another type, removed an enum value or type it uses, attached
+  a partition to the check's table, or made a table of the foreign key logged or unlogged. Those changes are now skipped
+  too, with what needs the new type: the column's default, storage, compression and identity, declared rows with a
+  value for it, and the attach of its table. In the JSON changes, `alter_column_type` has `partitions` and
+  `attach_partition` has `ancestors`.
+- With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
+  one to the table failed with `42P16`. The new key is now skipped too.
 - A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table
   that references itself (`the changes depend on each other in a cycle`). The key is now added first, and the foreign
   key dropped first (#251).
@@ -261,6 +331,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   the next insert repeated a key. The new sequence now goes on from the old one's position, read when
   the plan runs (#242). If the plan also changes the sequence's start, a position that the new start is already
   past is not copied.
+- An index is created after the type changes of the columns it uses, also when a change waits for a view on the
+  column to be dropped (#322). The plan had the index first, which failed when its expression or predicate needs the
+  new type. A partition's own index waits for the type changes of the partitioned tables above it too. Library:
+  `Change::CreateIndex` has a new `ancestors` field.
 
 ## [0.2.1] - 2026-12-16
 

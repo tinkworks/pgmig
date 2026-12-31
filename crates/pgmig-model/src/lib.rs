@@ -13,7 +13,7 @@
 //! `views`, `materialized_views`, `functions` and `procedures` are left out when empty, so a model
 //! without them keeps the JSON it had; JSON without them reads as empty maps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,23 @@ pub struct Model {
     /// Procedures (`pg_proc.prokind = 'p'`), by signature, as for [`Model::functions`].
     #[serde(default, with = "as_list", skip_serializing_if = "BTreeMap::is_empty")]
     pub procedures: BTreeMap<RoutineId, Routine>,
+    /// The server names `NOT NULL` constraints (Postgres 18 and later, pgmem), so a column without a
+    /// [`Column::not_null_name`] has the name the server gives by itself. When false, the names are not
+    /// known and are not compared. Absent from older JSON, and left out of it when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_not_null: bool,
+    /// The casts beyond the built-in ones (`CREATE CAST`, and those of extensions). pgmig does not
+    /// manage casts: they only say how a column's type can change, so neither the diff nor the
+    /// fingerprint compares them. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub casts: BTreeSet<UserCast>,
+}
+
+/// A row of `pg_cast`: both types as `format_type(oid, NULL)` prints them, without a type modifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UserCast {
+    pub source: String,
+    pub target: String,
 }
 
 /// A view (`pg_class.relkind = 'v'`).
@@ -532,7 +549,8 @@ pub struct Table {
     /// `obj_description` of the table.
     pub comment: Option<String>,
     /// Primary key, unique, check, foreign key and exclusion constraints defined on the table
-    /// itself (not inherited), by name. `NOT NULL` is [`Column::not_null`], not a constraint here.
+    /// itself (not inherited), by name. `NOT NULL` is [`Column::not_null`] and
+    /// [`Column::not_null_name`], not a constraint here.
     pub constraints: Vec<Constraint>,
     /// The table's indexes that no constraint owns (a primary key, unique or exclusion
     /// constraint's index is the constraint's), by name. Absent from older JSON: none.
@@ -556,6 +574,16 @@ pub struct Table {
     /// table that is not a partition. Absent from older JSON, and left out of it when empty.
     #[serde(default, skip_serializing_if = "Inherited::is_empty")]
     pub inherited: Inherited,
+    /// The columns whose `NOT NULL` constraint Postgres cannot rename on this table because of `INHERITS`,
+    /// which the model does not hold otherwise: the table has it from a parent, or a child has the column
+    /// `NOT NULL` under another name or from another parent too. Names of these are not compared. Absent
+    /// from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kept_not_null: BTreeSet<String>,
+    /// The tables that have this one's columns through `INHERITS`, directly or not: what is added to it is added to
+    /// them. Not compared. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub children: BTreeSet<QualName>,
     /// `UNLOGGED` (`relpersistence = 'u'`). Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlogged: bool,
@@ -606,11 +634,17 @@ pub struct Inherited {
     pub constraints: Vec<Constraint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<Index>,
+    /// The names of the partition's `NOT NULL` constraints that are its parent's too but have another
+    /// name than the parent's, by column: a table attached as a partition keeps the names it had.
+    /// Postgres can rename neither those nor, while the partition is attached, the parent's. For a table that
+    /// has columns through `INHERITS`, the names of theirs that are not the server's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_null: BTreeMap<String, String>,
 }
 
 impl Inherited {
     pub fn is_empty(&self) -> bool {
-        self.constraints.is_empty() && self.indexes.is_empty()
+        self.constraints.is_empty() && self.indexes.is_empty() && self.not_null.is_empty()
     }
 }
 
@@ -688,8 +722,44 @@ impl Model {
                     Some(own) => own.clone(),
                     None => Column { comment: None, ..c },
                 })
+                .map(|c| {
+                    let name = self.not_null_constraint(table, &c.name).filter(|n| *n != default_not_null_name(&table.name, &c.name));
+                    Column { not_null_name: name, ..c }
+                })
                 .collect(),
         )
+    }
+
+    /// The name of the `NOT NULL` constraint `column` of `table` has in the database, for a partition
+    /// also when it is its parent's. `None` when the column can be null or is not in the model, and
+    /// when the server does not name them ([`Model::names_not_null`]).
+    pub fn not_null_constraint(&self, table: &QualName, column: &str) -> Option<String> {
+        if !self.names_not_null {
+            return None;
+        }
+        // The table and what it is a partition of, nearest first.
+        let chain: Vec<&Table> = self.tables.get(table).into_iter().chain(self.partition_ancestors(table)).collect();
+        // A partition lists a column only where it differs from its parent's.
+        let not_null = |from: usize| chain[from..].iter().find_map(|t| t.column(column)).is_some_and(|c| c.not_null);
+        if !not_null(0) {
+            return None;
+        }
+        for (i, t) in chain.iter().enumerate() {
+            if let Some(name) = t.inherited.not_null.get(column) {
+                return Some(name.clone());
+            }
+            if !not_null(i + 1) {
+                let own = t.column(column).and_then(|c| c.not_null_name.clone());
+                return Some(own.unwrap_or_else(|| default_not_null_name(&t.name.name, column)));
+            }
+        }
+        None
+    }
+
+    /// The columns of `table` whose `NOT NULL` constraint has this name ([`Model::not_null_constraint`]).
+    pub fn not_null_columns_named(&self, table: &QualName, name: &str) -> Vec<String> {
+        let columns = self.table_columns(table).into_iter().flatten().map(|c| c.name);
+        columns.filter(|c| self.not_null_constraint(table, c).as_deref() == Some(name)).collect()
     }
 
     /// The tables `table` is a partition of, nearest first (none for a table that is not a
@@ -745,6 +815,12 @@ pub struct Index {
     /// Absent from older JSON, and left out of it when false: not partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions its expressions and predicate call, from `pg_depend`, by signature, so the diff
+    /// builds it again when one is dropped and the planner orders it after them. Derived from
+    /// [`Index::definition`]; not compared by the diff or the fingerprint. Absent from older JSON, and
+    /// left out of it when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// `pg_constraint.contype`.
@@ -793,6 +869,10 @@ pub struct Constraint {
     /// partitioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_partitioned_table: bool,
+    /// The functions a check's expression calls, or the expressions and predicate of an exclusion
+    /// constraint's index, as for [`Index::functions`]. Empty for other constraints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 /// The referenced side of a foreign key.
@@ -849,6 +929,9 @@ pub struct Domain {
     pub collation: Option<QualName>,
     /// `pg_get_expr(typdefaultbin, 0)`.
     pub default: Option<String>,
+    /// The functions the default calls, as for [`Column::default_functions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_functions: Vec<RoutineId>,
     /// `typnotnull`.
     pub not_null: bool,
     /// The domain's check constraints, by name (`NOT NULL` is [`Domain::not_null`]).
@@ -860,6 +943,15 @@ pub struct Domain {
 impl Domain {
     pub fn constraint(&self, name: &str) -> Option<&DomainConstraint> {
         self.constraints.iter().find(|c| c.name == name)
+    }
+
+    /// The names its constraints have, or are given when it is made: no `NOT NULL` of a table in the schema is
+    /// given one of them. Postgres 17 and later name a domain's `NOT NULL` too, `<domain>_not_null`.
+    pub fn constraint_names(&self) -> impl Iterator<Item = String> {
+        const SUFFIX: &str = "_not_null";
+        let name = &self.name.name;
+        let not_null = self.not_null.then(|| format!("{}{SUFFIX}", &name[..name.floor_char_boundary(63 - SUFFIX.len())]));
+        self.constraints.iter().map(|c| c.name.clone()).chain(not_null)
     }
 
     /// The base type as `CREATE DOMAIN ... AS` writes it: [`Domain::base_type`] and its `COLLATE`.
@@ -881,6 +973,9 @@ pub struct DomainConstraint {
     pub validated: bool,
     /// `obj_description` of the constraint.
     pub comment: Option<String>,
+    /// The functions its expression calls, as for [`Constraint::functions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<RoutineId>,
 }
 
 impl DomainConstraint {
@@ -941,6 +1036,12 @@ pub struct Column {
     /// `None` for types in system schemas. A table's row type has the table's name.
     pub type_ref: Option<QualName>,
     pub not_null: bool,
+    /// The name of the column's `NOT NULL` constraint when it is not the one the server gives by itself
+    /// ([`default_not_null_name`]): one that was written, or that was there before the table or column
+    /// was renamed. `None` for a name that is a partition's parent's too, and when the server does not
+    /// name them ([`Model::names_not_null`]). Absent from older JSON, and left out of it when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_null_name: Option<String>,
     /// `pg_get_expr(adbin, adrelid)`.
     pub default: Option<String>,
     /// `col_description` of the column.
@@ -974,6 +1075,28 @@ pub struct Column {
     /// older JSON, and left out of it when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<ColumnCompression>,
+}
+
+/// The name Postgres 18 gives the `NOT NULL` constraint of `column` of `table` when none is written and
+/// no other constraint in the schema has it: `<table>_<column>_not_null`, the longer of the two cut
+/// until the whole fits in 63 bytes.
+pub fn default_not_null_name(table: &str, column: &str) -> String {
+    not_null_name(table, column, "_not_null")
+}
+
+/// The name Postgres 18 tries `n`th when others have [`default_not_null_name`]: `<table>_<column>_not_null<n>`.
+pub fn numbered_not_null_name(table: &str, column: &str, n: usize) -> String {
+    not_null_name(table, column, &format!("_not_null{n}"))
+}
+
+fn not_null_name(table: &str, column: &str, suffix: &str) -> String {
+    let room = 63 - suffix.len() - "_".len();
+    let (mut t, mut c) = (table.len(), column.len());
+    while t + c > room {
+        if t > c { t -= 1 } else { c -= 1 }
+    }
+    // Never in the middle of a character.
+    format!("{}_{}{suffix}", &table[..table.floor_char_boundary(t)], &column[..column.floor_char_boundary(c)])
 }
 
 /// A generated column's expression and kind (`pg_attribute.attgenerated`).
@@ -1440,6 +1563,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_not_null_constraint_is_named_as_postgres_names_it() {
+        assert_eq!(default_not_null_name("t", "id"), "t_id_not_null");
+        // Read from Postgres 18.
+        assert_eq!(
+            default_not_null_name("a234567890123456789012345678901234567890", "b234567890123456789012345678901234567890"),
+            "a23456789012345678901234567_b2345678901234567890123456_not_null"
+        );
+        assert_eq!(
+            default_not_null_name("u", "é234567890123456789012345678901234567890é"),
+            "u_é234567890123456789012345678901234567890é_not_null"
+        );
+        // A character is not cut in two.
+        let cut = default_not_null_name("t", &"é".repeat(40));
+        assert_eq!(cut, format!("t_{}_not_null", "é".repeat(26)));
+    }
+
+    #[test]
     fn keywords_sorted() {
         assert!(QUOTED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
     }
@@ -1483,6 +1623,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let base = "FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE";
         assert_eq!(fk(base, false, false).definition_without_deferrability(), base);
@@ -1532,6 +1673,7 @@ mod tests {
             comment: Some("the key".into()),
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fk = Constraint {
             name: "users_team_fkey".into(),
@@ -1549,12 +1691,14 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let column = |name: &str, type_name: &str| Column {
             name: name.into(),
             type_name: type_name.into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -1594,6 +1738,7 @@ mod tests {
             columns: vec!["mood".into(), "team".into()],
             comment: Some("lookups".into()),
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1610,6 +1755,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         let mood = QualName::new("app", "mood");
@@ -1634,12 +1781,14 @@ mod tests {
                 base_ref: Some(QualName::new("app", "mood")),
                 collation: Some(QualName::new("pg_catalog", "C")),
                 default: Some("'ok'::app.mood".into()),
+                default_functions: Vec::new(),
                 not_null: true,
                 constraints: vec![DomainConstraint {
                     name: "code_check".into(),
                     definition: "CHECK ((VALUE <> 'sad'::app.mood)) NOT VALID".into(),
                     validated: false,
                     comment: Some("never sad".into()),
+                    functions: Vec::new(),
                 }],
                 comment: Some("a code".into()),
             },
@@ -1711,6 +1860,7 @@ mod tests {
             type_name: "bigint".into(),
             type_ref: None,
             not_null: true,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -1739,6 +1889,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let index = Index {
             name: "t_id_idx".into(),
@@ -1747,6 +1898,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         m.tables.insert(
             t.clone(),
@@ -1763,6 +1915,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         let want = r#"{
@@ -1903,6 +2057,7 @@ mod tests {
                     columns: vec!["id".into()],
                     comment: None,
                     on_partitioned_table: false,
+                    functions: Vec::new(),
                 }],
                 dependencies: vec![],
                 routine_dependencies: Vec::new(),

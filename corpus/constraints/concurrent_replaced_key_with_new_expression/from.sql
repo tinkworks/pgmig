@@ -1,0 +1,2 @@
+CREATE TABLE t (id int NOT NULL, a int, g int GENERATED ALWAYS AS (0) STORED, CONSTRAINT t_key UNIQUE (id));
+INSERT INTO t (id, a) VALUES (1, 1), (2, 2);

@@ -106,14 +106,25 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#503](https://github.com/tinkworks/pgmem/issues/503) No table statistics, and a rewrite keeps `relfilenode` | M3: the lock table test (`locks.rs` needs real Postgres) |
 | [tinkworks/pgmem#502](https://github.com/tinkworks/pgmem/issues/502) A view's dependency on an enum used through an uncast literal | M5: checkpoints (test in `checkpoint.rs`) |
 | [tinkworks/pgmem#505](https://github.com/tinkworks/pgmem/issues/505) `CREATE SCHEMA` in a `DO` block | M5: checkpoints (test in `checkpoint.rs`) |
+| [tinkworks/pgmem#528](https://github.com/tinkworks/pgmem/issues/528) Renaming a partitioned table's `NOT NULL` constraint leaves its partitions' | M1: constraint names (worked around in `partition_names.rs`; test in `not_null_names.rs`) |
+| [tinkworks/pgmem#531](https://github.com/tinkworks/pgmem/issues/531) `ADD PRIMARY KEY` gives a `NOT NULL` constraint a name the table already has | M1: constraint names (skipped in the random trees of `not_null_names.rs`) |
+| [tinkworks/pgmem#542](https://github.com/tinkworks/pgmem/issues/542) `ADD COLUMN` on an `INHERITS` parent does not mark a child's `NOT NULL` as inherited | M1: constraint names (part of a test skipped in `not_null_names.rs`) |
 | [tinkworks/pgmem#159](https://github.com/tinkworks/pgmem/issues/159) Remaining schema object types | M6: event triggers, [#80](https://github.com/tinkworks/pgmig/issues/80); M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) |
 | [tinkworks/pgmem#117](https://github.com/tinkworks/pgmem/issues/117) `CREATE AGGREGATE` | M8: remaining object kinds, [#91](https://github.com/tinkworks/pgmig/issues/91) (test in `functions.rs`) |
+| [tinkworks/pgmem#527](https://github.com/tinkworks/pgmem/issues/527) Dependencies on functions of an exclusion constraint's index | M3: functions (known failure `functions/return_type_change_used_by_exclusion`) |
+| [tinkworks/pgmem#536](https://github.com/tinkworks/pgmem/issues/536) Dependencies on functions of a domain's default | M3: functions (known failure `functions/return_type_change_used_by_domain`) |
 | [tinkworks/pgmem#512](https://github.com/tinkworks/pgmem/issues/512) An option to refuse file access from SQL | M8: the language server (test in `lsp.rs`) |
-| [tinkworks/pgmem#540](https://github.com/tinkworks/pgmem/issues/540) `SET EXPRESSION` and `DROP EXPRESSION` do not reach partitions | M3: generated columns, [#247](https://github.com/tinkworks/pgmig/issues/247) (known failures `partitions/generated_expression` and `partitions/generated_to_plain`) |
+| [tinkworks/pgmem#540](https://github.com/tinkworks/pgmem/issues/540) `SET EXPRESSION` and `DROP EXPRESSION` do not reach partitions | M3: generated columns, [#247](https://github.com/tinkworks/pgmig/issues/247) (known failures `partitions/generated_expression`, `partitions/generated_to_plain` and `functions/return_type_change_with_own_expressions`) |
+| [tinkworks/pgmem#342](https://github.com/tinkworks/pgmem/issues/342) No `pg_depend` rows for the members of an extension | M1: column type changes (`pgmem_lacks_casts` in `crates/pgmig/src/lib.rs`) |
+| [tinkworks/pgmem#543](https://github.com/tinkworks/pgmem/issues/543) `citext` and `hstore` lack most of their casts | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (test in `casts.rs`) |
+| [tinkworks/pgmem#544](https://github.com/tinkworks/pgmem/issues/544) User-defined casts to a domain and between arrays | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (tests in `casts.rs`) |
+| [tinkworks/pgmem#547](https://github.com/tinkworks/pgmem/issues/547) Reading and converting an array of a domain over an array | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (test in `casts.rs`) |
+| [tinkworks/pgmem#769](https://github.com/tinkworks/pgmem/issues/769) A partition's row type does not convert to its parent's | M1: column type changes, [#323](https://github.com/tinkworks/pgmig/issues/323) (test in `casts.rs`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
-[#204](https://github.com/tinkworks/pgmig/issues/204)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and
-`views/replaced_away_from_recreated`) and [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) (M8: range types, [#91](https://github.com/tinkworks/pgmig/issues/91)).
+[#204](https://github.com/tinkworks/pgmig/issues/204), and known failures of tables that do, [#246](https://github.com/tinkworks/pgmig/issues/246)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and
+`views/replaced_away_from_recreated`), [tinkworks/pgmem#298](https://github.com/tinkworks/pgmem/issues/298) (M1: column type changes, test in `casts.rs`)
+and [tinkworks/pgmem#116](https://github.com/tinkworks/pgmem/issues/116) (M8: range types, [#91](https://github.com/tinkworks/pgmig/issues/91)).
 
 `scripts/check-pgmem-issues.sh` (CI job `policy`) fails when an issue cited here or in `corpus/` was closed
 before the pgmem release in `Cargo.lock`.

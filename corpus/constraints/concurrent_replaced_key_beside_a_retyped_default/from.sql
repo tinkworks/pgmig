@@ -1,0 +1,1 @@
+CREATE TABLE t (id int CONSTRAINT t_key UNIQUE, y int NOT NULL, n text NOT NULL DEFAULT '1');

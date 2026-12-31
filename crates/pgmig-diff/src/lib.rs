@@ -49,6 +49,14 @@
 //! composite type to a domain over it (or the reverse): no order ends the use, so that is
 //! [`Change::UnsupportedCompositeChange`] too.
 //!
+//! # A type replaced by one of another kind
+//!
+//! An enum, a domain, a composite type and the row type of a table or view can have one another's
+//! names. When the desired state has another kind of type under a name, the old one is dropped and
+//! the new one created. As for a domain's base type, that only works when nothing that stays uses
+//! it: otherwise there is also a [`Change::UnsupportedTypeChange`], which the planner refuses. A
+//! column that keeps using it has no change of its own, since both types' names print the same.
+//!
 //! # Sequences
 //!
 //! Sequences are compared by type, options and `OWNED BY`, never by current value. A sequence
@@ -74,7 +82,7 @@
 //!   altered in place ([`Change::AlterConstraint`]);
 //! - when a table loses exactly one constraint and gains exactly one, of the same kind and with the
 //!   same definition, the constraint is renamed ([`Change::RenameConstraint`]). Any other mix of
-//!   names is a drop and an add;
+//!   names is a drop and an add. One that only goes and comes back for a function it calls does not count;
 //! - a foreign key that stays the same but references a primary key, unique or exclusion
 //!   constraint that is dropped (or dropped and added again) is dropped first and added again
 //!   after: Postgres refuses to drop a constraint a foreign key uses;
@@ -83,8 +91,8 @@
 //!
 //! A new table carries its primary key, unique, check and exclusion constraints in
 //! [`Change::CreateTable`]; its foreign keys (which may reference tables not created yet, or each
-//! other) and its `NOT VALID` constraints (which `CREATE TABLE` would validate) follow as
-//! [`Change::AddConstraint`]. A dropped table's constraints go with it: [`Change::DropTable`]
+//! other), its `NOT VALID` constraints (which `CREATE TABLE` would validate) and those that call a function which uses a
+//! table or view (it may use this table) follow as [`Change::AddConstraint`]. A dropped table's constraints go with it: [`Change::DropTable`]
 //! lists them, except foreign keys to other dropped tables that reference it back (directly or
 //! through others), which are dropped first ([`Change::DropConstraint`]) so the drops don't
 //! depend on each other in a cycle, and foreign keys to a table that loses a partition, itself
@@ -103,6 +111,23 @@
 //! runs first. A foreign key that stays the same but references a unique index that is dropped
 //! (or dropped and created again) is dropped first and added again after, as for a constraint.
 //!
+//! # Names of `NOT NULL` constraints
+//!
+//! Postgres 18 and later name them, as pgmem does; `CREATE TABLE` and `ADD COLUMN` write a name out when it
+//! is not the one the server gives. When both models have the names ([`Model::names_not_null`]), a name that
+//! differs is changed with [`Change::RenameNotNull`]: one left behind by a renamed table or column, a written
+//! one, and after `SET NOT NULL` the server's. When another column's constraint still has the new name and
+//! goes, or the two trade names, one is given a temporary name first ([`temporary_not_null_name`]). With
+//! either server older than Postgres 18 the names are not compared; a column added with a name that another
+//! constraint of its table may have is then given the server's.
+//!
+//! A partition's `NOT NULL` that is its parent's too is the parent's to rename, under whatever name. Postgres
+//! renames a parent's together with its partitions', and refuses when one of them has it under another name
+//! (a table attached with `NOT NULL` keeps its name), so while such a partition stays, the parent's keeps
+//! its name as well. A new column, which the partitions and `INHERITS` children get too, is given the next free
+//! name when a constraint of any of these keeps the one it is to have, or is given it by the plan. A name that
+//! only the drop of its column frees is given to another by the next diff.
+//!
 //! # Partitioning
 //!
 //! A partitioned table carries its partition key ([`Table::partition_key`]) and a partition its
@@ -115,7 +140,8 @@
 //! once detached: its parent's columns, checks and foreign keys are its own then, and so are its
 //! copies of its parent's indexes and primary key, unique and exclusion constraints, under the
 //! names the model has for them ([`Table::inherited`]). A copy the desired table has under another
-//! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]);
+//! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]), as is a
+//! `NOT NULL` that kept its parent's name ([`Change::RenameNotNull`]);
 //! one it lacks is dropped. The detach names what the table has from its parent
 //! ([`Change::DetachPartition`]), so those changes follow it. A standalone table that becomes a partition is first given its
 //! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
@@ -203,14 +229,20 @@
 //!
 //! Its comment, options and indexes are made again; a materialized view is filled again (see
 //! `PlanOptions::matview_no_data`). Grants and what else is not in the model are lost with the
-//! dropped object. Triggers and policies are not in the model yet; nor are the functions that
-//! checks, generated columns and indexes call, so Postgres refuses to drop such a function, and one a
-//! column default keeps calling.
+//! dropped object. Triggers and policies are not in the model yet.
 //!
-//! A dropped table's defaults go with it, except one that calls a dropped function which uses other
+//! What a table, domain or materialized view calls a dropped function in goes before the function too, and is made
+//! again after it when the desired state has it: column and domain defaults, checks, exclusion constraints,
+//! indexes and generated columns. A generated column takes with it the views, indexes and constraints that use it, and the
+//! foreign keys to those. Its values are computed again, it becomes the table's last column, and grants on
+//! it are lost. One whose expression changes too is dropped and added again when the new expression also calls a
+//! function that goes and comes back; otherwise its expression is changed in place ([`Change::SetExpression`]). A
+//! partition key that calls the function is not modeled: Postgres refuses the drop.
+//!
+//! A dropped table's defaults, checks and indexes go with it, except one that calls a dropped function which uses other
 //! objects (in a SQL-standard body, or as the type of an argument or the result). It is dropped first
-//! ([`Change::DropDefault`]): what the function uses may be the table, or lead to it through other
-//! changes, and then the two drops would depend on each other in a cycle.
+//! ([`Change::DropDefault`], [`Change::DropConstraint`], [`Change::DropIndex`]): what the function uses may be the
+//! table, or lead to it through other changes, and then the two drops would depend on each other in a cycle.
 //!
 //! # Extensions
 //!
@@ -233,8 +265,13 @@
 //! a column's values to the new type on its own (an assignment cast, as `integer` to `bigint`) or
 //! needs `USING` (as `text` to `integer`). [`Change::AlterColumnType`] comes out of [`diff`] with
 //! no `using`; [`add_casts`] takes the answer from the caller, who asks a server, and fills it in.
+//! Where Postgres has no cast at all, values of one enum convert to another through `text`, and so do
+//! those of a composite type to one with the same attributes (as when a type moves to another
+//! schema); any other such change carries [`Change::AlterColumnType`]'s `no_cast_from`, and the
+//! planner refuses it.
 //! A type change that needs `USING` also drops the column's old default first and sets the new
-//! one after (Postgres would have to convert the default too, and refuses when it cannot).
+//! one after (Postgres would have to convert the default too, and refuses when it cannot). So does
+//! one from a type that is dropped, which the default may name.
 //!
 //! # Table and column attributes
 //!
@@ -285,17 +322,23 @@ use serde::{Deserialize, Serialize};
 use pgmig_model::{
     Attribute, Column, ColumnCompression, Composite, Constraint, ConstraintKind, Domain, DomainConstraint, Enum, Extension,
     GeneratedColumn, Identity, Index, MaterializedView, Model, OwnedBy, PartitionOf, QualName, ReplicaIdentity, Routine, RoutineId,
-    Sequence, SequenceOptions, StorageMode, Table, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index, quote_ident,
+    Sequence, SequenceOptions, StorageMode, Table, UserCast, View, ViewColumn, ViewOptions, extension_schema_key, inherited_index,
+    quote_ident,
 };
 
+mod callers;
 mod dropped_defaults;
 mod generated;
+mod not_null;
 mod partitions;
 mod recreate;
 pub mod rename;
 pub mod rows;
 
+use callers::Dropped;
+
 pub use generated::expression_names;
+pub use not_null::{temporary_not_null_name, with_reachable_names};
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
 pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
 
@@ -468,19 +511,30 @@ pub enum Change {
         column: Column,
     },
     /// `type_ref` and `sequences` (its default's) are the dropped column's; `owned_sequences` are
-    /// the sequences Postgres drops with it (as for [`Change::DropTable`]).
+    /// the sequences Postgres drops with it (as for [`Change::DropTable`]). `functions` are those its default or
+    /// generated expression calls. `partitions` are the partitions, in either state, whose column goes and comes
+    /// back with it: given for a generated column dropped and added again (see the module doc, "Dependent
+    /// objects"). Both are absent from older JSON, and left out of it when empty.
     DropColumn {
         table: QualName,
         column: String,
         type_ref: Option<QualName>,
         sequences: Vec<QualName>,
         owned_sequences: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<QualName>,
     },
     /// `type_ref` is the new type's, `old_type_ref` the replaced one's. `using` is the `USING`
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
     /// `collation` is the column's new `COLLATE` when it has one different from its type's
     /// default; a change only to the collation is emitted with the same type name. Absent from
-    /// older JSON, and left out of it when `None`.
+    /// older JSON, and left out of it when `None`. `no_cast_from` is the column's old type when
+    /// nothing converts it to the new one (see [`add_casts`]); the planner reports it as an error.
+    /// It is left out of JSON when `None`. `partitions` are the partitions of `table`, at any depth and in
+    /// either state, whose column changes with it: a check or index of one can be in the way. Absent from older
+    /// JSON, and left out of it when empty.
     AlterColumnType {
         table: QualName,
         column: String,
@@ -490,6 +544,10 @@ pub enum Change {
         using: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         collation: Option<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_cast_from: Option<String>,
     },
     /// `ancestors`, here and in [`Change::DropNotNull`], [`Change::SetDefault`] and
     /// [`Change::DropDefault`], are set when `table` is a partition and the change is to what its
@@ -523,8 +581,8 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestors: Vec<QualName>,
     },
-    /// `sequences` are the dropped default's. `functions` are those it calls, given when the table is
-    /// dropped too (see the module doc, "Dependent objects"); absent from older JSON,
+    /// `sequences` are the dropped default's. `functions` are those it calls, given when one of them or the
+    /// table is dropped too (see the module doc, "Dependent objects"); absent from older JSON,
     /// and left out of it when empty.
     DropDefault {
         table: QualName,
@@ -697,12 +755,19 @@ pub enum Change {
     CreateDomain(Domain),
     /// `DROP DOMAIN`; the domain as it was.
     DropDomain(Domain),
+    /// `functions` are those the default calls; absent from older JSON, and left out of it when empty.
     SetDomainDefault {
         name: QualName,
         default: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
     },
+    /// `functions` are those the dropped default calls, given when one of them is dropped too; absent from older
+    /// JSON, and left out of it when empty.
     DropDomainDefault {
         name: QualName,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        functions: Vec<RoutineId>,
     },
     SetDomainNotNull {
         name: QualName,
@@ -773,21 +838,43 @@ pub enum Change {
         to: String,
         used_by: Vec<String>,
     },
+    /// The type is of another kind in the desired state, `to` instead of `from` (`enum`, `domain`,
+    /// `composite type`, `table`, `view`, `materialized view`), while the objects `used_by` (as in
+    /// [`Change::UnsupportedDomainChange`]) keep using it (see the module doc); the planner reports
+    /// it as an error.
+    UnsupportedTypeChange {
+        name: QualName,
+        from: String,
+        to: String,
+        used_by: Vec<String>,
+    },
     /// `ALTER TABLE ... ADD CONSTRAINT`.
     AddConstraint {
         table: QualName,
         constraint: Constraint,
     },
-    /// `ALTER TABLE ... DROP CONSTRAINT`; `constraint` is the constraint as it was.
+    /// `ALTER TABLE ... DROP CONSTRAINT`; `constraint` is the constraint as it was. `ancestors` are the
+    /// partitioned tables `table` was a partition of, whose changes reach it too: some have to wait until
+    /// the constraint is gone. Absent from older JSON, and left out of it when empty.
     DropConstraint {
         table: QualName,
         constraint: Constraint,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `ALTER TABLE ... RENAME CONSTRAINT`; `to` is the renamed constraint.
     RenameConstraint {
         table: QualName,
         from: String,
         to: Constraint,
+    },
+    /// `ALTER TABLE ... RENAME CONSTRAINT` of the `NOT NULL` constraint of `column` (Postgres 18 and
+    /// later; see the module doc).
+    RenameNotNull {
+        table: QualName,
+        column: String,
+        from: String,
+        to: String,
     },
     /// `ALTER TABLE ... ALTER CONSTRAINT` to the deferrability of `to` (a foreign key).
     AlterConstraint {
@@ -796,12 +883,16 @@ pub enum Change {
     },
     /// `CREATE INDEX` as the server printed it ([`Index::definition`]). For an index on a
     /// partitioned table, `partitions` lists its partitions' copies of it, shallowest first (see
-    /// [`PartitionIndex`]); empty otherwise, and absent from older JSON.
+    /// [`PartitionIndex`]); empty otherwise, and absent from older JSON. `ancestors` are the
+    /// partitioned tables above a partition, whose column changes reach it: the index is created
+    /// after them. Absent from older JSON, and left out of it when empty.
     CreateIndex {
         table: QualName,
         index: Index,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partitions: Vec<PartitionIndex>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// `DROP INDEX`; `index` is the index as it was.
     DropIndex {
@@ -838,11 +929,15 @@ pub enum Change {
         referenced: bool,
     },
     /// `ALTER TABLE <parent> ATTACH PARTITION <table> <bound>`. `columns` are the partition's (its
-    /// parent's): the changes that make the table's columns match go first.
+    /// parent's): the changes that make the table's columns match go first. `ancestors` are the tables the parent is
+    /// a partition of, directly or through others, whose checks the table must have too. Absent from older JSON, and
+    /// left out of it when empty.
     AttachPartition {
         table: QualName,
         partition_of: PartitionOf,
         columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<QualName>,
     },
     /// A change to the table's partitioning that cannot be planned (see the module doc), said in
     /// `detail`; the planner reports it as an error.
@@ -1027,9 +1122,11 @@ change_kinds! {
     DropAttribute => "drop_attribute",
     AlterAttributeType => "alter_attribute_type",
     UnsupportedCompositeChange => "unsupported_composite_change",
+    UnsupportedTypeChange => "unsupported_type_change",
     AddConstraint => "add_constraint",
     DropConstraint => "drop_constraint",
     RenameConstraint => "rename_constraint",
+    RenameNotNull => "rename_not_null",
     AlterConstraint => "alter_constraint",
     CreateIndex => "create_index",
     DropIndex => "drop_index",
@@ -1124,10 +1221,11 @@ impl Change {
             | Change::RecreateEnum { name, .. } => name.to_string(),
             Change::CreateDomain(d) | Change::DropDomain(d) => d.name.to_string(),
             Change::SetDomainDefault { name, .. }
-            | Change::DropDomainDefault { name }
+            | Change::DropDomainDefault { name, .. }
             | Change::SetDomainNotNull { name }
             | Change::DropDomainNotNull { name }
-            | Change::UnsupportedDomainChange { name, .. } => name.to_string(),
+            | Change::UnsupportedDomainChange { name, .. }
+            | Change::UnsupportedTypeChange { name, .. } => name.to_string(),
             Change::AddDomainConstraint { domain, constraint } | Change::DropDomainConstraint { domain, constraint } => {
                 col(domain, &constraint.name)
             }
@@ -1138,8 +1236,8 @@ impl Change {
                 col(composite, attribute)
             }
             Change::UnsupportedCompositeChange { name, attribute, .. } => col(name, attribute),
-            Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint } => col(table, &constraint.name),
-            Change::RenameConstraint { table, from, .. } => col(table, from),
+            Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint, .. } => col(table, &constraint.name),
+            Change::RenameConstraint { table, from, .. } | Change::RenameNotNull { table, from, .. } => col(table, from),
             Change::AlterConstraint { table, to } => col(table, &to.name),
             Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => {
                 QualName::new(table.schema.clone(), index.name.clone()).to_string()
@@ -1175,28 +1273,80 @@ impl Change {
     }
 }
 
+/// How Postgres converts a column of one type to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cast {
+    /// On its own: `ALTER COLUMN ... TYPE` needs no `USING`.
+    Assignment,
+    /// With an explicit cast in `USING`.
+    Explicit,
+    /// It has no cast between the two.
+    None,
+}
+
+/// The type a column changes from, for a caller of [`add_casts`] to ask a server that holds the
+/// desired state about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastFrom {
+    /// A type by its printed name.
+    Type(String),
+    /// An enum the desired state does not have (or an array of it): any enum has the same casts.
+    GoneEnum { array: bool },
+    /// The same for a composite type.
+    GoneComposite { array: bool },
+}
+
 /// Fills in `using` on the [`Change::AlterColumnType`]s of `diff(a, b)` whose old type has no
-/// assignment cast to the new one. `assignable(from, to)` answers that for two printed type names
-/// (`from` is `a`'s, `to` is `b`'s); the caller asks a server, and answers `false` when it cannot
-/// tell, since `USING` is valid for any change an explicit cast can make.
+/// assignment cast to the new one. `cast(from, to)` answers that, `to` being a type name `b` prints;
+/// the caller asks a server, and answers [`Cast::Explicit`] when it cannot tell, since `USING` is
+/// valid for any change an explicit cast can make; or [`Cast::Assignment`] when that cast could cut values.
 ///
-/// Such a change converts with `USING column::type`, and the column's default is dropped before
-/// it and set after (adding the [`Change::DropDefault`] and [`Change::SetDefault`] the diff left
-/// out because the default did not change).
-pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Change> {
+/// Such a change converts with `USING column::type`, or `USING column::text::type` where there is
+/// no cast but the text of a value means the same in both types ([`through_text`]). The column's
+/// default is dropped before it and set after (adding the [`Change::DropDefault`] and
+/// [`Change::SetDefault`] the diff left out because the default did not change). A change that nothing
+/// converts gets `no_cast_from`, which the planner refuses.
+///
+/// A cast only `a` has ([`Model::casts`]) counts too: the server holding `b` does not know it, since
+/// pgmig does not manage casts, but the plan runs where it is.
+///
+/// The server's [`Cast::None`] refuses a change only between types pgmig manages: a type it does not
+/// (a filter left it out, say) stays as the target has it, which need not be how `b`'s server has it.
+///
+/// A change with an assignment cast from a type `b` lacks has no `USING` either, but its default is
+/// moved the same way: it may name the type, which is dropped after.
+pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, cast: &mut dyn FnMut(&CastFrom, &str) -> Cast) -> Vec<Change> {
     let b_original = b;
     // The models the diff compared (a table detached or attached as it stands alone).
-    let prepared = partitions::prepare(a, b);
+    let prepared = partitions::prepare(a, b, &Dropped::default());
     let (a, b) = (&prepared.a, &prepared.b);
     let column = |m: &Model, table: &QualName, name: &str| m.tables.get(table).and_then(|t| t.column(name)).cloned();
     let mut extra = Vec::new();
     for change in &mut changes {
-        let Change::AlterColumnType { table, column: name, type_name, using, .. } = change else { continue };
+        let Change::AlterColumnType { table, column: name, type_name, using, no_cast_from, .. } = change else { continue };
         let (Some(old), Some(new)) = (column(a, table, name), column(b, table, name)) else { continue };
-        if assignable(&old.type_name, type_name) {
-            continue;
+        let AskedType { from, gone, another } = cast_from(a, b, &old.type_name, old.type_ref.as_ref());
+        let (old_type, new_type) = ((a, &*old.type_name, old.type_ref.as_ref()), (b, &*new.type_name, new.type_ref.as_ref()));
+        let answer = match cast(&from, type_name) {
+            // The server denied a cast between other types than the target's: there may be one between those.
+            Cast::None if another || uses_unmanaged(old_type) || uses_unmanaged(new_type) => Cast::Explicit,
+            Cast::None if has_user_cast(old_type, new_type) || partition_row_to_ancestor(old_type, new_type) => Cast::Explicit,
+            answer => answer,
+        };
+        match answer {
+            Cast::Assignment if !gone => continue,
+            // No `USING`: an explicit cast would cut a value too long for the new type, where the
+            // assignment refuses it. A default that names the type about to be dropped still goes first.
+            Cast::Assignment => {}
+            Cast::Explicit => *using = Some(format!("{}::{type_name}", quote_ident(name))),
+            Cast::None if through_text(old_type, new_type) => {
+                *using = Some(format!("{}::text::{type_name}", quote_ident(name)));
+            }
+            Cast::None => {
+                *no_cast_from = Some(old.type_name);
+                continue;
+            }
         }
-        *using = Some(format!("{}::{type_name}", quote_ident(name)));
         if old.default.is_some() {
             extra.push((table.clone(), new, old.default_sequences));
         }
@@ -1232,6 +1382,163 @@ pub fn add_casts(mut changes: Vec<Change>, a: &Model, b: &Model, assignable: &mu
         }
     }
     changes
+}
+
+/// What [`cast_from`] says about a column's old type.
+struct AskedType {
+    /// The type to ask a server holding the desired state about.
+    from: CastFrom,
+    /// Whether the plan drops the old type.
+    gone: bool,
+    /// Whether the server may know another type by the name in `from`, so that its [`Cast::None`] says nothing
+    /// about the old one. Its [`Cast::Assignment`] still stands: at worst the plan has no `USING` and fails when
+    /// applied, where an explicit cast could cut values.
+    another: bool,
+}
+
+/// What to ask a server holding `b` about a column of `a` of type `type_name`. The plan drops that type when
+/// `b` lacks it, or has another domain of its name ([`other_base`]). A domain that goes has the casts of its
+/// base type.
+fn cast_from(a: &Model, b: &Model, type_name: &str, type_ref: Option<&QualName>) -> AskedType {
+    let array = type_name.ends_with("[]");
+    let gone_type = |from| AskedType { from, gone: true, another: false };
+    let named = || CastFrom::Type(type_name.to_owned());
+    let kept = || AskedType { from: named(), gone: false, another: false };
+    let Some(name) = type_ref else { return kept() };
+    if a.enums.contains_key(name) && !b.enums.contains_key(name) {
+        return gone_type(CastFrom::GoneEnum { array });
+    }
+    // The row type of a table or view is a composite type too.
+    if type_kind(a, name).is_some_and(|kind| !matches!(kind, "enum" | "domain") && type_kind(b, name) != Some(kind)) {
+        return gone_type(CastFrom::GoneComposite { array });
+    }
+    match a.domains.get(name) {
+        Some(d) if b.domains.get(name).is_none_or(|new| other_base(d, new)) => {
+            let of_base = |base: &str| AskedType { gone: true, ..cast_from(a, b, base, d.base_ref.as_ref()) };
+            match (array, d.base_type.ends_with("[]")) {
+                // An array of a domain over an array: no other type has its casts, and `b` may have another
+                // type of the domain's name.
+                (true, true) => AskedType { from: named(), gone: true, another: true },
+                (true, false) => of_base(&format!("{}[]", d.base_type)),
+                (false, _) => of_base(&d.base_type),
+            }
+        }
+        _ => kept(),
+    }
+}
+
+/// A type as a model has it: the model, the printed name and the user-defined type it uses.
+type TypeIn<'a> = (&'a Model, &'a str, Option<&'a QualName>);
+
+/// Whether the old model has a user-defined cast that converts `old` to `new`, found as Postgres finds
+/// one: a domain has the casts of its base type, and an array those of its elements. Both types are ones
+/// pgmig manages ([`uses_unmanaged`]).
+fn has_user_cast(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if a.casts.is_empty() {
+        return false;
+    }
+    let (old_array, new_array) = (old_name.strip_suffix("[]"), new_name.strip_suffix("[]"));
+    if let Some(d) = old_ref.filter(|_| old_array.is_none()).and_then(|r| a.domains.get(r)) {
+        return has_user_cast((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.filter(|_| new_array.is_none()).and_then(|r| b.domains.get(r)) {
+        return has_user_cast(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    if a.casts.contains(&UserCast { source: without_modifier(old_name), target: without_modifier(new_name) }) {
+        return true;
+    }
+    match (old_array, new_array) {
+        (Some(x), Some(y)) => has_user_cast((a, x, old_ref), (b, y, new_ref)),
+        _ => false,
+    }
+}
+
+/// Whether `old` is the row type of a partition in the old model, or a domain over it, and `new` that of a
+/// table it is a partition of, at any depth: Postgres converts those, but not arrays of them, nor to a domain.
+/// A server that lacks the partition cannot say so. The old model is the prepared one
+/// ([`partitions::prepare`]), where a partition detached before the type change has no parent; a partition
+/// the plan drops is still attached then.
+fn partition_row_to_ancestor(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, Some(old_ref)), (b, new_name, Some(new_ref))) = (old, new) else { return false };
+    if old_name.ends_with("[]") || new_name.ends_with("[]") {
+        return false;
+    }
+    if let Some(d) = a.domains.get(old_ref) {
+        return partition_row_to_ancestor((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    b.tables.contains_key(new_ref) && a.partition_ancestors(old_ref).iter().any(|t| t.name == *new_ref)
+}
+
+/// Whether the type is a user-defined one that its model does not have (one a filter left out, or of a kind
+/// pgmig does not model), or an array or a domain of one.
+fn uses_unmanaged((m, _, type_ref): TypeIn) -> bool {
+    let Some(name) = type_ref else { return false };
+    match m.domains.get(name) {
+        Some(d) => uses_unmanaged((m, &d.base_type, d.base_ref.as_ref())),
+        None => type_kind(m, name).is_none(),
+    }
+}
+
+/// What the type `name` is in `m`, as messages say it: the row type of a table or view is that
+/// relation. `None` for a type `m` does not have.
+fn type_kind(m: &Model, name: &QualName) -> Option<&'static str> {
+    [
+        ("enum", m.enums.contains_key(name)),
+        ("domain", m.domains.contains_key(name)),
+        ("composite type", m.composites.contains_key(name)),
+        ("table", m.tables.contains_key(name)),
+        ("view", m.views.contains_key(name)),
+        ("materialized view", m.materialized_views.contains_key(name)),
+    ]
+    .into_iter()
+    .find_map(|(kind, has)| has.then_some(kind))
+}
+
+/// A printed type name without its modifier, as `format_type(oid, NULL)` prints it: `numeric` for
+/// `numeric(10,2)`.
+fn without_modifier(name: &str) -> String {
+    let (element, array) = name.strip_suffix("[]").map_or((name, ""), |e| (e, "[]"));
+    let element = match element {
+        // How the server prints these two when they have no length.
+        "bpchar" => "character".to_owned(),
+        "\"bit\"" => "bit".to_owned(),
+        // `interval day to second(3)`: the fields are part of the modifier.
+        e if e.starts_with("interval ") || e.starts_with("interval(") => "interval".to_owned(),
+        // A quoted name may have parentheses of its own.
+        e if e.contains('"') => e.to_owned(),
+        e => match (e.find('('), e.find(')')) {
+            (Some(open), Some(close)) if open < close => format!("{}{}", &e[..open], &e[close + 1..]),
+            _ => e.to_owned(),
+        },
+    };
+    format!("{element}{array}")
+}
+
+/// Whether the text of a value of type `old` means the same in type `new`: both are enums (a value
+/// `new` lacks fails when applied), or composite types with the same attributes in the same order, or
+/// arrays or domains of those. The text of any other type can be read as something else (`20260102`
+/// as a date).
+fn through_text(old: TypeIn, new: TypeIn) -> bool {
+    let ((a, old_name, old_ref), (b, new_name, new_ref)) = (old, new);
+    if let Some(d) = old_ref.and_then(|r| a.domains.get(r)) {
+        return !old_name.ends_with("[]") && through_text((a, &d.base_type, d.base_ref.as_ref()), new);
+    }
+    if let Some(d) = new_ref.and_then(|r| b.domains.get(r)) {
+        return !new_name.ends_with("[]") && through_text(old, (b, &d.base_type, d.base_ref.as_ref()));
+    }
+    let (Some(old_ref), Some(new_ref)) = (old_ref, new_ref) else { return false };
+    if old_name.ends_with("[]") != new_name.ends_with("[]") {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (a.composites.get(old_ref), b.composites.get(new_ref)) {
+        return x.attributes.len() == y.attributes.len()
+            && x.attributes.iter().zip(&y.attributes).all(|(x, y)| {
+                let same = x.type_name == y.type_name && x.type_ref.as_ref().is_none_or(|r| !a.composites.contains_key(r));
+                x.name == y.name && (same || through_text((a, &x.type_name, x.type_ref.as_ref()), (b, &y.type_name, y.type_ref.as_ref())))
+            });
+    }
+    a.enums.contains_key(old_ref) && b.enums.contains_key(new_ref)
 }
 
 /// The [`Change::SetDefault`] or [`Change::DropDefault`] of the partitions of `table` (at any
@@ -1278,16 +1585,45 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
 }
 
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
-    let prepared = partitions::prepare(a, b);
-    let mut changes = diff_models(&prepared.a, &prepared.b);
+    let (mut prepared, mut changes) = diff_prepared(a, b);
     for change in &mut changes {
-        if let Change::CreateIndex { table, index, partitions } = change {
-            *partitions = partition_indexes(b, table, index);
+        match change {
+            Change::CreateIndex { table, index, partitions, ancestors } => {
+                *partitions = partition_indexes(b, table, index);
+                *ancestors = b.partition_ancestors(table).iter().map(|t| t.name.clone()).collect();
+            }
+            Change::AlterColumnType { table, partitions, .. } => *partitions = partitions_under(a, b, table),
+            _ => {}
         }
     }
-    changes.extend(prepared.changes);
+    changes.append(&mut prepared.changes);
+    not_null::rename(a, b, &prepared, &mut changes);
     dropped_defaults::drop_defaults_first(&mut changes);
     changes
+}
+
+/// The changes between `a` and `b` other than those to partitions, with the models they compare. What calls a
+/// function that the changes drop goes before it: the models are compared again without that, until the changes
+/// drop no more functions that something calls.
+fn diff_prepared(a: &Model, b: &Model) -> (partitions::Prepared, Vec<Change>) {
+    let mut dropped = Dropped::default();
+    loop {
+        let mut prepared = partitions::prepare(a, b, &dropped);
+        let callers = dropped.take_from(&mut prepared.a, &prepared.b);
+        let changes = diff_models(&prepared.a, &prepared.b, callers);
+        if !dropped.extend(a, &changes) {
+            return (prepared, changes);
+        }
+    }
+}
+
+/// The partitions of `table` in `a` or `b`, at any depth.
+fn partitions_under(a: &Model, b: &Model, table: &QualName) -> Vec<QualName> {
+    let under = |m: &Model| {
+        let names = m.tables.values().filter(|t| t.partition_of.is_some()).map(|t| t.name.clone());
+        names.filter(|t| partitions::ancestor_names(m, t).contains(table)).collect::<BTreeSet<_>>()
+    };
+    under(a).union(&under(b)).cloned().collect()
 }
 
 /// The desired partitions' copies of `index` on partitioned table `table`, shallowest first:
@@ -1359,7 +1695,9 @@ impl std::fmt::Display for ColumnOrderWarning {
 /// Tables only one model has are not reported: a new table is created in desired order, and a
 /// dropped one goes.
 pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
-    let prepared = partitions::prepare(a, b);
+    // Without the generated columns the diff drops and adds again: they are added at the end.
+    let calls = a.tables.values().flat_map(|t| &t.columns).any(|c| c.generated.is_some() && !c.default_functions.is_empty());
+    let prepared = if calls { diff_prepared(a, b).0 } else { partitions::prepare(a, b, &Dropped::default()) };
     let mut out = Vec::new();
     for (name, desired_table) in &prepared.b.tables {
         let Some(current_table) = prepared.a.tables.get(name) else { continue };
@@ -1421,7 +1759,9 @@ pub fn sequence_warnings(changes: &[Change]) -> Vec<SequenceWarning> {
 }
 
 /// The changes between two models whose partitions have been prepared ([`partitions::prepare`]).
-fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
+/// `callers` are changes made to `a` already ([`Dropped::take_from`]), and returned with the others.
+fn diff_models(a: &Model, b: &Model, callers: Vec<Change>) -> Vec<Change> {
+    let taken = taken_constraints(&callers);
     let mut changes = Vec::new();
 
     // Extensions first: modeled objects may use what they provide (see the module doc).
@@ -1456,7 +1796,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         let old = a.enums.get(name);
         match old {
             None => changes.push(Change::CreateEnum(e.clone())),
-            Some(old) => diff_enum_values(a, b, old, e, &mut changes),
+            Some(old) => diff_enum_values(a, b, old, e, &taken, &mut changes),
         }
         set_comment(CommentTarget::Type(name.clone()), old.and_then(|o| o.comment.as_ref()), e.comment.as_ref(), &mut changes);
     }
@@ -1465,6 +1805,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
     }
     diff_domains(a, b, &mut changes);
     diff_composites(a, b, &mut changes);
+    diff_type_kinds(a, b, &mut changes);
 
     for (name, seq) in &b.sequences {
         let old = a.sequences.get(name);
@@ -1506,7 +1847,7 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         match a.tables.get(name) {
             None => {
                 let mut created = table.clone();
-                created.constraints.retain(created_with_table);
+                created.constraints.retain(|c| created_with_table(b, c));
                 created.indexes.clear();
                 changes.push(Change::CreateTable(created));
                 set_comment(CommentTarget::Table(name.clone()), None, table.comment.as_ref(), &mut changes);
@@ -1520,7 +1861,12 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
                     column_attributes(name, &col.name, col, &mut changes);
                 }
                 for i in &table.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: i.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: i.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, i), None, i.comment.as_ref(), &mut changes);
                 }
                 if !table.replica_identity.is_default() {
@@ -1535,23 +1881,24 @@ fn diff_models(a: &Model, b: &Model) -> Vec<Change> {
         }
     }
     for table in a.tables.values().filter(|t| !b.tables.contains_key(&t.name)) {
+        let ancestors: Vec<QualName> = partitions::ancestor_names(a, &table.name).into_iter().collect();
         for fk in table.constraints.iter().filter(|c| dropped_first.contains(&(table.name.clone(), c.name.clone()))) {
-            changes.push(Change::DropConstraint { table: table.name.clone(), constraint: fk.clone() });
+            changes.push(Change::DropConstraint { table: table.name.clone(), constraint: fk.clone(), ancestors: ancestors.clone() });
         }
         let mut dropped = table.clone();
         dropped.constraints.retain(|c| !dropped_first.contains(&(table.name.clone(), c.name.clone())));
-        let ancestors = partitions::ancestor_names(a, &table.name).into_iter().collect();
         changes.push(Change::DropTable { table: dropped, owned_sequences: owned(&table.name, None), ancestors });
     }
 
     continue_sequences(a, b, &mut changes);
+    changes.extend(callers);
     // The changes so far are those a view or routine can be in the way of.
     let recreated = recreate::recreated(a, b, &changes);
     diff_views(a, b, &recreated, &mut changes);
     diff_materialized_views(a, b, &recreated.views, &mut changes);
     diff_routines(a, b, &recreated, &mut changes);
     recreate::complete_dependencies(a, b, &mut changes);
-    diff_constraints(a, b, &mut changes);
+    diff_constraints(a, b, &taken, &mut changes);
     changes
 }
 
@@ -1690,7 +2037,12 @@ fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>,
             None => {
                 changes.push(Change::CreateMaterializedView(view.clone()));
                 for index in &view.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: index.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
@@ -1702,7 +2054,12 @@ fn diff_materialized_views(a: &Model, b: &Model, recreated: &BTreeSet<QualName>,
                 changes.push(Change::DropMaterializedView(old.clone()));
                 changes.push(Change::CreateMaterializedView(view.clone()));
                 for index in &view.indexes {
-                    changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                    changes.push(Change::CreateIndex {
+                        table: name.clone(),
+                        index: index.clone(),
+                        partitions: Vec::new(),
+                        ancestors: Vec::new(),
+                    });
                     set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
                 }
                 set_comment(target, None, view.comment.as_ref(), changes);
@@ -1726,11 +2083,21 @@ fn matview_in_place(old: &MaterializedView, view: &MaterializedView, changes: &m
             }
             Some(o) => {
                 changes.push(Change::DropIndex { table: name.clone(), index: o.clone() });
-                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex {
+                    table: name.clone(),
+                    index: index.clone(),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new(),
+                });
                 set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
             }
             None => {
-                changes.push(Change::CreateIndex { table: name.clone(), index: index.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex {
+                    table: name.clone(),
+                    index: index.clone(),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new(),
+                });
                 set_comment(index_target(name, index), None, index.comment.as_ref(), changes);
             }
         }
@@ -1839,8 +2206,8 @@ fn routine_changed(old: &Routine, new: &Routine) -> bool {
 }
 
 /// Whether a new table's constraint is written in its `CREATE TABLE` (see the module doc).
-fn created_with_table(c: &Constraint) -> bool {
-    c.kind != ConstraintKind::ForeignKey && c.validated
+fn created_with_table(b: &Model, c: &Constraint) -> bool {
+    c.kind != ConstraintKind::ForeignKey && c.validated && !callers::reads_relations(b, &c.functions)
 }
 
 /// The foreign keys `(table, name)` of tables `b` drops that reference another dropped table
@@ -1892,7 +2259,18 @@ enum Step<'a> {
     Add(&'a Constraint),
 }
 
-fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
+/// The constraints `(table, name)` that `callers` ([`Dropped::take_from`]) drop.
+fn taken_constraints(callers: &[Change]) -> BTreeSet<(QualName, String)> {
+    let taken = callers.iter().filter_map(|c| match c {
+        Change::DropConstraint { table, constraint, .. } => Some((table.clone(), constraint.name.clone())),
+        _ => None,
+    });
+    taken.collect()
+}
+
+/// `taken` are constraints taken out of `a` ([`taken_constraints`]): one `b` has is added again, and is not
+/// what another one is renamed to.
+fn constraint_steps<'a>(a: &'a Table, b: &'a Table, taken: &BTreeSet<(QualName, String)>) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
     let mut added = Vec::new();
     for c in &b.constraints {
@@ -1910,8 +2288,13 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
         }
     }
     let gone: Vec<&Constraint> = a.constraints.iter().filter(|o| b.constraint(&o.name).is_none()).collect();
-    match (&gone[..], &added[..]) {
-        ([o], [c]) if o.kind == c.kind && o.definition == c.definition => steps.push(Step::Rename(o, c)),
+    let (again, new): (Vec<&Constraint>, Vec<&Constraint>) =
+        added.iter().copied().partition(|c| taken.contains(&(b.name.clone(), c.name.clone())));
+    match (&gone[..], &new[..]) {
+        ([o], [c]) if o.kind == c.kind && o.definition == c.definition => {
+            steps.push(Step::Rename(o, c));
+            steps.extend(again.into_iter().map(Step::Add));
+        }
         _ => {
             steps.extend(gone.into_iter().map(Step::Drop));
             steps.extend(added.into_iter().map(Step::Add));
@@ -1927,9 +2310,9 @@ fn constraint_steps<'a>(a: &'a Table, b: &'a Table) -> Vec<Step<'a>> {
 /// [`diff_constraints`]). Shared with the enum recreation's enumeration, which may carry only
 /// the constraints this leaves standing (keep, alter, rename): carrying a replaced one too
 /// would drop it twice.
-fn promoted_steps<'a>(a: &'a Model, b: &'a Model) -> Vec<(&'a QualName, Vec<Step<'a>>)> {
+fn promoted_steps<'a>(a: &'a Model, b: &'a Model, taken: &BTreeSet<(QualName, String)>) -> Vec<(&'a QualName, Vec<Step<'a>>)> {
     let kept: Vec<(&Table, &Table)> = b.tables.values().filter_map(|t| Some((a.tables.get(&t.name)?, t))).collect();
-    let raw: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new))).collect();
+    let raw: Vec<(&QualName, Vec<Step>)> = kept.iter().map(|(old, new)| (&new.name, constraint_steps(old, new, taken))).collect();
     // Constraints and indexes of `a` that stop existing under their name: a foreign key using one
     // must go too.
     let mut removed = removed_indexes(a, b);
@@ -1970,22 +2353,26 @@ fn promoted_steps<'a>(a: &'a Model, b: &'a Model) -> Vec<(&'a QualName, Vec<Step
         .collect()
 }
 
-fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+fn diff_constraints(a: &Model, b: &Model, taken: &BTreeSet<(QualName, String)>, changes: &mut Vec<Change>) {
     let target = |t: &QualName, c: &Constraint| CommentTarget::Constraint { table: t.clone(), name: c.name.clone() };
-    let steps = promoted_steps(a, b);
+    let steps = promoted_steps(a, b, taken);
 
     for (name, table) in &b.tables {
         if a.tables.contains_key(name) {
             continue;
         }
         for c in &table.constraints {
-            if !created_with_table(c) {
+            if !created_with_table(b, c) {
                 changes.push(Change::AddConstraint { table: name.clone(), constraint: c.clone() });
             }
             set_comment(target(name, c), None, c.comment.as_ref(), changes);
         }
     }
     for (table, steps) in steps {
+        let drop = |c: &Constraint| {
+            let ancestors = partitions::ancestor_names(a, table).into_iter().collect();
+            Change::DropConstraint { table: table.clone(), constraint: c.clone(), ancestors }
+        };
         for step in steps {
             match step {
                 Step::Keep(o, c) => set_comment(target(table, c), o.comment.as_ref(), c.comment.as_ref(), changes),
@@ -1998,11 +2385,11 @@ fn diff_constraints(a: &Model, b: &Model, changes: &mut Vec<Change>) {
                     set_comment(target(table, c), o.comment.as_ref(), c.comment.as_ref(), changes);
                 }
                 Step::Replace(o, c) => {
-                    changes.push(Change::DropConstraint { table: table.clone(), constraint: o.clone() });
+                    changes.push(drop(o));
                     changes.push(Change::AddConstraint { table: table.clone(), constraint: c.clone() });
                     set_comment(target(table, c), None, c.comment.as_ref(), changes);
                 }
-                Step::Drop(o) => changes.push(Change::DropConstraint { table: table.clone(), constraint: o.clone() }),
+                Step::Drop(o) => changes.push(drop(o)),
                 Step::Add(c) => {
                     changes.push(Change::AddConstraint { table: table.clone(), constraint: c.clone() });
                     set_comment(target(table, c), None, c.comment.as_ref(), changes);
@@ -2042,7 +2429,7 @@ fn set_comment(target: CommentTarget, old: Option<&String>, new: Option<&String>
     }
 }
 
-fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, changes: &mut Vec<Change>) {
+fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, taken: &BTreeSet<(QualName, String)>, changes: &mut Vec<Change>) {
     let (old, new) = (&a.labels, &b.labels);
     if old == new {
         return;
@@ -2137,7 +2524,7 @@ fn diff_enum_values(a_model: &Model, b_model: &Model, a: &Enum, b: &Enum, change
     // too would drop it twice. An index is carried only where the diff leaves it standing too:
     // the same name with the same definition (a renamed or replaced index is its own drop and
     // create, and indexes have no promotion of their own).
-    let standing: BTreeSet<(QualName, String)> = promoted_steps(a_model, b_model)
+    let standing: BTreeSet<(QualName, String)> = promoted_steps(a_model, b_model, taken)
         .iter()
         .flat_map(|(table, steps)| {
             steps.iter().filter_map(|step| match step {
@@ -2222,11 +2609,16 @@ fn domain_constraint_target(domain: &QualName, c: &DomainConstraint) -> CommentT
     CommentTarget::DomainConstraint { domain: domain.clone(), name: c.name.clone() }
 }
 
+/// Whether a domain has to be dropped and created again: `ALTER DOMAIN` changes neither of these.
+fn other_base(old: &Domain, new: &Domain) -> bool {
+    old.base_type != new.base_type || old.collation != new.collation
+}
+
 fn diff_domains(a: &Model, b: &Model, changes: &mut Vec<Change>) {
     for (name, d) in &b.domains {
         match a.domains.get(name) {
             None => create_domain(d, changes),
-            Some(old) if old.base_type != d.base_type || old.collation != d.collation => {
+            Some(old) if other_base(old, d) => {
                 let used_by = kept_users(a, b, name);
                 if used_by.is_empty() {
                     changes.push(Change::DropDomain(old.clone()));
@@ -2266,8 +2658,10 @@ fn create_domain(d: &Domain, changes: &mut Vec<Change>) {
 fn diff_domain(a: &Domain, b: &Domain, changes: &mut Vec<Change>) {
     let name = || b.name.clone();
     match (&a.default, &b.default) {
-        (_, Some(new)) if a.default.as_ref() != Some(new) => changes.push(Change::SetDomainDefault { name: name(), default: new.clone() }),
-        (Some(_), None) => changes.push(Change::DropDomainDefault { name: name() }),
+        (_, Some(new)) if a.default.as_ref() != Some(new) => {
+            changes.push(Change::SetDomainDefault { name: name(), default: new.clone(), functions: b.default_functions.clone() })
+        }
+        (Some(_), None) => changes.push(Change::DropDomainDefault { name: name(), functions: vec![] }),
         _ => {}
     }
     match (a.not_null, b.not_null) {
@@ -2302,8 +2696,27 @@ fn diff_domain(a: &Domain, b: &Domain, changes: &mut Vec<Change>) {
     set_comment(CommentTarget::Type(name()), a.comment.as_ref(), b.comment.as_ref(), changes);
 }
 
+/// The types that are of another kind in `b` while something keeps using them.
+fn diff_type_kinds(a: &Model, b: &Model, changes: &mut Vec<Change>) {
+    // Only what a column, an attribute or a domain uses can be kept.
+    let columns = a.tables.values().flat_map(|t| t.columns.iter().filter_map(|c| c.type_ref.as_ref()));
+    let attributes = a.composites.values().flat_map(|c| c.attributes.iter().filter_map(|at| at.type_ref.as_ref()));
+    let used: BTreeSet<&QualName> = columns.chain(attributes).chain(a.domains.values().filter_map(|d| d.base_ref.as_ref())).collect();
+    for name in used {
+        let (Some(from), Some(to)) = (type_kind(a, name), type_kind(b, name)) else { continue };
+        if from == to {
+            continue;
+        }
+        let used_by = kept_users(a, b, name);
+        if !used_by.is_empty() {
+            changes.push(Change::UnsupportedTypeChange { name: name.clone(), from: from.to_owned(), to: to.to_owned(), used_by });
+        }
+    }
+}
+
 /// What in `a` uses type `ty` directly and keeps using it in `b`: table columns, composite type
-/// attributes and domains over it, as messages name them.
+/// attributes and domains over it, as messages name them. A domain that gets another base type
+/// ([`other_base`]) is dropped and created again, so it does not keep `ty`.
 fn kept_users(a: &Model, b: &Model, ty: &QualName) -> Vec<String> {
     let uses = |r: &Option<QualName>| r.as_ref() == Some(ty);
     let mut out = Vec::new();
@@ -2322,7 +2735,7 @@ fn kept_users(a: &Model, b: &Model, ty: &QualName) -> Vec<String> {
         }
     }
     for d in a.domains.values().filter(|d| uses(&d.base_ref)) {
-        if b.domains.get(&d.name).is_some_and(|n| uses(&n.base_ref)) {
+        if b.domains.get(&d.name).is_some_and(|n| uses(&n.base_ref) && !other_base(d, n)) {
             out.push(format!("domain {}", d.name));
         }
     }
@@ -2480,20 +2893,32 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             })
             .map(|c| c.name.as_str()),
     );
-    let has_replica_index = |name: &str| {
-        b.index(name).is_some()
-            || b.constraints.iter().any(|c| {
-                matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion) && c.name == name
-            })
+    let has_index = |t: &Table, name: &str| {
+        let keys = t
+            .constraints
+            .iter()
+            .chain(&t.inherited.constraints)
+            .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion));
+        t.indexes.iter().chain(&t.inherited.indexes).any(|i| i.name == name) || keys.into_iter().any(|c| c.name == name)
     };
-    if a.replica_identity != b.replica_identity {
+    // Not there: dropped for a function it calls ([`Dropped::take_from`]).
+    let taken = |index: &str| !has_index(a, index);
+    if let (ReplicaIdentity::Index(old), ReplicaIdentity::Index(new)) = (&a.replica_identity, &b.replica_identity)
+        && old != new
+        && taken(old)
+    {
+        // The new index can need what comes back only after the old one goes: reset in between.
+        for (from, to) in [(&a.replica_identity, &ReplicaIdentity::Default), (&ReplicaIdentity::Default, &b.replica_identity)] {
+            changes.push(Change::AlterReplicaIdentity { table: table.clone(), from: from.clone(), to: to.clone() });
+        }
+    } else if a.replica_identity != b.replica_identity {
         changes.push(Change::AlterReplicaIdentity {
             table: table.clone(),
             from: a.replica_identity.clone(),
             to: b.replica_identity.clone(),
         });
     } else if let ReplicaIdentity::Index(index) = &a.replica_identity
-        && replaced_indexes.contains(index.as_str())
+        && (replaced_indexes.contains(index.as_str()) || taken(index) && has_index(b, index))
     {
         // The index the identity uses is dropped and created again: reset first, set it after.
         changes.push(Change::AlterReplicaIdentity {
@@ -2501,7 +2926,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             from: ReplicaIdentity::Index(index.clone()),
             to: ReplicaIdentity::Default,
         });
-        if has_replica_index(index) {
+        if has_index(b, index) {
             changes.push(Change::AlterReplicaIdentity {
                 table: table.clone(),
                 from: ReplicaIdentity::Default,
@@ -2526,6 +2951,9 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
                 old_type_ref: old.type_ref.clone(),
                 using: None,
                 collation: col.collation.clone(),
+                // Given by [`diff`], which has the other tables.
+                partitions: Vec::new(),
+                no_cast_from: None,
             });
         }
         let mut generated = generated::change(table, (old, &a.columns), (col, &b.columns), &[]);
@@ -2618,6 +3046,8 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             type_ref: old.type_ref.clone(),
             sequences: old.default_sequences.clone(),
             owned_sequences: owned(&old.name),
+            functions: old.default_functions.clone(),
+            partitions: vec![],
         });
     }
     for i in &b.indexes {
@@ -2625,11 +3055,11 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             Some(o) if o.definition == i.definition => set_comment(index_target(table, i), o.comment.as_ref(), i.comment.as_ref(), changes),
             Some(o) => {
                 changes.push(Change::DropIndex { table: table.clone(), index: o.clone() });
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new(), ancestors: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
             None => {
-                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new() });
+                changes.push(Change::CreateIndex { table: table.clone(), index: i.clone(), partitions: Vec::new(), ancestors: Vec::new() });
                 set_comment(index_target(table, i), None, i.comment.as_ref(), changes);
             }
         }
@@ -2688,6 +3118,23 @@ mod tests {
     use super::*;
     use pgmig_model::{ColumnStorage, Inherited};
 
+    #[test]
+    fn a_type_name_without_its_modifier_is_what_a_cast_names() {
+        for (name, bare) in [
+            ("integer", "integer"),
+            ("numeric(10,2)", "numeric"),
+            ("character varying(40)[]", "character varying[]"),
+            ("timestamp(3) with time zone", "timestamp with time zone"),
+            ("interval day to second(3)", "interval"),
+            ("interval(3)[]", "interval[]"),
+            ("bpchar", "character"),
+            ("public.vector(3)", "public.vector"),
+            ("public.\"a(b)\"", "public.\"a(b)\""),
+        ] {
+            assert_eq!(without_modifier(name), bare);
+        }
+    }
+
     /// Kind names are part of pgmig's interface (`skip`): they are the changes' `kind` tags.
     #[test]
     fn kinds_are_named_like_the_changes_tags() {
@@ -2719,6 +3166,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
@@ -2751,6 +3199,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -2787,8 +3237,9 @@ mod tests {
         let b = model(vec![with_default("n", "integer", "1"), with_default("m", "integer", "f()"), col("k", "integer")]);
         let mut asked = Vec::new();
         let changes = add_casts(diff(&a, &b), &a, &b, &mut |from, to| {
+            let CastFrom::Type(from) = from else { panic!("{from:?}") };
             asked.push(format!("{from} -> {to}"));
-            from == "bigint"
+            if from == "bigint" { Cast::Assignment } else { Cast::Explicit }
         });
         assert_eq!(asked, ["text -> integer", "text -> integer", "bigint -> integer"]);
         let t = QualName::new("public", "t");
@@ -2801,6 +3252,8 @@ mod tests {
             using: using.map(Into::into),
 
             collation: None,
+            partitions: vec![],
+            no_cast_from: None,
         };
         let set = |column: &str, default: &str| Change::SetDefault {
             table: t.clone(),
@@ -2865,10 +3318,20 @@ mod tests {
                     using: None,
 
                     collation: None,
+                    partitions: vec![],
+                    no_cast_from: None,
                 },
                 Change::SetNotNull { table: t.clone(), column: "id".into(), ancestors: vec![] },
                 Change::AddColumn { table: t.clone(), column: col("new", "text") },
-                Change::DropColumn { table: t, column: "gone".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
+                Change::DropColumn {
+                    table: t,
+                    column: "gone".into(),
+                    type_ref: None,
+                    sequences: vec![],
+                    owned_sequences: vec![],
+                    functions: vec![],
+                    partitions: vec![]
+                },
             ]
         );
     }
@@ -2894,6 +3357,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -3050,6 +3515,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: Some(mood()),
             not_null: false,
+            not_null_name: None,
             default: default.map(Into::into),
             comment: None,
             default_sequences: vec![],
@@ -3078,6 +3544,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 
@@ -3137,6 +3605,7 @@ mod tests {
             base_ref: Some(mood()),
             collation: None,
             default: None,
+            default_functions: Vec::new(),
             not_null: false,
             constraints: vec![],
             comment: None,
@@ -3188,6 +3657,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -3210,6 +3680,7 @@ mod tests {
                 comment: None,
                 index_definition: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }];
             m.tables.insert(o.clone(), referenced);
             let mut referencing = table_with(&c, vec![enum_column("m", "public.mood", None)]);
@@ -3333,6 +3804,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let carried = |a: &Model, b: &Model| {
             diff(a, b)
@@ -3478,6 +3950,8 @@ mod tests {
             type_ref: None,
             sequences: vec![],
             owned_sequences: owned.iter().map(|n| QualName::new("public", *n)).collect(),
+            functions: vec![],
+            partitions: vec![],
         };
         assert!(changes.contains(&drop("x", &["x_seq"])), "{changes:?}");
         assert!(changes.contains(&drop("kept", &[])), "{changes:?}");
@@ -3596,6 +4070,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -3638,6 +4113,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -3666,7 +4143,7 @@ mod tests {
         assert_eq!(
             diff(&a, &other),
             vec![
-                Change::DropConstraint { table: t("t"), constraint: check("old", "CHECK ((id > 0))") },
+                Change::DropConstraint { table: t("t"), constraint: check("old", "CHECK ((id > 0))"), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: check("new", "CHECK ((id > 1))") },
             ]
         );
@@ -3686,7 +4163,7 @@ mod tests {
         assert_eq!(
             diff(&tables(&[("t", vec![old.clone()])]), &tables(&[("t", vec![new.clone()])])),
             vec![
-                Change::DropConstraint { table: t("t"), constraint: old },
+                Change::DropConstraint { table: t("t"), constraint: old, ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: new },
                 set(CommentTarget::Constraint { table: t("t"), name: "c".into() }, Some("same")),
             ]
@@ -3704,7 +4181,7 @@ mod tests {
             diff(&a, &b),
             vec![
                 Change::AlterConstraint { table: t("t"), to: to_f },
-                Change::DropConstraint { table: t("t"), constraint: fk("g", "p", "p_id_key", " DEFERRABLE") },
+                Change::DropConstraint { table: t("t"), constraint: fk("g", "p", "p_id_key", " DEFERRABLE"), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: to_g },
             ]
         );
@@ -3725,9 +4202,13 @@ mod tests {
             using: None,
 
             collation: None,
+            partitions: vec![],
+            no_cast_from: None,
         };
-        let fk_changes =
-            [Change::DropConstraint { table: t("t"), constraint: f.clone() }, Change::AddConstraint { table: t("t"), constraint: f }];
+        let fk_changes = [
+            Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
+            Change::AddConstraint { table: t("t"), constraint: f },
+        ];
         // The referenced column, the referencing column, and both: the key is replaced each time,
         // the primary key stays.
         for tables_retyped in [vec!["p"], vec!["t"], vec!["p", "t"]] {
@@ -3749,9 +4230,9 @@ mod tests {
         assert_eq!(
             diff(&a, &b),
             vec![
-                Change::DropConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE (id)") },
+                Change::DropConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE (id)"), ancestors: vec![] },
                 Change::AddConstraint { table: t("p"), constraint: unique("p_id_key", "UNIQUE NULLS NOT DISTINCT (id)") },
-                Change::DropConstraint { table: t("t"), constraint: f.clone() },
+                Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
         );
@@ -3833,6 +4314,7 @@ mod tests {
             columns: vec!["n".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         }
     }
 
@@ -3859,11 +4341,16 @@ mod tests {
             vec![
                 set(target("same"), Some("new")),
                 Change::DropIndex { table: t("t"), index: commented(idx("changed", "(n)"), "kept") },
-                Change::CreateIndex { table: t("t"), index: commented(idx("changed", "(n DESC)"), "kept"), partitions: Vec::new() },
+                Change::CreateIndex {
+                    table: t("t"),
+                    index: commented(idx("changed", "(n DESC)"), "kept"),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
+                },
                 set(target("changed"), Some("kept")),
-                Change::CreateIndex { table: t("t"), index: idx("added", "(n)"), partitions: Vec::new() },
+                Change::CreateIndex { table: t("t"), index: idx("added", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
                 // A rename is a drop and a create: the catalog cannot tell them apart.
-                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)"), partitions: Vec::new() },
+                Change::CreateIndex { table: t("t"), index: idx("new_name", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
                 Change::DropIndex { table: t("t"), index: idx("gone", "(n)") },
                 Change::DropIndex { table: t("t"), index: idx("old_name", "(n)") },
             ]
@@ -3885,7 +4372,8 @@ mod tests {
                 Change::CreateIndex {
                     table: t("t"),
                     index: Index { comment: Some("c".into()), ..idx("i", "(n)") },
-                    partitions: Vec::new()
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
                 },
                 set(CommentTarget::Index { table: t("t"), name: "i".into() }, Some("c")),
             ]
@@ -3904,6 +4392,7 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let with = |key: &str| {
             let mut m = tables(&[("p", vec![]), ("t", vec![f.clone()])]);
@@ -3914,8 +4403,13 @@ mod tests {
             diff(&with("(id)"), &with("(id) NULLS NOT DISTINCT")),
             vec![
                 Change::DropIndex { table: t("p"), index: unique_index("(id)") },
-                Change::CreateIndex { table: t("p"), index: unique_index("(id) NULLS NOT DISTINCT"), partitions: Vec::new() },
-                Change::DropConstraint { table: t("t"), constraint: f.clone() },
+                Change::CreateIndex {
+                    table: t("p"),
+                    index: unique_index("(id) NULLS NOT DISTINCT"),
+                    partitions: Vec::new(),
+                    ancestors: Vec::new()
+                },
+                Change::DropConstraint { table: t("t"), constraint: f.clone(), ancestors: vec![] },
                 Change::AddConstraint { table: t("t"), constraint: f },
             ]
         );
@@ -3941,6 +4435,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let table = Table {
             name: t.clone(),
@@ -3955,6 +4450,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -3973,6 +4470,8 @@ mod tests {
                 type_ref: Some(e.clone()),
                 sequences: vec![s.clone()],
                 owned_sequences: vec![],
+                functions: vec![],
+                partitions: vec![],
             },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -3983,6 +4482,8 @@ mod tests {
                 using: Some("id::bigint".into()),
 
                 collation: None,
+                partitions: vec![],
+                no_cast_from: None,
             },
             Change::SetNotNull { table: t.clone(), column: id(), ancestors: vec![] },
             Change::DropNotNull { table: t.clone(), column: id(), ancestors: vec![] },
@@ -4044,10 +4545,11 @@ mod tests {
                 comment: Some("c".into()),
             },
             Change::AddConstraint { table: t.clone(), constraint: constraint.clone() },
-            Change::DropConstraint { table: t.clone(), constraint: constraint.clone() },
+            Change::DropConstraint { table: t.clone(), constraint: constraint.clone(), ancestors: vec![] },
             Change::RenameConstraint { table: t.clone(), from: "old".into(), to: constraint.clone() },
+            Change::RenameNotNull { table: t.clone(), column: id(), from: "old".into(), to: "new".into() },
             Change::AlterConstraint { table: t.clone(), to: constraint },
-            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new() },
+            Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
             Change::DropIndex { table: t.clone(), index: idx("t_n_idx", "(n)") },
             Change::SetComment { target: CommentTarget::Schema("app".into()), comment: Some("x".into()) },
             Change::SetComment { target: CommentTarget::Table(t.clone()), comment: None },
@@ -4076,8 +4578,8 @@ mod tests {
         vec![
             Change::CreateDomain(domain.clone()),
             Change::DropDomain(domain),
-            Change::SetDomainDefault { name: d.clone(), default: "1".into() },
-            Change::DropDomainDefault { name: d.clone() },
+            Change::SetDomainDefault { name: d.clone(), default: "1".into(), functions: vec![] },
+            Change::DropDomainDefault { name: d.clone(), functions: vec![] },
             Change::SetDomainNotNull { name: d.clone() },
             Change::DropDomainNotNull { name: d.clone() },
             Change::AddDomainConstraint { domain: d.clone(), constraint: check.clone() },
@@ -4102,6 +4604,12 @@ mod tests {
                 old_type_ref: None,
                 holders: Vec::new(),
             },
+            Change::UnsupportedTypeChange {
+                name: d.clone(),
+                from: "enum".into(),
+                to: "domain".into(),
+                used_by: vec!["column public.t.id".into()],
+            },
             Change::UnsupportedCompositeChange {
                 name: p.clone(),
                 attribute: "a".into(),
@@ -4124,6 +4632,7 @@ mod tests {
                 table: QualName::new("public", "c"),
                 partition_of: PartitionOf { parent: QualName::new("public", "p"), bound: "FOR VALUES FROM (1) TO (10)".into() },
                 columns: vec!["id".into()],
+                ancestors: vec![],
             },
             Change::UnsupportedPartitionChange { name: QualName::new("public", "p"), detail: "the partitioning cannot change".into() },
             Change::RenameTable { from: QualName::new("public", "t"), to: "u".into() },
@@ -4359,6 +4868,7 @@ mod tests {
             Change::UnsupportedGeneratedChange { .. } => 62,
             Change::SetExpression { .. } => 81,
             Change::DropExpression { .. } => 82,
+            Change::UnsupportedTypeChange { .. } => 83,
             Change::SetTablePersistence { .. } => 63,
             Change::AlterTableOptions { .. } => 64,
             Change::AlterReplicaIdentity { .. } => 65,
@@ -4377,6 +4887,7 @@ mod tests {
             Change::InsertRows { .. } => 78,
             Change::UpdateRow { .. } => 79,
             Change::DeleteRows { .. } => 80,
+            Change::RenameNotNull { .. } => 83,
         }
     }
 
@@ -4384,7 +4895,7 @@ mod tests {
     fn every_change_round_trips_through_json() {
         let changes = every_change();
         let covered: BTreeSet<usize> = changes.iter().map(variant).collect();
-        assert_eq!(covered, (0..83).collect(), "a sample for every variant");
+        assert_eq!(covered, (0..84).collect(), "a sample for every variant");
         for c in &changes {
             let json = serde_json::to_string(c).expect("serialize");
             let back: Change = serde_json::from_str(&json).expect(&json);
@@ -4414,7 +4925,7 @@ mod tests {
     }
 
     fn domain_check(name: &str, definition: &str, validated: bool) -> DomainConstraint {
-        DomainConstraint { name: name.into(), definition: definition.into(), validated, comment: None }
+        DomainConstraint { name: name.into(), definition: definition.into(), validated, comment: None, functions: Vec::new() }
     }
 
     /// `public.d`: a positive integer.
@@ -4425,6 +4936,7 @@ mod tests {
             base_ref: None,
             collation: None,
             default: None,
+            default_functions: Vec::new(),
             not_null: false,
             constraints: vec![domain_check("d_pos", "CHECK ((VALUE > 0))", true)],
             comment: None,
@@ -4486,7 +4998,7 @@ mod tests {
         assert_eq!(
             diff(&ma, &mb),
             vec![
-                Change::SetDomainDefault { name: name.clone(), default: "1".into() },
+                Change::SetDomainDefault { name: name.clone(), default: "1".into(), functions: vec![] },
                 Change::SetDomainNotNull { name: name.clone() },
                 Change::AddDomainConstraint { domain: name.clone(), constraint: b.constraints[0].clone() },
                 Change::DropDomainConstraint { domain: name.clone(), constraint: a.constraints[0].clone() },
@@ -4495,7 +5007,7 @@ mod tests {
         assert_eq!(
             diff(&mb, &ma),
             vec![
-                Change::DropDomainDefault { name: name.clone() },
+                Change::DropDomainDefault { name: name.clone(), functions: vec![] },
                 Change::DropDomainNotNull { name: name.clone() },
                 Change::AddDomainConstraint { domain: name.clone(), constraint: a.constraints[0].clone() },
                 Change::DropDomainConstraint { domain: name, constraint: b.constraints[0].clone() },
@@ -4561,6 +5073,40 @@ mod tests {
             matches!(&changed[..], [Change::UnsupportedDomainChange { to, .. }] if to == "text COLLATE pg_catalog.\"C\""),
             "{changed:?}"
         );
+    }
+
+    #[test]
+    fn a_type_of_another_kind_under_the_same_name_is_unsupported_while_it_is_used() {
+        let ty = QualName::new("public", "d");
+        let with_enum = |mut m: Model| {
+            m.enums.insert(ty.clone(), Enum { name: ty.clone(), labels: vec!["a".into()], comment: None });
+            m
+        };
+        let refused = |a: &Model, b: &Model| -> Vec<Change> {
+            diff(a, b).into_iter().filter(|c| matches!(c, Change::UnsupportedTypeChange { .. })).collect()
+        };
+        let over =
+            |base: &str| Domain { name: QualName::new("public", "over"), base_type: base.into(), base_ref: Some(ty.clone()), ..posint() };
+        let holder =
+            Composite { name: QualName::new("public", "h"), attributes: vec![attr("x", "public.d", Some(ty.clone()))], comment: None };
+        let user = column_of(&ty, "public.d");
+        let label = format!("column public.t.{}", user.name);
+        let a = with_enum(with_domains(vec![over("public.d")], vec![holder.clone()], vec![user.clone()]));
+        let b = with_domains(vec![posint(), over("public.d")], vec![holder], vec![user.clone()]);
+        let change = |from: &str, to: &str| Change::UnsupportedTypeChange {
+            name: ty.clone(),
+            from: from.into(),
+            to: to.into(),
+            used_by: vec![label.clone(), "attribute public.h.x".into(), "domain public.over".into()],
+        };
+        assert_eq!(refused(&a, &b), [change("enum", "domain")]);
+        assert_eq!(refused(&b, &a), [change("domain", "enum")]);
+        assert_eq!(refused(&a, &a), []);
+
+        // What goes, stops using the type or is created again itself does not keep it.
+        let a = with_enum(with_domains(vec![over("public.d")], vec![], vec![user]));
+        let b = with_domains(vec![posint(), over("public.d[]")], vec![], vec![]);
+        assert_eq!(refused(&a, &b), []);
     }
 
     #[test]
@@ -4709,6 +5255,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 }
             },
         );
@@ -4730,6 +5278,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -4753,6 +5303,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
     }
@@ -4787,7 +5339,12 @@ mod tests {
                     ancestors: vec![p.clone()],
                     referenced: false,
                 },
-                Change::AttachPartition { table: c, partition_of: PartitionOf { parent: p, bound: high.into() }, columns },
+                Change::AttachPartition {
+                    table: c,
+                    partition_of: PartitionOf { parent: p, bound: high.into() },
+                    columns,
+                    ancestors: vec![]
+                },
             ]
         );
     }
@@ -4829,6 +5386,7 @@ mod tests {
             columns: vec![column.into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let parent_keys = vec![
             key("p_pkey", ConstraintKind::PrimaryKey, "PRIMARY KEY (id)"),
@@ -4844,6 +5402,7 @@ mod tests {
                 key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
             ],
             indexes: vec![index("c", "c_id_idx", "id"), index("c", "c_v_idx", "v")],
+            ..Inherited::default()
         };
         let mut to = partitioned(parent_keys, &[]);
         to.tables.get_mut(&QualName::new("public", "p")).expect("p").indexes = from.tables[&QualName::new("public", "p")].indexes.clone();
@@ -4858,7 +5417,11 @@ mod tests {
         assert_eq!(
             changes,
             [
-                Change::DropConstraint { table: c.clone(), constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)") },
+                Change::DropConstraint {
+                    table: c.clone(),
+                    constraint: key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
+                    ancestors: vec![]
+                },
                 Change::DetachPartition {
                     table: c.clone(),
                     parent: p.clone(),
@@ -4904,6 +5467,7 @@ mod tests {
             columns: vec!["v".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let mut to = partitioned(vec![], &[("c", LOW)]);
         to.tables.get_mut(&QualName::new("public", "p")).expect("table").indexes.push(index("p", "p_v_idx"));
@@ -5157,6 +5721,8 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: Some(QualName::new("pg_catalog", "C")),
+                partitions: vec![],
+                no_cast_from: None,
             }]
         );
         // Changing type and collation together is one ALTER COLUMN TYPE.
@@ -5239,6 +5805,7 @@ mod tests {
                 columns: vec!["id".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             }];
             table.replica_identity = ReplicaIdentity::Index("t_id_idx".into());
             m
@@ -5456,13 +6023,19 @@ mod tests {
             columns: vec!["id".into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let mut with_index = old.clone();
         with_index.indexes = vec![index("CREATE INDEX mv_id_idx ON public.mv USING btree (id)")];
         b.materialized_views.insert(old.name.clone(), with_index.clone());
         assert_eq!(
             diff(&a, &b),
-            vec![Change::CreateIndex { table: old.name.clone(), index: with_index.indexes[0].clone(), partitions: vec![] }]
+            vec![Change::CreateIndex {
+                table: old.name.clone(),
+                index: with_index.indexes[0].clone(),
+                partitions: vec![],
+                ancestors: vec![]
+            }]
         );
         let mut redefined = with_index.clone();
         redefined.indexes[0].definition = "CREATE UNIQUE INDEX mv_id_idx ON public.mv USING btree (id)".into();
@@ -5473,7 +6046,7 @@ mod tests {
             diff(&a, &b),
             vec![
                 Change::DropIndex { table: old.name.clone(), index: with_index.indexes[0].clone() },
-                Change::CreateIndex { table: old.name.clone(), index: redefined.indexes[0].clone(), partitions: vec![] },
+                Change::CreateIndex { table: old.name.clone(), index: redefined.indexes[0].clone(), partitions: vec![], ancestors: vec![] },
             ]
         );
         // A body or storage-option change drops the indexes, drops the view, creates both again.

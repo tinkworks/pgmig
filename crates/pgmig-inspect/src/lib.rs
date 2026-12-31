@@ -10,8 +10,8 @@ use pgmig_model::{
     ArgMode, Attribute, CheckOption, Column, ColumnCompression, ColumnStorage, Composite, Constraint, ConstraintKind, Dependency, Domain,
     DomainConstraint, Enum, Extension, Generated, GeneratedColumn, GeneratedKind, Identity, Index, MaterializedView, Model, Object,
     OwnedBy, ParallelSafety, PartitionOf, QualName, References, ReplicaIdentity, Routine, RoutineArg, Schema, Sequence, SequenceOptions,
-    StorageMode, Table, View, ViewColumn, ViewOptions, Volatility, inherited_constraint, inherited_index, partition_column_differs,
-    quote_ident, quote_literal,
+    StorageMode, Table, UserCast, View, ViewColumn, ViewOptions, Volatility, default_not_null_name, inherited_constraint, inherited_index,
+    partition_column_differs, quote_ident, quote_literal,
 };
 
 mod identity;
@@ -105,7 +105,7 @@ const INSPECTION_PATH: &str = "pg_catalog";
 pub fn inspect(conn: &mut Conn) -> Result<Model> {
     let mut guard = SearchPath::set(conn, INSPECTION_PATH)?;
     let session_path = guard.saved.clone().unwrap_or_default();
-    let model = inspect_catalog(guard.conn, &session_path);
+    let model = inspect_catalog(guard.conn, &session_path, guard.names_not_null);
     let restored = guard.restore();
     let model = model?;
     restored?;
@@ -158,14 +158,18 @@ pub fn object_names(conn: &mut Conn) -> Result<Vec<Object>> {
 struct SearchPath<'a> {
     conn: &'a mut Conn,
     saved: Option<String>,
+    /// The server names `NOT NULL` constraints ([`Model::names_not_null`]).
+    names_not_null: bool,
 }
 
 impl<'a> SearchPath<'a> {
     fn set(conn: &'a mut Conn, value: &str) -> Result<SearchPath<'a>> {
-        let rows = run(conn, "search path", "SELECT current_setting('search_path')")?;
+        let sql = "SELECT current_setting('search_path'), current_setting('server_version_num')::int >= 180000";
+        let rows = run(conn, "search path", sql)?;
         let saved = rows.first().map(|row| text(row, 0, "search path")).transpose()?.unwrap_or_default();
+        let names_not_null = rows.first().map(|row| text(row, 1, "search path")).transpose()?.as_deref() == Some("t");
         set_search_path(conn, value)?;
-        Ok(SearchPath { conn, saved: Some(saved) })
+        Ok(SearchPath { conn, saved: Some(saved), names_not_null })
     }
 
     fn restore(&mut self) -> Result<()> {
@@ -322,8 +326,8 @@ fn set_search_path(conn: &mut Conn, value: &str) -> Result<()> {
 /// A query that only adds to objects already read is not run when there are none: most databases have no
 /// domains, composite types, views or routines, and planning a catalog join that finds nothing costs as much as
 /// one that finds something.
-fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
-    let mut model = Model::default();
+fn inspect_catalog(conn: &mut Conn, session_path: &str, names_not_null: bool) -> Result<Model> {
+    let mut model = Model { names_not_null, ..Model::default() };
 
     // `plpgsql` is installed in every database (Postgres and pgmem alike) and is not managed:
     // admitting it would plan its creation from an empty model onto a database that has it.
@@ -334,6 +338,12 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         let name = text(&row, 0, "extensions")?;
         let ext = Extension { name: name.clone(), version: text(&row, 1, "extensions")?, schema: text(&row, 2, "extensions")? };
         model.extensions.insert(name, ext);
+    }
+
+    // Oids below 16384 are the server's own objects.
+    let casts = "SELECT format_type(castsource, NULL), format_type(casttarget, NULL) FROM pg_cast WHERE oid >= 16384";
+    for row in run(conn, "casts", casts)? {
+        model.casts.insert(UserCast { source: text(&row, 0, "casts")?, target: text(&row, 1, "casts")? });
     }
 
     // Note: an extension-owned schema is excluded here, but user objects created in such a
@@ -384,6 +394,8 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
                 partition_key: row.get(3).cloned().flatten(),
                 partition_of,
                 inherited: Default::default(),
+                kept_not_null: BTreeSet::new(),
+                children: BTreeSet::new(),
                 unlogged,
                 reloptions,
                 replica_identity,
@@ -519,6 +531,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             name,
             type_name: text(&row, 3, "columns")?,
             not_null: text(&row, 4, "columns")? == "t",
+            not_null_name: None,
             default,
             type_ref: type_ref(&row),
             comment: row.get(8).cloned().flatten(),
@@ -537,7 +550,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
 
     // A constraint's schema is its table's: Postgres always puts a table's constraints in its
     // schema, so it is taken from the table rather than `connamespace`.
-    // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; inherited ones are the parent's.
+    // `NOT NULL` constraints (`n`, Postgres 18) are `attnotnull`; [`not_null_names`] reads their names.
     // A partition's copies of its parent's primary key, unique and exclusion constraints are read
     // too, into [`Table::inherited`]; its copies of checks and foreign keys have the parent's names.
     let constraints = format!(
@@ -590,6 +603,7 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
             comment: row.get(13).cloned().flatten(),
             index_definition: row.get(14).cloned().flatten(),
             on_partitioned_table: text(&row, 15, what)? == "t",
+            functions: Vec::new(),
         };
         if let Some(t) = model.tables.get_mut(&table) {
             if text(&row, 16, what)? == "t" {
@@ -605,9 +619,10 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
         t.inherited.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     }
 
+    not_null_names(conn, &mut model, &attnames)?;
     inspect_views(conn, &mut model, &mut attnames, session_path)?;
-    inspect_routines(conn, &mut model)?;
     inspect_indexes(conn, &mut model, &attnames)?;
+    inspect_routines(conn, &mut model)?;
     keep_partitions_own(&mut model, &marked);
     // A schema whose only remaining object was a schema_migrations table is not part of the
     // model either: it is not managed, and `schema clean` never drops it.
@@ -620,6 +635,114 @@ fn inspect_catalog(conn: &mut Conn, session_path: &str) -> Result<Model> {
     }
 
     Ok(model)
+}
+
+/// The names of the tables' `NOT NULL` constraints, where the server has them: those a table has of its
+/// own that the server would not have given ([`Column::not_null_name`]), and those of partitions that
+/// are their parent's under another name ([`pgmig_model::Inherited::not_null`]). Those that cannot be renamed
+/// because of `INHERITS` are marked ([`Table::kept_not_null`]), and the tables that inherit from each listed
+/// ([`Table::children`]).
+///
+/// Runs before the partitions' columns are cut down to their own.
+fn not_null_names(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(QualName, String), String>) -> Result<()> {
+    // The children count without a `NOT NULL` too: one that is added meets their other constraints.
+    if !model.names_not_null || model.tables.is_empty() {
+        return Ok(());
+    }
+    let what = "NOT NULL constraints";
+    let sql = format!(
+        "SELECT n.nspname, c.relname, co.conkey, co.conname, co.coninhcount FROM pg_constraint co \
+         JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE co.contype = 'n' AND c.relkind IN ('r', 'p') AND {USER_SCHEMA}"
+    );
+    let mut names: BTreeMap<(QualName, String), (String, i64)> = BTreeMap::new();
+    let any = model.tables.values().any(|t| t.columns.iter().any(|c| c.not_null));
+    for row in if any { run(conn, what, &sql)? } else { Vec::new() } {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let Some(column) = int_array(&text(&row, 2, what)?).find_map(|n| attnames.get(&(table.clone(), n))) else { continue };
+        names.insert((table, column.clone()), (text(&row, 3, what)?, number(&row, 4, what)?));
+    }
+    for t in model.tables.values_mut() {
+        for c in &mut t.columns {
+            let Some((name, inherited)) = names.get(&(t.name.clone(), c.name.clone())) else { continue };
+            if *inherited == 0 {
+                c.not_null_name = Some(name).filter(|n| **n != default_not_null_name(&t.name.name, &c.name)).cloned();
+            } else if let Some(p) = &t.partition_of
+                && names.get(&(p.parent.clone(), c.name.clone())).is_some_and(|(parents, _)| parents != name)
+            {
+                t.inherited.not_null.insert(c.name.clone(), name.clone());
+            } else if t.partition_of.is_none() && *name != default_not_null_name(&t.name.name, &c.name) {
+                // From `INHERITS`.
+                t.inherited.not_null.insert(c.name.clone(), name.clone());
+            }
+        }
+    }
+    let sql = "SELECT cn.nspname, c.relname, pn.nspname, p.relname FROM pg_inherits h \
+               JOIN pg_class c ON c.oid = h.inhrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace \
+               JOIN pg_class p ON p.oid = h.inhparent JOIN pg_namespace pn ON pn.oid = p.relnamespace \
+               WHERE p.relkind = 'r'";
+    let mut inherits = Vec::new();
+    for row in run(conn, what, sql)? {
+        let child = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        inherits.push((child, QualName::new(text(&row, 2, what)?, text(&row, 3, what)?)));
+    }
+    for (table, column) in kept_not_null(model, &names, &inherits) {
+        if let Some(t) = model.tables.get_mut(&table) {
+            t.kept_not_null.insert(column);
+        }
+    }
+    for t in model.tables.values_mut() {
+        t.children = descendants(&t.name, &inherits);
+    }
+    Ok(())
+}
+
+/// The children of `table`, and theirs; `inherits` has each child and one of its parents.
+fn descendants(table: &QualName, inherits: &[(QualName, QualName)]) -> BTreeSet<QualName> {
+    let mut out = BTreeSet::new();
+    let mut at = vec![table];
+    while let Some(parent) = at.pop() {
+        for (child, _) in inherits.iter().filter(|(_, p)| p == parent) {
+            if out.insert(child.clone()) {
+                at.push(child);
+            }
+        }
+    }
+    out
+}
+
+/// The columns, by table, whose `NOT NULL` constraint cannot be renamed because of `INHERITS`
+/// ([`Table::kept_not_null`]). `names` has each constraint's name and how many parents it is from, `inherits`
+/// each child and one of its parents.
+fn kept_not_null(
+    model: &Model,
+    names: &BTreeMap<(QualName, String), (String, i64)>,
+    inherits: &[(QualName, QualName)],
+) -> BTreeSet<(QualName, String)> {
+    // Those that would fail on a child, or on one of its children: the parent's is renamed on them all.
+    let mut fails: BTreeSet<(QualName, String)> = BTreeSet::new();
+    loop {
+        let before = fails.len();
+        for (child, parent) in inherits {
+            for c in model.tables.get(parent).into_iter().flat_map(|t| &t.columns) {
+                let (of_child, of_parent) = ((child.clone(), c.name.clone()), (parent.clone(), c.name.clone()));
+                let differs = match names.get(&of_child) {
+                    Some((name, parents)) => *parents > 1 || names.get(&of_parent).is_none_or(|(n, _)| n != name),
+                    // A foreign table, say: what it has is not known.
+                    None => !model.tables.contains_key(child),
+                };
+                if differs || fails.contains(&of_child) {
+                    fails.insert(of_parent);
+                }
+            }
+        }
+        if fails.len() == before {
+            break;
+        }
+    }
+    let children: BTreeSet<&QualName> = inherits.iter().map(|(child, _)| child).collect();
+    fails.extend(names.iter().filter(|((t, _), (_, parents))| *parents > 0 && children.contains(t)).map(|(of, _)| of.clone()));
+    fails
 }
 
 /// Whether `model` holds any object (other than the schema itself) in `schema`.
@@ -954,6 +1077,9 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
             col.default_functions.push(id);
         }
     }
+    inspect_index_functions(conn, model, &by_oid)?;
+    inspect_check_functions(conn, model, &by_oid)?;
+    inspect_domain_default_functions(conn, model, &by_oid)?;
     let what = "view routine dependencies";
     let view_routines = format!(
         "SELECT n.nspname, c.relname, d.refobjid::text \
@@ -1002,6 +1128,101 @@ fn inspect_routines(conn: &mut Conn, model: &mut Model) -> Result<()> {
     for m in model.materialized_views.values_mut() {
         m.routine_dependencies.sort();
     }
+    Ok(())
+}
+
+/// The functions of `by_oid` that the indexes of the model call in their expressions and predicates
+/// ([`Index::functions`]), an exclusion constraint's among them ([`Constraint::functions`]). pgmem
+/// records none for an exclusion constraint's (tinkworks/pgmem#527).
+fn inspect_index_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let what = "index functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, t.relname, i.relname, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_index x ON x.indexrelid = d.objid \
+         JOIN pg_class i ON i.oid = x.indexrelid \
+         JOIN pg_class t ON t.oid = x.indrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_proc'::regclass AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let table = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let index = text(&row, 2, what)?;
+        let Some(id) = by_oid.get(&text(&row, 3, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some(t) = model.tables.get_mut(&table) {
+            let indexes = t.indexes.iter_mut().chain(&mut t.inherited.indexes).filter(|i| i.name == index);
+            indexes.for_each(|i| i.functions.push(id.clone()));
+            let constraints = t.constraints.iter_mut().chain(&mut t.inherited.constraints);
+            let excluded = constraints.filter(|c| c.kind == ConstraintKind::Exclusion && c.name == index);
+            excluded.for_each(|c| c.functions.push(id.clone()));
+        } else if let Some(m) = model.materialized_views.get_mut(&table) {
+            m.indexes.iter_mut().filter(|i| i.name == index).for_each(|i| i.functions.push(id.clone()));
+        }
+    }
+    let indexes = model.tables.values_mut().flat_map(|t| t.indexes.iter_mut().chain(&mut t.inherited.indexes));
+    indexes.for_each(|i| i.functions.sort());
+    model.materialized_views.values_mut().flat_map(|m| &mut m.indexes).for_each(|i| i.functions.sort());
+    let constraints = model.tables.values_mut().flat_map(|t| t.constraints.iter_mut().chain(&mut t.inherited.constraints));
+    constraints.for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// The functions of `by_oid` that the checks of tables ([`Constraint::functions`]) and domains
+/// ([`DomainConstraint::functions`]) call.
+fn inspect_check_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    let checks = model.tables.values().flat_map(|t| &t.constraints).any(|c| c.kind == ConstraintKind::Check);
+    if !checks && model.domains.values().all(|d| d.constraints.is_empty()) {
+        return Ok(());
+    }
+    let what = "check functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, COALESCE(c.relname, t.typname), co.conname, c.oid IS NULL, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_constraint co ON co.oid = d.objid \
+         LEFT JOIN pg_class c ON c.oid = co.conrelid \
+         LEFT JOIN pg_type t ON t.oid = co.contypid \
+         JOIN pg_namespace n ON n.oid = COALESCE(c.relnamespace, t.typnamespace) \
+         WHERE d.classid = 'pg_constraint'::regclass AND d.refclassid = 'pg_proc'::regclass AND co.contype = 'c' AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let of = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let name = text(&row, 2, what)?;
+        let Some(id) = by_oid.get(&text(&row, 4, what)?).map(|(_, r)| r.id()) else { continue };
+        if text(&row, 3, what)? == "t" {
+            let constraints = model.domains.get_mut(&of).into_iter().flat_map(|d| &mut d.constraints);
+            constraints.filter(|c| c.name == name).for_each(|c| c.functions.push(id.clone()));
+        } else {
+            let constraints = model.tables.get_mut(&of).into_iter().flat_map(|t| &mut t.constraints);
+            constraints.filter(|c| c.kind == ConstraintKind::Check && c.name == name).for_each(|c| c.functions.push(id.clone()));
+        }
+    }
+    model.tables.values_mut().flat_map(|t| &mut t.constraints).for_each(|c| c.functions.sort());
+    model.domains.values_mut().flat_map(|d| &mut d.constraints).for_each(|c| c.functions.sort());
+    Ok(())
+}
+
+/// The functions of `by_oid` that the defaults of domains call ([`Domain::default_functions`]). pgmem records
+/// none (tinkworks/pgmem#536).
+fn inspect_domain_default_functions(conn: &mut Conn, model: &mut Model, by_oid: &BTreeMap<String, (bool, Routine)>) -> Result<()> {
+    if model.domains.values().all(|d| d.default.is_none()) {
+        return Ok(());
+    }
+    let what = "domain default functions";
+    let calls = format!(
+        "SELECT DISTINCT n.nspname, t.typname, d.refobjid::text \
+         FROM pg_depend d \
+         JOIN pg_type t ON t.oid = d.objid \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE d.classid = 'pg_type'::regclass AND d.refclassid = 'pg_proc'::regclass AND t.typtype = 'd' AND {USER_SCHEMA}"
+    );
+    for row in run(conn, what, &calls)? {
+        let domain = QualName::new(text(&row, 0, what)?, text(&row, 1, what)?);
+        let Some(id) = by_oid.get(&text(&row, 2, what)?).map(|(_, r)| r.id()) else { continue };
+        if let Some(d) = model.domains.get_mut(&domain).filter(|d| d.default.is_some()) {
+            d.default_functions.push(id);
+        }
+    }
+    model.domains.values_mut().for_each(|d| d.default_functions.sort());
     Ok(())
 }
 
@@ -1179,6 +1400,7 @@ fn inspect_indexes(conn: &mut Conn, model: &mut Model, attnames: &BTreeMap<(Qual
             columns,
             comment: row.get(6).cloned().flatten(),
             on_partitioned_table: text(&row, 8, what)? == "t",
+            functions: Vec::new(),
         };
         let oid = text(&row, 7, what)?;
         if let Some(t) = model.tables.get_mut(&table) {
@@ -1259,6 +1481,7 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
             base_ref: user_type(&row, 3, 4),
             collation: qual_name(&row, 5, 6),
             default: row.get(7).cloned().flatten(),
+            default_functions: Vec::new(),
             not_null: text(&row, 8, what)? == "t",
             constraints: Vec::new(),
             comment: row.get(9).cloned().flatten(),
@@ -1286,6 +1509,7 @@ fn inspect_domains(conn: &mut Conn, model: &mut Model) -> Result<()> {
             definition: text(&row, 3, what)?,
             validated: text(&row, 4, what)? == "t",
             comment: row.get(5).cloned().flatten(),
+            functions: Vec::new(),
         };
         if let Some(d) = model.domains.get_mut(&domain) {
             d.constraints.push(constraint);

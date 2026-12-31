@@ -96,7 +96,7 @@ pub fn clean_desired(full: &Model, opts: &Options) -> (Model, Vec<Kept>) {
     let managed = opts.managed(full);
     let mut d = full.clone();
     d.schemas.retain(|n, _| !managed.schemas.contains_key(n));
-    for (name, s) in opts.empty_database().schemas {
+    for (name, s) in opts.empty_database(full).schemas {
         d.schemas.insert(name, s);
     }
     d.enums.retain(|n, _| !managed.enums.contains_key(n));
@@ -465,6 +465,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -501,6 +502,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -549,6 +552,7 @@ mod tests {
                 base_ref: Some(QualName::new("app", "mood")),
                 collation: None,
                 default: None,
+                default_functions: Vec::new(),
                 not_null: false,
                 constraints: vec![],
                 comment: None,
@@ -592,6 +596,7 @@ mod tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let mut full = model();
         let gone = QualName::new("public", "gone");

@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::down_statements::{Effect, classify_plan, norm};
 use crate::migrate_down::{excerpt, facts, user_types};
-use crate::{Conn, Error, MigrationDir, Model, PlanOptions, Result, Shadow, ShadowSpec, diff, inspect, migrate_apply, plan_with};
+use crate::{Conn, Error, MigrationDir, Model, Result, Shadow, ShadowSpec, diff, inspect, migrate_apply, plan};
 
 /// What [`migrate_checkpoint`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +83,7 @@ pub fn migrate_checkpoint(dir: &Path, version: Option<&str>, shadow: &ShadowSpec
     let (replayed, mut reasons) = replay.state()?;
     // A Postgres shadow is one database: wiped here, before the checkpoint runs in it.
     drop(replay);
-    let names = PlanOptions { not_null_names: replayed.not_null_names.clone(), ..PlanOptions::default() };
-    let plan = plan_with(&diff(&Model::empty_database(), &replayed.model), &names)?;
+    let plan = plan(&diff(&Model::empty_database(), &replayed.model))?;
     let header = pgmig_migrate::checkpoint_header(&covered);
     let sql = if replayed.sensitive { mark_sensitive(&header, &split(&path, &plan.to_sql())?) } else { header + &plan.to_sql() };
     let file = split(&path, &sql)?;
@@ -312,8 +311,7 @@ impl Replay {
     fn start(shadow: &ShadowSpec) -> Result<Replay> {
         let mut sh = shadow.open()?;
         let before = lasting(sh.conn())?;
-        let rows = sh.conn().query("SELECT current_setting('server_version_num')::int >= 180000")?;
-        let names_not_null = rows.first().and_then(|r| r.first()).and_then(Option::as_deref) == Some("t");
+        let names_not_null = crate::partition_names::names_not_null(sh.conn())?;
         // What an earlier run left would look like nothing new.
         if let Some(left) = before.iter().find(|name| !name.starts_with("database ")) {
             return Err(Error::CheckpointUnreadable(format!("the shadow database is not a new one, it has the {left}; drop it")));
@@ -538,8 +536,6 @@ struct State {
     /// The rows of each table and materialized view (their number and digest), and the position of
     /// each sequence, by object.
     data: BTreeMap<String, String>,
-    /// The `NOT NULL` constraints that do not have the name the server gives one.
-    not_null_names: BTreeMap<(QualName, String), String>,
     /// [`Replay::sensitive`].
     sensitive: bool,
 }
@@ -564,7 +560,7 @@ impl State {
                 }
             }
         }
-        Ok(State { model, facts: found, data: data(conn)?, not_null_names: not_null_names(conn)?, sensitive: false })
+        Ok(State { model, facts: found, data: data(conn)?, sensitive: false })
     }
 
     /// What `made`, the state of a checkpoint, has that this one, of a replay, does not, and the
@@ -588,23 +584,6 @@ impl State {
         }
         Ok(out)
     }
-}
-
-/// The names of `NOT NULL` constraints (Postgres 18) that a new table's would not get by itself: one
-/// that was written, or was made before its table or column was renamed.
-fn not_null_names(conn: &mut Conn) -> Result<BTreeMap<(QualName, String), String>> {
-    let rows = conn.query(
-        "SELECT n.nspname, c.relname, a.attname, x.conname FROM pg_constraint x JOIN pg_class c ON c.oid = x.conrelid \
-         JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.conkey[1] \
-         WHERE x.contype = 'n' AND x.conname <> c.relname || '_' || a.attname || '_not_null'",
-    )?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        if let [Some(schema), Some(table), Some(column), Some(name)] = row.as_slice() {
-            out.insert((QualName::new(schema, table), column.clone()), name.clone());
-        }
-    }
-    Ok(out)
 }
 
 /// The rows of a query over a catalog the server may not have (pgmem).

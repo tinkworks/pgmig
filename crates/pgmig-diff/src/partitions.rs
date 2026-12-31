@@ -14,6 +14,7 @@ use pgmig_model::{
     inherited_constraint, inherited_index, partition_column_own, quote_ident,
 };
 
+use crate::callers::Dropped;
 use crate::{Change, CommentTarget};
 
 /// The models to compare and the partition changes to add to what they differ in.
@@ -29,8 +30,12 @@ pub(crate) struct Prepared {
 /// The comments on a partition's columns are set with `COMMENT ON COLUMN` here, and the default
 /// and `NOT NULL` of a new or kept partition's own columns with [`own_columns`]; the copies leave
 /// those columns out, but for a new partition's with a generated expression of its own.
-pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
-    let (sa, comments_a) = split_comments(a);
+///
+/// `dropped` are the functions the changes drop: a partition's own default that calls one goes first, and what
+/// a partition has of its own on a generated column that is dropped and added again is set again.
+pub(crate) fn prepare(a: &Model, b: &Model, dropped: &Dropped) -> Prepared {
+    let (sa, mut comments_a) = split_comments(a);
+    comments_a.retain(|(table, name), _| !column_remade(a, b, table, name, dropped));
     let (sb, comments_b) = split_comments(b);
     let mut out = Prepared { a: sa, b: sb, changes: Vec::new() };
     let (sa, sb) = (out.a.clone(), out.b.clone());
@@ -43,7 +48,7 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
         }
         let Some(old) = sa.tables.get(name) else {
             if new.partition_of.is_some() {
-                own_columns(None, b, new, &mut out, &mut own);
+                own_columns(None, b, new, dropped, &mut out, &mut own);
             }
             continue;
         };
@@ -61,7 +66,7 @@ pub(crate) fn prepare(a: &Model, b: &Model) -> Prepared {
             (None, None) => {}
             (Some(o), Some(n)) => {
                 if o.parent == n.parent {
-                    own_columns(Some((a, old)), b, new, &mut out, &mut own);
+                    own_columns(Some((a, old)), b, new, dropped, &mut out, &mut own);
                 }
                 kept_partition(a, b, new, o, n, &mut out);
             }
@@ -165,7 +170,7 @@ fn kept_partition(a: &Model, b: &Model, new: &Table, o: &PartitionOf, n: &Partit
         referenced: stays_referenced(a, b, &ancestors),
         ancestors: ancestors.into_iter().collect(),
     });
-    out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
+    out.changes.push(attach_change(b, name, n));
     if let Some(t) = out.a.tables.get_mut(name) {
         t.partition_of = Some(n.clone());
     }
@@ -216,6 +221,12 @@ pub(crate) fn ancestor_names(m: &Model, table: &QualName) -> BTreeSet<QualName> 
     m.partition_ancestors(table).into_iter().map(|t| t.name.clone()).collect()
 }
 
+/// The attach of table `name` as the partition `of` that it is in `b`.
+fn attach_change(b: &Model, name: &QualName, of: &PartitionOf) -> Change {
+    let ancestors = b.partition_ancestors(&of.parent).into_iter().map(|t| t.name.clone()).collect();
+    Change::AttachPartition { table: name.clone(), partition_of: of.clone(), columns: column_names(b, name), ancestors }
+}
+
 /// Whether a foreign key of `table` references one of `tables`.
 fn references_any(table: &Table, tables: &BTreeSet<QualName>) -> bool {
     table.constraints.iter().filter_map(|c| c.references.as_ref()).any(|r| tables.contains(&r.table))
@@ -258,7 +269,8 @@ fn detach(a: &Model, b: &Model, old: &Table, o: &PartitionOf, out: &mut Prepared
             return;
         }
     }
-    let Inherited { constraints: keys, indexes } = old.inherited.clone();
+    // Their `NOT NULL`s' names are in `columns`.
+    let Inherited { constraints: keys, indexes, not_null: _ } = old.inherited.clone();
     let mut detached = Table { columns, partition_of: None, inherited: Inherited::default(), ..old.clone() };
     let checks: Vec<&Constraint> = ancestors.iter().flat_map(|t| &t.constraints).filter(|c| !keyed(c)).collect();
     for c in &checks {
@@ -327,7 +339,9 @@ fn keyed(c: &Constraint) -> bool {
 /// [`Change::SetNotNull`]); the partition's columns are then left out of the copies. Postgres
 /// refuses a partition column of another type than its parent's, and a partition's column
 /// without `NOT NULL` when its parent's has it: those are [`Change::UnsupportedPartitionChange`].
-fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut Prepared, own: &mut Own) {
+///
+/// A default that calls a function of `dropped` is dropped first, a parent's too, which reaches the partition.
+fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, dropped: &Dropped, out: &mut Prepared, own: &mut Own) {
     let name = &new.name;
     let Some(parent) = new.partition_of.as_ref().map(|p| &p.parent) else { return };
     let (Some(desired), Some(parents)) = (b.table_columns(name), b.table_columns(parent)) else { return };
@@ -342,18 +356,34 @@ fn own_columns(old: Option<(&Model, &Table)>, b: &Model, new: &Table, out: &mut 
         // Whether the parent's `NOT NULL` is dropped while the partition's column has it: see
         // [`Change::DropNotNull`] below.
         let mut parent_drops_not_null = false;
+        let remade = old.is_some_and(|(a, _)| column_remade(a, b, name, &d.name, dropped));
         let start = match before.as_ref().and_then(|(cols, pcols)| Some((find(cols, &d.name)?, find(pcols, &d.name)?))) {
+            // An ancestor's column is dropped and added again, and the partition's with it. What its parent's
+            // expression calls is the new function, not one that waits for this column to let go of it.
+            Some(_) if remade => Column { default_functions: Vec::new(), ..y.clone() },
             Some((mut s, x)) => {
                 if x.type_name != y.type_name {
                     s.type_name = y.type_name.clone();
                 }
-                if x.default != y.default {
+                let own_calls = s.generated.is_none() && dropped.calls(&s.default_functions);
+                if own_calls && s.default != x.default {
+                    changes.push(Change::DropDefault {
+                        table: name.clone(),
+                        column: d.name.clone(),
+                        sequences: std::mem::take(&mut s.default_sequences),
+                        functions: s.default_functions.clone(),
+                        ancestors: ancestors.clone(),
+                    });
+                    s.default = None;
+                }
+                if x.default != y.default || parent_default_dropped(old, new, &d.name, dropped) {
                     s.default = y.default.clone();
                     s.default_sequences = y.default_sequences.clone();
                 }
                 if let Some(last) = old.and_then(|(a, _)| expression_reaching(a, b, name, &d.name)) {
                     s.generated = last.generated;
-                    s.default_functions = last.default_functions;
+                    // The desired expression: a function it calls is the new one, as above.
+                    s.default_functions = Vec::new();
                 }
                 if x.not_null != y.not_null {
                     parent_drops_not_null = x.not_null && s.not_null;
@@ -473,6 +503,28 @@ fn expression_reaching(a: &Model, b: &Model, table: &QualName, column: &str) -> 
     last
 }
 
+/// Whether `column` of `table`, in both models, is dropped and added again for a function of `dropped`: its own, or
+/// that of the topmost table it is a partition of throughout, whose columns the partitions have.
+fn column_remade(a: &Model, b: &Model, table: &QualName, column: &str, dropped: &Dropped) -> bool {
+    let of = |m: &Model, t: &QualName| m.table_columns(t)?.into_iter().find(|c| c.name == column);
+    let parent = |m: &Model, t: &QualName| Some(m.tables.get(t)?.partition_of.as_ref()?.parent.clone());
+    let mut top = table.clone();
+    while let Some(p) = parent(a, &top).filter(|p| parent(b, &top).as_ref() == Some(p)) {
+        top = p;
+    }
+    of(a, &top).zip(of(b, &top)).is_some_and(|(old, new)| dropped.remakes(&old, &new))
+}
+
+/// Whether a default of `column` of a table that `new` is a partition of calls a function of `dropped`, so it is
+/// dropped and set again for the partition too.
+fn parent_default_dropped(old: Option<(&Model, &Table)>, new: &Table, column: &str, dropped: &Dropped) -> bool {
+    let Some((a, _)) = old else { return false };
+    a.partition_ancestors(&new.name).iter().any(|t| {
+        let own = t.columns.iter().find(|c| c.name == column);
+        own.is_some_and(|c| c.generated.is_none() && dropped.calls(&c.default_functions))
+    })
+}
+
 /// A standalone table of `a` that is a partition in `b`: the table is first made what `ATTACH
 /// PARTITION` needs (its columns those of the parent, its parent's checks added; constraints and
 /// indexes the parent gives it are kept when it has them already, as Postgres adopts them; two
@@ -503,6 +555,10 @@ fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepar
     };
     let ancestors = b.partition_ancestors(name);
     let mut attached = Table { columns, partition_of: None, inherited: Inherited::default(), ..new.clone() };
+    // A `NOT NULL` that becomes its parent's too keeps the name it has.
+    for c in attached.columns.iter_mut().filter(|c| parents.iter().any(|p| p.name == c.name && p.not_null)) {
+        c.not_null_name = old.column(&c.name).filter(|o| o.not_null).and_then(|o| o.not_null_name.clone());
+    }
     for c in &old.constraints {
         if attached.constraint(&c.name).is_none() && ancestors.iter().any(|t| t.constraints.iter().any(|pc| inherited_constraint(pc, c))) {
             attached.constraints.push(c.clone());
@@ -540,6 +596,6 @@ fn attach(b: &Model, old: &Table, new: &Table, n: &PartitionOf, out: &mut Prepar
     }
     attached.constraints.sort_by(|x, y| x.name.cmp(&y.name));
     attached.indexes.sort_by(|x, y| x.name.cmp(&y.name));
-    out.changes.push(Change::AttachPartition { table: name.clone(), partition_of: n.clone(), columns: column_names(b, name) });
+    out.changes.push(attach_change(b, name, n));
     out.b.tables.insert(name.clone(), attached);
 }

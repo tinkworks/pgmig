@@ -34,6 +34,7 @@ mod migrate_layouts;
 mod migrate_maintain;
 mod migrate_resume;
 mod migrate_status;
+mod not_null_names;
 mod partitions;
 mod policy;
 mod quoting;

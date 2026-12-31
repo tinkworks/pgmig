@@ -1,0 +1,4 @@
+CREATE TABLE t (id int CONSTRAINT t_key UNIQUE, y int NOT NULL);
+CREATE TABLE one (n int);
+CREATE MATERIALIZED VIEW m AS SELECT t.id, t.y FROM t, one;
+CREATE UNIQUE INDEX m_id ON m (id);

@@ -358,6 +358,8 @@ pub fn filter_model(model: &Model, filter: &Filter) -> Model {
         t.columns.retain(|c| !gone.contains(&c.name));
         t.constraints.retain(|c| !uses(&c.columns));
         t.indexes.retain(|i| !uses(&i.columns));
+        t.inherited.not_null.retain(|column, _| !gone.contains(column));
+        t.kept_not_null.retain(|column| !gone.contains(column));
         let keep = &inherited_indexes[&t.name];
         t.inherited.indexes = std::mem::take(&mut t.inherited.indexes)
             .into_iter()
@@ -752,6 +754,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: vec![],
@@ -782,6 +785,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let index = |name: &str, col: &str| Index {
             name: name.into(),
@@ -790,6 +794,7 @@ mod tests {
             columns: vec![col.into()],
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let t = Table {
             name: q("public", "t"),
@@ -804,6 +809,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(t.name.clone(), t);
         let tmp = Table {
@@ -819,6 +826,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(tmp.name.clone(), tmp);
         m.enums.insert(q("app", "mood"), Enum { name: q("app", "mood"), labels: vec![], comment: None });
@@ -828,6 +837,7 @@ mod tests {
             base_ref: None,
             collation: None,
             default: None,
+            default_functions: Vec::new(),
             not_null: false,
             constraints: vec![],
             comment: None,
@@ -968,6 +978,7 @@ mod tests {
             columns: vec![col.into()],
             comment: None,
             on_partitioned_table: table == "t",
+            functions: Vec::new(),
         };
         let mut m = Model::empty_database();
         let parent = Table {
@@ -983,6 +994,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(parent.name.clone(), parent);
         let partition = Table {
@@ -996,11 +1009,14 @@ mod tests {
             inherited: Inherited {
                 constraints: vec![],
                 indexes: vec![index("t_2", "t_2_id_idx", "id"), index("t_2", "t_2_legacy_idx", "legacy")],
+                ..Inherited::default()
             },
 
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         m.tables.insert(partition.name.clone(), partition);
 
@@ -1042,6 +1058,7 @@ mod tests {
             columns: cols.iter().map(|c| (*c).into()).collect(),
             comment: None,
             on_partitioned_table: table != "t_1_a",
+            functions: Vec::new(),
         };
         let unique = |name: &str, cols: &[&str]| Constraint {
             name: name.into(),
@@ -1055,6 +1072,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let table = |name: &str,
                      partition_key: Option<&str>,
@@ -1074,6 +1092,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         let mut m = Model::empty_database();
         let root = table(
@@ -1094,6 +1114,7 @@ mod tests {
             Inherited {
                 constraints: vec![unique("t_1_legacy_key", &["legacy"])],
                 indexes: vec![index("t_1", "t_1_id_idx", &["id"]), index("t_1", "t_1_legacy_idx", &["legacy"])],
+                ..Inherited::default()
             },
         );
         m.tables.insert(sub.name.clone(), sub);
@@ -1110,6 +1131,7 @@ mod tests {
                     index("t_1_a", "t_1_a_legacy_idx", &["legacy"]),
                     index("t_1_a", "t_1_a_legacy_id_idx", &["legacy", "id"]),
                 ],
+                ..Inherited::default()
             },
         );
         m.tables.insert(leaf.name.clone(), leaf);
