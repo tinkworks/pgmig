@@ -17,8 +17,8 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks six kinds before
-//! giving up (`release_generated`, `release_new_columns`, `release_attach`, `release_bound`,
+//! joins, so the graph never sees a cycle between tables. The planner breaks seven kinds before
+//! giving up (`release_dropped`, `release_generated`, `release_new_columns`, `release_attach`, `release_bound`,
 //! `release_named`, `release_leaving`).
 
 use std::cmp::Reverse;
@@ -88,6 +88,11 @@ pub enum Object {
     /// the partition while it is attached. The changes are not ordered among themselves. Only in
     /// [`Deps::settles`] and [`Deps::after`].
     ChangedAbove(QualName),
+    /// The tables above a partition that is detached only to be dropped, with their columns, constraints and
+    /// indexes as the plan leaves them: settled by each step that changes those, and waited for by the detach
+    /// of the partition named here. A cycle takes the order with one such step away (`release_dropped`). Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    AboveDropped(QualName),
     /// A partition standing alone once detached: its detach creates it, and the steps dropping,
     /// renaming or altering what the table has from its parent (its copies of the parent's indexes
     /// and keys, the parent's checks and foreign keys), which Postgres refuses on a partition,

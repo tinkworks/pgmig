@@ -20,6 +20,9 @@ functions/recreated_enum_argument_used_by_table  # tinkworks/pgmem#282
 functions/return_type_change_with_new_expression  # tinkworks/pgmem#282
 functions/return_type_change_with_a_partitions_own_not_null  # tinkworks/pgmem#282
 functions/return_type_change_with_own_expressions  # tinkworks/pgmem#282 tinkworks/pgmem#540
+partitions/drop_partition_of_referenced_index_function  # tinkworks/pgmem#282
+partitions/moved_view_partition_index_function  # tinkworks/pgmem#282
+partitions/moved_view_partition_index_function_same_bounds  # tinkworks/pgmem#282
 columns/generated_expression_function  # tinkworks/pgmem#413
 partitions/generated_expression  # tinkworks/pgmem#540
 partitions/generated_to_plain  # tinkworks/pgmem#540

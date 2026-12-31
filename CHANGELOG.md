@@ -196,6 +196,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
   now leave before others are created or attached under the same parent (#252). When a view or function moves from a
   dropped partition to one that comes in, the dropped one is detached first.
+- A plan that detaches a partition before it drops it failed with `the changes depend on each other in a cycle` when a
+  function that the partition's own index calls is dropped and created again, and a default of a table above it calls
+  the function too (#336). The partition now leaves before that default is set again.
 - With `concurrent_indexes`, a new index on a partitioned table is the plain `CREATE INDEX` also when the plan attaches
   or drops a partition further down, not only one of the table's own (#252).
 - While partitions of a table are replaced or get new bounds, rows declared on a table further up, SQL functions whose
@@ -206,6 +209,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   updated or deleted, which can stop referencing it (#252). JSON: `detach_partition` has `referenced`.
 - A declared row that an update moves out of a dropped partition is moved before the partition is dropped, and declared
   rows leave a re-bound partition further down before it is attached again (#252).
+  When a partition that is detached before its drop cannot wait for the update, the plan is refused with `the changes
+  depend on each other in a cycle` (#336).
 - The names Postgres 18 gives `NOT NULL` constraints are part of the schema (#244). A name left behind by a renamed
   table or column or a detached partition, and a written one (`CONSTRAINT x NOT NULL`), are planned as `RENAME
   CONSTRAINT`, with the new change kind `rename_not_null`; new tables and columns get the written name. They are
