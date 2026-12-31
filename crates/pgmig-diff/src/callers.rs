@@ -124,6 +124,7 @@ impl Dropped {
                     owned_sequences: Vec::new(),
                     functions: c.default_functions,
                     partitions: under.into_iter().flatten().cloned().collect(),
+                    not_null_names: vec![],
                 });
             }
             let defaults = t.columns.iter_mut().filter(|c| c.generated.is_none() && new.column(&c.name).is_some());

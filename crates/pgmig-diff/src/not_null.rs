@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{Column, Model, QualName, Table, default_not_null_name, numbered_not_null_name};
 
-use crate::Change;
 use crate::partitions::Prepared;
+use crate::{Change, HeldName};
 
 /// The name the `NOT NULL` constraint of `column` has while the plan gives its own name to another
 /// column's: that of a column that goes, or of two that trade names.
@@ -21,6 +21,7 @@ type Names = BTreeMap<String, Option<String>>;
 /// columns' constraints that the server might not give because something in `a` or `b` has them. `prepared` is
 /// `a` and `b` with the tables that are attached or detached as they are while they stand alone.
 pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Vec<Change>) {
+    hold_names(a, changes);
     if !a.names_not_null || !b.names_not_null {
         leave_out_held(a, b, changes);
         return;
@@ -63,15 +64,41 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
     }
 }
 
+/// Whether `changes` add `column` to `table`.
+fn adds(changes: &[Change], table: &QualName, column: &str) -> bool {
+    changes.iter().any(|c| matches!(c, Change::AddColumn { table: t, column: added } if t == table && added.name == column))
+}
+
+/// Gives the drop of each column that `changes` drop and add again the names its `NOT NULL` has in `a`: nothing
+/// renames it out of the way of what takes one, so a policy that keeps the column has to keep that out.
+fn hold_names(a: &Model, changes: &mut [Change]) {
+    for i in 0..changes.len() {
+        let Change::DropColumn { table, column, .. } = &changes[i] else { continue };
+        if !adds(changes, table, column) {
+            continue;
+        }
+        let dropped: BTreeSet<&QualName> = std::iter::once(table).chain(reached(a, table).map(|t| &t.name)).collect();
+        let mut held = BTreeSet::new();
+        for on in &dropped {
+            let Some(name) = a.not_null_constraint(on, column) else { continue };
+            // The tables that reach `on` (see `reached`), looked up from it: asking each table what it reaches is cubic
+            // in the number of partitions.
+            let up = a.partition_ancestors(on).into_iter().map(|t| &t.name);
+            let parents = a.tables.values().filter(|t| t.children.contains(*on)).map(|t| &t.name);
+            held.extend(up.chain(parents).chain([*on]).map(|t| HeldName { table: t.clone(), name: name.clone() }));
+        }
+        if let Change::DropColumn { not_null_names, .. } = &mut changes[i] {
+            *not_null_names = held.into_iter().collect();
+        }
+    }
+}
+
 /// `a` without the columns `changes` drop and add again, and their partitions' copies.
 fn without_remade<'a>(a: &'a Model, changes: &[Change]) -> Cow<'a, Model> {
-    let added = |table: &QualName, name: &str| {
-        changes.iter().any(|c| matches!(c, Change::AddColumn { table: t, column } if t == table && column.name == name))
-    };
     let mut out = Cow::Borrowed(a);
     for change in changes {
         let Change::DropColumn { table, column, partitions, .. } = change else { continue };
-        if !added(table, column) {
+        if !adds(changes, table, column) {
             continue;
         }
         for name in std::iter::once(table).chain(partitions) {

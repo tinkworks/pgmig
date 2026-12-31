@@ -4854,6 +4854,7 @@ mod tests {
             owned_sequences: vec![],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         let p = plan(&[Change::DropExtension(ext("public", "1.8")), Change::DropSchema("public".into()), drop_column]).expect("plan");
         assert_eq!(p.statements, vec!["ALTER TABLE public.users DROP COLUMN email", "DROP EXTENSION citext", "DROP SCHEMA public"]);
@@ -4909,6 +4910,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -5073,6 +5075,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
         ]);
         assert_eq!(dropped, ["ALTER TABLE public.t DROP COLUMN m", "DROP TABLE public.users", "DROP TYPE app.mood", "DROP SCHEMA app"]);
@@ -5329,6 +5332,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
         ];
         let statements = plan(&changes).expect("plan").statements;
@@ -5587,6 +5591,7 @@ mod tests {
             owned_sequences: vec![seq.clone()],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         assert_eq!(sql(&[drop_id, drop_table(z.clone())]), ["DROP TABLE public.z", "ALTER TABLE public.t DROP COLUMN id"]);
 
@@ -5954,6 +5959,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::AlterColumnType {
                 table: t.clone(),
@@ -6213,6 +6219,7 @@ mod tests {
             owned_sequences: vec![],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         assert_eq!(sql(&[retype_pair(vec![]), dropped]), ["ALTER TABLE public.t DROP COLUMN p", RETYPE_PAIR]);
     }
@@ -6263,6 +6270,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             retype_pair(vec![d, outer]),
         ];
@@ -7794,6 +7802,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::AddConstraint { table: p.clone(), constraint: constraint("p_v", ConstraintKind::Check, "CHECK ((v > 0))", &["v"]) },
             Change::DropIndex { table: p.clone(), index: index("p", "p_v_idx", "(v)", &["v"]) },
@@ -7862,6 +7871,7 @@ mod tests {
             owned_sequences: vec![],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         let drop_parent = drop_table(partitioned("p"));
         assert_eq!(
@@ -7989,6 +7999,7 @@ mod tests {
                     owned_sequences: vec![],
                     functions: vec![],
                     partitions: vec![],
+                    not_null_names: vec![],
                 },
                 [
                     "ALTER TABLE public.t DROP COLUMN x",

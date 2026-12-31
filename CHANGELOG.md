@@ -340,6 +340,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   column to be dropped (#322). The plan had the index first, which failed when its expression or predicate needs the
   new type. A partition's own index waits for the type changes of the partitioned tables above it too. Library:
   `Change::CreateIndex` has a new `ancestors` field.
+- With the change of a function skipped (`--skip drop_function`), a generated column that calls it stays, and so does
+  the name of its `NOT NULL` constraint on Postgres 18. A constraint that was to take the name is now skipped too; it
+  was planned and failed with `constraint ... already exists` (`42710`) (#334). JSON: `drop_column` has
+  `not_null_names`.
 
 ## [0.2.1] - 2026-12-16
 

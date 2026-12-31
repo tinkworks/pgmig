@@ -396,6 +396,14 @@ pub enum EnumPosition {
     End,
 }
 
+/// A name that a new constraint of `table` cannot have: a `NOT NULL` of the table has it, or one of a partition or
+/// child, which a constraint of the table can reach.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HeldName {
+    pub table: QualName,
+    pub name: String,
+}
+
 /// A column one [`Change::RecreateEnum`] converts to the recreated type: a column whose type is the
 /// enum (or an array of it) in both models. `default` is the column's default as it was, dropped
 /// before the conversion; `preserve_default` (the default does not change) sets it again after it,
@@ -514,7 +522,8 @@ pub enum Change {
     /// the sequences Postgres drops with it (as for [`Change::DropTable`]). `functions` are those its default or
     /// generated expression calls. `partitions` are the partitions, in either state, whose column goes and comes
     /// back with it: given for a generated column dropped and added again (see the module doc, "Dependent
-    /// objects"). Both are absent from older JSON, and left out of it when empty.
+    /// objects"). `not_null_names`, given for such a column too, are the constraint names that its `NOT NULL` keeps
+    /// from others until it goes. The three are absent from older JSON, and left out of it when empty.
     DropColumn {
         table: QualName,
         column: String,
@@ -525,6 +534,8 @@ pub enum Change {
         functions: Vec<RoutineId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         partitions: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_null_names: Vec<HeldName>,
     },
     /// `type_ref` is the new type's, `old_type_ref` the replaced one's. `using` is the `USING`
     /// expression, when the old type has no assignment cast to the new one (see [`add_casts`]).
@@ -3058,6 +3069,7 @@ fn diff_table(a: &Table, b: &Table, owned: &dyn Fn(&str) -> Vec<QualName>, chang
             owned_sequences: owned(&old.name),
             functions: old.default_functions.clone(),
             partitions: vec![],
+            not_null_names: vec![],
         });
     }
     for i in &b.indexes {
@@ -3340,7 +3352,8 @@ mod tests {
                     sequences: vec![],
                     owned_sequences: vec![],
                     functions: vec![],
-                    partitions: vec![]
+                    partitions: vec![],
+                    not_null_names: vec![],
                 },
             ]
         );
@@ -3962,6 +3975,7 @@ mod tests {
             owned_sequences: owned.iter().map(|n| QualName::new("public", *n)).collect(),
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         assert!(changes.contains(&drop("x", &["x_seq"])), "{changes:?}");
         assert!(changes.contains(&drop("kept", &[])), "{changes:?}");
@@ -4482,6 +4496,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::AlterColumnType {
                 table: t.clone(),
