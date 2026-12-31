@@ -160,6 +160,35 @@ fn the_policy_and_the_filter_leave_rows_alone() {
     assert_eq!(schema_diff(&none, &to, &shadow, &skip).expect("diff").to_sql(), "");
 }
 
+/// A declared row in a partition that is dropped is inserted again, but only when the policy lets the partition go.
+#[test]
+fn a_row_leaves_with_its_partition_unless_the_drop_is_skipped() {
+    let (shadow, _keep) = shadow();
+    let (tmp, db, opts) = (Tmp::new(), TestDb::new(), Options::default());
+    let from = "CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE t_rest PARTITION OF t DEFAULT;
+CREATE TABLE \"T 1\" PARTITION OF t FOR VALUES FROM (0) TO (100);
+INSERT INTO t VALUES (1), (500);";
+    db.connect().batch(from).expect("load");
+    let to = tmp.sql(
+        "to.sql",
+        "-- pgmig:data sync public.t
+CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE t_rest PARTITION OF t DEFAULT;
+INSERT INTO t VALUES (1), (500);",
+    );
+    let skip = Options { skip: vec![ChangeKind::DropTable], ..Options::default() };
+    let drift = |opts: &Options| drift_check(&db.conninfo, &Expected::Source(to.clone()), &shadow, opts).expect("drift check").sql;
+    assert_eq!(schema_diff(&Source::Database(db.conninfo.clone()), &to, &shadow, &skip).expect("diff").to_sql(), "");
+    assert_eq!(drift(&skip), "");
+    let sql = "DROP TABLE public.\"T 1\";\nINSERT INTO public.t (id) VALUES\n    ('1');\n";
+    assert_eq!(drift(&opts), sql);
+    let planned = schema_plan_apply(&db.conninfo, &to, &shadow, &opts).expect("plan");
+    apply(&db.conninfo, &planned).expect("apply");
+    assert_eq!(db.connect().query("SELECT id FROM t_rest ORDER BY id").expect("rows").len(), 2);
+    assert!(schema_plan_apply(&db.conninfo, &to, &shadow, &opts).expect("plan again").is_empty());
+}
+
 #[test]
 fn values_do_not_depend_on_the_session() {
     let (shadow, _keep) = shadow();

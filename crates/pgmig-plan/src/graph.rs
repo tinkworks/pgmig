@@ -115,6 +115,12 @@ pub enum Object {
     /// for by the steps that check or read them, and by the detach or drop of the partitions they can leave.
     /// Only in [`Deps::settles`] and [`Deps::after`].
     Rows(QualName),
+    /// A partition that is no longer one, detached or dropped: settled with its [`Object::Bound`], and waited for by
+    /// the insert of the declared rows that left with it, always. Only in [`Deps::settles`] and [`Deps::after`].
+    Left(QualName),
+    /// The part of [`Object::Rows`] that updates and deletes are, waited for by the detach or drop of a partition
+    /// when an insert of the table's rows follows it. Only in [`Deps::settles`] and [`Deps::after`].
+    ChangedRows(QualName),
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
     Defaults(QualName),

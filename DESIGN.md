@@ -197,6 +197,8 @@ row would match, and `sync` would replace them all. Enum values the plan renames
 before they are compared. Recreating an enum checks its columns before any row changes, so a plan that
 removes a value a current row of a declared table holds is refused. Statements are plain
 `INSERT`s and `UPDATE`s rather than `ON CONFLICT`, so a database that is not as it was planned fails instead of being overwritten.
+Each current row of a partitioned table is read with its partition (`tableoid`): a declared one leaves with a partition
+that the plan, after the policy, drops or detaches, so it counts as missing and its insert follows the partition.
 Fingerprints do not cover rows.
 
 ### Views from two servers

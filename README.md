@@ -443,8 +443,11 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
 - Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
   constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
   If the plan also drops a column of the partitioned table, or makes a column the rows leave out an identity, while it attaches, detaches or drops a partition, it can end in
-  a cycle: change the rows on their own. So too when a partition is detached: rows declared in it are taken as still there,
-  and only the next diff inserts them again.
+  a cycle: change the rows on their own.
+- A declared row in a partition that the plan drops or detaches is inserted again once the partition has left, in every mode;
+  its columns that are not declared take their defaults. With `upsert` and `sync`, a row whose partition key changes is
+  updated before instead, which keeps those columns; when its new key still fits the old partition, it leaves with that and
+  the next diff inserts it. A row that a foreign key still references makes the detach fail.
 - Rows are matched by the key as the database prints it now. Change the type of a key column in one step and the rows in
   another: a value that prints differently in the new type (`1` and `1.00`) looks like another row.
 - The rows must be the same on each load. Only defaults are checked: a call such as `gen_random_uuid()` in the `INSERT`

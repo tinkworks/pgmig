@@ -126,7 +126,7 @@ pub fn drift_check(target: &str, expected: &Expected, shadow: &ShadowSpec, opts:
     let mut changes = diff_with_casts(&live, &model, conn.conn());
     if let Some((wanted, rows, full)) = declared_rows {
         // Rows that hold a removed enum value are drift to report, not a plan to refuse.
-        let rows = reference_data::changes(&wanted, rows, &changes, &full)?;
+        let rows = reference_data::changes(&wanted, rows, &changes, &full, &opts.leaving_partitions(&changes, &names))?;
         changes.extend(rows.changes);
     }
     let (changes, skipped) = opts.apply_policy(&changes, &names);

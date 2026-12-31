@@ -7,6 +7,7 @@
 //! "dump_schema.py"]}`, `{"kind": "merged", "data": [<source>, ...]}`, `{"kind": "pgmem"}`,
 //! `{"kind": "postgres", "data": "host=..."}`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -770,6 +771,11 @@ impl Options {
         pgmig_plan::skip(changes, &self.skip.iter().copied().collect(), names)
     }
 
+    /// The partitions that a plan of `changes` takes from their tables: those whose drop or detach is skipped stay.
+    fn leaving_partitions(&self, changes: &[Change], names: &PlanOptions) -> BTreeSet<pgmig_model::QualName> {
+        pgmig_diff::rows::leaving_partitions(&self.apply_policy(changes, names).0)
+    }
+
     /// What a new database holds, as these options see it, on a server like that of `m`.
     fn empty_database(&self, m: &Model) -> Model {
         Model { names_not_null: m.names_not_null, ..self.managed(&Model::empty_database()) }
@@ -1272,7 +1278,7 @@ fn migrate_diff_at(
     let names = PlanOptions { server_version: version, ..opts.qualified_plan_options() };
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
     let mut found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
-    let mut rows = reference_data::changes(&wanted, rows, &found.changes, &full)?;
+    let mut rows = reference_data::changes(&wanted, rows, &found.changes, &full, &opts.leaving_partitions(&found.changes, &names))?;
     found.changes.append(&mut rows.changes);
     let renames: Vec<Rename> = hints.into_iter().map(|h| h.rename).collect();
     let (changes, skipped) = opts.apply_policy(&found.changes, &names);
@@ -1590,7 +1596,7 @@ pub fn schema_validate(source: &Source, shadow: &ShadowSpec) -> Result<()> {
     // Declared rows are checked as a diff with an empty database would.
     let Opened { model, mut loaded, declared, .. } = desired.open(shadow)?;
     let wanted = reference_data::read_wanted(loaded.conn(), &model, &declared, &Options::default())?;
-    reference_data::changes(&wanted, CurrentRows::default(), &[], &model).map(drop)
+    reference_data::changes(&wanted, CurrentRows::default(), &[], &model, &BTreeSet::new()).map(drop)
 }
 
 /// One statement of a source that ran in the shadow database (see [`schema_steps`]).
@@ -1756,7 +1762,7 @@ fn diff_opened(from: Start, compare_names: bool, to: Opened, shadow: &ShadowSpec
     let from_fingerprint = pgmig_model::fingerprint(&a);
     let desired = hints::Desired { source: &prepared, full: &full, shadow, opts };
     let mut found = hints::diff_hinted(&current, a, &b, loaded, &desired, &hints)?;
-    let mut rows = reference_data::changes(&wanted, rows, &found.changes, &full)?;
+    let mut rows = reference_data::changes(&wanted, rows, &found.changes, &full, &opts.leaving_partitions(&found.changes, names))?;
     found.changes.append(&mut rows.changes);
     let (changes, skipped) = opts.apply_policy(&found.changes, names);
     rows.check_held(&changes)?;

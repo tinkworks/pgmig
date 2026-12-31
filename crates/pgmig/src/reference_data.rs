@@ -11,7 +11,7 @@
 //! ([`SETTINGS`]). A plan shows the declared values, so a desired state with a statement marked
 //! `-- pgmig:sensitive` cannot declare rows: which of them came from it is not known.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use pgmig_diff::{Change, DataSync, EnumColumnUse, Rename, Rows, WantedRows, diff_rows};
@@ -110,7 +110,9 @@ pub(crate) fn read_current<'a>(
             // A partition's own model lacks its parent's columns, and it cannot be declared.
             if table.partition_of.is_none() && !out.contains_key(name) {
                 let columns = table.columns.iter().map(|c| c.name.clone()).collect();
-                out.insert(name.clone(), read(conn, name, columns)?);
+                let rows =
+                    if table.partition_key.is_some() { read_partitioned(conn, current, name, columns) } else { read(conn, name, columns) };
+                out.insert(name.clone(), rows?);
             }
         }
     }
@@ -121,13 +123,43 @@ fn read(conn: &mut Conn, table: &QualName, columns: Vec<String>) -> Result<Rows>
     if columns.is_empty() {
         return Ok(Rows::default());
     }
+    let names: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+    let rows = query(conn, &format!("SELECT {} FROM {table}", names.join(", ")))?;
+    Ok(Rows { columns, rows, partitions: Vec::new() })
+}
+
+/// [`read`] a partitioned table of `current`, with the partitions each row is in.
+fn read_partitioned(conn: &mut Conn, current: &Model, table: &QualName, columns: Vec<String>) -> Result<Rows> {
+    if columns.is_empty() {
+        return Ok(Rows::default());
+    }
+    let names: Vec<String> = columns.iter().map(|c| format!("r.{}", quote_ident(c))).collect();
+    let mut rows = query(
+        conn,
+        &format!(
+            "SELECT {}, n.nspname, c.relname FROM {table} r JOIN pg_catalog.pg_class c ON c.oid = r.tableoid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+            names.join(", ")
+        ),
+    )?;
+    let within = |row: &mut pgmig_diff::rows::Row| {
+        let mut name = row.split_off(columns.len()).into_iter().flatten();
+        let leaf = QualName::new(name.next().unwrap_or_default(), name.next().unwrap_or_default());
+        let above: Vec<QualName> = current.partition_ancestors(&leaf).into_iter().map(|t| t.name.clone()).collect();
+        std::iter::once(leaf).chain(above).filter(|t| t != table).collect()
+    };
+    let partitions = rows.iter_mut().map(within).collect();
+    Ok(Rows { columns, rows, partitions })
+}
+
+/// The rows of the query `sql`, printed with [`SETTINGS`].
+fn query(conn: &mut Conn, sql: &str) -> Result<Vec<pgmig_diff::rows::Row>> {
     // One simple-protocol batch is one transaction, so the settings end with it.
     let settings: Vec<String> = SETTINGS.iter().map(|(name, value)| format!("set_config('{name}', '{value}', true)")).collect();
-    let names: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    let mut rows = conn.query(&format!("SELECT {}; SELECT {} FROM {table}", settings.join(", "), names.join(", ")))?;
+    let mut rows = conn.query(&format!("SELECT {}; {sql}", settings.join(", ")))?;
     // The first row is the settings'.
     rows.drain(..1.min(rows.len()));
-    Ok(Rows { columns, rows })
+    Ok(rows)
 }
 
 /// The declared tables that the options manage, with their rows.
@@ -188,12 +220,19 @@ impl RowChanges {
 
 /// The changes that give the declared tables their rows. `changes` are the other changes of the plan:
 /// the renames among them say what the current rows' table, columns and enum values will be called.
-/// `full` is the whole desired state, since a foreign key pgmig does not manage orders rows too.
-pub(crate) fn changes(wanted: &Wanted, current: CurrentRows, changes: &[Change], full: &Model) -> Result<RowChanges> {
+/// `full` is the whole desired state, since a foreign key pgmig does not manage orders rows too. `leaving` are
+/// the partitions that the plan takes from their tables, whose rows go with them ([`Options::leaving_partitions`]).
+pub(crate) fn changes(
+    wanted: &Wanted,
+    current: CurrentRows,
+    changes: &[Change],
+    full: &Model,
+    leaving: &BTreeSet<QualName>,
+) -> Result<RowChanges> {
     let mut current = renamed(current.0, changes);
     rename_enum_values(&mut current, changes, full);
     let held = held_values(wanted, &current, changes);
-    let changes = diff_rows(&wanted.rows, &current, full, changes).map_err(|(i, message)| wanted.declared[i].error(message))?;
+    let changes = diff_rows(&wanted.rows, &current, full, changes, leaving).map_err(|(i, message)| wanted.declared[i].error(message))?;
     Ok(RowChanges { changes, held })
 }
 
@@ -331,6 +370,16 @@ fn renamed(mut rows: BTreeMap<QualName, Rows>, changes: &[Change]) -> BTreeMap<Q
         })
         .collect();
     rows.extend(tables.into_iter().filter_map(|(name, r)| Some((name, r?))));
+    let new_table = |t: &mut QualName| {
+        let to = changes.iter().find_map(|c| match c {
+            Change::RenameTable { from, to } if from == t => Some(to),
+            _ => None,
+        });
+        if let Some(to) = to {
+            t.name.clone_from(to);
+        }
+    };
+    rows.values_mut().flat_map(|r| &mut r.partitions).flatten().for_each(new_table);
     // A column's rename names the table as it is called afterwards.
     for (name, r) in &mut rows {
         let new_name = |old: &String| {
@@ -365,7 +414,7 @@ pub fn reference_data_changes(
     let rows = read_current(current, &model, declared, hints.iter())?;
     let full = crate::inspect(desired)?;
     let wanted = read_wanted(desired, &full, declared, &Options::default())?;
-    let mut found = self::changes(&wanted, rows, changes, &full)?;
+    let mut found = self::changes(&wanted, rows, changes, &full, &pgmig_diff::rows::leaving_partitions(changes))?;
     let out = std::mem::take(&mut found.changes);
     found.check_held(changes)?;
     Ok(out)
