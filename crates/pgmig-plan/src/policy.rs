@@ -65,6 +65,7 @@
 //! - a type change converting `USING`, or from a type the plan drops, the `drop_default` before it
 //!   and the `set_default` after it (see `pgmig_diff::add_casts`) go together: skipping one skips
 //!   the others;
+//! - `rename_not_null` of the constraint a `set_not_null` makes is skipped with it;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
@@ -438,6 +439,8 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
     matches!(
         (s, c),
         (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. })
+            // The constraint that `SET NOT NULL` would have made.
+            | (SetNotNull { .. }, RenameNotNull { .. })
             | (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. })
             | (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. })
     )
@@ -563,6 +566,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | AlterIdentity { table, .. }
         | DropIdentity { table, .. }
         | RenameConstraint { table, .. }
+        | RenameNotNull { table, .. }
         | CreateIndex { table, .. }
         | DropIndex { table, .. }
         | RenameColumn { table, .. }
@@ -644,6 +648,7 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
     match c {
         Change::AlterColumnType { table, column, .. }
         | Change::SetNotNull { table, column, .. }
+        | Change::RenameNotNull { table, column, .. }
         | Change::DropNotNull { table, column, .. }
         | Change::SetDefault { table, column, .. }
         | Change::DropDefault { table, column, .. }
@@ -680,6 +685,7 @@ mod tests {
             type_name: "integer".into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
@@ -708,6 +714,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 

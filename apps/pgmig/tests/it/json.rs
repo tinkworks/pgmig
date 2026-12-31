@@ -70,11 +70,16 @@ fn inspect_prints_the_model() {
     "sequences": [],
     "domains": [],
     "composites": [],
-    "extensions": []
+    "extensions": [],
+    "names_not_null": true
   },
   "sql": "CREATE TABLE public.t (\n    id integer NOT NULL\n);\n"
 }
 "#;
+    // Only a server that names `NOT NULL` constraints (Postgres 18, pgmem) has the field.
+    let version = TestDb::new().connect().query("SELECT current_setting('server_version_num')::int >= 180000").expect("version");
+    let named = version[0][0].as_deref() == Some("t");
+    let expected = if named { expected.to_owned() } else { expected.replace(",\n    \"names_not_null\": true", "") };
     assert_eq!(stdout(&out, &a), expected);
 }
 

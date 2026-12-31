@@ -111,6 +111,23 @@
 //! runs first. A foreign key that stays the same but references a unique index that is dropped
 //! (or dropped and created again) is dropped first and added again after, as for a constraint.
 //!
+//! # Names of `NOT NULL` constraints
+//!
+//! Postgres 18 and later name them, as pgmem does; `CREATE TABLE` and `ADD COLUMN` write a name out when it
+//! is not the one the server gives. When both models have the names ([`Model::names_not_null`]), a name that
+//! differs is changed with [`Change::RenameNotNull`]: one left behind by a renamed table or column, a written
+//! one, and after `SET NOT NULL` the server's. When another column's constraint still has the new name and
+//! goes, or the two trade names, one is given a temporary name first ([`temporary_not_null_name`]). With
+//! either server older than Postgres 18 the names are not compared; a column added with a name that another
+//! constraint of its table may have is then given the server's.
+//!
+//! A partition's `NOT NULL` that is its parent's too is the parent's to rename, under whatever name. Postgres
+//! renames a parent's together with its partitions', and refuses when one of them has it under another name
+//! (a table attached with `NOT NULL` keeps its name), so while such a partition stays, the parent's keeps
+//! its name as well. A new column, which the partitions and `INHERITS` children get too, is given the next free
+//! name when a constraint of any of these keeps the one it is to have, or is given it by the plan. A name that
+//! only the drop of its column frees is given to another by the next diff.
+//!
 //! # Partitioning
 //!
 //! A partitioned table carries its partition key ([`Table::partition_key`]) and a partition its
@@ -123,7 +140,8 @@
 //! once detached: its parent's columns, checks and foreign keys are its own then, and so are its
 //! copies of its parent's indexes and primary key, unique and exclusion constraints, under the
 //! names the model has for them ([`Table::inherited`]). A copy the desired table has under another
-//! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]);
+//! name (the same definition) is renamed ([`Change::RenameIndex`], [`Change::RenameConstraint`]), as is a
+//! `NOT NULL` that kept its parent's name ([`Change::RenameNotNull`]);
 //! one it lacks is dropped. The detach names what the table has from its parent
 //! ([`Change::DetachPartition`]), so those changes follow it. A standalone table that becomes a partition is first given its
 //! parent's columns and checks (and keeps the constraints and indexes equal to its parent's, which
@@ -303,12 +321,14 @@ use pgmig_model::{
 
 mod dropped_defaults;
 mod generated;
+mod not_null;
 mod partitions;
 mod recreate;
 pub mod rename;
 pub mod rows;
 
 pub use generated::expression_names;
+pub use not_null::{temporary_not_null_name, with_reachable_names};
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
 pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
 
@@ -820,6 +840,14 @@ pub enum Change {
         from: String,
         to: Constraint,
     },
+    /// `ALTER TABLE ... RENAME CONSTRAINT` of the `NOT NULL` constraint of `column` (Postgres 18 and
+    /// later; see the module doc).
+    RenameNotNull {
+        table: QualName,
+        column: String,
+        from: String,
+        to: String,
+    },
     /// `ALTER TABLE ... ALTER CONSTRAINT` to the deferrability of `to` (a foreign key).
     AlterConstraint {
         table: QualName,
@@ -1056,6 +1084,7 @@ change_kinds! {
     AddConstraint => "add_constraint",
     DropConstraint => "drop_constraint",
     RenameConstraint => "rename_constraint",
+    RenameNotNull => "rename_not_null",
     AlterConstraint => "alter_constraint",
     CreateIndex => "create_index",
     DropIndex => "drop_index",
@@ -1166,7 +1195,7 @@ impl Change {
             }
             Change::UnsupportedCompositeChange { name, attribute, .. } => col(name, attribute),
             Change::AddConstraint { table, constraint } | Change::DropConstraint { table, constraint, .. } => col(table, &constraint.name),
-            Change::RenameConstraint { table, from, .. } => col(table, from),
+            Change::RenameConstraint { table, from, .. } | Change::RenameNotNull { table, from, .. } => col(table, from),
             Change::AlterConstraint { table, to } => col(table, &to.name),
             Change::CreateIndex { table, index, .. } | Change::DropIndex { table, index } => {
                 QualName::new(table.schema.clone(), index.name.clone()).to_string()
@@ -1514,7 +1543,7 @@ fn partitions_own_defaults(b: &Model, table: &QualName, column: &str, changes: &
 }
 
 pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
-    let prepared = partitions::prepare(a, b);
+    let mut prepared = partitions::prepare(a, b);
     let mut changes = diff_models(&prepared.a, &prepared.b);
     for change in &mut changes {
         if let Change::CreateIndex { table, index, partitions, ancestors } = change {
@@ -1522,7 +1551,8 @@ pub fn diff(a: &Model, b: &Model) -> Vec<Change> {
             *ancestors = b.partition_ancestors(table).iter().map(|t| t.name.clone()).collect();
         }
     }
-    changes.extend(prepared.changes);
+    changes.append(&mut prepared.changes);
+    not_null::rename(a, b, &prepared, &mut changes);
     dropped_defaults::drop_defaults_first(&mut changes);
     changes
 }
@@ -3028,6 +3058,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: None,
             not_null: false,
+            not_null_name: None,
             default: None,
             comment: None,
             default_sequences: Vec::new(),
@@ -3060,6 +3091,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -3206,6 +3239,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
         m
@@ -3362,6 +3397,7 @@ mod tests {
             type_name: type_name.into(),
             type_ref: Some(mood()),
             not_null: false,
+            not_null_name: None,
             default: default.map(Into::into),
             comment: None,
             default_sequences: vec![],
@@ -3390,6 +3426,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         }
     }
 
@@ -3950,6 +3988,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -4281,6 +4321,8 @@ mod tests {
             reloptions: Vec::new(),
             replica_identity: Default::default(),
             unlogged: false,
+            kept_not_null: Default::default(),
+            children: Default::default(),
         };
         let owned = OwnedBy { table: t.clone(), column: "id".into() };
         let sequence =
@@ -4373,6 +4415,7 @@ mod tests {
             Change::AddConstraint { table: t.clone(), constraint: constraint.clone() },
             Change::DropConstraint { table: t.clone(), constraint: constraint.clone(), ancestors: vec![] },
             Change::RenameConstraint { table: t.clone(), from: "old".into(), to: constraint.clone() },
+            Change::RenameNotNull { table: t.clone(), column: id(), from: "old".into(), to: "new".into() },
             Change::AlterConstraint { table: t.clone(), to: constraint },
             Change::CreateIndex { table: t.clone(), index: idx("t_n_idx", "(n)"), partitions: Vec::new(), ancestors: Vec::new() },
             Change::DropIndex { table: t.clone(), index: idx("t_n_idx", "(n)") },
@@ -4709,6 +4752,7 @@ mod tests {
             Change::InsertRows { .. } => 78,
             Change::UpdateRow { .. } => 79,
             Change::DeleteRows { .. } => 80,
+            Change::RenameNotNull { .. } => 83,
         }
     }
 
@@ -5075,6 +5119,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 }
             },
         );
@@ -5096,6 +5142,8 @@ mod tests {
                     reloptions: Vec::new(),
                     replica_identity: Default::default(),
                     unlogged: false,
+                    kept_not_null: Default::default(),
+                    children: Default::default(),
                 },
             );
         }
@@ -5119,6 +5167,8 @@ mod tests {
                 reloptions: Vec::new(),
                 replica_identity: Default::default(),
                 unlogged: false,
+                kept_not_null: Default::default(),
+                children: Default::default(),
             },
         );
     }
@@ -5208,6 +5258,7 @@ mod tests {
                 key("c_v_id_key", ConstraintKind::Unique, "UNIQUE (v, id)"),
             ],
             indexes: vec![index("c", "c_id_idx", "id"), index("c", "c_v_idx", "v")],
+            ..Inherited::default()
         };
         let mut to = partitioned(parent_keys, &[]);
         to.tables.get_mut(&QualName::new("public", "p")).expect("p").indexes = from.tables[&QualName::new("public", "p")].indexes.clone();

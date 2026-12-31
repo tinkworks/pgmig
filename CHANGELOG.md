@@ -188,6 +188,22 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- The names Postgres 18 gives `NOT NULL` constraints are part of the schema (#244). A name left behind by a renamed
+  table or column or a detached partition, and a written one (`CONSTRAINT x NOT NULL`), are planned as `RENAME
+  CONSTRAINT`, with the new change kind `rename_not_null`; new tables and columns get the written name. They are
+  compared only when both servers name them. **`migrate diff` leaves the renames out unless you pass
+  `--rename-not-null`** (library: `Options::rename_not_null`): a database that is older than Postgres 18, was
+  upgraded to it or was restored from an older server's dump does not have the names a replay gives, and the
+  statement fails there. `schema diff` with a migration directory and no database as `--from` does not compare the
+  names either, so a directory still matches its desired state after a rename. For the same reason `drift check`
+  and `migrate down` do not take a difference between the names in the database and those of its migrations for
+  drift. A new column is not given a name that another constraint of the table, a partition or an `INHERITS` child
+  keeps, or is given by the same plan: it gets the next free one. A name that has to wait for the next diff does not
+  fail `--verify` or `schema apply --plan`; a saved plan lists its column in `unnamed_not_null`. A saved plan or
+  fingerprint of a schema with such names changes. Library:
+  `Column::not_null_name`, `Inherited::not_null`, `Table::kept_not_null`, `Table::children`, `Model::names_not_null` and
+  `with_reachable_names` are new, and
+  `PlanOptions::not_null_names` is gone.
 - A column type change between types Postgres has no cast for no longer plans a statement that fails when applied
   (#250). Values of an enum convert to another enum through `text` (`USING c::text::public.e2`), as when the type
   moves to another schema, and so do those of a composite type to one with the same attributes. Any other such

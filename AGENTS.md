@@ -30,6 +30,8 @@ Milestones: [docs/ROADMAP.md](docs/ROADMAP.md).
   `i % SHARDS`) so nextest runs them side by side; a case needs no list entry. Cases failing only on pgmem go in
   `corpus/pgmem_known_failures.txt` with their pgmem issue; the corpus test fails when that list is
   out of date in either direction.
+- `plan.before-18.sql` is a case's plan on a server that does not name `NOT NULL` constraints (Postgres 15 to
+  17), and is there only when it is another; `make bless` writes it with `plan.sql`.
 - A case's optional `after.sql` runs on the migrated target and must not fail: use it for what the data
   must still do. `corpus/pgmem_shadow_drift.txt` lists the cases a pgmem shadow sees differently from
   Postgres (checked by the `postgres` job, in either direction).

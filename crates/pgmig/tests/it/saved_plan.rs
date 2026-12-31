@@ -8,7 +8,7 @@ use pgmig::api::{self, ApplySavedRequest, ErrorCode, SchemaPlanRequest};
 use pgmig::{ChangeKind, Filter, Options, PartitionCopy, PartitionCopyKind, SavedPlan, ShadowSpec, Source};
 use pgmig_model::QualName;
 
-use crate::support::{TestDb, postgres_dsn};
+use crate::support::{TestDb, postgres_dsn, without_not_null_names};
 
 /// A temporary directory, removed on drop.
 struct Tmp(PathBuf);
@@ -306,7 +306,7 @@ fn a_detached_partitions_renamed_copy_makes_the_plan_stale_naming_it() {
     let db = target(&from);
     let saved = plan(&db, &t.sql(&to), &spec, Options::default());
     assert_eq!(
-        saved.plan.statements,
+        without_not_null_names(&saved.plan.statements),
         [
             "ALTER TABLE public.t DETACH PARTITION public.t_2",
             "ALTER TABLE public.t_2 RENAME CONSTRAINT t_2_pkey TO t_2_id",
@@ -384,7 +384,10 @@ fn a_comment_on_a_detached_partitions_kept_copy_makes_the_plan_name_it() {
 
     let db = target(&from);
     let saved = plan(&db, &t.sql(&to), &spec, Options::default());
-    assert_eq!(saved.plan.statements, ["ALTER TABLE public.t DETACH PARTITION public.t_2", "COMMENT ON INDEX public.t_2_v_idx IS 'by v'"]);
+    assert_eq!(
+        without_not_null_names(&saved.plan.statements),
+        ["ALTER TABLE public.t DETACH PARTITION public.t_2", "COMMENT ON INDEX public.t_2_v_idx IS 'by v'"]
+    );
     assert_eq!(
         saved.partition_copies,
         [PartitionCopy { table: QualName::new("public", "t_2"), kind: PartitionCopyKind::Index, name: "t_2_v_idx".into() }]
