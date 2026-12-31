@@ -192,6 +192,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
   now leave before others are created or attached under the same parent (#252). When a view or function moves from a
   dropped partition to one that comes in, the dropped one is detached first.
+- A plan that detaches a partition before it drops it failed with `the changes depend on each other in a cycle` when a
+  function that the partition's own index calls is dropped and created again, and a default of a table above it calls
+  the function too (#336). The partition now leaves before that default is set again.
 - With `concurrent_indexes`, a new index on a partitioned table is the plain `CREATE INDEX` also when the plan attaches
   or drops a partition further down, not only one of the table's own (#252).
 - While partitions of a table are replaced or get new bounds, rows declared on a table further up, SQL functions whose
