@@ -1,7 +1,7 @@
 ALTER TABLE public.p ALTER COLUMN n DROP DEFAULT;
 ALTER TABLE public.p DETACH PARTITION public.p_1;
 CREATE TABLE public.p_2 PARTITION OF public.p FOR VALUES FROM (10) TO (20);
-CREATE OR REPLACE VIEW public.v AS SELECT id
+CREATE OR REPLACE VIEW public.v AS SELECT count(*) AS n
    FROM public.p_2;
 DROP TABLE public.p_1;
 DROP FUNCTION public.f(integer);
