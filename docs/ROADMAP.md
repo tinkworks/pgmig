@@ -120,6 +120,7 @@ wait for the fix or document using a real Postgres shadow in the meantime.
 | [tinkworks/pgmem#544](https://github.com/tinkworks/pgmem/issues/544) User-defined casts to a domain and between arrays | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (tests in `casts.rs`) |
 | [tinkworks/pgmem#547](https://github.com/tinkworks/pgmem/issues/547) Reading and converting an array of a domain over an array | M1: column type changes, [#250](https://github.com/tinkworks/pgmig/issues/250) (test in `casts.rs`) |
 | [tinkworks/pgmem#769](https://github.com/tinkworks/pgmem/issues/769) A partition's row type does not convert to its parent's | M1: column type changes, [#323](https://github.com/tinkworks/pgmig/issues/323) (test in `casts.rs`) |
+| [tinkworks/pgmem#865](https://github.com/tinkworks/pgmem/issues/865) `CREATE TABLE` rejects a table constraint marked `NOT VALID` | M1: constraints, [#249](https://github.com/tinkworks/pgmig/issues/249) (known failure `constraints/not_valid_in_create_table`) |
 
 Fixed in pgmem but not in a release pgmig has taken: [tinkworks/pgmem#282](https://github.com/tinkworks/pgmem/issues/282) (M3: views that call functions,
 [#204](https://github.com/tinkworks/pgmig/issues/204), and known failures of tables that do, [#246](https://github.com/tinkworks/pgmig/issues/246)), [tinkworks/pgmem#286](https://github.com/tinkworks/pgmem/issues/286) (M3: known failures `views/recreated_with_function` and
