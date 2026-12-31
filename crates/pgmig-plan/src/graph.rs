@@ -121,7 +121,8 @@ pub enum Object {
     /// Only in [`Deps::settles`] and [`Deps::after`].
     Rows(QualName),
     /// A partition that is no longer one, detached or dropped: settled with its [`Object::Bound`], and waited for by
-    /// the insert of the declared rows that left with it, always. Only in [`Deps::settles`] and [`Deps::after`].
+    /// the insert of declared rows that left with it or could have gone into it, always. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
     Left(QualName),
     /// The part of [`Object::Rows`] that updates and deletes are, waited for by the detach or drop of a partition
     /// when an insert of the table's rows follows it. Only in [`Deps::settles`] and [`Deps::after`].

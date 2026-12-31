@@ -26,9 +26,17 @@
 //! # Partitions that leave
 //!
 //! A row in a partition that the plan drops or detaches leaves the table with it ([`leaving_partitions`]), so
-//! a declared one is inserted again once the partition left, whatever the mode. With `upsert` and `sync`, one
-//! whose partition key changes is updated instead, which can move it to another partition and keeps the
-//! columns that are not declared.
+//! a declared one is inserted again once the partition left, whatever the mode. A new row that fits such a
+//! partition would leave with it too, so new rows also go in after the partitions leave. With `upsert` and `sync`, a
+//! current row whose partition key changes is updated instead, which can move it to another partition and keeps
+//! the columns that are not declared.
+//!
+//! In a table that foreign keys reference, new rows go in before the partitions leave when the plan updates rows of
+//! that table, or updates or deletes any declared rows and inserts none of the table again: a referencing row may
+//! have to move to a new row first. A new row that fits a partition that leaves is then lost until the next diff.
+//! When rows are inserted again, the updates and deletes of the referencing tables come after that insert, so after
+//! the detach, which the server refuses while a row still references the partition: they have to be applied on
+//! their own first.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,7 +295,30 @@ pub fn diff_rows(
         }
     }
     out.extend(late.into_iter().rev());
+    follow_leaving(&mut out, model, changes, leaving);
     Ok(out)
+}
+
+/// Makes each insert follow every partition that leaves its table: the bounds are only text here, so a new row may
+/// fit one of them, and would leave with it. Not the insert of new rows alone into a table that a foreign key
+/// references while `rows` update or delete some: those can need the new rows to stop referencing the partition,
+/// which the server does not let go before.
+fn follow_leaving(rows: &mut [Change], model: &Model, changes: &[Change], leaving: &BTreeSet<QualName>) {
+    let moving = rows.iter().any(|c| matches!(c, Change::UpdateRow { .. } | Change::DeleteRows { .. }));
+    for c in rows {
+        let Change::InsertRows { table, left_with, .. } = c else { continue };
+        if left_with.is_empty() && moving && is_referenced(model, table) {
+            continue;
+        }
+        let from_table = |c: &Change| match c {
+            Change::DropTable { table: t, ancestors, .. } if ancestors.contains(table) => Some(t.name.clone()),
+            Change::DetachPartition { table: t, ancestors, .. } if ancestors.contains(table) => Some(t.clone()),
+            _ => None,
+        };
+        let all: BTreeSet<QualName> =
+            changes.iter().filter_map(from_table).filter(|t| leaving.contains(t)).chain(left_with.drain(..)).collect();
+        *left_with = all.into_iter().collect();
+    }
 }
 
 /// The partitions that `changes` drop or detach for good: not one attached again with a new bound.

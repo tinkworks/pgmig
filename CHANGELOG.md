@@ -190,7 +190,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - A declared row (`-- pgmig:data`) in a partition that the plan drops or detaches was lost until the next plan when the
   row itself did not change, as when `t_2` replaces `t_1` and takes its bounds. It is now inserted again once the partition
-  has left (#337). JSON: `insert_rows` has `left_with`, the partitions such rows were in. Library: `diff_rows` takes the
+  has left (#337). A new row that fits such a partition was lost the same way, and now goes in after it has left. JSON:
+  `insert_rows` has `left_with`, the partitions that leave the table before the insert. Library: `diff_rows` takes the
   partitions that leave (`leaving_partitions`), and `Rows` has `partitions`.
 - A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
   or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds

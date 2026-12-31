@@ -1020,8 +1020,8 @@ pub enum Change {
     DropExtension(Extension),
     /// `INSERT` of declared rows the table lacks, in one statement (so they may reference each
     /// other). `overriding` is `OVERRIDING SYSTEM VALUE`. `left_with` are the partitions the plan drops or
-    /// detaches that hold some of the rows now, which the insert follows; absent from older JSON. See [`rows`]
-    /// for this and the next two.
+    /// detaches from the table, which the insert follows: they hold some of the rows now, or could take a new one.
+    /// Absent from older JSON. See [`rows`] for this and the next two.
     InsertRows {
         table: QualName,
         columns: Vec<String>,

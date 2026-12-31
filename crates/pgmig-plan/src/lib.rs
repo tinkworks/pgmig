@@ -1103,9 +1103,9 @@ impl<'a> Partitions<'a> {
 /// - Those of a table above a re-bound partition's parent, when the plan updates or deletes some: the attach is
 ///   refused while a row that does not belong in the new bounds is still there.
 ///
-/// In a table with rows inserted again because they leave with a partition ([`Change::InsertRows`]), that insert
-/// follows the partition, so what leaves waits for the updates and deletes of that table alone. When they do not
-/// stop referencing the partition, the server refuses the detach.
+/// In a table whose insert follows the partitions that leave it ([`Change::InsertRows`]), what leaves waits for the
+/// updates and deletes of that table alone. When they do not stop referencing the partition, the server refuses the
+/// detach.
 fn rows_before_leaving<'a>(
     changes: &'a [Change],
     rebound: &BTreeSet<&'a QualName>,
