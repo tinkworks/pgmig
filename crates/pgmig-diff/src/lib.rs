@@ -126,7 +126,8 @@
 //! (a table attached with `NOT NULL` keeps its name), so while such a partition stays, the parent's keeps
 //! its name as well. A new column, which the partitions and `INHERITS` children get too, is given the next free
 //! name when a constraint of any of these keeps the one it is to have, or is given it by the plan. A name that
-//! only the drop of its column frees is given to another by the next diff.
+//! only the drop of its column frees is given to another by the next diff. A partition's own `NOT NULL` on a
+//! generated column that is dropped and added again is set again, and renamed from the server's name.
 //!
 //! # Partitioning
 //!
@@ -1638,6 +1639,11 @@ fn diff_prepared(a: &Model, b: &Model) -> (partitions::Prepared, Vec<Change>) {
     }
 }
 
+/// Whether a generated column of `m` calls a function, so that a diff may drop it and add it again.
+fn generated_calls(m: &Model) -> bool {
+    m.tables.values().flat_map(|t| &t.columns).any(|c| c.generated.is_some() && !c.default_functions.is_empty())
+}
+
 /// The partitions of `table` in `a` or `b`, at any depth.
 fn partitions_under(a: &Model, b: &Model, table: &QualName) -> Vec<QualName> {
     let under = |m: &Model| {
@@ -1717,8 +1723,7 @@ impl std::fmt::Display for ColumnOrderWarning {
 /// dropped one goes.
 pub fn column_order_warnings(a: &Model, b: &Model) -> Vec<ColumnOrderWarning> {
     // Without the generated columns the diff drops and adds again: they are added at the end.
-    let calls = a.tables.values().flat_map(|t| &t.columns).any(|c| c.generated.is_some() && !c.default_functions.is_empty());
-    let prepared = if calls { diff_prepared(a, b).0 } else { partitions::prepare(a, b, &Dropped::default()) };
+    let prepared = if generated_calls(a) { diff_prepared(a, b).0 } else { partitions::prepare(a, b, &Dropped::default()) };
     let mut out = Vec::new();
     for (name, desired_table) in &prepared.b.tables {
         let Some(current_table) = prepared.a.tables.get(name) else { continue };

@@ -1216,6 +1216,67 @@ fn a_partitions_own_name_for_a_new_column_is_planned() {
     assert_eq!(plan.iter().any(|s| s == rename), names(&db, "%").0, "{plan:?}");
 }
 
+/// Plans that recreate the function a generated column of partitioned table `u` calls. Each case has the column's
+/// `NOT NULL` and what partition `u1` has of its own, before and after; `at_once` when one plan is to be enough.
+fn own_names_on_a_recreated_column(cases: &[[&str; 4]], at_once: bool) {
+    let sql = |result: &str, g: &str, own: &str, under: bool| {
+        let own = if own.is_empty() { String::new() } else { format!("({own}) ") };
+        format!(
+            "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';\n\
+             CREATE TABLE u (id int, n int, g int GENERATED ALWAYS AS (f(n)) STORED{g}) PARTITION BY RANGE (id);\n\
+             CREATE TABLE u1 PARTITION OF u {own}FOR VALUES FROM (0) TO (10){};\n",
+            if under { " PARTITION BY RANGE (id);\nCREATE TABLE u11 PARTITION OF u1 FOR VALUES FROM (0) TO (5)" } else { "" }
+        )
+    };
+    // On pgmem a rename does not reach the partition's own partitions (tinkworks/pgmem#528).
+    let trees = if postgres_dsn().is_some() { &[false, true][..] } else { &[false] };
+    for (under, [g, own, new_g, new_own]) in trees.iter().flat_map(|under| cases.iter().map(|c| (*under, *c))) {
+        let desired = sql("bigint", new_g, new_own, under);
+        let db = target(&sql("int", g, own, under));
+        let to = File::new(&desired);
+        let (copy, _keep) = shadow();
+        let plan = apply_verified(&db, &to, &copy);
+        let left = diff(&db, &to, &copy, Options::default()).plan.statements;
+        assert!(left.is_empty() || !at_once, "{own} -> {new_own}, {under}: {plan:#?} leaves {left:#?}");
+        if !left.is_empty() {
+            // Two names that trade places on a partition with partitions take one plan each.
+            apply_verified(&db, &to, &copy);
+            save_and_apply(&db, &to, &copy);
+        }
+        assert_eq!(names(&db, "u%"), names(&target(&desired), "u%"), "{own} -> {new_own}, {under}");
+    }
+}
+
+/// The column is dropped and added again: a partition's own `NOT NULL` on it is set again, under the server's name,
+/// and the same plan gives it its own.
+#[test]
+fn a_partitions_own_name_on_a_recreated_column_is_planned() {
+    let (q, r) = ("g CONSTRAINT q NOT NULL", "g CONSTRAINT r NOT NULL");
+    let default = "g CONSTRAINT u1_g_not_null NOT NULL";
+    let cases = [
+        ["", q, "", q],
+        ["", q, "", r],
+        ["", default, "", r],
+        ["", q, "", default],
+        // The table's own goes, and the partition's stays.
+        [" CONSTRAINT q NOT NULL", "", "", q],
+    ];
+    own_names_on_a_recreated_column(&cases, true);
+}
+
+/// The name is another column's until its rename, or goes to another when the drop frees it, which may be after the
+/// renames: what cannot have its name yet gets it from the next plan, and no plan fails.
+#[test]
+fn a_name_that_a_recreated_column_trades_is_left_to_the_next_plan() {
+    let cases = [
+        ["", "n CONSTRAINT q NOT NULL, g CONSTRAINT r NOT NULL", "", "n CONSTRAINT p NOT NULL, g CONSTRAINT q NOT NULL"],
+        ["", "n CONSTRAINT p NOT NULL, g CONSTRAINT q NOT NULL", "", "n CONSTRAINT q NOT NULL, g CONSTRAINT p NOT NULL"],
+        ["", "g CONSTRAINT q NOT NULL", "", "n CONSTRAINT q NOT NULL, g CONSTRAINT r NOT NULL"],
+        ["", "n CONSTRAINT u1_g_not_null NOT NULL, g CONSTRAINT q NOT NULL", "", "n CONSTRAINT p NOT NULL, g CONSTRAINT q NOT NULL"],
+    ];
+    own_names_on_a_recreated_column(&cases, false);
+}
+
 /// A new child has a constraint with the default name of the one it has from its parent.
 #[test]
 fn a_new_table_is_not_given_one_name_twice() {

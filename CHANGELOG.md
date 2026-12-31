@@ -287,6 +287,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
   function is now created after the function. The model has the functions that checks, indexes and domain
   defaults call (`functions`, `default_functions`).
+- On Postgres 18, a partition's own `NOT NULL` on a generated column that is dropped and added again, because the
+  function it calls is recreated, gets its declared name in the same plan (#335). It was left with the server's name,
+  which `--verify` refused every time, or the plan renamed a constraint that was gone.
 - With `--skip`, a declared row replaced under another key is no longer deleted while its replacement is left out: when
   a table's `insert_rows` is skipped for another change, its `delete_rows` is skipped with it. With `insert_rows` itself
   skipped, rows that are not declared are still deleted.

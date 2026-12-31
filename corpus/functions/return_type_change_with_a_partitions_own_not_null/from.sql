@@ -1,0 +1,4 @@
+CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+CREATE TABLE public.u (id int, n int, g int GENERATED ALWAYS AS (public.f(n)) STORED) PARTITION BY RANGE (id);
+CREATE TABLE public.u1 PARTITION OF public.u (g CONSTRAINT q NOT NULL) FOR VALUES FROM (0) TO (10);
+INSERT INTO public.u (id, n) VALUES (1, 1);
