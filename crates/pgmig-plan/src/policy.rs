@@ -90,6 +90,9 @@
 //!   and the `set_default` after it (see `pgmig_diff::add_casts`) go together: skipping one skips
 //!   the others;
 //! - `rename_not_null` of the constraint a `set_not_null` makes is skipped with it;
+//! - a generated column that is dropped and added again frees the name of its `NOT NULL` constraint: with its
+//!   `drop_column` skipped, what gives that name to another constraint of the table is skipped (`add_constraint`,
+//!   `rename_not_null`, `rename_constraint`, `add_column`), also on a table it is a partition or child of;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
 //! - an identity column cannot take a default or drop `NOT NULL`: `set_default` and
@@ -598,6 +601,12 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
             if (!matches!(c, Change::DropConstraint { .. }) && uses(&column_type)) || (constraint && uses(&col)) {
                 return true;
             }
+        }
+        // A column not dropped keeps the name of its `NOT NULL`.
+        Change::DropColumn { not_null_names, .. }
+            if not_null_names.iter().any(|h| cd.creates.contains(&Object::Constraint(h.table.clone(), h.name.clone()))) =>
+        {
+            return true;
         }
         // A domain's default not set again after its function is made again: it stays.
         Change::SetDomainDefault { name, .. } if matches!(c, Change::DropDomainDefault { name: n, functions } if n == name && !functions.is_empty()) =>
@@ -1306,6 +1315,7 @@ mod tests {
                 owned_sequences: vec![seq.clone()],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::DropIdentity {
                 table: t.clone(),
@@ -1322,6 +1332,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropSequence]), &PlanOptions::default());
@@ -1409,6 +1420,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
             Change::DropColumn {
                 table: t,
@@ -1418,6 +1430,7 @@ mod tests {
                 owned_sequences: vec![],
                 functions: vec![],
                 partitions: vec![],
+                not_null_names: vec![],
             },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropIndex]), &PlanOptions::default());
@@ -1616,6 +1629,7 @@ mod tests {
             owned_sequences: vec![],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         };
         let changes = vec![
             Change::DropExpression { table: t.clone(), column: "c".into(), columns: vec!["a".into()], functions: vec![] },

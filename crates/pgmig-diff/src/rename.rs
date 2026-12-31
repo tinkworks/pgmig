@@ -933,6 +933,7 @@ mod tests {
             owned_sequences: vec![],
             functions: vec![],
             partitions: vec![],
+            not_null_names: vec![],
         });
         changes.push(Change::AddColumn { table, column: column("g", "integer") });
         let directives: Vec<String> = suggest(&changes, &a).into_iter().map(|s| s.directive).collect();

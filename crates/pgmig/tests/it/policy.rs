@@ -1083,3 +1083,48 @@ fn a_kept_table_keeps_what_calls_a_dropped_function() {
     let out = diff(from, "", &[ChangeKind::DropConstraint, ChangeKind::DropIndex]);
     assert!(shown(&out.skipped).is_empty(), "{:?}", shown(&out.skipped));
 }
+
+/// The plan from `from` to `to`, where `f` returns another type, with the function's change skipped, with the generated
+/// column's, and with nothing skipped: `held` is only in the last. A server before 18 has no names to hold.
+fn a_kept_not_null_holds(from: &str, to: &str, held: &[&str]) {
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    let (from, to) = (function("int") + from, function("bigint") + to);
+    let version = TestDb::new().connect().query("SELECT current_setting('server_version_num')::int >= 180000").expect("version");
+    let named = version == [[Some("t".to_owned())]];
+    for kinds in [&[ChangeKind::DropFunction][..], &[ChangeKind::DropColumn], &[]] {
+        let (sql, _, _) = left_after(&from, &to, kinds);
+        for statement in held.iter().filter(|_| named) {
+            assert_eq!(sql.contains(statement), kinds.is_empty(), "{statement}, {kinds:?} skipped:\n{to}\n{sql}");
+        }
+    }
+}
+
+/// A generated column that stays keeps the name of its `NOT NULL`: what was to take it waits, also the next in line.
+#[test]
+fn a_kept_generated_column_keeps_the_name_of_its_not_null() {
+    let table = |n: &str, rest: &str| {
+        format!("CREATE TABLE t (id int NOT NULL, n int {n}, h int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL{rest});")
+    };
+    a_kept_not_null_holds(&table("", ""), &table("CONSTRAINT t_g_not_null CHECK (n > 0)", ""), &["ADD CONSTRAINT t_g_not_null CHECK"]);
+    a_kept_not_null_holds(
+        &table("NOT NULL", ""),
+        &table("CONSTRAINT t_g_not_null NOT NULL", ", CONSTRAINT t_n_not_null CHECK (h > 0)"),
+        &["RENAME CONSTRAINT t_n_not_null TO t_g_not_null", "ADD CONSTRAINT t_n_not_null CHECK"],
+    );
+}
+
+/// The same for a partition whose `NOT NULL` has a name of its own: a check of its parent would reach it.
+#[test]
+fn a_kept_generated_column_keeps_the_names_on_its_partitions() {
+    let tables = |name: &str, rest: &str| {
+        format!(
+            "CREATE TABLE t (id int NOT NULL, n int, h int, g int GENERATED ALWAYS AS (f(n)) STORED NOT NULL) PARTITION BY RANGE (id); \
+             CREATE TABLE t1 (id int NOT NULL, n int, h int, g int GENERATED ALWAYS AS (f(n)) STORED CONSTRAINT {name} NOT NULL); \
+             ALTER TABLE t ATTACH PARTITION t1 FOR VALUES FROM (0) TO (10); {rest}"
+        )
+    };
+    for table in ["t", "t1"] {
+        let to = tables("other", &format!("ALTER TABLE {table} ADD CONSTRAINT own CHECK (h > 0);"));
+        a_kept_not_null_holds(&tables("own", ""), &to, &[&format!("public.{table} ADD CONSTRAINT own CHECK")]);
+    }
+}
