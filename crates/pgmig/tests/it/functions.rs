@@ -1089,7 +1089,7 @@ fn a_changed_return_type_takes_what_tables_call_the_function_from_along() {
         format!(
             "CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
              CREATE TABLE u (id int PRIMARY KEY, n int CHECK (f(n) > 0), m int DEFAULT f(1), \
-                             g int GENERATED ALWAYS AS (f(n)) STORED); \
+                             g int NOT NULL GENERATED ALWAYS AS (f(n)) STORED); \
              CREATE INDEX u_f ON u (f(n)); \
              CREATE UNIQUE INDEX u_g ON u (g);"
         )
@@ -1100,6 +1100,8 @@ fn a_changed_return_type_takes_what_tables_call_the_function_from_along() {
         let (shadow, _shadow_db) = shadow_spec();
         let options = Options { if_exists: all, not_valid_constraints: all, concurrent_indexes: all, ..Options::default() };
         let plan = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan");
+        // The column is dropped first, so its constraint's name is the server's to give again.
+        assert!(!plan.to_sql().contains("u_g_not_null"), "{}", plan.to_sql());
         apply(&db.conninfo, &plan).unwrap_or_else(|e| panic!("apply: {e}\n{}", plan.to_sql()));
         let again = schema_plan_apply(&db.conninfo, &desired.source(), &shadow, &options).expect("plan again");
         assert!(again.is_empty(), "changes left after apply:\n{}", again.to_sql());

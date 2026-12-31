@@ -1,5 +1,6 @@
 //! The names of `NOT NULL` constraints (see the crate doc, "Names of `NOT NULL` constraints").
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgmig_model::{Column, Model, QualName, Table, default_not_null_name, numbered_not_null_name};
@@ -27,6 +28,9 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
     let taken = Taken::new(a, b);
     let is_taken = |table: &QualName, name: &str| taken.has(table, name);
     let other = other_names(a, b, prepared, &taken);
+    // A column dropped and added again frees its own name before it takes it.
+    let freed = without_remade(a, changes);
+    let written_elsewhere = Taken::new(&freed, b);
     for change in changes.iter_mut() {
         let (table, columns) = match change {
             Change::CreateTable(t) => (t.name.clone(), t.columns.as_mut_slice()),
@@ -46,7 +50,7 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
                 let mut names = (1..).map(|n| numbered_not_null_name(&table.name, &c.name, n));
                 names.find(|name| !written.contains(name) && !taken.has(&table, name))
             } else {
-                Some(default).filter(|name| taken.is_written(&table, name))
+                Some(default).filter(|name| written_elsewhere.is_written(&table, name))
             };
             written.extend(c.not_null_name.clone());
         }
@@ -57,6 +61,26 @@ pub(crate) fn rename(a: &Model, b: &Model, prepared: &Prepared, changes: &mut Ve
             changes.push(Change::RenameNotNull { table: table.clone(), column, from, to });
         }
     }
+}
+
+/// `a` without the columns `changes` drop and add again, and their partitions' copies.
+fn without_remade<'a>(a: &'a Model, changes: &[Change]) -> Cow<'a, Model> {
+    let added = |table: &QualName, name: &str| {
+        changes.iter().any(|c| matches!(c, Change::AddColumn { table: t, column } if t == table && column.name == name))
+    };
+    let mut out = Cow::Borrowed(a);
+    for change in changes {
+        let Change::DropColumn { table, column, partitions, .. } = change else { continue };
+        if !added(table, column) {
+            continue;
+        }
+        for name in std::iter::once(table).chain(partitions) {
+            if let Some(t) = out.to_mut().tables.get_mut(name) {
+                t.columns.retain(|c| c.name != *column);
+            }
+        }
+    }
+    out
 }
 
 /// The constraint names that a plan from `a` to `b` may meet, by schema. The plan may have made those of `b` by the
