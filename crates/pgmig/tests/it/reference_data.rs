@@ -293,3 +293,34 @@ fn drift_check_reports_a_missing_key_column_and_renamed_enum_values() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(found.sql.contains("UPDATE public.moods SET n = '2' WHERE m = 'fine';"), "{}", found.sql);
 }
+
+/// The row has to leave `p_1` before `p_1` is dropped, but its update waits for the new column, which waits for
+/// that drop to free `f`: there is no plan, instead of one that drops the row too.
+#[test]
+fn a_row_that_cannot_leave_a_dropped_partition_first_is_not_dropped_with_it() {
+    let (shadow, _keep) = shadow();
+    let (tmp, db) = (Tmp::new(), TestDb::new());
+    let mut conn = db.connect();
+    conn.batch(
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+         CREATE TABLE p (id int NOT NULL, k int NOT NULL, note text) PARTITION BY RANGE (k);
+         CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+         CREATE INDEX p_1_f ON p_1 (f(id));
+         CREATE VIEW v AS SELECT count(*) AS n FROM p_1;
+         INSERT INTO p VALUES (1, 5, 'kept');",
+    )
+    .expect("from");
+    let to = tmp.sql(
+        "to.sql",
+        "-- pgmig:data upsert public.p (k) key (id)
+         CREATE FUNCTION f(x int) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+         CREATE TABLE p (id int NOT NULL, k int NOT NULL, note text, c bigint DEFAULT f(1)) PARTITION BY RANGE (k);
+         CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (10) TO (20);
+         CREATE VIEW v AS SELECT count(*) AS n FROM p_2;
+         INSERT INTO p (id, k) VALUES (1, 15);",
+    );
+    match schema_plan_apply(&db.conninfo, &to, &shadow, &Options::default()) {
+        Err(e) => assert!(e.to_string().contains("the changes depend on each other in a cycle"), "{e}"),
+        Ok(plan) => panic!("planned:\n{}", plan.to_sql()),
+    }
+}

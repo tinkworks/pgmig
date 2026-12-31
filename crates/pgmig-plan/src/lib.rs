@@ -2509,13 +2509,21 @@ fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
 }
 
 /// Lets a partition be detached or dropped before the declared rows change, when that order is part of `cycle`
-/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Like [`release_bound`].
+/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not before those that an
+/// update can move out of a partition that is detached to be dropped: they would be dropped with it, so the cycle
+/// stays. Like [`release_bound`].
 fn release_leaving(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let is_dropped = |t: &QualName| changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *t));
     cycle.iter().any(|&i| {
         let after = &mut nodes[i].deps.after;
         let before = after.len();
-        if matches!(changes[i], Change::DetachPartition { .. } | Change::DropTable { .. }) {
-            after.retain(|o| !matches!(o, Object::Rows(_) | Object::AllRows));
+        match changes[i] {
+            // The server refuses the detach while a row still references the partition.
+            Change::DetachPartition { table, .. } if is_dropped(table) => after.retain(|o| *o != Object::AllRows),
+            Change::DetachPartition { .. } | Change::DropTable { .. } => {
+                after.retain(|o| !matches!(o, Object::Rows(_) | Object::AllRows));
+            }
+            _ => {}
         }
         after.len() < before
     })
