@@ -1007,6 +1007,225 @@ fn declared_rows_are_not_deleted_without_their_replacements() {
     }
 }
 
+/// A schema with `{name}` for the changed column's definition and `{f}` for the function's result, and rows of `c`,
+/// where `GB` replaces `UK`.
+struct HeldBack {
+    skip: &'static [ChangeKind],
+    from: &'static str,
+    to: &'static str,
+    /// Whether there is a declared table `p` too, where 3 replaces 1.
+    parents: bool,
+    /// What must be reported as skipped because of the delete on `c`.
+    held: &'static str,
+}
+
+/// A declared row's delete that waits holds back the delete of the row it references: that would fail, or cascade.
+#[test]
+fn a_waiting_delete_of_declared_rows_keeps_the_rows_they_reference() {
+    use ChangeKind::{AlterColumnType, DropConstraint, DropFunction, DropTable};
+    check_held_back(&[
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p); \
+             INSERT INTO c VALUES ('GB', 'B', 3), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('GB', 'B', 3), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The column's type stays for a check, which stays for its function.
+        HeldBack {
+            skip: &[DropFunction],
+            from: "CREATE FUNCTION f(x int) RETURNS {f} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p ON DELETE CASCADE, CONSTRAINT ck CHECK (f(length(name)) > 0)); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE FUNCTION f(x int) RETURNS {f} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p ON DELETE CASCADE, CONSTRAINT ck2 CHECK (f(length(name)) > 1)); \
+             INSERT INTO c VALUES ('GB', 'B', 3), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // Through a table whose rows are not declared, where the parent's delete cascades.
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO m VALUES (2); INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The foreign key is to go, and stays.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 3), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // It stays, and the table in between cascades.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The one of the table in between is to go, and stays.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m (id int PRIMARY KEY); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO m VALUES (2); INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // Two that stay, with one between them that does not change.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint],
+            from: "CREATE TABLE m0 (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             CREATE TABLE m1 (id int PRIMARY KEY REFERENCES m0 ON DELETE CASCADE); \
+             CREATE TABLE m (id int PRIMARY KEY REFERENCES m1 ON DELETE CASCADE); \
+             INSERT INTO m0 VALUES (1), (2); INSERT INTO m1 VALUES (1), (2); INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE m0 (id int PRIMARY KEY); \
+             CREATE TABLE m1 (id int PRIMARY KEY REFERENCES m0 ON DELETE CASCADE); \
+             CREATE TABLE m (id int PRIMARY KEY REFERENCES m1 ON DELETE CASCADE); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+        // The table in between is to go, and stays with its foreign key.
+        HeldBack {
+            skip: &[AlterColumnType, DropConstraint, DropTable],
+            from: "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); \
+             INSERT INTO m VALUES (1), (2); \
+             CREATE TABLE c (code text PRIMARY KEY, {name}, pid int REFERENCES m ON DELETE CASCADE); \
+             INSERT INTO c VALUES ('UK', 'B', 1), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, pid int); \
+             INSERT INTO c VALUES ('GB', 'B', 2), ('FR', 'F', 2);",
+            parents: true,
+            held: "delete_rows public.p",
+        },
+    ]);
+}
+
+/// What makes the rows unique waits with the delete: it can hold only once they are gone.
+#[test]
+fn a_waiting_delete_of_declared_rows_holds_back_a_new_unique_key() {
+    use ChangeKind::AlterColumnType;
+    check_held_back(&[
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int); \
+             INSERT INTO c VALUES ('UK', 'B', 2), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int, CONSTRAINT c_k UNIQUE (k)); \
+             INSERT INTO c VALUES ('GB', 'B', 1), ('FR', 'F', 2);",
+            parents: false,
+            held: "add_constraint public.c.c_k",
+        },
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text UNIQUE, {name}, k int NOT NULL); \
+             INSERT INTO c VALUES ('UK', 'B', 2), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text UNIQUE, {name}, k int NOT NULL, CONSTRAINT c_pk PRIMARY KEY (k)); \
+             INSERT INTO c VALUES ('GB', 'B', 1), ('FR', 'F', 2);",
+            parents: false,
+            held: "add_constraint public.c.c_pk",
+        },
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int); \
+             INSERT INTO c VALUES ('UK', 'B', 2), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int); CREATE UNIQUE INDEX c_k ON c (k); \
+             INSERT INTO c VALUES ('GB', 'B', 1), ('FR', 'F', 2);",
+            parents: false,
+            held: "create_index",
+        },
+        // On the partition that holds the row.
+        HeldBack {
+            skip: &[AlterColumnType],
+            from: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int) PARTITION BY RANGE (code); \
+             CREATE TABLE c1 PARTITION OF c DEFAULT; INSERT INTO c VALUES ('UK', 'B', 2), ('FR', 'F', 2);",
+            to: "CREATE TABLE c (code text PRIMARY KEY, {name}, k int) PARTITION BY RANGE (code); \
+             CREATE TABLE c1 PARTITION OF c DEFAULT; CREATE UNIQUE INDEX c1_k ON c1 (k); \
+             INSERT INTO c VALUES ('GB', 'B', 1), ('FR', 'F', 2);",
+            parents: false,
+            held: "create_index",
+        },
+    ]);
+}
+
+/// Each plan applies, twice, and `UK` stays with what it references. With nothing skipped, or only the inserts, it goes.
+fn check_held_back(cases: &[HeldBack]) {
+    let fill = |sql: &str, name: &str, result: &str| sql.replace("{name}", name).replace("{f}", result);
+    for case in cases {
+        let (old, new, data) = if case.parents {
+            (
+                "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2);",
+                "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (2), (3);",
+                "-- pgmig:data sync public.p key (id)\n",
+            )
+        } else {
+            ("", "", "")
+        };
+        let from = format!("{old}{}", fill(case.from, "name varchar(20)", "int"));
+        let to = format!("{data}-- pgmig:data sync public.c key (code)\n{new}{}", fill(case.to, "name text", "bigint"));
+        for skip in [case.skip, &[], &[ChangeKind::InsertRows]] {
+            let t = Tmp::new();
+            let db = TestDb::new();
+            db.connect().batch(&from).expect("load target");
+            let (shadow, _keep) = shadow();
+            let options = skipping(skip);
+            let req = PlanApplyRequest { target: db.conninfo.clone(), desired: t.sql("to.sql", &to), shadow, options, verify: false };
+            let column =
+                |sql: &str| -> Vec<String> { db.connect().query(sql).expect("rows").into_iter().filter_map(|mut r| r.remove(0)).collect() };
+            for _ in 0..2 {
+                let out = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{skip:?} skipped:\n{to}\n{e}"));
+                let plan = format!("{skip:?} skipped:\n{to}\n{}", out.plan.to_sql());
+                pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{e}\n{plan}"));
+                let codes = column("SELECT code FROM c ORDER BY 1");
+                if skip != case.skip {
+                    assert!(!codes.contains(&"UK".to_owned()), "{plan}");
+                    continue;
+                }
+                assert_eq!(codes, ["FR", "UK"], "{plan}");
+                if case.parents {
+                    assert_eq!(column("SELECT id FROM p ORDER BY 1"), ["1", "2", "3"], "{plan}");
+                }
+                let shown = shown(&out.skipped);
+                let held = |s: &String| s.starts_with(case.held) && s.ends_with("(because delete_rows public.c is skipped)");
+                assert!(shown.iter().any(held), "{plan}\n{shown:#?}");
+            }
+        }
+    }
+}
+
 /// A function given another argument type or name is another function: what called the old one stays while the new
 /// one is not created, and so does the old one.
 #[test]

@@ -26,7 +26,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgmig_model::{Column, ConstraintKind, Generated, Model, QualName, Table, quote_ident};
+use pgmig_model::{Column, Constraint, ConstraintKind, Generated, Model, QualName, Table, quote_ident};
 use serde::{Deserialize, Serialize};
 
 use crate::Change;
@@ -70,6 +70,15 @@ pub type Row = Vec<Option<String>>;
 pub struct Rows {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+}
+
+/// What a table can keep a row of while a foreign key that the plan drops still references `table`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThroughDropped {
+    pub table: QualName,
+    /// `table` and the tables whose deletes cascade to it in the desired state, each with its partitions and the
+    /// tables it is a partition of.
+    pub references: Vec<QualName>,
 }
 
 /// The rows a table is to have.
@@ -235,14 +244,21 @@ fn varies(default: &str) -> bool {
 
 /// The changes that give each table its wanted rows. `current` holds the current rows by the name
 /// the desired state has for the table and its columns (a table it lacks has none), and `model` is the
-/// desired state, whose foreign keys order the tables. The error names the table's index in `wanted`.
-pub fn diff_rows(wanted: &[WantedRows], current: &BTreeMap<QualName, Rows>, model: &Model) -> Result<Vec<Change>, (usize, String)> {
+/// desired state, whose foreign keys order the tables. `changes` are the other changes of the plan, for the
+/// foreign keys they drop. The error names the table's index in `wanted`.
+pub fn diff_rows(
+    wanted: &[WantedRows],
+    current: &BTreeMap<QualName, Rows>,
+    model: &Model,
+    changes: &[Change],
+) -> Result<Vec<Change>, (usize, String)> {
     let mut out = Vec::new();
     let mut late = Vec::new();
     for i in referenced_first(wanted, model) {
         let w = &wanted[i];
         let none = Rows::default();
-        let TableRows { insert, update, delete } = table_rows(w, current.get(&w.table).unwrap_or(&none)).map_err(|message| (i, message))?;
+        let TableRows { insert, update, delete } =
+            table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes).map_err(|message| (i, message))?;
         if is_referenced(model, &w.table) {
             out.extend(insert);
             out.extend(update);
@@ -259,6 +275,69 @@ pub fn diff_rows(wanted: &[WantedRows], current: &BTreeMap<QualName, Rows>, mode
 
 fn is_referenced(model: &Model, table: &QualName) -> bool {
     model.tables.values().flat_map(|t| &t.constraints).any(|c| c.references.as_ref().is_some_and(|r| r.table == *table))
+}
+
+/// `table`, the tables it is a partition of and its partitions, at any depth: those that can hold its rows.
+fn partition_tree(model: &Model, table: &QualName) -> BTreeSet<QualName> {
+    let above = |t: &QualName| model.partition_ancestors(t).into_iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    let under = model.tables.values().filter(|t| t.partition_of.is_some() && above(&t.name).contains(table));
+    under.map(|t| t.name.clone()).chain(above(table)).chain([table.clone()]).collect()
+}
+
+/// Whether deleting a row that the foreign key `c` references deletes the rows that reference it.
+pub fn deletes_cascade(c: &Constraint) -> bool {
+    c.references.is_some() && c.definition.contains(" ON DELETE CASCADE")
+}
+
+/// The foreign keys that `change` drops, each with its table: they are all still there when it is skipped.
+pub fn dropped_foreign_keys(change: &Change) -> Vec<(&QualName, &Constraint)> {
+    let (table, constraints) = match change {
+        Change::DropConstraint { table, constraint, .. } => (table, std::slice::from_ref(constraint)),
+        Change::DropTable { table, .. } => (&table.name, table.constraints.as_slice()),
+        _ => return Vec::new(),
+    };
+    constraints.iter().filter(|c| c.references.is_some()).map(|c| (table, c)).collect()
+}
+
+/// The tables that the foreign keys of `table` that `which` accepts reference, in the desired state, each with its
+/// partition tree.
+fn referenced(model: &Model, table: &QualName, which: fn(&Constraint) -> bool) -> Vec<QualName> {
+    let keys = model.tables.get(table).into_iter().flat_map(|t| &t.constraints).filter(|c| which(c));
+    keys.filter_map(|c| c.references.as_ref()).flat_map(|r| partition_tree(model, &r.table)).collect()
+}
+
+/// `from` and the tables whose deletes cascade to one of them, without those of `own`.
+fn cascading_to(model: &Model, from: impl IntoIterator<Item = QualName>, own: &BTreeSet<QualName>) -> BTreeSet<QualName> {
+    let mut todo: Vec<QualName> = from.into_iter().collect();
+    let mut out = BTreeSet::new();
+    while let Some(t) = todo.pop() {
+        if !own.contains(&t) && !out.contains(&t) {
+            todo.extend(referenced(model, &t, deletes_cascade));
+            out.insert(t);
+        }
+    }
+    out
+}
+
+/// The tables whose rows cannot go while a row of a table in `own` (a partition tree) stays, or take it with them:
+/// those a foreign key of it references, and from there on those that a foreign key references `ON DELETE CASCADE`.
+/// Then what the foreign keys that `changes` drop add to them, for as long as they are there.
+fn tables_kept_by(model: &Model, own: &BTreeSet<QualName>, changes: &[Change]) -> (Vec<QualName>, Vec<ThroughDropped>) {
+    let references = cascading_to(model, own.iter().flat_map(|t| referenced(model, t, |_| true)), own);
+    let dropped: Vec<(&QualName, &Constraint)> = changes.iter().flat_map(dropped_foreign_keys).collect();
+    let mut reached = references.clone();
+    let mut through: Vec<ThroughDropped> = Vec::new();
+    loop {
+        let next = dropped.iter().find_map(|(from, key)| {
+            let to = &key.references.as_ref()?.table;
+            let followed = own.contains(*from) || (deletes_cascade(key) && reached.contains(*from));
+            (followed && !own.contains(to) && !references.contains(to) && through.iter().all(|t| t.table != *to)).then_some(to)
+        });
+        let Some(to) = next else { return (references.into_iter().collect(), through) };
+        let more = cascading_to(model, partition_tree(model, to), own);
+        reached.extend(more.iter().cloned());
+        through.push(ThroughDropped { table: to.clone(), references: more.into_iter().collect() });
+    }
 }
 
 /// The indexes of `wanted`, each after those its table's foreign keys reference; the order they were
@@ -284,7 +363,7 @@ struct TableRows {
     delete: Option<Change>,
 }
 
-fn table_rows(w: &WantedRows, current: &Rows) -> Result<TableRows, String> {
+fn table_rows(w: &WantedRows, current: &Rows, model: &Model, changes: &[Change]) -> Result<TableRows, String> {
     let at = |rows: &Rows, column: &String| rows.columns.iter().position(|c| c == column);
     let missing_key = |c: &String| format!("the current table {} has rows but no key column {}", w.table, quote_ident(c));
     let wanted_key: Vec<usize> = w.key.iter().map(|c| at(&w.rows, c).ok_or_else(|| missing_key(c))).collect::<Result<_, _>>()?;
@@ -344,7 +423,19 @@ fn table_rows(w: &WantedRows, current: &Rows) -> Result<TableRows, String> {
             overriding: w.overriding,
         }),
         update,
-        delete: (!delete.is_empty()).then(|| Change::DeleteRows { table: w.table.clone(), columns: w.key.clone(), keys: delete }),
+        delete: (!delete.is_empty()).then(|| {
+            let mut partitions = partition_tree(model, &w.table);
+            let (references, through_dropped) = tables_kept_by(model, &partitions, changes);
+            partitions.remove(&w.table);
+            Change::DeleteRows {
+                table: w.table.clone(),
+                columns: w.key.clone(),
+                keys: delete,
+                references,
+                partitions: partitions.into_iter().collect(),
+                through_dropped,
+            }
+        }),
     })
 }
 
@@ -377,7 +468,7 @@ mod tests {
     }
 
     fn changes(w: &WantedRows, current: Rows) -> Result<Vec<Change>, String> {
-        diff_rows(std::slice::from_ref(w), &BTreeMap::from([(q("t"), current)]), &Model::default()).map_err(|(i, m)| {
+        diff_rows(std::slice::from_ref(w), &BTreeMap::from([(q("t"), current)]), &Model::default(), &[]).map_err(|(i, m)| {
             assert_eq!(i, 0);
             m
         })
@@ -456,7 +547,17 @@ mod tests {
         assert!(e.contains("the current table public.t has two rows with the same key"), "{e}");
         // Undeclared rows without a key are deleted once, by IS NULL.
         let got = changes(&one, rows(&["id", "name"], &[&["1", "a"], &["NULL", "b"], &["NULL", "c"]])).expect("diff");
-        assert_eq!(got, [Change::DeleteRows { table: q("t"), columns: vec!["id".into()], keys: vec![vec![None]] }]);
+        assert_eq!(
+            got,
+            [Change::DeleteRows {
+                table: q("t"),
+                columns: vec!["id".into()],
+                keys: vec![vec![None]],
+                references: vec![],
+                partitions: vec![],
+                through_dropped: vec![]
+            }]
+        );
     }
 
     #[test]

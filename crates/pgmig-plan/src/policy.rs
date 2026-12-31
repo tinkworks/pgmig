@@ -111,9 +111,15 @@
 //! Declared rows (`insert_rows`, `update_row`, `delete_rows`) are skipped with the changes that make
 //! their table and columns or an enum value they hold. An `insert_rows` skipped for another change takes its
 //! table's `delete_rows` with it: a row replaced under another key is not deleted while its replacement
-//! waits. With `insert_rows` itself skipped, the deletes still run. Rows that need other rows, or that go with
-//! another table's by a cascade, are not looked at: with `insert_rows` skipped, an update to a value only a
-//! skipped row has fails on its foreign key, and nothing is applied.
+//! waits. With `insert_rows` itself skipped, the deletes still run. A `delete_rows` skipped for another change
+//! takes with it what needs its rows gone, whether or not they are in the way: the `delete_rows` of the tables
+//! that its table's foreign keys reference, which would be refused or cascade to the rows that stay (also through a
+//! table in between, and by a foreign key whose drop is skipped), and the primary keys, unique and exclusion
+//! constraints and unique indexes added to its table or a partition of it. Other rows that need other rows are not looked at: with `insert_rows` skipped, an update to
+//! a value only a skipped row has fails on its foreign key, and nothing is applied. Nor are an update to a unique
+//! value of a row that stays, or a check, foreign key or `NOT NULL` that such a row breaks. An `update_row` skipped
+//! for another change holds back no delete: when it was to move a row to another parent, the delete of the old parent
+//! is refused, or with `ON DELETE CASCADE` deletes the declared row.
 //!
 //! A view, materialized view or routine dropped and created again only because it uses a sequence
 //! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
@@ -242,6 +248,12 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         for (c, s) in kept_for_functions(changes, &deps, &is_skipped) {
             skipped[c] = Some(Some(cause(s)));
             work.push(c);
+        }
+        for (c, s) in kept_for_rows(changes, &skipped) {
+            if skipped[c].is_none() {
+                skipped[c] = Some(Some(cause(s)));
+                work.push(c);
+            }
         }
     }
     let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
@@ -452,6 +464,52 @@ fn deletes_without_insert(c: &Change, s: &Change, cause: &Option<Option<Cause>>)
         (c, s, cause),
         (Change::DeleteRows { table, .. }, Change::InsertRows { table: t, .. }, Some(Some(_))) if table == t
     )
+}
+
+/// The kept changes that need the rows gone of a `delete_rows` skipped for another change (`skipped`, as
+/// [`left_out`] keeps it), each with that delete: the deletes from the tables those rows reference, refused or
+/// cascading to them, and what makes rows of their table unique.
+fn kept_for_rows(changes: &[Change], skipped: &[Option<Option<Cause>>]) -> Vec<(usize, usize)> {
+    use Change::*;
+    let mut out = Vec::new();
+    for (s, change) in changes.iter().enumerate() {
+        let (DeleteRows { table, partitions, .. }, Some(Some(_))) = (change, &skipped[s]) else { continue };
+        let holds_rows = |t: &QualName| t == table || partitions.contains(t);
+        let kept = tables_with_kept_rows(change, changes, skipped);
+        let needs_them_gone = |c: &Change| match c {
+            DeleteRows { table: t, .. } => kept.contains(t),
+            AddConstraint { table: t, constraint } => {
+                holds_rows(t) && matches!(constraint.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
+            }
+            CreateIndex { table: t, index, .. } => index.unique && holds_rows(t),
+            _ => false,
+        };
+        out.extend((0..changes.len()).filter(|&c| skipped[c].is_none() && needs_them_gone(&changes[c])).map(|c| (c, s)));
+    }
+    out
+}
+
+/// The tables that the rows of the skipped `delete` keep a row of: those of the desired state's foreign keys, and
+/// those that a foreign key whose drop is skipped references, from its table or, by a cascade, from one of them.
+fn tables_with_kept_rows<'a>(delete: &'a Change, changes: &'a [Change], skipped: &[Option<Option<Cause>>]) -> BTreeSet<&'a QualName> {
+    let Change::DeleteRows { table, references, partitions, through_dropped, .. } = delete else { return BTreeSet::new() };
+    let stay = changes.iter().zip(skipped).filter(|(_, skip)| skip.is_some()).flat_map(|(c, _)| pgmig_diff::dropped_foreign_keys(c));
+    let stay: Vec<(&QualName, &Constraint)> = stay.collect();
+    let mut kept: BTreeSet<&QualName> = references.iter().collect();
+    loop {
+        let before = kept.len();
+        for (from, key) in &stay {
+            let Some(to) = key.references.as_ref().map(|r| &r.table) else { continue };
+            let own = *from == table || partitions.contains(from);
+            if own || (pgmig_diff::deletes_cascade(key) && kept.contains(from)) {
+                kept.insert(to);
+                kept.extend(through_dropped.iter().filter(|t| t.table == *to).flat_map(|t| &t.references));
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
 }
 
 /// Whether Postgres refuses `c` while what `s` leaves in place is there: a constraint, domain check or index not

@@ -340,7 +340,7 @@ use callers::Dropped;
 pub use generated::expression_names;
 pub use not_null::{temporary_not_null_name, with_reachable_names};
 pub use rename::{Rename, Resolution, Suggestion, resolve, suggest};
-pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, WantedRows, diff_rows};
+pub use rows::{ColumnValue, DataMode, DataSync, Row, Rows, ThroughDropped, WantedRows, deletes_cascade, diff_rows, dropped_foreign_keys};
 
 /// An object that can carry a comment. New kinds (constraints, indexes) add a variant here, a
 /// matching `Object` in the planner, and a comparison in [`diff`].
@@ -1021,11 +1021,21 @@ pub enum Change {
         key: Vec<ColumnValue>,
         set: Vec<ColumnValue>,
     },
-    /// `DELETE` of the rows with these values in `columns`, which no declared row has.
+    /// `DELETE` of the rows with these values in `columns`, which no declared row has. `references` are the
+    /// tables a deleted row can keep a row of: those its foreign keys reference in the desired state, and those
+    /// whose deletes cascade to one of them, each with its partitions and the tables it is a partition of.
+    /// `partitions` are the table's own. `through_dropped` are the tables more that it can keep a row of while a
+    /// foreign key that the plan drops is still there. All three are absent from older JSON.
     DeleteRows {
         table: QualName,
         columns: Vec<String>,
         keys: Vec<Row>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        through_dropped: Vec<ThroughDropped>,
     },
 }
 
@@ -4659,7 +4669,14 @@ mod tests {
                 key: vec![ColumnValue { column: "id".into(), value: Some("1".into()) }],
                 set: vec![ColumnValue { column: "v".into(), value: None }],
             },
-            Change::DeleteRows { table: QualName::new("public", "t"), columns: vec!["id".into()], keys: vec![vec![Some("1".into())]] },
+            Change::DeleteRows {
+                table: QualName::new("public", "t"),
+                columns: vec!["id".into()],
+                keys: vec![vec![Some("1".into())]],
+                references: vec![],
+                partitions: vec![],
+                through_dropped: vec![],
+            },
             Change::SetColumnStorage { table: QualName::new("public", "t"), column: "id".into(), storage: StorageMode::External },
             Change::SetColumnCompression {
                 table: QualName::new("public", "t"),

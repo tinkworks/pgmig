@@ -4451,7 +4451,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let key = row_condition(key.iter().map(|v| (&v.column, &v.value)));
             format!("UPDATE {} SET {} WHERE {key}", n(table), set.join(", "))
         }
-        Change::DeleteRows { table, columns, keys } => format!("DELETE FROM {} WHERE {}", n(table), rows_condition(columns, keys)),
+        Change::DeleteRows { table, columns, keys, .. } => format!("DELETE FROM {} WHERE {}", n(table), rows_condition(columns, keys)),
         Change::CreateView(_)
         | Change::DropView(_)
         | Change::ReplaceView { .. }
@@ -6809,8 +6809,14 @@ mod tests {
         };
         let on_x = Constraint { columns: vec!["x".into()], ..old_key("t") };
         // The rows may need the old key gone, and the new one checks them.
-        let rows =
-            Change::DeleteRows { table: QualName::new("public", "t"), columns: vec!["x".into()], keys: vec![vec![Some("1".into())]] };
+        let rows = Change::DeleteRows {
+            table: QualName::new("public", "t"),
+            columns: vec!["x".into()],
+            keys: vec![vec![Some("1".into())]],
+            references: vec![],
+            partitions: vec![],
+            through_dropped: vec![],
+        };
         plain(&[rows, drop_constraint("t", on_x), add_constraint("t", unique_key("t"))]);
         // A key `USING INDEX` cannot take.
         let mut other = unique_key("t");
@@ -7269,7 +7275,14 @@ mod tests {
         // A new default and the declared row it can refer to, and a row that goes before the default that did.
         let row = || vec![vec![Some("a".to_owned())]];
         let insert = || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false };
-        let delete = || Change::DeleteRows { table: q("r"), columns: vec!["name".into()], keys: row() };
+        let delete = || Change::DeleteRows {
+            table: q("r"),
+            columns: vec!["name".into()],
+            keys: row(),
+            references: vec![],
+            partitions: vec![],
+            through_dropped: vec![],
+        };
         let to_domain = Change::AlterColumnType {
             table: q("u"),
             column: "y".into(),
