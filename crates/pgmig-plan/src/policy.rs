@@ -109,8 +109,11 @@
 //! The rule is applied until nothing more is skipped, so what is left always plans and applies.
 //!
 //! Declared rows (`insert_rows`, `update_row`, `delete_rows`) are skipped with the changes that make
-//! their table and columns or an enum value they hold. Rows that need other rows are not looked at: with `insert_rows` skipped, an
-//! update to a value only a skipped row has fails on its foreign key, and nothing is applied.
+//! their table and columns or an enum value they hold. An `insert_rows` skipped for another change takes its
+//! table's `delete_rows` with it: a row replaced under another key is not deleted while its replacement
+//! waits. With `insert_rows` itself skipped, the deletes still run. Rows that need other rows, or that go with
+//! another table's by a cascade, are not looked at: with `insert_rows` skipped, an update to a value only a
+//! skipped row has fails on its foreign key, and nothing is applied.
 //!
 //! A view, materialized view or routine dropped and created again only because it uses a sequence
 //! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
@@ -227,7 +230,8 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
                 if skipped[c].is_none()
                     && (depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s], &remade)
                         || in_the_way(&changes[s], &changes[c], &partitions.rebound)
-                        || moves_default(&changes[c], &changes[s], changes))
+                        || moves_default(&changes[c], &changes[s], changes)
+                        || deletes_without_insert(&changes[c], &changes[s], &skipped[s]))
                 {
                     skipped[c] = Some(Some(cause(s)));
                     work.push(c);
@@ -439,6 +443,15 @@ fn kept_for_functions(changes: &[Change], deps: &[Deps], skipped: &[bool]) -> Ve
 fn second_primary_key(c: &Change, s: &Change) -> bool {
     matches!((c, s), (Change::AddConstraint { table, constraint: new }, Change::DropConstraint { table: t, constraint: old, .. })
         if table == t && new.kind == ConstraintKind::PrimaryKey && old.kind == ConstraintKind::PrimaryKey)
+}
+
+/// Whether `c` deletes rows of a table whose insert `s` is skipped for another change (`cause`, as
+/// [`left_out`] keeps it): the rows it inserts can be the deleted ones under new keys.
+fn deletes_without_insert(c: &Change, s: &Change, cause: &Option<Option<Cause>>) -> bool {
+    matches!(
+        (c, s, cause),
+        (Change::DeleteRows { table, .. }, Change::InsertRows { table: t, .. }, Some(Some(_))) if table == t
+    )
 }
 
 /// Whether Postgres refuses `c` while what `s` leaves in place is there: a constraint, domain check or index not

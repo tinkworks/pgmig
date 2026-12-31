@@ -965,6 +965,48 @@ fn a_kept_check_holds_back_partitions_and_their_parents() {
     ]);
 }
 
+/// The schema the target has and the desired one, the kinds skipped, and the codes the table then has.
+type Replaced<'a> = (&'a (String, String), &'a [ChangeKind], &'a [&'a str]);
+
+/// A declared row replaced under another key is not deleted while a skipped change keeps the new one out.
+#[test]
+fn declared_rows_are_not_deleted_without_their_replacements() {
+    use ChangeKind::{AlterColumnType, DropFunction, InsertRows};
+    let function = |result: &str| format!("CREATE FUNCTION f(x int) RETURNS {result} LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'; ");
+    let table = |name: &str, check: &str| format!("CREATE TABLE c (code text PRIMARY KEY, name {name}{check}); ");
+    let declared = |schema: String, rows: &str| format!("-- pgmig:data sync public.c key (code)\n{schema}INSERT INTO c VALUES {rows};");
+    let replaced = "('GB', 'Britain'), ('FR', 'France')";
+    let plain = (table("varchar(20)", ""), table("text", ""));
+    // With the function's change skipped, the check stays, and so does the column's type.
+    let checked = (
+        function("int") + &table("varchar(20)", ", CONSTRAINT ck CHECK (f(length(name)) > 0)"),
+        function("bigint") + &table("text", ", CONSTRAINT ck2 CHECK (f(length(name)) > 1)"),
+    );
+    let cases: [Replaced; 5] = [
+        (&plain, &[AlterColumnType], &["FR", "UK"]),
+        (&checked, &[DropFunction], &["FR", "UK"]),
+        // The inserts are what is skipped: the rows that are not declared go.
+        (&plain, &[InsertRows], &["FR"]),
+        (&plain, &[], &["FR", "GB"]),
+        (&checked, &[], &["FR", "GB"]),
+    ];
+    for ((from, to), kinds, want) in cases {
+        let t = Tmp::new();
+        let db = TestDb::new();
+        db.connect().batch(&format!("{from}INSERT INTO c VALUES ('UK', 'Britain'), ('FR', 'France');")).expect("load target");
+        let (shadow, _keep) = shadow();
+        let desired = t.sql("to.sql", &declared(to.clone(), replaced));
+        let req = PlanApplyRequest { target: db.conninfo.clone(), desired, shadow, options: skipping(kinds), verify: false };
+        for _ in 0..2 {
+            let out = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{kinds:?} skipped: {e}"));
+            pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{kinds:?} skipped: {e}\n{}", out.plan.to_sql()));
+            let codes = db.connect().query("SELECT code FROM c ORDER BY 1").expect("rows");
+            let codes: Vec<String> = codes.into_iter().filter_map(|mut r| r.remove(0)).collect();
+            assert_eq!(codes, want, "{kinds:?} skipped:\n{}", out.plan.to_sql());
+        }
+    }
+}
+
 /// A function given another argument type or name is another function: what called the old one stays while the new
 /// one is not created, and so does the old one.
 #[test]
