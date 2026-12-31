@@ -62,8 +62,9 @@
 //!
 //! and on one column:
 //!
-//! - a type change converting `USING`, the `drop_default` before it and the `set_default` after
-//!   it (see `pgmig_diff::add_casts`) go together: skipping one skips the others;
+//! - a type change converting `USING`, or from a type the plan drops, the `drop_default` before it
+//!   and the `set_default` after it (see `pgmig_diff::add_casts`) go together: skipping one skips
+//!   the others;
 //! - `rename_not_null` of the constraint a `set_not_null` makes is skipped with it;
 //! - `add_identity` needs the column's default dropped and `NOT NULL` set: it is skipped with a
 //!   skipped `drop_default` or `set_not_null`;
@@ -196,7 +197,10 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
     let mut work: Vec<usize> = (0..changes.len()).filter(|&i| skipped[i].is_some()).collect();
     while let Some(s) = work.pop() {
         for c in 0..changes.len() {
-            if skipped[c].is_none() && depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s]) {
+            if skipped[c].is_none()
+                && (depends(&changes[c], &deps[c], statements[c].as_deref(), &changes[s], &deps[s])
+                    || moves_default(&changes[c], &changes[s], changes))
+            {
                 skipped[c] = Some(Some(cause(s)));
                 work.push(c);
             }
@@ -432,17 +436,36 @@ fn depends(c: &Change, cd: &Deps, statement: Option<&str>, s: &Change, sd: &Deps
         return false;
     }
     use Change::*;
-    match (s, c) {
-        // A type change converting USING, with the default dropped before and set after.
-        (AlterColumnType { using: Some(_), .. }, DropDefault { .. } | SetDefault { .. }) => true,
-        (DropDefault { .. } | SetDefault { .. }, AlterColumnType { using: Some(_), .. }) => true,
-        (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. }) => true,
-        // The constraint that `SET NOT NULL` would have made.
-        (SetNotNull { .. }, RenameNotNull { .. }) => true,
-        (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. }) => true,
-        (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. }) => true,
-        _ => false,
-    }
+    matches!(
+        (s, c),
+        (DropDefault { .. } | SetNotNull { .. }, AddIdentity { .. })
+            // The constraint that `SET NOT NULL` would have made.
+            | (SetNotNull { .. }, RenameNotNull { .. })
+            | (DropIdentity { .. }, SetDefault { .. } | DropNotNull { .. })
+            | (DropExpression { .. }, SetDefault { .. } | AddIdentity { .. } | AlterColumnType { using: Some(_), .. })
+    )
+}
+
+/// Whether one of `x` and `y` is a type change that `pgmig_diff::add_casts` moves the column's
+/// default around (it converts `USING`, or `changes` drop the old type), and the other drops or sets
+/// that default.
+fn moves_default(x: &Change, y: &Change, changes: &[Change]) -> bool {
+    use Change::{AlterColumnType, DropDefault, SetDefault};
+    let ((AlterColumnType { table, column, using, old_type_ref, .. }, other)
+    | (other, AlterColumnType { table, column, using, old_type_ref, .. })) = (x, y)
+    else {
+        return false;
+    };
+    let (DropDefault { table: t, column: c, .. } | SetDefault { table: t, column: c, .. }) = other else { return false };
+    let dropped = |name: &QualName| {
+        changes.iter().any(|d| match d {
+            Change::DropEnum(e) => e.name == *name,
+            Change::DropDomain(d) => d.name == *name,
+            Change::DropCompositeType(c) => c.name == *name,
+            _ => false,
+        })
+    };
+    t == table && c == column && (using.is_some() || old_type_ref.as_ref().is_some_and(dropped))
 }
 
 /// Whether `c` (printed as `statement`) is ordered after a [`Change::RecreateEnum`] of `name` on
@@ -460,7 +483,7 @@ fn uses_converted(c: &Change, statement: Option<&str>, name: &QualName, columns:
         AddConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
             converted(table, &constraint.columns) || statement.is_some_and(|st| mentions_type(st, name))
         }
-        CreateIndex { table, index, partitions } => {
+        CreateIndex { table, index, partitions, .. } => {
             converted(table, &index.columns)
                 || statement.is_some_and(|st| mentions_type(st, name))
                 || partitions.iter().any(|p| converted(&p.table, &p.index.columns) || mentions_type(&p.index.definition, name))
@@ -551,7 +574,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | UpdateRow { table, .. }
         | DeleteRows { table, .. }
         | RenameIndex { table, .. } => vec![table],
-        AddConstraint { table, constraint } | DropConstraint { table, constraint } | AlterConstraint { table, to: constraint } => {
+        AddConstraint { table, constraint } | DropConstraint { table, constraint, .. } | AlterConstraint { table, to: constraint } => {
             let mut out = vec![table];
             out.extend(references(constraint));
             out
@@ -604,6 +627,7 @@ fn tables_named(c: &Change) -> Vec<&QualName> {
         | DropDomainConstraint { .. }
         | ValidateDomainConstraint { .. }
         | UnsupportedDomainChange { .. }
+        | UnsupportedTypeChange { .. }
         | CreateCompositeType(_)
         | DropCompositeType(_)
         | AddAttribute { .. }
@@ -643,7 +667,9 @@ fn column_of(c: &Change) -> Option<(&QualName, &str)> {
 /// The table and columns of a dropped primary key.
 fn primary_key_columns(c: &Change) -> Option<(&QualName, &[String])> {
     match c {
-        Change::DropConstraint { table, constraint } if constraint.kind == ConstraintKind::PrimaryKey => Some((table, &constraint.columns)),
+        Change::DropConstraint { table, constraint, .. } if constraint.kind == ConstraintKind::PrimaryKey => {
+            Some((table, &constraint.columns))
+        }
         _ => None,
     }
 }
@@ -760,7 +786,7 @@ mod tests {
         };
         let changes = vec![
             Change::RenameTable { from: users, to: "accounts".into() },
-            Change::DropConstraint { table: accounts.clone(), constraint: check },
+            Change::DropConstraint { table: accounts.clone(), constraint: check, ancestors: vec![] },
             Change::DetachPartition {
                 table: QualName::new("public", "p1"),
                 parent: accounts.clone(),
@@ -855,7 +881,7 @@ mod tests {
             on_partitioned_table: false,
         };
         let changes = vec![
-            Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)") },
+            Change::DropConstraint { table: t.clone(), constraint: check("CHECK (id > 0)"), ancestors: vec![] },
             Change::AddConstraint { table: t.clone(), constraint: check("CHECK (id > 1)") },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropConstraint]), &PlanOptions::default());
@@ -877,6 +903,7 @@ mod tests {
                 using: Some("c::integer".into()),
 
                 collation: None,
+                no_cast_from: None,
             },
             Change::SetDefault {
                 table: t.clone(),
@@ -1058,7 +1085,12 @@ mod tests {
         };
         let changes = vec![
             Change::DropIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING btree (x)") },
-            Change::CreateIndex { table: t.clone(), index: index("CREATE INDEX t_idx ON public.t USING hash (x)"), partitions: Vec::new() },
+            Change::CreateIndex {
+                table: t.clone(),
+                index: index("CREATE INDEX t_idx ON public.t USING hash (x)"),
+                partitions: Vec::new(),
+                ancestors: Vec::new(),
+            },
             Change::DropColumn { table: t.clone(), column: "x".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
             Change::DropColumn { table: t, column: "y".into(), type_ref: None, sequences: vec![], owned_sequences: vec![] },
         ];
@@ -1102,12 +1134,13 @@ mod tests {
             on_partitioned_table: false,
         };
         let changes = vec![
-            Change::DropConstraint { table: c.clone(), constraint: fkey.clone() },
+            Change::DropConstraint { table: c.clone(), constraint: fkey.clone(), ancestors: vec![] },
             Change::DropIndex { table: p.clone(), index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id)") },
             Change::CreateIndex {
                 table: p,
                 index: index("CREATE UNIQUE INDEX p_id_idx ON public.p USING btree (id) NULLS NOT DISTINCT"),
                 partitions: Vec::new(),
+                ancestors: Vec::new(),
             },
             Change::AddConstraint { table: c, constraint: fkey },
         ];
@@ -1203,6 +1236,7 @@ mod tests {
                 old_type_ref: None,
                 using: None,
                 collation: None,
+                no_cast_from: None,
             },
             Change::DropView(v.clone()),
             Change::CreateView(v),
@@ -1229,7 +1263,7 @@ mod tests {
             Change::DropIndex { table: old.name.clone(), index: idx.clone() },
             Change::DropMaterializedView(old.clone()),
             Change::CreateMaterializedView(new.clone()),
-            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![] },
+            Change::CreateIndex { table: new.name.clone(), index: idx, partitions: vec![], ancestors: vec![] },
         ];
         let (kept, skipped) = skip(&changes, &kinds(&[ChangeKind::DropMaterializedView]), &PlanOptions::default());
         assert!(kept.is_empty(), "{kept:?}");

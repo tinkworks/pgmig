@@ -99,6 +99,8 @@ pub fn canonical(model: &Model) -> String {
         procedures,
         // About the server, not the schema.
         names_not_null: _,
+        // Not managed: see `Model::casts`.
+        casts: _,
     } = model;
     let mut w = Writer(format!("{FORMAT}\n"));
     // Only written when there are extensions, so a model without them keeps its fingerprint.

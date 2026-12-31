@@ -69,6 +69,18 @@ pub struct Model {
     /// known and are not compared. Absent from older JSON, and left out of it when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_not_null: bool,
+    /// The casts beyond the built-in ones (`CREATE CAST`, and those of extensions). pgmig does not
+    /// manage casts: they only say how a column's type can change, so neither the diff nor the
+    /// fingerprint compares them. Absent from older JSON, and left out of it when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub casts: BTreeSet<UserCast>,
+}
+
+/// A row of `pg_cast`: both types as `format_type(oid, NULL)` prints them, without a type modifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UserCast {
+    pub source: String,
+    pub target: String,
 }
 
 /// A view (`pg_class.relkind = 'v'`).

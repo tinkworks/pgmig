@@ -1,0 +1,2 @@
+CREATE TABLE a (id int PRIMARY KEY, k text NOT NULL);
+CREATE TABLE b (id int PRIMARY KEY, a_id int NOT NULL CONSTRAINT b_a_id_fkey REFERENCES a (id));

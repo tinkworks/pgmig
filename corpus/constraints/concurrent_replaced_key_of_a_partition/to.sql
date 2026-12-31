@@ -1,0 +1,5 @@
+-- DROP NOT NULL on p reaches its partitions, at any depth, so it waits for their primary keys to go.
+CREATE TABLE p (id int, k int NOT NULL) PARTITION BY RANGE (k);
+CREATE TABLE p1 PARTITION OF p (CONSTRAINT p1_key UNIQUE (id)) FOR VALUES FROM (0) TO (10);
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k);
+CREATE TABLE p21 PARTITION OF p2 (CONSTRAINT p21_key UNIQUE (id)) FOR VALUES FROM (10) TO (15);

@@ -436,6 +436,7 @@ impl StepKind {
             Change::UnsupportedGeneratedChange { .. }
             | Change::UnsupportedEnumChange { .. }
             | Change::UnsupportedDomainChange { .. }
+            | Change::UnsupportedTypeChange { .. }
             | Change::UnsupportedCompositeChange { .. }
             | Change::UnsupportedPartitionChange { .. } => StepKind::NoTable,
         }
