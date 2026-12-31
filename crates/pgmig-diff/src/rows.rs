@@ -242,7 +242,8 @@ pub fn diff_rows(wanted: &[WantedRows], current: &BTreeMap<QualName, Rows>, mode
     for i in referenced_first(wanted, model) {
         let w = &wanted[i];
         let none = Rows::default();
-        let TableRows { insert, update, delete } = table_rows(w, current.get(&w.table).unwrap_or(&none)).map_err(|message| (i, message))?;
+        let TableRows { insert, update, delete } =
+            table_rows(w, current.get(&w.table).unwrap_or(&none), model).map_err(|message| (i, message))?;
         if is_referenced(model, &w.table) {
             out.extend(insert);
             out.extend(update);
@@ -259,6 +260,33 @@ pub fn diff_rows(wanted: &[WantedRows], current: &BTreeMap<QualName, Rows>, mode
 
 fn is_referenced(model: &Model, table: &QualName) -> bool {
     model.tables.values().flat_map(|t| &t.constraints).any(|c| c.references.as_ref().is_some_and(|r| r.table == *table))
+}
+
+/// `table`, the tables it is a partition of and its partitions, at any depth: those that can hold its rows.
+fn partition_tree(model: &Model, table: &QualName) -> BTreeSet<QualName> {
+    let above = |t: &QualName| model.partition_ancestors(t).into_iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    let under = model.tables.values().filter(|t| t.partition_of.is_some() && above(&t.name).contains(table));
+    under.map(|t| t.name.clone()).chain(above(table)).chain([table.clone()]).collect()
+}
+
+/// The tables whose rows cannot go while a row of `table` stays, or take it with them: those a foreign key of
+/// `table` references, and from there on those that a foreign key references `ON DELETE CASCADE`.
+fn tables_kept_by(model: &Model, table: &QualName) -> Vec<QualName> {
+    let referenced = |t: &QualName, cascades: bool| -> Vec<QualName> {
+        let keys = model.tables.get(t).into_iter().flat_map(|t| &t.constraints);
+        let keys = keys.filter(|c| !cascades || c.definition.contains(" ON DELETE CASCADE"));
+        keys.filter_map(|c| c.references.as_ref()).flat_map(|r| partition_tree(model, &r.table)).collect()
+    };
+    let own = partition_tree(model, table);
+    let mut todo: Vec<QualName> = own.iter().flat_map(|t| referenced(t, false)).collect();
+    let mut out = BTreeSet::new();
+    while let Some(t) = todo.pop() {
+        if !own.contains(&t) && !out.contains(&t) {
+            todo.extend(referenced(&t, true));
+            out.insert(t);
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The indexes of `wanted`, each after those its table's foreign keys reference; the order they were
@@ -284,7 +312,7 @@ struct TableRows {
     delete: Option<Change>,
 }
 
-fn table_rows(w: &WantedRows, current: &Rows) -> Result<TableRows, String> {
+fn table_rows(w: &WantedRows, current: &Rows, model: &Model) -> Result<TableRows, String> {
     let at = |rows: &Rows, column: &String| rows.columns.iter().position(|c| c == column);
     let missing_key = |c: &String| format!("the current table {} has rows but no key column {}", w.table, quote_ident(c));
     let wanted_key: Vec<usize> = w.key.iter().map(|c| at(&w.rows, c).ok_or_else(|| missing_key(c))).collect::<Result<_, _>>()?;
@@ -344,7 +372,13 @@ fn table_rows(w: &WantedRows, current: &Rows) -> Result<TableRows, String> {
             overriding: w.overriding,
         }),
         update,
-        delete: (!delete.is_empty()).then(|| Change::DeleteRows { table: w.table.clone(), columns: w.key.clone(), keys: delete }),
+        delete: (!delete.is_empty()).then(|| Change::DeleteRows {
+            table: w.table.clone(),
+            columns: w.key.clone(),
+            keys: delete,
+            references: tables_kept_by(model, &w.table),
+            partitions: partition_tree(model, &w.table).into_iter().filter(|t| *t != w.table).collect(),
+        }),
     })
 }
 
@@ -456,7 +490,16 @@ mod tests {
         assert!(e.contains("the current table public.t has two rows with the same key"), "{e}");
         // Undeclared rows without a key are deleted once, by IS NULL.
         let got = changes(&one, rows(&["id", "name"], &[&["1", "a"], &["NULL", "b"], &["NULL", "c"]])).expect("diff");
-        assert_eq!(got, [Change::DeleteRows { table: q("t"), columns: vec!["id".into()], keys: vec![vec![None]] }]);
+        assert_eq!(
+            got,
+            [Change::DeleteRows {
+                table: q("t"),
+                columns: vec!["id".into()],
+                keys: vec![vec![None]],
+                references: vec![],
+                partitions: vec![]
+            }]
+        );
     }
 
     #[test]

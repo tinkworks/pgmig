@@ -111,9 +111,13 @@
 //! Declared rows (`insert_rows`, `update_row`, `delete_rows`) are skipped with the changes that make
 //! their table and columns or an enum value they hold. An `insert_rows` skipped for another change takes its
 //! table's `delete_rows` with it: a row replaced under another key is not deleted while its replacement
-//! waits. With `insert_rows` itself skipped, the deletes still run. Rows that need other rows, or that go with
-//! another table's by a cascade, are not looked at: with `insert_rows` skipped, an update to a value only a
-//! skipped row has fails on its foreign key, and nothing is applied.
+//! waits. With `insert_rows` itself skipped, the deletes still run. A `delete_rows` skipped for another change
+//! takes with it what needs its rows gone, whether or not they are in the way: the `delete_rows` of the tables
+//! that its table's foreign keys reference, which would be refused or cascade to the rows that stay (also through a
+//! table in between), and the primary keys, unique and exclusion constraints and unique indexes added to its table
+//! or a partition of it. Other rows that need other rows are not looked at: with `insert_rows` skipped, an update to
+//! a value only a skipped row has fails on its foreign key, and nothing is applied. Nor are an update to a unique
+//! value of a row that stays, or a check, foreign key or `NOT NULL` that such a row breaks.
 //!
 //! A view, materialized view or routine dropped and created again only because it uses a sequence
 //! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
@@ -242,6 +246,12 @@ fn left_out(changes: &[Change], kinds: &BTreeSet<ChangeKind>, opts: &PlanOptions
         for (c, s) in kept_for_functions(changes, &deps, &is_skipped) {
             skipped[c] = Some(Some(cause(s)));
             work.push(c);
+        }
+        for (c, s) in kept_for_rows(changes, &skipped) {
+            if skipped[c].is_none() {
+                skipped[c] = Some(Some(cause(s)));
+                work.push(c);
+            }
         }
     }
     let report = |((change, skip), statement): ((&Change, Option<Option<Cause>>), Option<String>)| {
@@ -452,6 +462,35 @@ fn deletes_without_insert(c: &Change, s: &Change, cause: &Option<Option<Cause>>)
         (c, s, cause),
         (Change::DeleteRows { table, .. }, Change::InsertRows { table: t, .. }, Some(Some(_))) if table == t
     )
+}
+
+/// The kept changes that need the rows gone of a `delete_rows` skipped for another change (`skipped`, as
+/// [`left_out`] keeps it), each with that delete: the deletes from the tables those rows reference, refused or
+/// cascading to them, and what makes rows of their table unique.
+fn kept_for_rows(changes: &[Change], skipped: &[Option<Option<Cause>>]) -> Vec<(usize, usize)> {
+    use Change::*;
+    let mut out = Vec::new();
+    for (s, change) in changes.iter().enumerate() {
+        let (DeleteRows { table, references, partitions, .. }, Some(Some(_))) = (change, &skipped[s]) else { continue };
+        let holds_rows = |t: &QualName| t == table || partitions.contains(t);
+        // A foreign key the desired state lacks references its table until it is dropped.
+        let still_referenced = |t: &QualName| {
+            changes.iter().zip(skipped).any(|(c, skip)| {
+                matches!(c, DropConstraint { table: from, constraint, .. }
+                    if skip.is_some() && holds_rows(from) && constraint.references.as_ref().is_some_and(|r| r.table == *t))
+            })
+        };
+        let needs_them_gone = |c: &Change| match c {
+            DeleteRows { table: t, .. } => references.contains(t) || still_referenced(t),
+            AddConstraint { table: t, constraint } => {
+                holds_rows(t) && matches!(constraint.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion)
+            }
+            CreateIndex { table: t, index, .. } => index.unique && holds_rows(t),
+            _ => false,
+        };
+        out.extend((0..changes.len()).filter(|&c| skipped[c].is_none() && needs_them_gone(&changes[c])).map(|c| (c, s)));
+    }
+    out
 }
 
 /// Whether Postgres refuses `c` while what `s` leaves in place is there: a constraint, domain check or index not

@@ -1021,11 +1021,18 @@ pub enum Change {
         key: Vec<ColumnValue>,
         set: Vec<ColumnValue>,
     },
-    /// `DELETE` of the rows with these values in `columns`, which no declared row has.
+    /// `DELETE` of the rows with these values in `columns`, which no declared row has. `references` are the
+    /// tables a deleted row can keep a row of: those its foreign keys reference in the desired state, and those
+    /// whose deletes cascade to one of them, each with its partitions and the tables it is a partition of.
+    /// `partitions` are the table's own. Both are absent from older JSON.
     DeleteRows {
         table: QualName,
         columns: Vec<String>,
         keys: Vec<Row>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<QualName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partitions: Vec<QualName>,
     },
 }
 
@@ -4659,7 +4666,13 @@ mod tests {
                 key: vec![ColumnValue { column: "id".into(), value: Some("1".into()) }],
                 set: vec![ColumnValue { column: "v".into(), value: None }],
             },
-            Change::DeleteRows { table: QualName::new("public", "t"), columns: vec!["id".into()], keys: vec![vec![Some("1".into())]] },
+            Change::DeleteRows {
+                table: QualName::new("public", "t"),
+                columns: vec!["id".into()],
+                keys: vec![vec![Some("1".into())]],
+                references: vec![],
+                partitions: vec![],
+            },
             Change::SetColumnStorage { table: QualName::new("public", "t"), column: "id".into(), storage: StorageMode::External },
             Change::SetColumnCompression {
                 table: QualName::new("public", "t"),
