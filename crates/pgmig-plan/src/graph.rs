@@ -17,8 +17,9 @@
 //!
 //! A cycle is an error ([`Cycle`]) naming the steps on it. Cycles are not broken here: an object
 //! that can take part in one (a foreign key) is planned as a separate step after the tables it
-//! joins, so the graph never sees a cycle between tables. The planner breaks two kinds before
-//! giving up (`release_generated`, `release_new_columns`).
+//! joins, so the graph never sees a cycle between tables. The planner breaks six kinds before
+//! giving up (`release_generated`, `release_new_columns`, `release_attach`, `release_bound`,
+//! `release_named`, `release_leaving`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -67,12 +68,26 @@ pub enum Object {
     /// creates it, dropping a partition or detaching it drops it, so a re-bound partition is
     /// detached before it is attached again.
     Partition(QualName),
+    /// The bounds of a partition the plan detaches or drops: its detach or drop settles them, and the
+    /// partitions created or attached under the same parent come after. Only in [`Deps::settles`] and
+    /// [`Deps::after`].
+    Bound(QualName),
+    /// Something the plan creates or replaces after a partition leaves (a new partition whose
+    /// [`Object::Bound`] it waits for, or what needs one), by its name: waited for by the SQL routines
+    /// whose string body has the name, which is only text. Also a re-bound partition, by its attach: waited
+    /// for by the materialized views the plan creates, whose queries can read its rows. Only in [`Deps::settles`] and [`Deps::after`].
+    Named(QualName),
     /// What a partitioned table's partitions have from it: its columns, constraints and indexes.
     /// When a plan detaches or attaches one of its partitions, that step alters it and the steps
     /// changing those reach it ([`Deps::reaches`]), so a detach that leaves the partition standing alone
     /// runs before them, and an attach (or the detach of a partition attached again with a new bound)
     /// after them.
     Inherited(QualName),
+    /// A table above the parent of a re-bound partition, with its columns, constraints and indexes as the plan
+    /// leaves them: settled by each step that changes those, and waited for by the detach, so the changes reach
+    /// the partition while it is attached. The changes are not ordered among themselves. Only in
+    /// [`Deps::settles`] and [`Deps::after`].
+    ChangedAbove(QualName),
     /// A partition standing alone once detached: its detach creates it, and the steps dropping,
     /// renaming or altering what the table has from its parent (its copies of the parent's indexes
     /// and keys, the parent's checks and foreign keys), which Postgres refuses on a partition,
@@ -97,7 +112,8 @@ pub enum Object {
     /// the new rows is gone. Only in [`Deps::settles`] and [`Deps::after`].
     ReadyForRows(QualName),
     /// A table's declared rows: settled by the steps that insert, update and delete them, and waited
-    /// for by the steps that check or read them. Only in [`Deps::settles`] and [`Deps::after`].
+    /// for by the steps that check or read them, and by the detach or drop of the partitions they can leave.
+    /// Only in [`Deps::settles`] and [`Deps::after`].
     Rows(QualName),
     /// The defaults and identities that a table's new declared rows take their left-out columns from:
     /// settled by the steps that set them. Only in [`Deps::settles`] and [`Deps::after`].
@@ -126,7 +142,7 @@ pub enum Object {
     /// [`Deps::settles`] and [`Deps::after`].
     InheritedColumn(String),
     /// Every declared row: the steps changing rows alter it, so they keep the diff's order, and settle
-    /// it for the materialized views the plan creates.
+    /// it for the materialized views the plan creates and the detaches of partitions the rows can reference.
     AllRows,
     /// An extension by its (database-wide unique) name. Creating it may make types and
     /// functions available that modeled objects use by name only; the planner orders those

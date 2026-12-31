@@ -1,0 +1,4 @@
+CREATE INDEX t_v_idx ON public.t USING btree (v);
+ALTER TABLE public.s DETACH PARTITION public.s_1;
+CREATE TABLE public.s_2 PARTITION OF public.s FOR VALUES FROM (200) TO (300);
+ALTER TABLE public.s ATTACH PARTITION public.s_1 FOR VALUES FROM (0) TO (50);

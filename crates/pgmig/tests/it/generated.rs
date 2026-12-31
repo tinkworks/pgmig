@@ -1708,16 +1708,6 @@ struct Known {
 }
 
 const KNOWN: &[Known] = &[
-    // A partition created into the range another partition leaves, before that one is detached.
-    Known {
-        issue: "tinkworks/pgmig#252",
-        on: On::Both,
-        matches: |f, _| {
-            f.stage == "apply"
-                && (f.detail.contains(" would overlap partition ") || f.detail.contains(" conflicts with existing default partition "))
-                && (f.plan.contains(" DETACH PARTITION ") || f.plan.contains("DROP TABLE "))
-        },
-    },
     // A partition of a table a foreign key references is dropped without being detached: refused,
     // or with `CASCADE` the foreign key goes too.
     Known {
@@ -2416,11 +2406,12 @@ mod tests {
     #[test]
     fn known_failures_match_their_issue_only() {
         let pair = (Schema::default(), Schema::default());
-        let overlap = "partition \"p2\" would overlap partition \"p1\"";
-        let detached = fail("apply", overlap, "ALTER TABLE public.t DETACH PARTITION public.p1;");
-        assert_eq!(known_issue(&detached, &pair), Some("tinkworks/pgmig#252"));
-        // Without a partition that leaves the range: not this issue.
-        let plain = fail("apply", overlap, "CREATE TABLE public.p2 PARTITION OF public.t DEFAULT;");
+        let long = "value too long for type character varying(3)";
+        let retyped = fail("apply", long, "ALTER TABLE public.t ALTER COLUMN c TYPE varchar(3);");
+        // A gap of pgmem, so no known issue on a server.
+        assert_eq!(known_issue(&retyped, &pair), postgres_dsn().is_none().then_some("tinkworks/pgmem#474"));
+        // Without a type change: not this issue.
+        let plain = fail("apply", long, "INSERT INTO public.t (c) VALUES ('long');");
         assert_eq!(known_issue(&plain, &pair), None);
     }
 
