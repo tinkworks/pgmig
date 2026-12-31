@@ -259,7 +259,33 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   created again).
   What pgmig does not manage is lost with it, as with any view or function that is dropped and created again: its
   grants and owner, and a view's `INSTEAD OF` triggers and column comments. Not yet: triggers (#43) and
-  policies (#62), which pgmig does not manage yet, and checks, defaults and indexes that call a recreated function (#246).
+  policies (#62), which pgmig does not manage yet.
+- A plan that drops a function, also to create it again with another return type, failed with `2BP01` when a check, column
+  default, index, exclusion constraint, generated column, domain check or domain default called it (#246). Those now go
+  before the function and come back after it. A generated column is dropped and added again, with the views, indexes, constraints and foreign
+  keys that need it: its values are computed again, it becomes the table's last column, and grants on it are lost. One
+  whose expression changes too is dropped and added again when the new expression also calls a recreated function.
+  `--skip` of any of these changes also skips the function's. A new table or domain whose check calls a new
+  function is now created after the function. The model has the functions that checks, indexes and domain
+  defaults call (`functions`, `default_functions`).
+- With `--skip`, a declared row replaced under another key is no longer deleted while its replacement is left out: when
+  a table's `insert_rows` is skipped for another change, its `delete_rows` is skipped with it. With `insert_rows` itself
+  skipped, rows that are not declared are still deleted.
+- With `create_index` or `drop_index` skipped, a table whose replica identity index changed had its replica identity reset
+  and not set again. It is now left alone.
+- With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
+  index, constraint or domain check that is dropped and added again under another name was dropped only. It now stays
+  under its old name, also when its definition changes and the new one uses a function that is dropped and created again
+  or a generated column that calls it, or when it calls a function replaced by one with another name or other argument
+  types that is not created.
+- With the drop of a check, exclusion constraint, foreign key, domain check or index skipped, by its own kind or with a
+  function, a plan failed when it also gave a column of it another type, removed an enum value or type it uses, attached
+  a partition to the check's table, or made a table of the foreign key logged or unlogged. Those changes are now skipped
+  too, with what needs the new type: the column's default, storage, compression and identity, declared rows with a
+  value for it, and the attach of its table. In the JSON changes, `alter_column_type` has `partitions` and
+  `attach_partition` has `ancestors`.
+- With the drop of a primary key skipped, by its own kind or with a function its columns need, a plan that adds another
+  one to the table failed with `42P16`. The new key is now skipped too.
 - A foreign key added or dropped together with the key it uses did not plan when the two share a column, as in a table
   that references itself (`the changes depend on each other in a cycle`). The key is now added first, and the foreign
   key dropped first (#251).

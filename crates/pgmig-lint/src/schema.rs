@@ -241,6 +241,7 @@ mod tests {
             columns: Vec::new(),
             comment: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         index_finds(&table, &index, &columns.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>())
     }

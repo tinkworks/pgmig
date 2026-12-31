@@ -64,6 +64,10 @@ impl InTheWay {
                     out.columns.insert((composite.clone(), attribute.clone()));
                     altered.insert(composite);
                 }
+                // One added again: it calls a dropped function.
+                Change::DropColumn { table, column, .. } if b.tables.get(table).is_some_and(|t| t.column(column).is_some()) => {
+                    out.columns.insert((table.clone(), column.clone()));
+                }
                 Change::DropTable { table, .. } => {
                     out.names.insert(table.name.clone());
                 }
@@ -130,6 +134,8 @@ struct Replacements<'a> {
     renamed: &'a BTreeMap<&'a QualName, QualName>,
     /// The sequences dropped with an identity before the type of its column changes.
     before_type: &'a BTreeMap<&'a QualName, (QualName, String)>,
+    /// The functions called by each column dropped and added again.
+    remade: BTreeMap<(QualName, String), &'a [RoutineId]>,
 }
 
 /// What a plan can only do after a given view or routine stopped using what it uses.
@@ -213,6 +219,11 @@ impl Replacements<'_> {
         for (sequence, column) in self.before_type {
             if later.gone.names.contains(sequence) {
                 later.gone.columns.insert(column.clone());
+            }
+        }
+        for (column, functions) in &self.remade {
+            if later.gone.columns.contains(column) {
+                later.gone.routines.extend(functions.iter().filter(|f| way.routines.contains(f)).cloned());
             }
         }
         // A domain or composite type goes before the types it is made of.
@@ -429,6 +440,13 @@ pub(crate) fn recreated(a: &Model, b: &Model, changes: &[Change]) -> Recreated {
         new_routines: routine_uses(b, after),
         renamed: &renamed,
         before_type: &before_type,
+        remade: changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::DropColumn { table, column, functions, .. } => Some(((table.clone(), column.clone()), &functions[..])),
+                _ => None,
+            })
+            .collect(),
     };
     loop {
         // One that can be replaced now may not be once more is in the way: each round asks again.

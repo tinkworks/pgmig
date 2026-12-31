@@ -37,8 +37,8 @@
 //! the schema: [`Column::type_ref`], [`Column::default_sequences`] and
 //! [`Column::default_functions`] (read from the type and the default), [`Identity::sequence`] (whatever name Postgres picked), [`ColumnStorage::type_default`]
 //! (read from the column's type), and a constraint's flags,
-//! columns and references (which say nothing its definition doesn't; the referenced index name
-//! is the catalog's), and an index's uniqueness and columns (its definition says them) and whether its
+//! columns, functions and references (which say nothing its definition doesn't; the referenced index name
+//! is the catalog's), and an index's uniqueness, columns and functions (its definition says them) and whether its
 //! table is partitioned (the table says that), and a partition's copies of its parent's indexes and
 //! keys ([`Table::inherited`], named by the server), views' and materialized views' columns and
 //! catalog dependencies (derived from their definitions), a materialized view's populated
@@ -129,6 +129,8 @@ pub fn canonical(model: &Model) -> String {
             base_ref: _,
             collation,
             default,
+            // Derived from the default expression.
+            default_functions: _,
             not_null,
             constraints,
             comment,
@@ -138,7 +140,7 @@ pub fn canonical(model: &Model) -> String {
         constraints.sort_by(|a, b| a.name.cmp(&b.name));
         for c in constraints {
             // `validated` says whether the body ends in `NOT VALID`.
-            let DomainConstraint { name, definition: _, validated, comment } = c;
+            let DomainConstraint { name, definition: _, validated, comment, functions: _ } = c;
             w.tag("domain_constraint").str(name).str(c.body()).bool(*validated).opt(comment).end();
         }
     }
@@ -229,6 +231,7 @@ pub fn canonical(model: &Model) -> String {
                 // The definition already says what the index is; the table says it is partitioned.
                 index_definition: _,
                 on_partitioned_table: _,
+                functions: _,
             } = c;
             w.tag("constraint").str(name).raw(kind(*k)).str(definition).opt(comment).end();
         }
@@ -241,6 +244,7 @@ pub fn canonical(model: &Model) -> String {
                 // The definition already says these.
                 unique: _,
                 columns: _,
+                functions: _,
                 // Read from the table, which a diff never changes.
                 on_partitioned_table: _,
                 comment,
@@ -298,6 +302,7 @@ pub fn canonical(model: &Model) -> String {
                 // The definition already says these.
                 unique: _,
                 columns: _,
+                functions: _,
                 // A materialized view is not partitioned.
                 on_partitioned_table: _,
                 comment,
@@ -592,6 +597,7 @@ mod tests {
             comment: Some("the key".into()),
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let fk = Constraint {
             name: "users_team_fkey".into(),
@@ -605,6 +611,7 @@ mod tests {
             comment: None,
             index_definition: None,
             on_partitioned_table: false,
+            functions: Vec::new(),
         };
         let indexes = vec![
             Index {
@@ -614,6 +621,7 @@ mod tests {
                 columns: vec!["team".into()],
                 comment: Some("by team".into()),
                 on_partitioned_table: false,
+                functions: Vec::new(),
             },
             Index {
                 name: "users_n_key".into(),
@@ -622,6 +630,7 @@ mod tests {
                 columns: vec!["n".into()],
                 comment: None,
                 on_partitioned_table: false,
+                functions: Vec::new(),
             },
         ];
         m.tables.insert(
@@ -846,6 +855,7 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
             definition: definition.into(),
             validated,
             comment: None,
+            functions: Vec::new(),
         };
         m.domains.insert(
             d.clone(),
@@ -855,6 +865,7 @@ index 14:users_team_idx 76:CREATE INDEX users_team_idx ON app.users USING btree 
                 base_ref: None,
                 collation: None,
                 default: Some("1".into()),
+                default_functions: Vec::new(),
                 not_null: true,
                 constraints: vec![
                     check("posint_small", "CHECK ((VALUE < 10)) NOT VALID", false),
@@ -1045,6 +1056,7 @@ sequence "
                     columns: vec!["n".into()],
                     comment: Some("n".into()),
                     on_partitioned_table: false,
+                    functions: Vec::new(),
                 }],
                 dependencies: vec![],
                 routine_dependencies: Vec::new(),
