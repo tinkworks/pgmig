@@ -1,0 +1,5 @@
+-- pgmig:data sync public.t key (id)
+CREATE TABLE t (id int NOT NULL) PARTITION BY RANGE (id);
+CREATE TABLE t_1 (id int NOT NULL);
+CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (0) TO (200);
+INSERT INTO t VALUES (1);

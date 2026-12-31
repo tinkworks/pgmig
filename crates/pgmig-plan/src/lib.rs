@@ -1015,13 +1015,13 @@ impl<'a> Partitions<'a> {
     fn bound_deps(&self, change: &Change, d: &mut Deps) {
         let parent = match change {
             Change::DetachPartition { table, .. } => {
-                d.settles.push(Object::Bound(table.clone()));
+                d.settles.extend([Object::Bound(table.clone()), Object::Left(table.clone())]);
                 d.after.extend(self.after_rows.get(table).into_iter().flatten().cloned());
                 return;
             }
             // One detached first has left already.
             Change::DropTable { table, .. } if table.partition_of.is_some() && !self.detached_to_drop.contains(&table.name) => {
-                d.settles.push(Object::Bound(table.name.clone()));
+                d.settles.extend([Object::Bound(table.name.clone()), Object::Left(table.name.clone())]);
                 d.after.extend(self.after_rows.get(&table.name).into_iter().flatten().cloned());
                 return;
             }
@@ -1102,6 +1102,10 @@ impl<'a> Partitions<'a> {
 ///   partition, which would be dropped with it. A row the plan deletes can go with the partition.
 /// - Those of a table above a re-bound partition's parent, when the plan updates or deletes some: the attach is
 ///   refused while a row that does not belong in the new bounds is still there.
+///
+/// In a table whose insert follows the partitions that leave it ([`Change::InsertRows`]), what leaves waits for the
+/// updates and deletes of that table alone. When they do not stop referencing the partition, the server refuses the
+/// detach.
 fn rows_before_leaving<'a>(
     changes: &'a [Change],
     rebound: &BTreeSet<&'a QualName>,
@@ -1116,23 +1120,31 @@ fn rows_before_leaving<'a>(
             _ => false,
         };
     }
+    let again: BTreeSet<&QualName> = changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::InsertRows { table, left_with, .. } if !left_with.is_empty() => Some(table),
+            _ => None,
+        })
+        .collect();
+    let rows_of_table = |t: &QualName| if again.contains(t) { Object::ChangedRows(t.clone()) } else { Object::Rows(t.clone()) };
     let any_leave = !updated.is_empty() || !deleted.is_empty();
     let mut out: BTreeMap<&QualName, Vec<Object>> = BTreeMap::new();
     for c in changes {
-        let (table, rows, all) = match c {
+        let (table, ancestors, rows, all) = match c {
             Change::DropTable { table, ancestors, .. } if table.partition_of.is_some() => {
                 let rows: Vec<&QualName> = ancestors.iter().filter(|t| updated.contains(t)).collect();
-                (&table.name, rows, referenced.contains(&table.name))
+                (&table.name, ancestors, rows, referenced.contains(&table.name))
             }
             Change::DetachPartition { table, parent, ancestors, .. } if rebound.contains(table) => {
                 let above = ancestors.iter().filter(|t| *t != parent);
                 let rows = above.filter(|t| updated.contains(t) || deleted.contains(t)).collect();
-                (table, rows, referenced.contains(table) && !with_rows.contains(parent))
+                (table, ancestors, rows, referenced.contains(table) && !with_rows.contains(parent))
             }
             _ => continue,
         };
-        let all = (all && any_leave).then_some(Object::AllRows);
-        let after: Vec<Object> = rows.into_iter().cloned().map(Object::Rows).chain(all).collect();
+        let all = (all && any_leave && !ancestors.iter().any(|t| again.contains(t))).then_some(Object::AllRows);
+        let after: Vec<Object> = rows.into_iter().map(rows_of_table).chain(all).collect();
         if !after.is_empty() {
             out.insert(table, after);
         }
@@ -2521,7 +2533,7 @@ fn release_leaving(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> 
             // The server refuses the detach while a row still references the partition.
             Change::DetachPartition { table, .. } if is_dropped(table) => after.retain(|o| *o != Object::AllRows),
             Change::DetachPartition { .. } | Change::DropTable { .. } => {
-                after.retain(|o| !matches!(o, Object::Rows(_) | Object::AllRows));
+                after.retain(|o| !matches!(o, Object::Rows(_) | Object::ChangedRows(_) | Object::AllRows));
             }
             _ => {}
         }
@@ -3480,13 +3492,14 @@ fn object_deps(change: &Change) -> Deps {
             }
             Deps { alters: vec![in_table(table)], requires, releases, ..Deps::default() }
         }
-        Change::InsertRows { table, columns, .. } => {
+        Change::InsertRows { table, columns, left_with, .. } => {
             let mut d = rows_deps(table, columns.iter().map(String::as_str));
             d.after.push(Object::Defaults(table.clone()));
+            d.after.extend(left_with.iter().cloned().map(Object::Left));
             d
         }
-        Change::DeleteRows { table, columns, .. } => rows_deps(table, columns.iter().map(String::as_str)),
-        Change::UpdateRow { table, key, set } => rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
+        Change::DeleteRows { table, columns, .. } => changed_rows_deps(table, columns.iter().map(String::as_str)),
+        Change::UpdateRow { table, key, set } => changed_rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
     }
 }
 
@@ -3501,6 +3514,13 @@ fn rows_deps<'a>(table: &QualName, columns: impl Iterator<Item = &'a str>) -> De
         after: vec![Object::ReadyForRows(table.clone())],
         ..Deps::default()
     }
+}
+
+/// [`rows_deps`] of an update or delete.
+fn changed_rows_deps<'a>(table: &QualName, columns: impl Iterator<Item = &'a str>) -> Deps {
+    let mut d = rows_deps(table, columns);
+    d.settles.push(Object::ChangedRows(table.clone()));
+    d
 }
 
 /// What a routine's signature and catalog dependencies require: its schema and the modeled types
@@ -4492,7 +4512,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             s
         }
         Change::DropTable { table: t, .. } => drop("TABLE", n(&t.name)),
-        Change::InsertRows { table, columns, rows, overriding } => {
+        Change::InsertRows { table, columns, rows, overriding, .. } => {
             let columns = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
             let overriding = if *overriding { " OVERRIDING SYSTEM VALUE" } else { "" };
             let rows: Vec<String> = rows.iter().map(|r| format!("    ({})", r.iter().map(value).collect::<Vec<_>>().join(", "))).collect();
@@ -7334,7 +7354,8 @@ mod tests {
         assert_eq!(validates(&through_default), 0);
         // A new default and the declared row it can refer to, and a row that goes before the default that did.
         let row = || vec![vec![Some("a".to_owned())]];
-        let insert = || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false };
+        let insert =
+            || Change::InsertRows { table: q("r"), columns: vec!["name".into()], rows: row(), overriding: false, left_with: vec![] };
         let delete = || Change::DeleteRows {
             table: q("r"),
             columns: vec!["name".into()],
@@ -7749,6 +7770,7 @@ mod tests {
                 columns: vec!["id".into()],
                 rows: vec![vec![Some("25".into())]],
                 overriding: false,
+                left_with: vec![],
             },
             Change::AddConstraint {
                 table: QualName::new("public", "p"),

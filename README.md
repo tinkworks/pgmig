@@ -443,8 +443,17 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
 - Rows of a partitioned table are changed after a table is attached to it, but before when the same plan adds an index, a
   constraint or `NOT NULL` to it. A row only the new partition accepts then fails: attach first.
   If the plan also drops a column of the partitioned table, or makes a column the rows leave out an identity, while it attaches, detaches or drops a partition, it can end in
-  a cycle: change the rows on their own. So too when a partition is detached: rows declared in it are taken as still there,
-  and only the next diff inserts them again.
+  a cycle: change the rows on their own.
+- A declared row in a partition that the plan drops or detaches is inserted again once the partition has left, in every mode;
+  its columns that are not declared take their defaults. With `upsert` and `sync`, a row whose partition key changes is
+  updated before instead, which keeps those columns; when its new key still fits the old partition, it leaves with that and
+  the next diff inserts it.
+- New rows are inserted once the partitions have left, too. Only in a table that foreign keys reference, when the plan also
+  updates or deletes declared rows, new rows can go first, for those changes to use: one that fits a partition that leaves
+  is then lost with it until the next diff inserts it.
+- A partition cannot be detached while a foreign key references one of its rows. When the plan inserts rows of the
+  referenced table again, its changes to the referencing rows come after the detach, which then fails, on every try: apply
+  the changes to the referencing rows on their own first.
 - Rows are matched by the key as the database prints it now. Change the type of a key column in one step and the rows in
   another: a value that prints differently in the new type (`1` and `1.00`) looks like another row.
 - The rows must be the same on each load. Only defaults are checked: a call such as `gen_random_uuid()` in the `INSERT`

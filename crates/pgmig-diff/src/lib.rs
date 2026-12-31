@@ -1019,13 +1019,17 @@ pub enum Change {
     /// `DROP EXTENSION`; the extension as it was. Its objects go with it.
     DropExtension(Extension),
     /// `INSERT` of declared rows the table lacks, in one statement (so they may reference each
-    /// other). `overriding` is `OVERRIDING SYSTEM VALUE`. See [`rows`] for this and the next two.
+    /// other). `overriding` is `OVERRIDING SYSTEM VALUE`. `left_with` are the partitions the plan drops or
+    /// detaches from the table, which the insert follows: they hold some of the rows now, or could take a new one.
+    /// Absent from older JSON. See [`rows`] for this and the next two.
     InsertRows {
         table: QualName,
         columns: Vec<String>,
         rows: Vec<Row>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         overriding: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left_with: Vec<QualName>,
     },
     /// `UPDATE` of the row with this key: the columns that differ from the declared row.
     UpdateRow {
@@ -4683,6 +4687,7 @@ mod tests {
                 columns: vec!["id".into(), "v".into()],
                 rows: vec![vec![Some("1".into()), None]],
                 overriding: true,
+                left_with: vec![QualName::new("public", "p")],
             },
             Change::UpdateRow {
                 table: QualName::new("public", "t"),

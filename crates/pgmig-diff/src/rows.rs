@@ -22,6 +22,21 @@
 //! row to another. Deleting from a referenced table first could fail, or cascade to rows that are about
 //! to reference another row: there, rows are inserted, then updated, and deleted once every table has
 //! its new rows, referencing tables first. The planner keeps this order (see `pgmig_plan`).
+//!
+//! # Partitions that leave
+//!
+//! A row in a partition that the plan drops or detaches leaves the table with it ([`leaving_partitions`]), so
+//! a declared one is inserted again once the partition left, whatever the mode. A new row that fits such a
+//! partition would leave with it too, so new rows also go in after the partitions leave. With `upsert` and `sync`, a
+//! current row whose partition key changes is updated instead, which can move it to another partition and keeps
+//! the columns that are not declared.
+//!
+//! In a table that foreign keys reference, new rows go in before the partitions leave when the plan updates rows of
+//! that table, or updates or deletes any declared rows and inserts none of the table again: a referencing row may
+//! have to move to a new row first. A new row that fits a partition that leaves is then lost until the next diff.
+//! When rows are inserted again, the updates and deletes of the referencing tables come after that insert, so after
+//! the detach, which the server refuses while a row still references the partition: they have to be applied on
+//! their own first.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +85,9 @@ pub type Row = Vec<Option<String>>;
 pub struct Rows {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+    /// For each row of a partitioned table, the partition it is in and those that one is a partition of, up to
+    /// the table itself, which is left out. Empty for another table, and for declared rows.
+    pub partitions: Vec<Vec<QualName>>,
 }
 
 /// What a table can keep a row of while a foreign key that the plan drops still references `table`.
@@ -207,7 +225,7 @@ impl DataSync {
             table: table.name.clone(),
             key,
             overriding: columns.iter().any(|c| always_identity(c)),
-            rows: Rows { columns: columns.into_iter().map(|c| c.name.clone()).collect(), rows: Vec::new() },
+            rows: Rows { columns: columns.into_iter().map(|c| c.name.clone()).collect(), ..Rows::default() },
         })
     }
 }
@@ -245,32 +263,86 @@ fn varies(default: &str) -> bool {
 /// The changes that give each table its wanted rows. `current` holds the current rows by the name
 /// the desired state has for the table and its columns (a table it lacks has none), and `model` is the
 /// desired state, whose foreign keys order the tables. `changes` are the other changes of the plan, for the
-/// foreign keys they drop. The error names the table's index in `wanted`.
+/// foreign keys they drop. `leaving` are the partitions that leave their tables ([`leaving_partitions`]). The
+/// error names the table's index in `wanted`.
 pub fn diff_rows(
     wanted: &[WantedRows],
     current: &BTreeMap<QualName, Rows>,
     model: &Model,
     changes: &[Change],
+    leaving: &BTreeSet<QualName>,
 ) -> Result<Vec<Change>, (usize, String)> {
     let mut out = Vec::new();
     let mut late = Vec::new();
     for i in referenced_first(wanted, model) {
         let w = &wanted[i];
         let none = Rows::default();
-        let TableRows { insert, update, delete } =
-            table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes).map_err(|message| (i, message))?;
-        if is_referenced(model, &w.table) {
+        let TableRows { insert, again, update, delete } =
+            table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes, leaving).map_err(|message| (i, message))?;
+        if is_referenced(model, &w.table) && !update.is_empty() {
+            // A partition leaves after the updates, which can need the new rows, and before the rows that left with it.
             out.extend(insert);
             out.extend(update);
+            out.extend(again);
+            late.extend(delete);
+        } else if is_referenced(model, &w.table) {
+            out.extend(in_one(insert, again));
             late.extend(delete);
         } else {
             out.extend(delete);
             out.extend(update);
-            out.extend(insert);
+            out.extend(in_one(insert, again));
         }
     }
     out.extend(late.into_iter().rev());
+    follow_leaving(&mut out, model, changes, leaving);
     Ok(out)
+}
+
+/// Makes each insert follow every partition that leaves its table: the bounds are only text here, so a new row may
+/// fit one of them, and would leave with it. Not the insert of new rows alone into a table that a foreign key
+/// references while `rows` update or delete some: those can need the new rows to stop referencing the partition,
+/// which the server does not let go before.
+fn follow_leaving(rows: &mut [Change], model: &Model, changes: &[Change], leaving: &BTreeSet<QualName>) {
+    let moving = rows.iter().any(|c| matches!(c, Change::UpdateRow { .. } | Change::DeleteRows { .. }));
+    for c in rows {
+        let Change::InsertRows { table, left_with, .. } = c else { continue };
+        if left_with.is_empty() && moving && is_referenced(model, table) {
+            continue;
+        }
+        let from_table = |c: &Change| match c {
+            Change::DropTable { table: t, ancestors, .. } if ancestors.contains(table) => Some(t.name.clone()),
+            Change::DetachPartition { table: t, ancestors, .. } if ancestors.contains(table) => Some(t.clone()),
+            _ => None,
+        };
+        let all: BTreeSet<QualName> =
+            changes.iter().filter_map(from_table).filter(|t| leaving.contains(t)).chain(left_with.drain(..)).collect();
+        *left_with = all.into_iter().collect();
+    }
+}
+
+/// The partitions that `changes` drop or detach for good: not one attached again with a new bound.
+pub fn leaving_partitions(changes: &[Change]) -> BTreeSet<QualName> {
+    let attached = |t: &QualName| changes.iter().any(|c| matches!(c, Change::AttachPartition { table, .. } if table == t));
+    let leaves = |c: &Change| match c {
+        Change::DropTable { table, .. } if table.partition_of.is_some() => Some(table.name.clone()),
+        Change::DetachPartition { table, .. } if !attached(table) => Some(table.clone()),
+        _ => None,
+    };
+    changes.iter().filter_map(leaves).collect()
+}
+
+/// The new rows of a table and those inserted again, as one statement: they can reference each other.
+fn in_one(insert: Option<Change>, again: Option<Change>) -> Option<Change> {
+    match (insert, again) {
+        (Some(Change::InsertRows { table, columns, mut rows, overriding, .. }), Some(Change::InsertRows { rows: more, left_with, .. })) => {
+            rows.extend(more);
+            let key_order = |a: &Row, b: &Row| compare_keys(a, b);
+            rows.sort_by(key_order);
+            Some(Change::InsertRows { table, columns, rows, overriding, left_with })
+        }
+        (insert, again) => insert.or(again),
+    }
 }
 
 fn is_referenced(model: &Model, table: &QualName) -> bool {
@@ -359,11 +431,41 @@ fn referenced_first(wanted: &[WantedRows], model: &Model) -> Vec<usize> {
 /// The changes of one table.
 struct TableRows {
     insert: Option<Change>,
+    /// The insert of the rows that leave with their partition.
+    again: Option<Change>,
     update: Vec<Change>,
     delete: Option<Change>,
 }
 
-fn table_rows(w: &WantedRows, current: &Rows, model: &Model, changes: &[Change]) -> Result<TableRows, String> {
+/// The partition with which a row in `partitions` (see [`Rows::partitions`]) leaves `table` when the update of
+/// the columns `set` does not move it out: when it changes no column of a partition key above that partition.
+fn leaves_with<'a>(
+    table: &QualName,
+    partitions: &'a [QualName],
+    set: &[ColumnValue],
+    model: &Model,
+    leaving: &BTreeSet<QualName>,
+) -> Option<&'a QualName> {
+    let top = partitions.iter().rposition(|p| leaving.contains(p))?;
+    let mut keys = partitions[top + 1..].iter().chain([table]).filter_map(|t| model.tables.get(t)?.partition_key.as_deref());
+    let moves = keys.any(|key| set.iter().any(|v| names_column(key, &v.column)));
+    (!moves).then_some(&partitions[top])
+}
+
+/// Whether a partition key, as the server prints it, names `column`.
+fn names_column(key: &str, column: &str) -> bool {
+    let name = quote_ident(column);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '"');
+    key.match_indices(name.as_str()).any(|(i, _)| !key[..i].ends_with(part) && !key[i + name.len()..].starts_with(part))
+}
+
+fn table_rows(
+    w: &WantedRows,
+    current: &Rows,
+    model: &Model,
+    changes: &[Change],
+    leaving: &BTreeSet<QualName>,
+) -> Result<TableRows, String> {
     let at = |rows: &Rows, column: &String| rows.columns.iter().position(|c| c == column);
     let missing_key = |c: &String| format!("the current table {} has rows but no key column {}", w.table, quote_ident(c));
     let wanted_key: Vec<usize> = w.key.iter().map(|c| at(&w.rows, c).ok_or_else(|| missing_key(c))).collect::<Result<_, _>>()?;
@@ -375,14 +477,14 @@ fn table_rows(w: &WantedRows, current: &Rows, model: &Model, changes: &[Change])
     let key_of = |row: &Row, columns: &[usize]| -> Row { columns.iter().map(|&i| row[i].clone()).collect() };
     let names = w.key.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
 
-    let mut have: BTreeMap<Row, &Row> = BTreeMap::new();
+    let mut have: BTreeMap<Row, (&Row, &[QualName])> = BTreeMap::new();
     // Rows with a NULL in their key match no declared row, and NULLs do not make two of them equal.
     let mut unmatched: BTreeSet<Row> = BTreeSet::new();
-    for row in &current.rows {
+    for (i, row) in current.rows.iter().enumerate() {
         let key = key_of(row, &current_key);
         if key.contains(&None) {
             unmatched.insert(key);
-        } else if have.insert(key, row).is_some() {
+        } else if have.insert(key, (row, current.partitions.get(i).map_or(&[], Vec::as_slice))).is_some() {
             return Err(format!("the current table {} has two rows with the same key ({names})", w.table));
         }
     }
@@ -398,30 +500,40 @@ fn table_rows(w: &WantedRows, current: &Rows, model: &Model, changes: &[Change])
 
     // Where each column is in the current rows; a column the plan adds is nowhere, so it is set.
     let places: Vec<Option<usize>> = w.rows.columns.iter().map(|c| at(current, c)).collect();
-    let mut insert = Vec::new();
+    let (mut insert, mut again) = (Vec::new(), Vec::new());
+    let mut left_with: BTreeSet<QualName> = BTreeSet::new();
     let mut update = Vec::new();
     for (key, row) in rows {
-        let Some(old) = have.remove(&key) else {
+        let Some((old, partitions)) = have.remove(&key) else {
             insert.push(row.clone());
             continue;
         };
         let differs = |i: &usize| places[*i].is_none_or(|p| old[p] != row[*i]);
         let set: Vec<ColumnValue> =
             (0..row.len()).filter(differs).map(|i| ColumnValue { column: w.rows.columns[i].clone(), value: row[i].clone() }).collect();
-        if w.mode != DataMode::Insert && !set.is_empty() {
+        let moved = if w.mode == DataMode::Insert { &[] } else { set.as_slice() };
+        if let Some(partition) = leaves_with(&w.table, partitions, moved, model, leaving) {
+            left_with.insert(partition.clone());
+            again.push(row.clone());
+        } else if w.mode != DataMode::Insert && !set.is_empty() {
             let key = w.key.iter().cloned().zip(key).map(|(column, value)| ColumnValue { column, value }).collect();
             update.push(Change::UpdateRow { table: w.table.clone(), key, set });
         }
     }
     let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
     delete.sort_by(compare_keys);
-    Ok(TableRows {
-        insert: (!insert.is_empty()).then(|| Change::InsertRows {
+    let inserted = |rows: Vec<Row>, left_with: BTreeSet<QualName>| {
+        (!rows.is_empty()).then(|| Change::InsertRows {
             table: w.table.clone(),
             columns: w.rows.columns.clone(),
-            rows: insert,
+            rows,
             overriding: w.overriding,
-        }),
+            left_with: left_with.into_iter().collect(),
+        })
+    };
+    Ok(TableRows {
+        insert: inserted(insert, BTreeSet::new()),
+        again: inserted(again, left_with),
         update,
         delete: (!delete.is_empty()).then(|| {
             let mut partitions = partition_tree(model, &w.table);
@@ -460,7 +572,11 @@ mod tests {
     }
 
     fn rows(columns: &[&str], values: &[&[&str]]) -> Rows {
-        Rows { columns: columns.iter().map(|c| (*c).to_owned()).collect(), rows: values.iter().map(|r| row(r)).collect() }
+        Rows {
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            rows: values.iter().map(|r| row(r)).collect(),
+            partitions: vec![],
+        }
     }
 
     fn wanted(mode: DataMode, values: &[&[&str]]) -> WantedRows {
@@ -468,10 +584,12 @@ mod tests {
     }
 
     fn changes(w: &WantedRows, current: Rows) -> Result<Vec<Change>, String> {
-        diff_rows(std::slice::from_ref(w), &BTreeMap::from([(q("t"), current)]), &Model::default(), &[]).map_err(|(i, m)| {
-            assert_eq!(i, 0);
-            m
-        })
+        diff_rows(std::slice::from_ref(w), &BTreeMap::from([(q("t"), current)]), &Model::default(), &[], &BTreeSet::new()).map_err(
+            |(i, m)| {
+                assert_eq!(i, 0);
+                m
+            },
+        )
     }
 
     #[test]
