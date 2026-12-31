@@ -238,7 +238,8 @@
 //! bounds ([`graph::Object::Bound`]), unless the plan has no such order. The rows declared on any table above
 //! such a new partition wait for it, and so do the SQL routines whose string body names it, or names
 //! something that needs it ([`graph::Object::Named`]). One detached to be dropped goes
-//! after them too, and after the foreign keys the plan drops: the detach fails while a row needs
+//! after its parent's changes too ([`graph::Object::AboveDropped`]), but for one that can only run once it is
+//! dropped, and after the foreign keys the plan drops: the detach fails while a row needs
 //! the partition through a key that is still there. An index on a partitioned table,
 //! which Postgres prints `ON ONLY`, is created on its partitions too. A partition's own default and
 //! `NOT NULL` (a column change with `ancestors`) are set after its ancestors' changes to the
@@ -875,6 +876,9 @@ pub(crate) struct Partitions<'a> {
     rebound: BTreeSet<&'a QualName>,
     /// Partitions detached only to be dropped.
     detached_to_drop: BTreeSet<&'a QualName>,
+    /// The partitions in `detached_to_drop` below each partitioned table, at any depth (see
+    /// [`graph::Object::AboveDropped`]).
+    dropped_below: BTreeMap<&'a QualName, BTreeSet<&'a QualName>>,
     /// The partitions that give up their bounds, detached or dropped, by parent (see
     /// [`graph::Object::Bound`]).
     leaving: BTreeMap<&'a QualName, BTreeSet<&'a QualName>>,
@@ -940,6 +944,16 @@ impl<'a> Partitions<'a> {
         let moved = detached.union(&attached).copied().collect();
         copies.retain(|t, _| !rebound.contains(t));
         let detached_to_drop: BTreeSet<&QualName> = detached.intersection(&dropped).copied().collect();
+        let mut dropped_below: BTreeMap<&QualName, BTreeSet<&QualName>> = BTreeMap::new();
+        for c in changes {
+            if let Change::DetachPartition { table, parent, ancestors, .. } = c
+                && detached_to_drop.contains(table)
+            {
+                for t in ancestors.iter().chain([parent]) {
+                    dropped_below.entry(t).or_default().insert(table);
+                }
+            }
+        }
         let after_rows = rows_before_leaving(changes, &rebound, &referenced);
         let rows_before_attach = changes.iter().filter(|c| !waits_for_rows(c).is_empty()).filter_map(inherited_by_partitions).collect();
         let added =
@@ -965,6 +979,7 @@ impl<'a> Partitions<'a> {
             moved,
             rebound,
             detached_to_drop,
+            dropped_below,
             leaving,
             ancestors: above,
             copies,
@@ -2295,7 +2310,8 @@ fn sorted<'a>(changes: &[&'a Change], renames: &[&Change], opts: &PlanOptions, t
                     // Tried first: the keys can still be built concurrently.
                 } else if !waiting.is_empty() {
                     plain.extend(waiting);
-                } else if !release_generated(changes, &mut own, &cycle)
+                } else if !release_dropped(changes, &mut own, &cycle)
+                    && !release_generated(changes, &mut own, &cycle)
                     && !release_new_columns(changes, &mut own, &cycle)
                     && !release_attach(changes, &mut own, &cycle)
                     && !release_bound(&mut own, &cycle)
@@ -2411,6 +2427,25 @@ fn in_order(
     order.iter().map(of).collect()
 }
 
+/// Lets a partition that is detached to be dropped leave before a change to a table above it, when that order is
+/// part of `cycle`: the change can need something recreated that only the partition's drop frees. The partition
+/// does not need the change, so this goes before the releases that can give up an order the server needs. It
+/// still leaves after the other changes. Whether it changed `nodes`: each time it takes away one such order, so
+/// sorting again comes to an end.
+fn release_dropped(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    for (&above, &detach) in cycle.iter().zip(next) {
+        let Change::DetachPartition { table, .. } = changes[detach] else { continue };
+        let settles = &mut nodes[above].deps.settles;
+        let before = settles.len();
+        settles.retain(|o| !matches!(o, Object::AboveDropped(t) if t == table));
+        if settles.len() < before {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lets a function go before a dropped table whose generated column calls it, when the table going
 /// first is part of `cycle`. Only `CASCADE` can drop them in that order, but the expression cannot be
 /// dropped by itself, as a default is (see `pgmig_diff`, "Dependent objects"). Whether it changed
@@ -2474,13 +2509,21 @@ fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
 }
 
 /// Lets a partition be detached or dropped before the declared rows change, when that order is part of `cycle`
-/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Like [`release_bound`].
+/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not before those that an
+/// update can move out of a partition that is detached to be dropped: they would be dropped with it, so the cycle
+/// stays. Like [`release_bound`].
 fn release_leaving(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
+    let is_dropped = |t: &QualName| changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *t));
     cycle.iter().any(|&i| {
         let after = &mut nodes[i].deps.after;
         let before = after.len();
-        if matches!(changes[i], Change::DetachPartition { .. } | Change::DropTable { .. }) {
-            after.retain(|o| !matches!(o, Object::Rows(_) | Object::AllRows));
+        match changes[i] {
+            // The server refuses the detach while a row still references the partition.
+            Change::DetachPartition { table, .. } if is_dropped(table) => after.retain(|o| *o != Object::AllRows),
+            Change::DetachPartition { .. } | Change::DropTable { .. } => {
+                after.retain(|o| !matches!(o, Object::Rows(_) | Object::AllRows));
+            }
+            _ => {}
         }
         after.len() < before
     })
@@ -2745,6 +2788,8 @@ fn deps(change: &Change, partitions: &Partitions, continued: &Continued) -> Deps
     {
         d.settles.push(Object::ChangedAbove(t.clone()));
     }
+    let dropped = inherited_by_partitions(change).and_then(|t| partitions.dropped_below.get(t));
+    d.settles.extend(dropped.into_iter().flatten().map(|t| Object::AboveDropped((*t).clone())));
     if let Some(t) = partitions.copy_of(change) {
         d.requires.push(Object::Detached(t.clone()));
     }
@@ -2862,17 +2907,24 @@ fn inherited_by_partitions(change: &Change) -> Option<&QualName> {
 /// A partition's detach or attach. A detach that leaves the table standing alone runs before the
 /// changes to its parent (which would otherwise reach it); the detach of a re-bound partition, or
 /// of one the plan drops, after them (they reach it while it is attached), with its attach or its
-/// drop after the detach; an attach after
+/// drop after the detach (see [`release_dropped`] for the change a dropped one does not wait for); an attach after
 /// the changes to the parent and to the table that make its columns and checks the parent's.
 fn partition_deps(change: &Change, partitions: &Partitions) -> Option<Deps> {
     let column = |t: &QualName, c: &str| Object::Column(t.clone(), c.to_owned());
     let of = |t: &QualName, columns: &[String]| columns.iter().map(|c| column(t, c)).collect::<Vec<_>>();
     match change {
-        Change::DetachPartition { table, parent, ancestors, .. } if partitions.detached_late(table) => Some(Deps {
+        Change::DetachPartition { table, parent, .. } if partitions.detached_to_drop.contains(table) => Some(Deps {
+            drops: vec![Object::Partition(table.clone())],
+            requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
+            // Before the table is dropped.
+            releases: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
+            after: vec![Object::AboveDropped(table.clone())],
+            ..Deps::default()
+        }),
+        Change::DetachPartition { table, parent, ancestors, .. } if partitions.rebound.contains(table) => Some(Deps {
             drops: vec![Object::Partition(table.clone())],
             alters: vec![Object::Inherited(parent.clone())],
             requires: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
-            // Before the table is dropped, when it is.
             releases: vec![Object::Table(table.clone()), Object::Table(parent.clone())],
             after: ancestors.iter().filter(|t| *t != parent).cloned().map(Object::ChangedAbove).collect(),
             ..Deps::default()
