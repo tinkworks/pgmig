@@ -517,7 +517,7 @@ fn table_rows(
             again.push(row.clone());
         } else if w.mode != DataMode::Insert && !set.is_empty() {
             let key = w.key.iter().cloned().zip(key).map(|(column, value)| ColumnValue { column, value }).collect();
-            update.push(Change::UpdateRow { table: w.table.clone(), key, set });
+            update.push(Change::UpdateRow { table: w.table.clone(), key, set, partitions: partitions.to_vec() });
         }
     }
     let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
@@ -648,7 +648,7 @@ mod tests {
         let w = wanted(DataMode::Upsert, &[&["1", "one"]]);
         let set = vec![ColumnValue { column: "name".into(), value: Some("one".into()) }];
         let key = vec![ColumnValue { column: "id".into(), value: Some("1".into()) }];
-        assert_eq!(changes(&w, rows(&["id"], &[&["1"]])), Ok(vec![Change::UpdateRow { table: q("t"), key, set }]));
+        assert_eq!(changes(&w, rows(&["id"], &[&["1"]])), Ok(vec![Change::UpdateRow { table: q("t"), key, set, partitions: vec![] }]));
         let e = changes(&w, rows(&["name"], &[&["one"]])).expect_err("no key");
         assert!(e.contains("has rows but no key column id"), "{e}");
         assert_eq!(changes(&w, rows(&["name"], &[])).expect("empty table").len(), 1);

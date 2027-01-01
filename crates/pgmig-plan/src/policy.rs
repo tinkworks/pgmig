@@ -557,7 +557,7 @@ fn in_the_way(s: &Change, c: &Change, rebound: &BTreeSet<&QualName>) -> bool {
             | SetColumnCompression { table: t, column: c, .. }
             | AddIdentity { table: t, column: c, .. } => c == column && (t == table || partitions.contains(t)),
             InsertRows { table: t, columns, .. } => columns.contains(column) && (t == table || partitions.contains(t)),
-            UpdateRow { table: t, key, set } => {
+            UpdateRow { table: t, key, set, .. } => {
                 key.iter().chain(set).any(|v| v.column == *column) && (t == table || partitions.contains(t))
             }
             _ => false,
