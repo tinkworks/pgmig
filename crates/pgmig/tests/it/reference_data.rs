@@ -381,3 +381,36 @@ fn a_row_that_cannot_leave_a_partition_dropped_in_place_first_is_not_dropped_wit
         Ok(plan) => panic!("planned:\n{}", plan.to_sql()),
     }
 }
+
+/// `t_1` has to go before the row of `x` that it references, and that before the rows of `t`: no plan may drop `t_1`
+/// with the row that an update moves out of it, whether `t_1` is detached first (a key references `t`) or not.
+#[test]
+fn a_row_is_not_dropped_with_a_partition_that_a_row_it_references_waits_for() {
+    let (shadow, _keep) = shadow();
+    for referencing in ["CREATE TABLE o (id int PRIMARY KEY, t_k int REFERENCES t (k));", ""] {
+        let (tmp, db) = (Tmp::new(), TestDb::new());
+        let t = "CREATE TABLE x (id int PRIMARY KEY);
+                 CREATE TABLE t (id int NOT NULL, k int PRIMARY KEY, note text) PARTITION BY RANGE (k);
+                 CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);";
+        let from = format!(
+            "{t} {referencing}
+             CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (100);
+             ALTER TABLE t_1 ADD FOREIGN KEY (id) REFERENCES x (id);
+             INSERT INTO x VALUES (1);
+             INSERT INTO t VALUES (1, 10, 'kept'), (2, 110, 'kept');"
+        );
+        db.connect().batch(&from).expect("from");
+        let to = |rows: &str| {
+            let data = "-- pgmig:data sync public.x\n-- pgmig:data upsert public.t (k) key (id)\n";
+            tmp.sql("to.sql", &format!("{data}{t} {referencing} INSERT INTO x VALUES (5); INSERT INTO t (id, k) VALUES {rows};"))
+        };
+        // Row 1 is in `t_1`, row 2 is not.
+        match schema_plan_apply(&db.conninfo, &to("(1, 120), (2, 130)"), &shadow, &Options::default()) {
+            Err(e) => assert!(e.to_string().contains("the changes depend on each other in a cycle"), "{e}"),
+            Ok(plan) => panic!("planned:\n{}", plan.to_sql()),
+        }
+        let plan = schema_plan_apply(&db.conninfo, &to("(2, 130)"), &shadow, &Options::default()).expect("plan");
+        apply(&db.conninfo, &plan).expect("apply");
+        assert_eq!(db.connect().query("SELECT note FROM t WHERE id = 2 AND k = 130").expect("rows").len(), 1);
+    }
+}

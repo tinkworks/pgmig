@@ -2521,33 +2521,40 @@ fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
 }
 
 /// Lets a partition be detached or dropped before the declared rows change, when that order is part of `cycle`
-/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not before the update of a row
-/// that a partition to be dropped holds: the row would be dropped with it, so the cycle stays. Like
+/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not one that the plan drops
+/// while it holds a row that an update moves out of it: the row would be dropped with it, so the cycle stays. Like
 /// [`release_bound`].
 fn release_leaving(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
-    let is_dropped = |t: &QualName| changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *t));
-    // Whether an update of `rows` moves a row out of `partition`.
-    let moves_out = |rows: &QualName, partition: &QualName| {
-        changes
-            .iter()
-            .any(|c| matches!(c, Change::UpdateRow { table, moves_out_of, .. } if table == rows && moves_out_of.contains(partition)))
-    };
     cycle.iter().any(|&i| {
-        let partition = match changes[i] {
-            Change::DetachPartition { table, .. } => table,
-            Change::DropTable { table, .. } => &table.name,
+        let keeps_rows = match changes[i] {
+            Change::DetachPartition { table, .. } => drops_updated_row(changes, table),
+            Change::DropTable { table, .. } => drops_updated_row(changes, &table.name),
             _ => return false,
         };
-        let dropped = is_dropped(partition);
         let after = &mut nodes[i].deps.after;
         let before = after.len();
         after.retain(|o| match o {
-            Object::Rows(t) | Object::ChangedRows(t) => dropped && moves_out(t, partition),
             // The server refuses the detach while a row still references the partition.
             Object::AllRows => false,
+            Object::Rows(_) | Object::ChangedRows(_) => keeps_rows,
             _ => true,
         });
         after.len() < before
+    })
+}
+
+/// Whether the plan drops `partition` and updates a row that it holds before the plan. True too when the change
+/// does not say which partition holds the row.
+fn drops_updated_row(changes: &[&Change], partition: &QualName) -> bool {
+    let above = changes.iter().find_map(|c| match c {
+        Change::DropTable { table, ancestors, .. } if table.name == *partition => Some(ancestors),
+        _ => None,
+    });
+    above.is_some_and(|above| {
+        changes.iter().any(|c| match c {
+            Change::UpdateRow { table, held_by, .. } => above.contains(table) && (held_by.is_empty() || held_by.contains(partition)),
+            _ => false,
+        })
     })
 }
 
