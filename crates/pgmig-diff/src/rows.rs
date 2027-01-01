@@ -23,8 +23,11 @@
 //! to reference another row: there, rows are inserted, then updated, and deleted once every table has
 //! its new rows, referencing tables first. A foreign key to a table above the declared one, or to a partition of it,
 //! counts too, for the second only when the plan can make its rows reference something else: it deletes rows of the
-//! table that has the key, itself or by a cascade from another table, sets a column the key is over or computed from,
-//! or moves rows between partitions that differ in the key. The planner keeps this order (see `pgmig_plan`).
+//! table that has the key, sets a column the key is over or computed from, or moves rows between partitions that
+//! differ in the key. A delete that can cascade to that table from another one counts when the plan also updates rows
+//! of that table, or only deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted
+//! row, and whether the cascade reaches a row that references a deleted one is not known here. The planner keeps this
+//! order (see `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -284,11 +287,16 @@ pub fn diff_rows(
     }
     let moving: Vec<&Constraint> = tables.iter().flat_map(|(table, rows)| moving_keys(model, table, rows)).collect();
     let deleting: BTreeSet<&QualName> = tables.iter().filter(|(_, rows)| rows.delete.is_some()).map(|(table, _)| *table).collect();
+    let updated: BTreeSet<QualName> =
+        tables.iter().filter(|(_, rows)| !rows.update.is_empty()).flat_map(|(table, _)| partition_tree(model, table)).collect();
     let mut out = Vec::new();
     let mut late = Vec::new();
     for (table, rows) in tables {
         let referenced = is_referenced(model, table) || {
-            let keys: Vec<&Constraint> = moving.iter().copied().chain(cascaded_keys(model, table, &deleting)).collect();
+            // Only a row that goes in or changes can need a unique value of a deleted one.
+            let only_deletes = rows.insert.is_none() && rows.again.is_none() && rows.update.is_empty();
+            let cascaded = cascaded_keys(model, table, &deleting, |t| only_deletes || updated.contains(t));
+            let keys: Vec<&Constraint> = moving.iter().copied().chain(cascaded).collect();
             referenced_in_tree(model, table, &rows, &keys, changes, leaving)
         };
         let TableRows { insert, again, update, delete } = rows;
@@ -391,15 +399,21 @@ fn moving_keys<'a>(model: &'a Model, table: &QualName, rows: &TableRows) -> Vec<
     keys.filter(|(t, c)| c.references.is_some() && moves(t, c)).map(|(_, c)| c).collect()
 }
 
-/// The foreign keys to `table`'s partition tree whose rows can go because the delete of another table in `deleting`
-/// cascades to them: the delete of `table` has to follow that one. Not what only `table`'s own delete cascades to,
-/// and not a key that cascades itself, whose rows do not hold that delete.
-fn cascaded_keys<'a>(model: &'a Model, table: &QualName, deleting: &BTreeSet<&QualName>) -> Vec<&'a Constraint> {
+/// The foreign keys to `table`'s partition tree, of the tables that `counts` accepts, whose rows can go because the
+/// delete of another table in `deleting` cascades to them: the delete of `table` has to follow that one. Not what only
+/// `table`'s own delete cascades to, and not a key that cascades itself, whose rows do not hold that delete.
+fn cascaded_keys<'a>(
+    model: &'a Model,
+    table: &QualName,
+    deleting: &BTreeSet<&QualName>,
+    counts: impl Fn(&QualName) -> bool,
+) -> Vec<&'a Constraint> {
     let tree = partition_tree(model, table);
     let goes = |t: &Table| cascading_to(model, partition_tree(model, &t.name), &tree).iter().any(|from| deleting.contains(from));
     let holds = |c: &Constraint| !deletes_cascade(c) && c.references.as_ref().is_some_and(|r| tree.contains(&r.table));
     let held = |t: &'a Table| t.constraints.iter().filter(|c| holds(c)).collect::<Vec<_>>();
-    model.tables.values().map(|t| (t, held(t))).filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
+    let counted = model.tables.values().filter(|t| counts(&t.name)).map(|t| (t, held(t)));
+    counted.filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
 }
 
 /// The partitions that `changes` drop or detach for good: not one attached again with a new bound.
