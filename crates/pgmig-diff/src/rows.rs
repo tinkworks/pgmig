@@ -301,13 +301,17 @@ pub fn diff_rows(
 
 /// Makes each insert follow every partition that leaves its table: the bounds are only text here, so a new row may
 /// fit one of them, and would leave with it. Not the insert of new rows alone into a table that a foreign key
-/// references while `rows` update or delete some: those can need the new rows to stop referencing the partition,
-/// which the server does not let go before.
+/// references, itself or as a table between it and a partition that leaves, while `rows` update or delete some: those
+/// can need the new rows to stop referencing the partition, which the server does not let go before.
 fn follow_leaving(rows: &mut [Change], model: &Model, changes: &[Change], leaving: &BTreeSet<QualName>) {
     let moving = rows.iter().any(|c| matches!(c, Change::UpdateRow { .. } | Change::DeleteRows { .. }));
     for c in rows {
         let Change::InsertRows { table, left_with, .. } = c else { continue };
-        if left_with.is_empty() && moving && is_referenced(model, table) {
+        let held = |c: &Change| {
+            matches!(c, Change::DetachPartition { table: t, ancestors, referenced: true, .. }
+                if leaving.contains(t) && ancestors.contains(table))
+        };
+        if left_with.is_empty() && moving && (is_referenced(model, table) || changes.iter().any(held)) {
             continue;
         }
         let from_table = |c: &Change| match c {

@@ -448,7 +448,8 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   its columns that are not declared take their defaults. With `upsert` and `sync`, a row whose partition key changes is
   updated before instead, which keeps those columns; when its new key still fits the old partition, it leaves with that and
   the next diff inserts it.
-- New rows are inserted once the partitions have left, too. Only in a table that foreign keys reference, when the plan also
+- New rows are inserted once the partitions have left, too. Only in a table that foreign keys reference (or reference a
+  partition of, itself partitioned, that the leaving one is in), when the plan also
   updates or deletes declared rows, new rows can go first, for those changes to use: one that fits a partition that leaves
   is then lost with it until the next diff inserts it.
 - A partition cannot be detached while a foreign key references one of its rows. When the plan inserts rows of the
