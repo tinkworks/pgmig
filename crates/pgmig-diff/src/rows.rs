@@ -373,7 +373,7 @@ pub fn dropped_foreign_keys(change: &Change) -> Vec<(&QualName, &Constraint)> {
 
 /// The tables that the foreign keys of `table` that `which` accepts reference, in the desired state, each with its
 /// partition tree.
-fn referenced(model: &Model, table: &QualName, which: fn(&Constraint) -> bool) -> Vec<QualName> {
+fn referenced(model: &Model, table: &QualName, which: impl Fn(&Constraint) -> bool) -> Vec<QualName> {
     let keys = model.tables.get(table).into_iter().flat_map(|t| &t.constraints).filter(|c| which(c));
     keys.filter_map(|c| c.references.as_ref()).flat_map(|r| partition_tree(model, &r.table)).collect()
 }
@@ -394,21 +394,69 @@ fn cascading_to(model: &Model, from: impl IntoIterator<Item = QualName>, own: &B
 /// The tables whose rows cannot go while a row of a table in `own` (a partition tree) stays, or take it with them:
 /// those a foreign key of it references, and from there on those that a foreign key references `ON DELETE CASCADE`.
 /// Then what the foreign keys that `changes` drop add to them, for as long as they are there.
-fn tables_kept_by(model: &Model, own: &BTreeSet<QualName>, changes: &[Change]) -> (Vec<QualName>, Vec<ThroughDropped>) {
-    let references = cascading_to(model, own.iter().flat_map(|t| referenced(model, t, |_| true)), own);
+///
+/// With `moved`, the row stays because its update does, and only what its foreign keys over one of these columns
+/// reference counts. That can be another row of `own`, which goes on its own; the rows of a skipped delete do not.
+fn tables_kept_by(
+    model: &Model,
+    own: &BTreeSet<QualName>,
+    changes: &[Change],
+    moved: Option<&BTreeSet<String>>,
+) -> (Vec<QualName>, Vec<ThroughDropped>) {
+    let none = BTreeSet::new();
+    let without = if moved.is_some() { &none } else { own };
+    let counts = |key: &Constraint| moved.is_none_or(|m| key.columns.iter().any(|c| m.contains(c)));
+    let references = cascading_to(model, own.iter().flat_map(|t| referenced(model, t, counts)), without);
     let dropped: Vec<(&QualName, &Constraint)> = changes.iter().flat_map(dropped_foreign_keys).collect();
     let mut reached = references.clone();
     let mut through: Vec<ThroughDropped> = Vec::new();
     loop {
         let next = dropped.iter().find_map(|(from, key)| {
             let to = &key.references.as_ref()?.table;
-            let followed = own.contains(*from) || (deletes_cascade(key) && reached.contains(*from));
-            (followed && !own.contains(to) && !references.contains(to) && through.iter().all(|t| t.table != *to)).then_some(to)
+            let followed = (own.contains(*from) && counts(key)) || (deletes_cascade(key) && reached.contains(*from));
+            (followed && !without.contains(to) && !references.contains(to) && through.iter().all(|t| t.table != *to)).then_some(to)
         });
         let Some(to) = next else { return (references.into_iter().collect(), through) };
-        let more = cascading_to(model, partition_tree(model, to), own);
+        let more = cascading_to(model, partition_tree(model, to), without);
         reached.extend(more.iter().cloned());
         through.push(ThroughDropped { table: to.clone(), references: more.into_iter().collect() });
+    }
+}
+
+/// What the updates of one table's rows leave referenced when they are skipped ([`Change::UpdateRow`]).
+struct Updates<'a> {
+    model: &'a Model,
+    changes: &'a [Change],
+    table: &'a QualName,
+    tree: BTreeSet<QualName>,
+    /// The table's generated columns, each with its expression.
+    generated: Vec<(String, String)>,
+    /// What [`tables_kept_by`] found, by the columns moved: many rows change the same ones.
+    found: BTreeMap<BTreeSet<String>, (Vec<QualName>, Vec<ThroughDropped>)>,
+}
+
+impl<'a> Updates<'a> {
+    fn new(model: &'a Model, changes: &'a [Change], table: &'a QualName) -> Self {
+        let columns = model.table_columns(table).into_iter().flatten();
+        let generated = columns.filter_map(|c| Some((c.name, c.generated?.expression))).collect();
+        Self { model, changes, table, tree: partition_tree(model, table), generated, found: BTreeMap::new() }
+    }
+
+    /// The update of the row with this `key`, which the partitions `held_by` hold now. `was_set` tells which columns
+    /// of `set` have a value now: a foreign key over a `NULL` references nothing.
+    fn update(&mut self, key: Vec<ColumnValue>, set: Vec<ColumnValue>, held_by: &[QualName], was_set: impl Fn(&str) -> bool) -> Change {
+        let computed = self.generated.iter().filter(|(_, expression)| set.iter().any(|v| names_column(expression, &v.column)));
+        let moved: BTreeSet<String> =
+            set.iter().map(|v| &v.column).filter(|c| was_set(c)).chain(computed.map(|(name, _)| name)).cloned().collect();
+        let (model, changes, tree) = (self.model, self.changes, &self.tree);
+        let (references, through_dropped) =
+            self.found.entry(moved).or_insert_with_key(|moved| tables_kept_by(model, tree, changes, Some(moved))).clone();
+        let partitions = if references.is_empty() && through_dropped.is_empty() {
+            Vec::new()
+        } else {
+            tree.iter().filter(|t| *t != self.table).cloned().collect()
+        };
+        Change::UpdateRow { table: self.table.clone(), key, set, held_by: held_by.to_vec(), references, partitions, through_dropped }
     }
 }
 
@@ -503,6 +551,7 @@ fn table_rows(
     let (mut insert, mut again) = (Vec::new(), Vec::new());
     let mut left_with: BTreeSet<QualName> = BTreeSet::new();
     let mut update = Vec::new();
+    let mut updates = Updates::new(model, changes, &w.table);
     for (key, row) in rows {
         let Some((old, partitions)) = have.remove(&key) else {
             insert.push(row.clone());
@@ -517,7 +566,7 @@ fn table_rows(
             again.push(row.clone());
         } else if w.mode != DataMode::Insert && !set.is_empty() {
             let key = w.key.iter().cloned().zip(key).map(|(column, value)| ColumnValue { column, value }).collect();
-            update.push(Change::UpdateRow { table: w.table.clone(), key, set, partitions: partitions.to_vec() });
+            update.push(updates.update(key, set, partitions, |column| at(current, &column.to_owned()).is_some_and(|i| old[i].is_some())));
         }
     }
     let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
@@ -537,7 +586,7 @@ fn table_rows(
         update,
         delete: (!delete.is_empty()).then(|| {
             let mut partitions = partition_tree(model, &w.table);
-            let (references, through_dropped) = tables_kept_by(model, &partitions, changes);
+            let (references, through_dropped) = tables_kept_by(model, &partitions, changes, None);
             partitions.remove(&w.table);
             Change::DeleteRows {
                 table: w.table.clone(),
@@ -648,7 +697,18 @@ mod tests {
         let w = wanted(DataMode::Upsert, &[&["1", "one"]]);
         let set = vec![ColumnValue { column: "name".into(), value: Some("one".into()) }];
         let key = vec![ColumnValue { column: "id".into(), value: Some("1".into()) }];
-        assert_eq!(changes(&w, rows(&["id"], &[&["1"]])), Ok(vec![Change::UpdateRow { table: q("t"), key, set, partitions: vec![] }]));
+        assert_eq!(
+            changes(&w, rows(&["id"], &[&["1"]])),
+            Ok(vec![Change::UpdateRow {
+                table: q("t"),
+                key,
+                set,
+                held_by: vec![],
+                references: vec![],
+                partitions: vec![],
+                through_dropped: vec![]
+            }])
+        );
         let e = changes(&w, rows(&["name"], &[&["one"]])).expect_err("no key");
         assert!(e.contains("has rows but no key column id"), "{e}");
         assert_eq!(changes(&w, rows(&["name"], &[])).expect("empty table").len(), 1);

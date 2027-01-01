@@ -2552,9 +2552,7 @@ fn drops_updated_row(changes: &[&Change], partition: &QualName) -> bool {
     });
     above.is_some_and(|above| {
         changes.iter().any(|c| match c {
-            Change::UpdateRow { table, partitions, .. } => {
-                above.contains(table) && (partitions.is_empty() || partitions.contains(partition))
-            }
+            Change::UpdateRow { table, held_by, .. } => above.contains(table) && (held_by.is_empty() || held_by.contains(partition)),
             _ => false,
         })
     })
