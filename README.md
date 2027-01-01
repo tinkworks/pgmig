@@ -435,8 +435,9 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
 - A table is synced after the declared tables its foreign keys reference, also when they reference a partition of one. Rows
   of a table that foreign keys reference are deleted last, once the rows that referenced them have moved on. That goes for
   a key to a partition too when the plan deletes rows of the table with the key, also by a cascade from another table,
-  updates a column of the key or moves rows between partitions that differ in the key or in how they generate a column of
-  it, unless the plan inserts rows after a partition leaves and first moves a row out of it: then the delete stays first.
+  updates a column of the key, also through another key's `ON DELETE SET NULL` or `SET DEFAULT`, or moves rows between
+  partitions that differ in the key or in how they generate a column of it, unless the plan inserts rows after a partition
+  leaves and first moves a row out of it: then the delete stays first.
   A row something else still references makes the delete fail or cascade, as the foreign key says.
 - Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
   table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes
