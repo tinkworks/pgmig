@@ -23,9 +23,12 @@
 //! to reference another row: there, rows are inserted, then updated, and deleted once every table has
 //! its new rows, referencing tables first. A foreign key to a table above the declared one, or to a partition of it,
 //! counts too, for the second only when the plan can make its rows reference something else: it deletes rows of the
-//! table that has the key, itself or by a cascade from another table, sets a column the key is over or computed from,
-//! also through another key's `ON DELETE SET NULL` or `SET DEFAULT`, or moves rows between partitions that differ in the
-//! key. The planner keeps this order (see `pgmig_plan`).
+//! table that has the key, sets a column the key is over or computed from, or moves rows between partitions that
+//! differ in the key. A delete of another table that can cascade to that table, or set a column of the key through
+//! another key's `ON DELETE SET NULL` or `SET DEFAULT`, counts when the plan also updates rows of that table, or only
+//! deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted row, and whether that
+//! delete reaches a row that references a deleted one is not known here. The planner keeps this order (see
+//! `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -285,11 +288,17 @@ pub fn diff_rows(
     }
     let moving: Vec<&Constraint> = tables.iter().flat_map(|(table, rows)| moving_keys(model, table, rows)).collect();
     let deleting: BTreeSet<&QualName> = tables.iter().filter(|(_, rows)| rows.delete.is_some()).map(|(table, _)| *table).collect();
+    let updated: BTreeSet<QualName> =
+        tables.iter().filter(|(_, rows)| !rows.update.is_empty()).flat_map(|(table, _)| partition_tree(model, table)).collect();
     let mut out = Vec::new();
     let mut late = Vec::new();
     for (table, rows) in tables {
         let referenced = is_referenced(model, table) || {
-            let by_others = cascaded_keys(model, table, &deleting).into_iter().chain(released_keys(model, table, &deleting));
+            // Only a row that goes in or changes can need a unique value of a deleted one.
+            let only_deletes = rows.insert.is_none() && rows.again.is_none() && rows.update.is_empty();
+            let counts = |t: &QualName| only_deletes || updated.contains(t);
+            let by_others =
+                cascaded_keys(model, table, &deleting, counts).into_iter().chain(released_keys(model, table, &deleting, counts));
             let keys: Vec<&Constraint> = moving.iter().copied().chain(by_others).collect();
             referenced_in_tree(model, table, &rows, &keys, changes, leaving)
         };
@@ -400,21 +409,32 @@ fn keys_changed_by<'a>(model: &'a Model, table: &QualName, set: &BTreeSet<String
     keys.filter(|(t, c)| c.references.is_some() && moves(t, c)).map(|(_, c)| c).collect()
 }
 
-/// The foreign keys to `table`'s partition tree whose rows can go because the delete of another table in `deleting`
-/// cascades to them: the delete of `table` has to follow that one. Not what only `table`'s own delete cascades to,
-/// and not a key that cascades itself, whose rows do not hold that delete.
-fn cascaded_keys<'a>(model: &'a Model, table: &QualName, deleting: &BTreeSet<&QualName>) -> Vec<&'a Constraint> {
+/// The foreign keys to `table`'s partition tree, of the tables that `counts` accepts, whose rows can go because the
+/// delete of another table in `deleting` cascades to them: the delete of `table` has to follow that one. Not what only
+/// `table`'s own delete cascades to, and not a key that cascades itself, whose rows do not hold that delete.
+fn cascaded_keys<'a>(
+    model: &'a Model,
+    table: &QualName,
+    deleting: &BTreeSet<&QualName>,
+    counts: impl Fn(&QualName) -> bool,
+) -> Vec<&'a Constraint> {
     let tree = partition_tree(model, table);
     let goes = |t: &Table| cascading_to(model, partition_tree(model, &t.name), &tree).iter().any(|from| deleting.contains(from));
     let holds = |c: &Constraint| !deletes_cascade(c) && c.references.as_ref().is_some_and(|r| tree.contains(&r.table));
     let held = |t: &'a Table| t.constraints.iter().filter(|c| holds(c)).collect::<Vec<_>>();
-    model.tables.values().map(|t| (t, held(t))).filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
+    let counted = model.tables.values().filter(|t| counts(&t.name)).map(|t| (t, held(t)));
+    counted.filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
 }
 
-/// The foreign keys that can stop referencing a row of `table`'s partition tree because the delete of another table in
-/// `deleting`, or what it cascades to, sets one of their columns through another key's `ON DELETE SET NULL` or
-/// `SET DEFAULT`: the delete of `table` has to follow that one.
-fn released_keys<'a>(model: &'a Model, table: &QualName, deleting: &BTreeSet<&QualName>) -> Vec<&'a Constraint> {
+/// The foreign keys, of the tables that `counts` accepts, that can stop referencing a row of `table`'s partition tree
+/// because the delete of another table in `deleting`, or what it cascades to, sets one of their columns through another
+/// key's `ON DELETE SET NULL` or `SET DEFAULT`: the delete of `table` has to follow that one.
+fn released_keys<'a>(
+    model: &'a Model,
+    table: &QualName,
+    deleting: &BTreeSet<&QualName>,
+    counts: impl Fn(&QualName) -> bool,
+) -> Vec<&'a Constraint> {
     let tree = partition_tree(model, table);
     let goes = |t: &QualName| cascading_to(model, partition_tree(model, t), &tree).iter().any(|from| deleting.contains(from));
     let released = |t: &'a Table| {
@@ -422,7 +442,7 @@ fn released_keys<'a>(model: &'a Model, table: &QualName, deleting: &BTreeSet<&Qu
         let set: BTreeSet<String> = keys.flat_map(set_on_delete).cloned().collect();
         if set.is_empty() { Vec::new() } else { keys_changed_by(model, &t.name, &set) }
     };
-    model.tables.values().flat_map(released).collect()
+    model.tables.values().filter(|t| counts(&t.name)).flat_map(released).collect()
 }
 
 /// The columns that deleting a row the foreign key `c` references sets in the rows that reference it: its own, or those
@@ -931,7 +951,7 @@ mod tests {
             let table = q("t");
             let keys = |deleting: &str| {
                 let deleting = q(deleting);
-                let keys = released_keys(&model, &table, &BTreeSet::from([&deleting]));
+                let keys = released_keys(&model, &table, &BTreeSet::from([&deleting]), |_| true);
                 keys.into_iter().map(|c| c.name.clone()).collect::<Vec<_>>()
             };
             assert!(keys("other").is_empty());

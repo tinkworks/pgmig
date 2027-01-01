@@ -194,8 +194,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   unless rows that reference the partition may have to move to the new row first, also through a foreign key to a
   partition that is itself partitioned (#349). The order of declared rows now counts foreign keys to a partition of a
   declared table too: its new rows go in before the rows that move to them, and its deletes come after. An update that
-  leaves such a key alone does not change the order (#355), unless another table's delete changes the key through
-  `ON DELETE SET NULL` or `SET DEFAULT` (#358). JSON:
+  leaves such a key alone does not change the order (#355). Another declared table's delete that cascades to the table
+  with the key, or that changes the key through `ON DELETE SET NULL` or `SET DEFAULT` (#358), does when the plan also
+  updates rows of that table, or neither inserts nor updates rows of the referenced one (#357). JSON:
   `insert_rows` has `left_with`, the partitions that leave the table before the insert. Library: `diff_rows` takes the
   partitions that leave (`leaving_partitions`), and `Rows` has `partitions`.
 - A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
