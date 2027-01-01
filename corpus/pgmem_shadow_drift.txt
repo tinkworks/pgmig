@@ -7,6 +7,7 @@ extensions/into_new_schema  # tinkworks/pgmem#341
 views/recreated_with_function  # tinkworks/pgmem#286
 views/replaced_away_from_recreated  # tinkworks/pgmem#286
 data/new_default_for_left_out_column  # tinkworks/pgmem#413
+data/row_updated_beside_partition_detached_to_drop  # tinkworks/pgmem#413
 functions/check_calls_new_function  # tinkworks/pgmem#282
 functions/return_type_change_used_by_domain  # tinkworks/pgmem#282
 functions/return_type_change_used_by_exclusion  # tinkworks/pgmem#282

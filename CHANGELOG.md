@@ -211,7 +211,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A declared row that an update moves out of a dropped partition is moved before the partition is dropped, and declared
   rows leave a re-bound partition further down before it is attached again (#252).
   When the dropped partition cannot wait for the update, the plan is refused with `the changes depend on each other in a
-  cycle` (#336), but not when the updated rows are in other partitions (#345). JSON: `update_row` has `held_by`, the
+  cycle` (#336, #346), but not when the updated rows are in other partitions (#345). JSON: `update_row` has `held_by`, the
   partitions that hold the row before the plan.
 - The names Postgres 18 gives `NOT NULL` constraints are part of the schema (#244). A name left behind by a renamed
   table or column or a detached partition, and a written one (`CONSTRAINT x NOT NULL`), are planned as `RENAME

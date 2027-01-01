@@ -8,6 +8,7 @@ views/replaced_away_from_recreated  # tinkworks/pgmem#286
 enums/remove_value_used_by_view_as_array  # tinkworks/pgmem#482
 sequences/identity_to_serial_used_by_view  # tinkworks/pgmem#477
 data/new_default_for_left_out_column  # tinkworks/pgmem#413
+data/row_updated_beside_partition_detached_to_drop  # tinkworks/pgmem#413
 functions/check_calls_new_function  # tinkworks/pgmem#282
 functions/return_type_change_used_by_domain  # tinkworks/pgmem#282 tinkworks/pgmem#536
 functions/return_type_change_used_by_exclusion  # tinkworks/pgmem#527
