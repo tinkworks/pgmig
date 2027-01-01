@@ -303,6 +303,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   that was to stay, and the primary keys, unique and exclusion constraints and unique indexes added to the table, which
   failed with `23505`. A foreign key that stays because its drop is skipped counts too, also on a table in between. In the
   JSON changes, `delete_rows` has `references`, `partitions` and `through_dropped`.
+- With `--skip`, an `update_row` that is skipped for another change and was to move a declared row to another parent now
+  holds back the `delete_rows` of the tables its foreign key references (#342). The old parent's delete failed, or with
+  `ON DELETE CASCADE` deleted the declared row. In the JSON changes, such an `update_row` has `references`, `partitions`
+  and `through_dropped` too.
 - With `create_index` or `drop_index` skipped, a table whose replica identity index changed had its replica identity reset
   and not set again. It is now left alone.
 - With `create_index`, `add_constraint` or `add_domain_constraint` skipped, by its own kind or with a function it calls, an
