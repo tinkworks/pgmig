@@ -442,9 +442,9 @@ impl<'a> Updates<'a> {
         Self { model, changes, table, tree: partition_tree(model, table), generated, found: BTreeMap::new() }
     }
 
-    /// The update of the row with this `key`. `was_set` tells which columns of `set` have a value now: a foreign
-    /// key over a `NULL` references nothing.
-    fn update(&mut self, key: Vec<ColumnValue>, set: Vec<ColumnValue>, was_set: impl Fn(&str) -> bool) -> Change {
+    /// The update of the row with this `key`, which the partitions `held_by` hold now. `was_set` tells which columns
+    /// of `set` have a value now: a foreign key over a `NULL` references nothing.
+    fn update(&mut self, key: Vec<ColumnValue>, set: Vec<ColumnValue>, held_by: &[QualName], was_set: impl Fn(&str) -> bool) -> Change {
         let computed = self.generated.iter().filter(|(_, expression)| set.iter().any(|v| names_column(expression, &v.column)));
         let moved: BTreeSet<String> =
             set.iter().map(|v| &v.column).filter(|c| was_set(c)).chain(computed.map(|(name, _)| name)).cloned().collect();
@@ -456,7 +456,7 @@ impl<'a> Updates<'a> {
         } else {
             tree.iter().filter(|t| *t != self.table).cloned().collect()
         };
-        Change::UpdateRow { table: self.table.clone(), key, set, references, partitions, through_dropped }
+        Change::UpdateRow { table: self.table.clone(), key, set, held_by: held_by.to_vec(), references, partitions, through_dropped }
     }
 }
 
@@ -566,7 +566,7 @@ fn table_rows(
             again.push(row.clone());
         } else if w.mode != DataMode::Insert && !set.is_empty() {
             let key = w.key.iter().cloned().zip(key).map(|(column, value)| ColumnValue { column, value }).collect();
-            update.push(updates.update(key, set, |column| at(current, &column.to_owned()).is_some_and(|i| old[i].is_some())));
+            update.push(updates.update(key, set, partitions, |column| at(current, &column.to_owned()).is_some_and(|i| old[i].is_some())));
         }
     }
     let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
@@ -699,7 +699,15 @@ mod tests {
         let key = vec![ColumnValue { column: "id".into(), value: Some("1".into()) }];
         assert_eq!(
             changes(&w, rows(&["id"], &[&["1"]])),
-            Ok(vec![Change::UpdateRow { table: q("t"), key, set, references: vec![], partitions: vec![], through_dropped: vec![] }])
+            Ok(vec![Change::UpdateRow {
+                table: q("t"),
+                key,
+                set,
+                held_by: vec![],
+                references: vec![],
+                partitions: vec![],
+                through_dropped: vec![]
+            }])
         );
         let e = changes(&w, rows(&["name"], &[&["one"]])).expect_err("no key");
         assert!(e.contains("has rows but no key column id"), "{e}");
