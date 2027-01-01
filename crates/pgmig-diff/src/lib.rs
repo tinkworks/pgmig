@@ -3224,7 +3224,7 @@ mod tests {
         }
     }
 
-    fn model(columns: Vec<Column>) -> Model {
+    pub(crate) fn model(columns: Vec<Column>) -> Model {
         let mut m = Model::empty_database();
         let name = QualName::new("public", "t");
         m.tables.insert(

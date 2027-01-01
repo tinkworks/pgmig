@@ -24,10 +24,11 @@
 //! its new rows, referencing tables first. A foreign key to a table above the declared one, or to a partition of it,
 //! counts too, for the second only when the plan can make its rows reference something else: it deletes rows of the
 //! table that has the key, sets a column the key is over or computed from, or moves rows between partitions that
-//! differ in the key. A delete that can cascade to that table from another one counts when the plan also updates rows
-//! of that table, or only deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted
-//! row, and whether the cascade reaches a row that references a deleted one is not known here. The planner keeps this
-//! order (see `pgmig_plan`).
+//! differ in the key. A delete of another table that can cascade to that table, or set a column of the key through
+//! another key's `ON DELETE SET NULL` or `SET DEFAULT`, counts when the plan also updates rows of that table, or only
+//! deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted row, and whether that
+//! delete reaches a row that references a deleted one is not known here. The planner keeps this order (see
+//! `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -295,8 +296,10 @@ pub fn diff_rows(
         let referenced = is_referenced(model, table) || {
             // Only a row that goes in or changes can need a unique value of a deleted one.
             let only_deletes = rows.insert.is_none() && rows.again.is_none() && rows.update.is_empty();
-            let cascaded = cascaded_keys(model, table, &deleting, |t| only_deletes || updated.contains(t));
-            let keys: Vec<&Constraint> = moving.iter().copied().chain(cascaded).collect();
+            let counts = |t: &QualName| only_deletes || updated.contains(t);
+            let by_others =
+                cascaded_keys(model, table, &deleting, counts).into_iter().chain(released_keys(model, table, &deleting, counts));
+            let keys: Vec<&Constraint> = moving.iter().copied().chain(by_others).collect();
             referenced_in_tree(model, table, &rows, &keys, changes, leaving)
         };
         let TableRows { insert, again, update, delete } = rows;
@@ -351,8 +354,8 @@ fn detach_held(table: &QualName, changes: &[Change], leaving: &BTreeSet<QualName
 }
 
 /// Whether the changes of `table`'s rows are ordered as those of a referenced table because a foreign key references
-/// a table above it or a partition of it: when the key is in `moving` ([`moving_keys`] and [`cascaded_keys`]),
-/// since its rows can stop referencing a row that goes, or need a new one.
+/// a table above it or a partition of it: when the key is in `moving` ([`moving_keys`], [`cascaded_keys`] and
+/// [`released_keys`]), since its rows can stop referencing a row that goes, or need a new one.
 ///
 /// Not when a partition that leaves holds an updated row and rows go in after it left: it waits for every update and
 /// delete of `table`, so the delete cannot follow that insert.
@@ -372,14 +375,22 @@ fn referenced_in_tree(
 }
 
 /// The foreign keys of `table` and its partition tree whose rows the changes `rows` can make reference something else:
-/// all of them when rows are deleted, otherwise those over a column that an update sets, or over a generated column
-/// computed from one. Those of a partition also when an update sets a column of a partition key: the row can move into
-/// or out of it, and a column that a partition generates in its own way can get another value. A partition can have an
-/// expression of its own, so those of the whole tree count.
+/// all of them when rows are deleted, otherwise those that the columns an update sets change ([`keys_changed_by`]).
 fn moving_keys<'a>(model: &'a Model, table: &QualName, rows: &TableRows) -> Vec<&'a Constraint> {
+    if rows.delete.is_some() {
+        let tables = partition_tree(model, table).into_iter().filter_map(|t| model.tables.get(&t));
+        return tables.flat_map(|t| &t.constraints).filter(|c| c.references.is_some()).collect();
+    }
     let set_by =
         |c: &'_ Change| if let Change::UpdateRow { set, .. } = c { set.iter().map(|v| v.column.clone()).collect() } else { Vec::new() };
-    let set: BTreeSet<String> = rows.update.iter().flat_map(set_by).collect();
+    keys_changed_by(model, table, &rows.update.iter().flat_map(set_by).collect())
+}
+
+/// The foreign keys of `table` and its partition tree that can reference something else once the columns `set` of a row
+/// are set: those over one of them, or over a generated column computed from one. Those of a partition also when one is
+/// a column of a partition key: the row can move into or out of it, and a column that a partition generates in its own
+/// way can get another value. A partition can have an expression of its own, so those of the whole tree count.
+fn keys_changed_by<'a>(model: &'a Model, table: &QualName, set: &BTreeSet<String>) -> Vec<&'a Constraint> {
     let uses = |expression: &str| set.iter().any(|column| names_column(expression, column));
     let tree = partition_tree(model, table);
     let columns = tree.iter().filter_map(|t| model.table_columns(t)).flatten();
@@ -391,8 +402,7 @@ fn moving_keys<'a>(model: &'a Model, table: &QualName, rows: &TableRows) -> Vec<
     let own = tables().filter(|t| t.partition_of.is_some()).flat_map(|t| &t.columns);
     let regenerated: BTreeSet<&String> = own.filter(|c| c.generated.is_some()).map(|c| &c.name).collect();
     let moves = |t: &Table, key: &Constraint| {
-        rows.delete.is_some()
-            || (rerouted && (t.partition_of.is_some() || key.columns.iter().any(|c| regenerated.contains(c))))
+        (rerouted && (t.partition_of.is_some() || key.columns.iter().any(|c| regenerated.contains(c))))
             || key.columns.iter().any(|c| set.contains(c) || computed.contains(c))
     };
     let keys = tables().flat_map(|t| t.constraints.iter().map(move |c| (t, c)));
@@ -414,6 +424,33 @@ fn cascaded_keys<'a>(
     let held = |t: &'a Table| t.constraints.iter().filter(|c| holds(c)).collect::<Vec<_>>();
     let counted = model.tables.values().filter(|t| counts(&t.name)).map(|t| (t, held(t)));
     counted.filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
+}
+
+/// The foreign keys, of the tables that `counts` accepts, that can stop referencing a row of `table`'s partition tree
+/// because the delete of another table in `deleting`, or what it cascades to, sets one of their columns through another
+/// key's `ON DELETE SET NULL` or `SET DEFAULT`: the delete of `table` has to follow that one.
+fn released_keys<'a>(
+    model: &'a Model,
+    table: &QualName,
+    deleting: &BTreeSet<&QualName>,
+    counts: impl Fn(&QualName) -> bool,
+) -> Vec<&'a Constraint> {
+    let tree = partition_tree(model, table);
+    let goes = |t: &QualName| cascading_to(model, partition_tree(model, t), &tree).iter().any(|from| deleting.contains(from));
+    let released = |t: &'a Table| {
+        let keys = t.constraints.iter().filter(|c| c.references.as_ref().is_some_and(|r| goes(&r.table)));
+        let set: BTreeSet<String> = keys.flat_map(set_on_delete).cloned().collect();
+        if set.is_empty() { Vec::new() } else { keys_changed_by(model, &t.name, &set) }
+    };
+    model.tables.values().filter(|t| counts(&t.name)).flat_map(released).collect()
+}
+
+/// The columns that deleting a row the foreign key `c` references sets in the rows that reference it: its own, or those
+/// listed after the action.
+fn set_on_delete(c: &Constraint) -> Vec<&String> {
+    let action = [" ON DELETE SET NULL", " ON DELETE SET DEFAULT"].iter().find_map(|a| c.definition.split_once(a));
+    let Some((_, rest)) = action else { return Vec::new() };
+    c.columns.iter().filter(|column| !rest.starts_with(" (") || names_column(rest, column)).collect()
 }
 
 /// The partitions that `changes` drop or detach for good: not one attached again with a new bound.
@@ -600,7 +637,7 @@ fn leaves_with<'a>(
     (!moves).then_some(&partitions[top])
 }
 
-/// Whether a partition key, as the server prints it, names `column`.
+/// Whether `key`, a partition key or a list of columns as the server prints it, names `column`.
 fn names_column(key: &str, column: &str) -> bool {
     let name = quote_ident(column);
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '"');
@@ -863,5 +900,64 @@ mod tests {
         ] {
             assert!(!varies(d), "{d}");
         }
+    }
+
+    fn foreign_key(columns: &[&str], to: &str, action: &str) -> Constraint {
+        let columns: Vec<String> = columns.iter().map(|c| (*c).to_owned()).collect();
+        Constraint {
+            name: format!("to_{to}"),
+            kind: ConstraintKind::ForeignKey,
+            definition: format!("FOREIGN KEY ({}) REFERENCES public.{to}(id){action}", columns.join(", ")),
+            deferrable: false,
+            deferred: false,
+            validated: true,
+            columns,
+            references: Some(pgmig_model::References { table: q(to), columns: vec![], constraint: None }),
+            comment: None,
+            index_definition: None,
+            on_partitioned_table: false,
+            functions: vec![],
+        }
+    }
+
+    #[test]
+    fn a_foreign_key_says_which_columns_a_delete_sets() {
+        for (action, want) in [
+            ("", &[][..]),
+            (" ON DELETE CASCADE", &[]),
+            (" ON UPDATE SET NULL", &[]),
+            (" ON UPDATE SET NULL ON DELETE SET DEFAULT", &["a", "b"]),
+            (" ON DELETE SET NULL DEFERRABLE", &["a", "b"]),
+            (" ON DELETE SET NULL (b) NOT VALID", &["b"]),
+            (" ON DELETE SET DEFAULT (a, b)", &["a", "b"]),
+        ] {
+            assert_eq!(set_on_delete(&foreign_key(&["a", "b"], "p", action)), want, "{action}");
+        }
+    }
+
+    /// Not a corpus case: pgmem does not compute a stored generated column again when a foreign key's action sets a
+    /// column it uses.
+    #[test]
+    fn a_delete_releases_the_keys_over_a_generated_column() {
+        let mut g = crate::tests::col("g", "integer");
+        g.generated = Some(pgmig_model::GeneratedColumn { expression: "(a * 10)".into(), kind: pgmig_model::GeneratedKind::Stored });
+        let columns = vec![crate::tests::col("a", "integer"), crate::tests::col("b", "integer"), g];
+        let released = |set: &str| {
+            let mut model = crate::tests::model(columns.clone());
+            let (_, mut o) = model.tables.pop_first().expect("a table");
+            o.name = q("o");
+            o.constraints = vec![foreign_key(&[set], "p", " ON DELETE SET NULL"), foreign_key(&["g"], "t", "")];
+            model.tables.insert(o.name.clone(), o);
+            let table = q("t");
+            let keys = |deleting: &str| {
+                let deleting = q(deleting);
+                let keys = released_keys(&model, &table, &BTreeSet::from([&deleting]), |_| true);
+                keys.into_iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+            };
+            assert!(keys("other").is_empty());
+            keys("p")
+        };
+        assert_eq!(released("a"), ["to_p", "to_t"]);
+        assert_eq!(released("b"), ["to_p"]);
     }
 }
