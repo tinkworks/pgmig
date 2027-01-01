@@ -432,8 +432,10 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   set: list the other columns.
 - The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
   are compared as the server prints them.
-- A table is synced after the declared tables its foreign keys reference. Rows of a table that foreign keys reference are
-  deleted last, once the rows that referenced them have moved on. A row something else still
+- A table is synced after the declared tables its foreign keys reference, also when they reference a partition of one. Rows
+  of a table that foreign keys reference are deleted last, once the rows that referenced them have moved on. That goes for
+  a key to a partition too when the plan updates or deletes rows of the table with the key, unless the plan inserts rows
+  after a partition leaves and first moves a row out of it: then the delete stays first. A row something else still
   references makes the delete fail or cascade, as the foreign key says.
 - Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
   table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes

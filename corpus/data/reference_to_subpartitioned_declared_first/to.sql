@@ -1,0 +1,8 @@
+-- pgmig:data upsert public.o
+-- pgmig:data upsert public.t
+CREATE TABLE t (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE m PARTITION OF t FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (id);
+CREATE TABLE m_rest PARTITION OF m DEFAULT;
+CREATE TABLE o (id int PRIMARY KEY, m_id int REFERENCES m (id));
+INSERT INTO t VALUES (500);
+INSERT INTO o VALUES (1, 500);
