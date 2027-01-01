@@ -1135,6 +1135,91 @@ fn a_waiting_delete_of_declared_rows_keeps_the_rows_they_reference() {
     ]);
 }
 
+/// What the case is, the schemas (from, to), the kinds skipped, the table whose delete can wait, and whether it does.
+type Moved<'a> = (&'a str, (String, String), &'a [ChangeKind], &'a str, bool);
+
+/// A declared row whose update waits still references its old parent, whose delete would fail, or take the row along.
+#[test]
+fn a_waiting_update_of_a_declared_row_keeps_the_parent_it_was_to_leave() {
+    use ChangeKind::{AlterColumnType, DropConstraint};
+    let parents = (
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2); ",
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (2); ",
+    );
+    let table = |name: &str, rest: &str| format!("CREATE TABLE c (code text PRIMARY KEY, name {name}, {rest}; ");
+    let both = |rest: &str, from: &str, to: &str| {
+        (
+            format!("{}{}INSERT INTO c VALUES {from};", parents.0, table("varchar(20)", rest)),
+            format!("{}{}INSERT INTO c VALUES {to};", parents.1, table("text", rest)),
+        )
+    };
+    let moved = |rest: &str| both(rest, "('FR', 'F', 1)", "('FR', 'F2', 2)");
+    let middle = "CREATE TABLE m (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE); INSERT INTO m VALUES (1), (2); ";
+    let through = moved("pid int REFERENCES m ON DELETE CASCADE)");
+    let through = (
+        through.0.replace("CREATE TABLE c", &format!("{middle}CREATE TABLE c")),
+        through.1.replace("CREATE TABLE c", &format!("{}CREATE TABLE c", middle.replace("(1), ", ""))),
+    );
+    let key = "pid int REFERENCES p ON DELETE CASCADE)";
+    let dropped = (moved(key).0, moved("pid int)").1);
+    let renamed = (dropped.0.replace("pid", "old_pid"), format!("-- pgmig:rename column public.c.old_pid pid\n{}", dropped.1));
+    let partitioned = |key: &str| moved(&format!("pid int{key}) PARTITION BY LIST (code); CREATE TABLE c1 PARTITION OF c DEFAULT"));
+    let of_partition = moved(
+        "pid int) PARTITION BY LIST (code); CREATE TABLE c1 PARTITION OF c (FOREIGN KEY (pid) REFERENCES p ON DELETE CASCADE) DEFAULT",
+    );
+    let itself = both(
+        "up text REFERENCES c ON DELETE CASCADE)",
+        "('A', 'a', NULL), ('B', 'b', NULL), ('FR', 'F', 'A')",
+        "('B', 'b', NULL), ('FR', 'F2', 'B')",
+    );
+    let computed =
+        both("n int, pid int GENERATED ALWAYS AS (n + 0) STORED REFERENCES p ON DELETE CASCADE)", "('FR', 'F', 1)", "('FR', 'F2', 2)");
+    let computed = (
+        computed.0.replace("INTO c VALUES", "INTO c (code, name, n) VALUES"),
+        computed.1.replace("INTO c VALUES", "INTO c (code, name, n) VALUES"),
+    );
+    let cases: [Moved; 12] = [
+        ("cascade", moved(key), &[AlterColumnType], "p", true),
+        ("refused", moved("pid int REFERENCES p)"), &[AlterColumnType], "p", true),
+        ("through a table in between", through, &[AlterColumnType], "p", true),
+        ("a key that is to go and stays", dropped.clone(), &[AlterColumnType, DropConstraint], "p", true),
+        ("a renamed column", renamed, &[AlterColumnType, DropConstraint], "p", true),
+        ("a key that goes", dropped, &[AlterColumnType], "p", false),
+        ("partitioned", partitioned(" REFERENCES p ON DELETE CASCADE"), &[AlterColumnType], "p", true),
+        ("a partition's key", of_partition, &[AlterColumnType], "p", true),
+        ("its own table", itself, &[AlterColumnType], "c", true),
+        ("a generated column", computed, &[AlterColumnType], "p", true),
+        // The row references no parent that goes.
+        ("the parent stays", both(key, "('FR', 'F', 2)", "('FR', 'F2', 2)"), &[AlterColumnType], "p", false),
+        ("no parent yet", both(key, "('FR', 'F', NULL)", "('FR', 'F2', 2)"), &[AlterColumnType], "p", false),
+    ];
+    for (what, (from, to), skip, parent, waits) in cases {
+        let to = format!("-- pgmig:data sync public.p key (id)\n-- pgmig:data sync public.c key (code)\n{to}");
+        for skip in [skip, &[]] {
+            let t = Tmp::new();
+            let db = TestDb::new();
+            db.connect().batch(&from).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (shadow, _keep) = shadow();
+            let options = skipping(skip);
+            let req = PlanApplyRequest { target: db.conninfo.clone(), desired: t.sql("to.sql", &to), shadow, options, verify: false };
+            for run in 0..2 {
+                let out = api::schema_plan_apply(&req).unwrap_or_else(|e| panic!("{what}, {skip:?} skipped: {e}"));
+                let plan = format!("{what}, {skip:?} skipped:\n{}", out.plan.to_sql());
+                pgmig::apply(&db.conninfo, &out.plan).unwrap_or_else(|e| panic!("{e}\n{plan}"));
+                let rows = db.connect().query("SELECT name FROM c WHERE code = 'FR'").expect("rows");
+                let name = if skip.is_empty() { "F2" } else { "F" };
+                assert_eq!(rows, [[Some(name.to_owned())]], "{plan}");
+                let shown = shown(&out.skipped);
+                let held = format!("delete_rows public.{parent} (because update_row public.c is skipped)");
+                // A delete that does not wait is done in the first run.
+                assert_eq!(shown.contains(&held), waits && !skip.is_empty(), "{plan}\n{shown:#?}");
+                let deletes = out.plan.to_sql().contains(&format!("DELETE FROM public.{parent} "));
+                assert_eq!(deletes, run == 0 && (skip.is_empty() || !waits), "{plan}");
+            }
+        }
+    }
+}
+
 /// What makes the rows unique waits with the delete: it can hold only once they are gone.
 #[test]
 fn a_waiting_delete_of_declared_rows_holds_back_a_new_unique_key() {

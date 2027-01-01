@@ -121,8 +121,9 @@
 //! constraints and unique indexes added to its table or a partition of it. Other rows that need other rows are not looked at: with `insert_rows` skipped, an update to
 //! a value only a skipped row has fails on its foreign key, and nothing is applied. Nor are an update to a unique
 //! value of a row that stays, or a check, foreign key or `NOT NULL` that such a row breaks. An `update_row` skipped
-//! for another change holds back no delete: when it was to move a row to another parent, the delete of the old parent
-//! is refused, or with `ON DELETE CASCADE` deletes the declared row.
+//! for another change that changes a column of a foreign key takes the same `delete_rows` with it, of the tables that
+//! key references (its own table too): the row still references its old parent. With `update_row` itself skipped, the
+//! deletes still run.
 //!
 //! A view, materialized view or routine dropped and created again only because it uses a sequence
 //! that a skipped change would have dropped (`pgmig_diff`, "Dependent objects"), or something
@@ -469,15 +470,18 @@ fn deletes_without_insert(c: &Change, s: &Change, cause: &Option<Option<Cause>>)
     )
 }
 
-/// The kept changes that need the rows gone of a `delete_rows` skipped for another change (`skipped`, as
-/// [`left_out`] keeps it), each with that delete: the deletes from the tables those rows reference, refused or
-/// cascading to them, and what makes rows of their table unique.
+/// The kept changes that need the rows gone of a `delete_rows`, or moved of an `update_row`, skipped for another
+/// change (`skipped`, as [`left_out`] keeps it), each with that change: the deletes from the tables those rows
+/// reference, refused or cascading to them, and for a delete what makes rows of their table unique.
 fn kept_for_rows(changes: &[Change], skipped: &[Option<Option<Cause>>]) -> Vec<(usize, usize)> {
     use Change::*;
     let mut out = Vec::new();
     for (s, change) in changes.iter().enumerate() {
-        let (DeleteRows { table, partitions, .. }, Some(Some(_))) = (change, &skipped[s]) else { continue };
-        let holds_rows = |t: &QualName| t == table || partitions.contains(t);
+        let (DeleteRows { table, partitions, .. } | UpdateRow { table, partitions, .. }, Some(Some(_))) = (change, &skipped[s]) else {
+            continue;
+        };
+        let deletes = matches!(change, DeleteRows { .. });
+        let holds_rows = |t: &QualName| deletes && (t == table || partitions.contains(t));
         let kept = tables_with_kept_rows(change, changes, skipped);
         let needs_them_gone = |c: &Change| match c {
             DeleteRows { table: t, .. } => kept.contains(t),
@@ -492,10 +496,17 @@ fn kept_for_rows(changes: &[Change], skipped: &[Option<Option<Cause>>]) -> Vec<(
     out
 }
 
-/// The tables that the rows of the skipped `delete` keep a row of: those of the desired state's foreign keys, and
-/// those that a foreign key whose drop is skipped references, from its table or, by a cascade, from one of them.
-fn tables_with_kept_rows<'a>(delete: &'a Change, changes: &'a [Change], skipped: &[Option<Option<Cause>>]) -> BTreeSet<&'a QualName> {
-    let Change::DeleteRows { table, references, partitions, through_dropped, .. } = delete else { return BTreeSet::new() };
+/// The tables that the rows of the skipped `change`, a delete or an update, keep a row of: those of the desired
+/// state's foreign keys, and those that a foreign key whose drop is skipped references, from its table or, by a
+/// cascade, from one of them.
+fn tables_with_kept_rows<'a>(change: &'a Change, changes: &'a [Change], skipped: &[Option<Option<Cause>>]) -> BTreeSet<&'a QualName> {
+    let (Change::DeleteRows { table, references, partitions, through_dropped, .. }
+    | Change::UpdateRow { table, references, partitions, through_dropped, .. }) = change
+    else {
+        return BTreeSet::new();
+    };
+    // An update that changes no column of the foreign key does not have its table here: the row stays where it was.
+    let moves = |to: &QualName| matches!(change, Change::DeleteRows { .. }) || through_dropped.iter().any(|t| t.table == *to);
     let stay = changes.iter().zip(skipped).filter(|(_, skip)| skip.is_some()).flat_map(|(c, _)| pgmig_diff::dropped_foreign_keys(c));
     let stay: Vec<(&QualName, &Constraint)> = stay.collect();
     let mut kept: BTreeSet<&QualName> = references.iter().collect();
@@ -504,7 +515,7 @@ fn tables_with_kept_rows<'a>(delete: &'a Change, changes: &'a [Change], skipped:
         for (from, key) in &stay {
             let Some(to) = key.references.as_ref().map(|r| &r.table) else { continue };
             let own = *from == table || partitions.contains(from);
-            if own || (pgmig_diff::deletes_cascade(key) && kept.contains(from)) {
+            if (own && moves(to)) || (pgmig_diff::deletes_cascade(key) && kept.contains(from)) {
                 kept.insert(to);
                 kept.extend(through_dropped.iter().filter(|t| t.table == *to).flat_map(|t| &t.references));
             }
@@ -557,7 +568,7 @@ fn in_the_way(s: &Change, c: &Change, rebound: &BTreeSet<&QualName>) -> bool {
             | SetColumnCompression { table: t, column: c, .. }
             | AddIdentity { table: t, column: c, .. } => c == column && (t == table || partitions.contains(t)),
             InsertRows { table: t, columns, .. } => columns.contains(column) && (t == table || partitions.contains(t)),
-            UpdateRow { table: t, key, set } => {
+            UpdateRow { table: t, key, set, .. } => {
                 key.iter().chain(set).any(|v| v.column == *column) && (t == table || partitions.contains(t))
             }
             _ => false,

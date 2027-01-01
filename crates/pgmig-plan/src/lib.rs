@@ -3499,7 +3499,7 @@ fn object_deps(change: &Change) -> Deps {
             d
         }
         Change::DeleteRows { table, columns, .. } => changed_rows_deps(table, columns.iter().map(String::as_str)),
-        Change::UpdateRow { table, key, set } => changed_rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
+        Change::UpdateRow { table, key, set, .. } => changed_rows_deps(table, key.iter().chain(set).map(|v| v.column.as_str())),
     }
 }
 
@@ -4518,7 +4518,7 @@ fn statement(change: &Change, opts: &PlanOptions) -> String {
             let rows: Vec<String> = rows.iter().map(|r| format!("    ({})", r.iter().map(value).collect::<Vec<_>>().join(", "))).collect();
             format!("INSERT INTO {} ({columns}){overriding} VALUES\n{}", n(table), rows.join(",\n"))
         }
-        Change::UpdateRow { table, key, set } => {
+        Change::UpdateRow { table, key, set, .. } => {
             let set: Vec<String> = set.iter().map(|v| format!("{} = {}", quote_ident(&v.column), value(&v.value))).collect();
             let key = row_condition(key.iter().map(|v| (&v.column, &v.value)));
             format!("UPDATE {} SET {} WHERE {key}", n(table), set.join(", "))
