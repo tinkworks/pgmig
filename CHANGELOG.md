@@ -193,7 +193,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   has left (#337). A new row that fits such a partition was lost the same way, and now goes in after it has left,
   unless rows that reference the partition may have to move to the new row first, also through a foreign key to a
   partition that is itself partitioned (#349). The order of declared rows now counts foreign keys to a partition of a
-  declared table too: its new rows go in before the rows that move to them, and its deletes come after. JSON:
+  declared table too: its new rows go in before the rows that move to them, and its deletes come after. An update that
+  leaves such a key alone does not change the order (#355). JSON:
   `insert_rows` has `left_with`, the partitions that leave the table before the insert. Library: `diff_rows` takes the
   partitions that leave (`leaving_partitions`), and `Rows` has `partitions`.
 - A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
