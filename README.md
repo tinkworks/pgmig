@@ -432,8 +432,10 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   set: list the other columns.
 - The SQL that makes the rows is run in the shadow database, not parsed, so any statement will do. Values
   are compared as the server prints them.
-- A table is synced after the declared tables its foreign keys reference. Rows of a table that foreign keys reference are
-  deleted last, once the rows that referenced them have moved on. A row something else still
+- A table is synced after the declared tables its foreign keys reference, also when they reference a partition of one. Rows
+  of a table that foreign keys reference are deleted last, once the rows that referenced them have moved on. That goes for
+  a key to a partition too when the plan updates or deletes rows of the table with the key, unless the plan inserts rows
+  after a partition leaves and first moves a row out of it: then the delete stays first. A row something else still
   references makes the delete fail or cascade, as the foreign key says.
 - Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
   table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes
@@ -448,7 +450,8 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   its columns that are not declared take their defaults. With `upsert` and `sync`, a row whose partition key changes is
   updated before instead, which keeps those columns; when its new key still fits the old partition, it leaves with that and
   the next diff inserts it.
-- New rows are inserted once the partitions have left, too. Only in a table that foreign keys reference, when the plan also
+- New rows are inserted once the partitions have left, too. Only in a table that foreign keys reference (or reference a
+  partition of, itself partitioned, that the leaving one is in), when the plan also
   updates or deletes declared rows, new rows can go first, for those changes to use: one that fits a partition that leaves
   is then lost with it until the next diff inserts it.
 - A partition cannot be detached while a foreign key references one of its rows. When the plan inserts rows of the

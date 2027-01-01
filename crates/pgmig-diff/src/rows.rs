@@ -21,7 +21,8 @@
 //! references, rows are deleted, then updated, then inserted, so a unique value can move from one
 //! row to another. Deleting from a referenced table first could fail, or cascade to rows that are about
 //! to reference another row: there, rows are inserted, then updated, and deleted once every table has
-//! its new rows, referencing tables first. The planner keeps this order (see `pgmig_plan`).
+//! its new rows, referencing tables first. A foreign key to a table above the declared one, or to a partition of it,
+//! counts too, for the second only when the plan updates or deletes rows of the table that has the key. The planner keeps this order (see `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -272,20 +273,27 @@ pub fn diff_rows(
     changes: &[Change],
     leaving: &BTreeSet<QualName>,
 ) -> Result<Vec<Change>, (usize, String)> {
-    let mut out = Vec::new();
-    let mut late = Vec::new();
+    let none = Rows::default();
+    let mut tables = Vec::with_capacity(wanted.len());
     for i in referenced_first(wanted, model) {
         let w = &wanted[i];
-        let none = Rows::default();
-        let TableRows { insert, again, update, delete } =
-            table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes, leaving).map_err(|message| (i, message))?;
-        if is_referenced(model, &w.table) && !update.is_empty() {
+        let rows = table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes, leaving).map_err(|message| (i, message))?;
+        tables.push((&w.table, rows));
+    }
+    let moving = tables.iter().filter(|(_, rows)| !rows.update.is_empty() || rows.delete.is_some());
+    let moving: BTreeSet<QualName> = moving.flat_map(|(table, _)| partition_tree(model, table)).collect();
+    let mut out = Vec::new();
+    let mut late = Vec::new();
+    for (table, rows) in tables {
+        let referenced = is_referenced(model, table) || referenced_in_tree(model, table, &rows, &moving, changes, leaving);
+        let TableRows { insert, again, update, delete } = rows;
+        if referenced && !update.is_empty() {
             // A partition leaves after the updates, which can need the new rows, and before the rows that left with it.
             out.extend(insert);
             out.extend(update);
             out.extend(again);
             late.extend(delete);
-        } else if is_referenced(model, &w.table) {
+        } else if referenced {
             out.extend(in_one(insert, again));
             late.extend(delete);
         } else {
@@ -301,13 +309,13 @@ pub fn diff_rows(
 
 /// Makes each insert follow every partition that leaves its table: the bounds are only text here, so a new row may
 /// fit one of them, and would leave with it. Not the insert of new rows alone into a table that a foreign key
-/// references while `rows` update or delete some: those can need the new rows to stop referencing the partition,
-/// which the server does not let go before.
+/// references, itself or as a table between it and a partition that leaves, while `rows` update or delete some: those
+/// can need the new rows to stop referencing the partition, which the server does not let go before.
 fn follow_leaving(rows: &mut [Change], model: &Model, changes: &[Change], leaving: &BTreeSet<QualName>) {
     let moving = rows.iter().any(|c| matches!(c, Change::UpdateRow { .. } | Change::DeleteRows { .. }));
     for c in rows {
         let Change::InsertRows { table, left_with, .. } = c else { continue };
-        if left_with.is_empty() && moving && is_referenced(model, table) {
+        if left_with.is_empty() && moving && (is_referenced(model, table) || detach_held(table, changes, leaving)) {
             continue;
         }
         let from_table = |c: &Change| match c {
@@ -319,6 +327,36 @@ fn follow_leaving(rows: &mut [Change], model: &Model, changes: &[Change], leavin
             changes.iter().filter_map(from_table).filter(|t| leaving.contains(t)).chain(left_with.drain(..)).collect();
         *left_with = all.into_iter().collect();
     }
+}
+
+/// Whether a foreign key that stays can hold the detach of a partition that leaves `table`.
+fn detach_held(table: &QualName, changes: &[Change], leaving: &BTreeSet<QualName>) -> bool {
+    changes.iter().any(|c| {
+        matches!(c, Change::DetachPartition { table: t, ancestors, referenced: true, .. }
+            if leaving.contains(t) && ancestors.contains(table))
+    })
+}
+
+/// Whether the changes of `table`'s rows are ordered as those of a referenced table because a foreign key references
+/// a table above it or a partition of it: when the key is of a table in `moving`, those whose rows the plan updates or
+/// deletes (with their partition trees), since they can stop referencing a row that goes, or need a new one.
+///
+/// Not when a partition that leaves holds an updated row and rows go in after it left: it waits for every update and
+/// delete of `table`, so the delete cannot follow that insert.
+fn referenced_in_tree(
+    model: &Model,
+    table: &QualName,
+    rows: &TableRows,
+    moving: &BTreeSet<QualName>,
+    changes: &[Change],
+    leaving: &BTreeSet<QualName>,
+) -> bool {
+    let tree = partition_tree(model, table);
+    let to_tree = |c: &Constraint| c.references.as_ref().is_some_and(|r| tree.contains(&r.table));
+    let referencing = moving.iter().filter_map(|t| model.tables.get(t)).any(|t| t.constraints.iter().any(to_tree));
+    let leaves = |c: &Change| matches!(c, Change::UpdateRow { held_by, .. } if held_by.iter().any(|p| leaving.contains(p)));
+    let insert_waits = rows.again.is_some() || (rows.insert.is_some() && !detach_held(table, changes, leaving));
+    referencing && !(insert_waits && rows.update.iter().any(leaves))
 }
 
 /// The partitions that `changes` drop or detach for good: not one attached again with a new bound.
@@ -460,17 +498,22 @@ impl<'a> Updates<'a> {
     }
 }
 
-/// The indexes of `wanted`, each after those its table's foreign keys reference; the order they were
-/// declared in otherwise, and among tables that reference each other.
+/// The indexes of `wanted`, each after those its table's foreign keys reference, themselves or by a table of their
+/// partition tree; the order they were declared in otherwise, and among tables that reference each other. When only
+/// the partition trees make tables reference each other, the keys to the tables themselves still count.
 fn referenced_first(wanted: &[WantedRows], model: &Model) -> Vec<usize> {
-    let references = |i: usize, j: usize| {
+    let trees: Vec<BTreeSet<QualName>> = wanted.iter().map(|w| partition_tree(model, &w.table)).collect();
+    let references = |i: usize, to: &dyn Fn(&QualName) -> bool| {
         let table = model.tables.get(&wanted[i].table);
-        i != j && table.is_some_and(|t| t.constraints.iter().any(|c| c.references.as_ref().is_some_and(|r| r.table == wanted[j].table)))
+        table.is_some_and(|t| t.constraints.iter().any(|c| c.references.as_ref().is_some_and(|r| to(&r.table))))
     };
+    let in_tree = |i: usize, j: usize| i != j && references(i, &|t| trees[j].contains(t));
+    let itself = |i: usize, j: usize| i != j && references(i, &|t| wanted[j].table == *t);
     let mut left: Vec<usize> = (0..wanted.len()).collect();
     let mut out = Vec::with_capacity(left.len());
     while !left.is_empty() {
-        let next = left.iter().position(|&i| !left.iter().any(|&j| references(i, j))).unwrap_or(0);
+        let free = |references: &dyn Fn(usize, usize) -> bool| left.iter().position(|&i| !left.iter().any(|&j| references(i, j)));
+        let next = free(&in_tree).or_else(|| free(&itself)).unwrap_or(0);
         out.push(left.remove(next));
     }
     out

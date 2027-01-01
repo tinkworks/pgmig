@@ -190,7 +190,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - A declared row (`-- pgmig:data`) in a partition that the plan drops or detaches was lost until the next plan when the
   row itself did not change, as when `t_2` replaces `t_1` and takes its bounds. It is now inserted again once the partition
-  has left (#337). A new row that fits such a partition was lost the same way, and now goes in after it has left. JSON:
+  has left (#337). A new row that fits such a partition was lost the same way, and now goes in after it has left,
+  unless rows that reference the partition may have to move to the new row first, also through a foreign key to a
+  partition that is itself partitioned (#349). The order of declared rows now counts foreign keys to a partition of a
+  declared table too: its new rows go in before the rows that move to them, and its deletes come after. JSON:
   `insert_rows` has `left_with`, the partitions that leave the table before the insert. Library: `diff_rows` takes the
   partitions that leave (`leaving_partitions`), and `Rows` has `partitions`.
 - A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
