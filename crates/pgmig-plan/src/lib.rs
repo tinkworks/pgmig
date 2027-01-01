@@ -2521,22 +2521,32 @@ fn release_named(nodes: &mut [Node], cycle: &[usize]) -> bool {
 }
 
 /// Lets a partition be detached or dropped before the declared rows change, when that order is part of `cycle`
-/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not before those that an
-/// update can move out of a partition that is detached to be dropped: they would be dropped with it, so the cycle
-/// stays. Like [`release_bound`].
+/// (see [`rows_before_leaving`]): something else needs it to leave before the rows. Not before the update of a row
+/// that a partition to be dropped holds: the row would be dropped with it, so the cycle stays. Like
+/// [`release_bound`].
 fn release_leaving(changes: &[&Change], nodes: &mut [Node], cycle: &[usize]) -> bool {
     let is_dropped = |t: &QualName| changes.iter().any(|c| matches!(c, Change::DropTable { table, .. } if table.name == *t));
+    // Whether an update of `rows` moves a row out of `partition`.
+    let moves_out = |rows: &QualName, partition: &QualName| {
+        changes
+            .iter()
+            .any(|c| matches!(c, Change::UpdateRow { table, moves_out_of, .. } if table == rows && moves_out_of.contains(partition)))
+    };
     cycle.iter().any(|&i| {
+        let partition = match changes[i] {
+            Change::DetachPartition { table, .. } => table,
+            Change::DropTable { table, .. } => &table.name,
+            _ => return false,
+        };
+        let dropped = is_dropped(partition);
         let after = &mut nodes[i].deps.after;
         let before = after.len();
-        match changes[i] {
+        after.retain(|o| match o {
+            Object::Rows(t) | Object::ChangedRows(t) => dropped && moves_out(t, partition),
             // The server refuses the detach while a row still references the partition.
-            Change::DetachPartition { table, .. } if is_dropped(table) => after.retain(|o| *o != Object::AllRows),
-            Change::DetachPartition { .. } | Change::DropTable { .. } => {
-                after.retain(|o| !matches!(o, Object::Rows(_) | Object::ChangedRows(_) | Object::AllRows));
-            }
-            _ => {}
-        }
+            Object::AllRows => false,
+            _ => true,
+        });
         after.len() < before
     })
 }

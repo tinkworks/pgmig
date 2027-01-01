@@ -1031,10 +1031,12 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left_with: Vec<QualName>,
     },
-    /// `UPDATE` of the row with this key: the columns that differ from the declared row. The last three are as in
-    /// [`Change::DeleteRows`], for the rows that the row can reference until it is updated: only through a foreign
-    /// key over a column the update changes, and a table of the row's own partition tree counts too. They are
-    /// empty when it changes no such column, and absent from older JSON.
+    /// `UPDATE` of the row with this key: the columns that differ from the declared row. `references`, `partitions`
+    /// and `through_dropped` are as in [`Change::DeleteRows`], for the rows that the row can reference until it is
+    /// updated: only through a foreign key over a column the update changes, and a table of the row's own partition
+    /// tree counts too. They are empty when it changes no such column. `moves_out_of` are the partitions the plan drops
+    /// or detaches from the table that hold the row now, innermost first: it would leave with them if they left before
+    /// the update. All four are absent from older JSON.
     UpdateRow {
         table: QualName,
         key: Vec<ColumnValue>,
@@ -1045,6 +1047,8 @@ pub enum Change {
         partitions: Vec<QualName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         through_dropped: Vec<ThroughDropped>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moves_out_of: Vec<QualName>,
     },
     /// `DELETE` of the rows with these values in `columns`, which no declared row has. `references` are the
     /// tables a deleted row can keep a row of: those its foreign keys reference in the desired state, and those
@@ -4705,6 +4709,7 @@ mod tests {
                 references: vec![],
                 partitions: vec![],
                 through_dropped: vec![],
+                moves_out_of: vec![QualName::new("public", "p")],
             },
             Change::DeleteRows {
                 table: QualName::new("public", "t"),

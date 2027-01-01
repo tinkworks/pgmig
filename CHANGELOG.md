@@ -193,6 +193,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   has left (#337). A new row that fits such a partition was lost the same way, and now goes in after it has left. JSON:
   `insert_rows` has `left_with`, the partitions that leave the table before the insert. Library: `diff_rows` takes the
   partitions that leave (`leaving_partitions`), and `Rows` has `partitions`.
+- A declared row that an update moves out of a dropped partition could be dropped with it, when the partition had to go
+  before another change that the update follows (#346). Such a plan is now refused with `the changes depend on each other
+  in a cycle`, and one that only updates rows of other partitions no longer is. JSON: `update_row` has `moves_out_of`, the
+  partitions that leave the table and hold the row.
 - A plan in which a partition takes the bounds another leaves failed with `partition ... would overlap partition ...`
   or `conflicts with existing default partition` (`42P17`). Partitions that are detached, dropped or get new bounds
   now leave before others are created or attached under the same parent (#252). When a view or function moves from a
