@@ -22,7 +22,9 @@
 //! row to another. Deleting from a referenced table first could fail, or cascade to rows that are about
 //! to reference another row: there, rows are inserted, then updated, and deleted once every table has
 //! its new rows, referencing tables first. A foreign key to a table above the declared one, or to a partition of it,
-//! counts too, for the second only when the plan updates or deletes rows of the table that has the key. The planner keeps this order (see `pgmig_plan`).
+//! counts too, for the second only when the plan can make its rows reference something else: it deletes rows of the
+//! table that has the key, itself or by a cascade from another table, sets a column the key is over or computed from,
+//! or moves rows between partitions that differ in the key. The planner keeps this order (see `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -280,12 +282,15 @@ pub fn diff_rows(
         let rows = table_rows(w, current.get(&w.table).unwrap_or(&none), model, changes, leaving).map_err(|message| (i, message))?;
         tables.push((&w.table, rows));
     }
-    let moving = tables.iter().filter(|(_, rows)| !rows.update.is_empty() || rows.delete.is_some());
-    let moving: BTreeSet<QualName> = moving.flat_map(|(table, _)| partition_tree(model, table)).collect();
+    let moving: Vec<&Constraint> = tables.iter().flat_map(|(table, rows)| moving_keys(model, table, rows)).collect();
+    let deleting: BTreeSet<&QualName> = tables.iter().filter(|(_, rows)| rows.delete.is_some()).map(|(table, _)| *table).collect();
     let mut out = Vec::new();
     let mut late = Vec::new();
     for (table, rows) in tables {
-        let referenced = is_referenced(model, table) || referenced_in_tree(model, table, &rows, &moving, changes, leaving);
+        let referenced = is_referenced(model, table) || {
+            let keys: Vec<&Constraint> = moving.iter().copied().chain(cascaded_keys(model, table, &deleting)).collect();
+            referenced_in_tree(model, table, &rows, &keys, changes, leaving)
+        };
         let TableRows { insert, again, update, delete } = rows;
         if referenced && !update.is_empty() {
             // A partition leaves after the updates, which can need the new rows, and before the rows that left with it.
@@ -338,8 +343,8 @@ fn detach_held(table: &QualName, changes: &[Change], leaving: &BTreeSet<QualName
 }
 
 /// Whether the changes of `table`'s rows are ordered as those of a referenced table because a foreign key references
-/// a table above it or a partition of it: when the key is of a table in `moving`, those whose rows the plan updates or
-/// deletes (with their partition trees), since they can stop referencing a row that goes, or need a new one.
+/// a table above it or a partition of it: when the key is in `moving` ([`moving_keys`] and [`cascaded_keys`]),
+/// since its rows can stop referencing a row that goes, or need a new one.
 ///
 /// Not when a partition that leaves holds an updated row and rows go in after it left: it waits for every update and
 /// delete of `table`, so the delete cannot follow that insert.
@@ -347,16 +352,54 @@ fn referenced_in_tree(
     model: &Model,
     table: &QualName,
     rows: &TableRows,
-    moving: &BTreeSet<QualName>,
+    moving: &[&Constraint],
     changes: &[Change],
     leaving: &BTreeSet<QualName>,
 ) -> bool {
     let tree = partition_tree(model, table);
-    let to_tree = |c: &Constraint| c.references.as_ref().is_some_and(|r| tree.contains(&r.table));
-    let referencing = moving.iter().filter_map(|t| model.tables.get(t)).any(|t| t.constraints.iter().any(to_tree));
+    let referencing = moving.iter().filter_map(|c| c.references.as_ref()).any(|r| tree.contains(&r.table));
     let leaves = |c: &Change| matches!(c, Change::UpdateRow { held_by, .. } if held_by.iter().any(|p| leaving.contains(p)));
     let insert_waits = rows.again.is_some() || (rows.insert.is_some() && !detach_held(table, changes, leaving));
     referencing && !(insert_waits && rows.update.iter().any(leaves))
+}
+
+/// The foreign keys of `table` and its partition tree whose rows the changes `rows` can make reference something else:
+/// all of them when rows are deleted, otherwise those over a column that an update sets, or over a generated column
+/// computed from one. Those of a partition also when an update sets a column of a partition key: the row can move into
+/// or out of it, and a column that a partition generates in its own way can get another value. A partition can have an
+/// expression of its own, so those of the whole tree count.
+fn moving_keys<'a>(model: &'a Model, table: &QualName, rows: &TableRows) -> Vec<&'a Constraint> {
+    let set_by =
+        |c: &'_ Change| if let Change::UpdateRow { set, .. } = c { set.iter().map(|v| v.column.clone()).collect() } else { Vec::new() };
+    let set: BTreeSet<String> = rows.update.iter().flat_map(set_by).collect();
+    let uses = |expression: &str| set.iter().any(|column| names_column(expression, column));
+    let tree = partition_tree(model, table);
+    let columns = tree.iter().filter_map(|t| model.table_columns(t)).flatten();
+    let computed: BTreeSet<String> =
+        columns.filter(|c| c.generated.as_ref().is_some_and(|g| uses(&g.expression))).map(|c| c.name).collect();
+    let tables = || tree.iter().filter_map(|t| model.tables.get(t));
+    let rerouted = tables().filter_map(|t| t.partition_key.as_deref()).any(uses);
+    // A partition lists only the columns that differ from those of the table above it.
+    let own = tables().filter(|t| t.partition_of.is_some()).flat_map(|t| &t.columns);
+    let regenerated: BTreeSet<&String> = own.filter(|c| c.generated.is_some()).map(|c| &c.name).collect();
+    let moves = |t: &Table, key: &Constraint| {
+        rows.delete.is_some()
+            || (rerouted && (t.partition_of.is_some() || key.columns.iter().any(|c| regenerated.contains(c))))
+            || key.columns.iter().any(|c| set.contains(c) || computed.contains(c))
+    };
+    let keys = tables().flat_map(|t| t.constraints.iter().map(move |c| (t, c)));
+    keys.filter(|(t, c)| c.references.is_some() && moves(t, c)).map(|(_, c)| c).collect()
+}
+
+/// The foreign keys to `table`'s partition tree whose rows can go because the delete of another table in `deleting`
+/// cascades to them: the delete of `table` has to follow that one. Not what only `table`'s own delete cascades to,
+/// and not a key that cascades itself, whose rows do not hold that delete.
+fn cascaded_keys<'a>(model: &'a Model, table: &QualName, deleting: &BTreeSet<&QualName>) -> Vec<&'a Constraint> {
+    let tree = partition_tree(model, table);
+    let goes = |t: &Table| cascading_to(model, partition_tree(model, &t.name), &tree).iter().any(|from| deleting.contains(from));
+    let holds = |c: &Constraint| !deletes_cascade(c) && c.references.as_ref().is_some_and(|r| tree.contains(&r.table));
+    let held = |t: &'a Table| t.constraints.iter().filter(|c| holds(c)).collect::<Vec<_>>();
+    model.tables.values().map(|t| (t, held(t))).filter(|(t, keys)| !keys.is_empty() && goes(t)).flat_map(|(_, keys)| keys).collect()
 }
 
 /// The partitions that `changes` drop or detach for good: not one attached again with a new bound.
