@@ -32,7 +32,7 @@ tls = ["pgmig-conn/tls"]
 shadow = ["pgmig-lint/pgmem", "pgmig-shadow/pgmem", "dep:pgmem"]
 # Migration directories from a git ref, a tarball URL or an OCI artifact, and the drift webhook. Off by default: it brings an
 # HTTP client. `pgmig-cli` and `pgmig-ffi` turn it on.
-remote = ["tls", "dep:base64", "dep:flate2", "dep:rustls", "dep:sha2", "dep:tar", "dep:ureq"]
+remote = ["tls", "dep:base64", "dep:flate2", "dep:sha2", "dep:tar", "dep:ureq"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -51,7 +51,6 @@ pgmig-sql = { workspace = true }
 # integration tests can start a pgmem server as their target database when the feature is on.
 pgmem = { workspace = true, optional = true }
 regex = { workspace = true }
-rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }

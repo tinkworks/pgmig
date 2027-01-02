@@ -12,6 +12,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `pgmig_conn::ring_provider` is the rustls provider pgmig's own TLS uses, for a caller that builds a
+  `ClientConfig` for `Conn::connect_with_tls`.
 - Changes to generated columns that Postgres makes in place (#247). A stored generated column that becomes a
   plain one plans `ALTER COLUMN ... DROP EXPRESSION`, which keeps its values. A new expression plans
   `ALTER COLUMN ... SET EXPRESSION AS (...)` on Postgres 17 or later (18 for a virtual column), and is refused

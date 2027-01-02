@@ -5,8 +5,6 @@
 //! - `PGMIG_TEST_TLS_ROOT`: PEM file of the CA that signed the server certificate.
 //! - `PGMIG_TEST_TLS_WRONG_ROOT`: PEM file of an unrelated CA.
 
-use std::sync::Arc;
-
 use pgmig_conn::rustls::pki_types::CertificateDer;
 use pgmig_conn::rustls::pki_types::pem::PemObject;
 use pgmig_conn::{Conn, postgres, rustls};
@@ -106,15 +104,13 @@ fn caller_config(e: &Env, ssl_mode: postgres::config::SslMode) -> postgres::Conf
 }
 
 /// A caller-built rustls config: bundled webpki roots plus a CA PEM, and the `postgresql` ALPN.
-#[allow(deprecated)] // ring provider only (no aws-lc); rustls 0.23.48 deprecates it in favor of post-quantum
 fn caller_tls_config(root_pem: &str) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for cert in CertificateDer::pem_file_iter(root_pem).expect("open root CA") {
         roots.add(cert.expect("parse root CA")).expect("add root CA");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(pgmig_conn::ring_provider())
         .with_safe_default_protocol_versions()
         .expect("default TLS versions")
         .with_root_certificates(roots)
