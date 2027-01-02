@@ -147,7 +147,7 @@ jobs:
           sha: ${{ inputs.ref }}
           # `rust` and `postgres` need the same dependencies, so they share one entry.
           deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-tests-
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.152
       # A filter that matches no test fails the run.
@@ -207,13 +207,13 @@ jobs:
             repo-rules
       # The tool's own check that the required check always reports: merge_group, an unfiltered pull_request, and
       # every job it needs.
-      - uses: tinkworks/ci-verdict@61561f374973c37969b19da6d76c029b1455477a
+      - uses: tinkworks/ci-verdict@3c6f32a70abcfc4a90c3b0daf202e3baa210d459
       - run: ci-verdict workflows
       # Reads ci-verdict.toml, which is strict: fails when a changed file has no rule there.
       - name: ci-verdict plan
         if: github.event_name == 'pull_request'
         run: ci-verdict plan --base HEAD^1
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
@@ -300,7 +300,7 @@ jobs:
           -c join_collapse_limit=1 -c from_collapse_limit=1
         env:
           VERSION: ${{ matrix.version }}
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test || matrix.part == '1/4' }}
@@ -350,7 +350,7 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.152
       - name: Start Postgres 18 with TLS
@@ -409,7 +409,7 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.152
       # With the server's own settings, so `fsync` is on: the harness then creates its databases the other way.
@@ -502,7 +502,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@61561f374973c37969b19da6d76c029b1455477a
+      - uses: tinkworks/ci-verdict@3c6f32a70abcfc4a90c3b0daf202e3baa210d459
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -514,4 +514,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # Adds the commands that find the merge to blame. ci-verdict is only downloaded then.
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@61561f374973c37969b19da6d76c029b1455477a
+        uses: tinkworks/ci-verdict/red-main@3c6f32a70abcfc4a90c3b0daf202e3baa210d459
