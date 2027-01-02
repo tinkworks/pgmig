@@ -544,6 +544,20 @@ impl Job<'_, '_> {
     }
 }
 
+/// The row of a file that runs in a transaction.
+struct Progress {
+    rev: Revision,
+    /// `rev` as last committed, for a failure after a commit point.
+    committed: Revision,
+}
+
+impl Progress {
+    fn of(j: &Job) -> Progress {
+        let rev = j.revision();
+        Progress { committed: rev.clone(), rev }
+    }
+}
+
 /// Why a step of the run failed, before it is turned into an [`Error`].
 enum Failure {
     Statement {
@@ -1110,8 +1124,7 @@ fn locked(conn: &mut Conn, dir: &MigrationDir, prepared: &[Prepared], opts: &App
         }
     }
     let new = no_history && baselined.is_empty();
-    let now = SystemTime::now();
-    check_policy(conn, dir, prepared, &effective_rows(&history, &baselined), &table_name, new, opts, now)?;
+    let now = check_policy(conn, dir, prepared, &effective_rows(&history, &baselined), &table_name, new, opts)?;
     let table = if opts.dry_run { before } else { Some(Table::ensure(conn, &opts.revisions_schema)?) };
     let rows = match &table {
         _ if opts.dry_run => effective_rows(&history, &baselined),
@@ -1304,8 +1317,7 @@ fn effective_rows(history: &[Revision], baselined: &[Revision]) -> Vec<Revision>
 /// Refuse the run when a rule of [`ApplyOptions::policy`] denies the statements it would run: those of
 /// the checkpoint a new database starts from (`new`: it has no history), and of every pending file
 /// within the limit after the ones an interrupted run applied. Before anything is written, the
-/// revisions table included.
-#[allow(clippy::too_many_arguments)]
+/// revisions table included. Returns the time the rules were judged as of.
 fn check_policy(
     conn: &mut Conn,
     dir: &MigrationDir,
@@ -1314,10 +1326,10 @@ fn check_policy(
     table_name: &str,
     new: bool,
     opts: &ApplyOptions,
-    now: SystemTime,
-) -> Result<()> {
+) -> Result<SystemTime> {
+    let now = SystemTime::now();
     if opts.policy.is_empty() {
-        return Ok(());
+        return Ok(now);
     }
     let pending = history::pending(dir, rows, opts.exec_order.into(), table_name)?.pending;
     let limit = opts.limit.unwrap_or(usize::MAX);
@@ -1327,7 +1339,8 @@ fn check_policy(
         let p = prepared.iter().find(|p| std::ptr::eq(p.file, *file)).expect("every file is prepared");
         (p, resume.as_ref().map_or(0, |r| r.applied as usize))
     });
-    judge(&opts.policy, checkpoint.iter().map(|p| (p, 0)).chain(files), now)
+    judge(&opts.policy, checkpoint.iter().map(|p| (p, 0)).chain(files), now)?;
+    Ok(now)
 }
 
 /// Judge the statements of `files`, each after the first ones that were applied before.
@@ -1499,11 +1512,10 @@ fn run(
                 current = Some(i);
                 in_file = true;
                 check_assertions(conn, j.p, true, 0).map_err(|e| Failure::Assertion(Box::new(e)))?;
-                let mut rev = j.revision();
-                let mut committed = rev.clone();
-                start_row(conn, table, j, &rev)?;
+                let mut progress = Progress::of(j);
+                start_row(conn, table, j, &progress.rev)?;
                 // Files with commit points are refused in this mode, so this never commits.
-                let done = in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, &mut reports[i]);
+                let done = in_transaction(conn, table, j, &mut progress, opts, t, &mut reports[i]);
                 reports[i].execution_ms = elapsed(t);
                 done?;
                 record_layout_version(conn, sm, j, true)?;
@@ -1529,7 +1541,8 @@ fn run(
             match current {
                 // Nothing of the file ran: no row records it.
                 Some(i) if !matches!(f, Failure::Assertion(_)) => {
-                    fail(conn, table, &jobs[i], jobs[i].revision(), f, outcome, 0, file_started)
+                    let rev = Revision { execution_ms: elapsed(file_started), ..jobs[i].revision() };
+                    fail(conn, table, &jobs[i], rev, f, outcome, 0)
                 }
                 _ => failure_error(None, f, outcome, 0),
             }
@@ -1544,15 +1557,13 @@ fn run(
             return Err(e);
         }
         let t = Instant::now();
-        let mut rev = j.revision();
-        // The row as last committed, for a failure after a commit point.
-        let mut committed = rev.clone();
+        let mut progress = Progress::of(j);
         let rep = &mut reports[done];
         let res = if j.mode == TxMode::None {
             (|| -> std::result::Result<(), Failure> {
                 hook(conn, "before_sql", opts.before_sql.as_deref())?;
-                table.replace(conn, &rev, false)?;
-                no_transaction(conn, table, j, &mut rev, t, rep)?;
+                table.replace(conn, &progress.rev, false)?;
+                no_transaction(conn, table, j, &mut progress.rev, t, rep)?;
                 hook(conn, "after_sql", opts.after_sql.as_deref())?;
                 record_layout_version(conn, sm, j, false)
             })()
@@ -1560,8 +1571,8 @@ fn run(
             (|| -> std::result::Result<(), Failure> {
                 step(conn, "BEGIN")?;
                 hook(conn, "before_sql", opts.before_sql.as_deref())?;
-                start_row(conn, table, j, &rev)?;
-                in_transaction(conn, table, j, &mut rev, &mut committed, opts, t, rep)?;
+                start_row(conn, table, j, &progress.rev)?;
+                in_transaction(conn, table, j, &mut progress, opts, t, rep)?;
                 hook(conn, "after_sql", opts.after_sql.as_deref())?;
                 record_layout_version(conn, sm, j, true)?;
                 step(conn, "COMMIT")
@@ -1569,6 +1580,7 @@ fn run(
         };
         reports[done].execution_ms = elapsed(t);
         if let Err(f) = res {
+            let Progress { mut rev, mut committed } = progress;
             reports[done].status = FileStatus::Failed;
             for r in &mut reports[done + 1..] {
                 r.status = FileStatus::Pending;
@@ -1600,7 +1612,8 @@ fn run(
                 let partly = committed.applied as usize > j.start();
                 let rolled_back = if partly { MigrationOutcome::PartlyCommitted } else { MigrationOutcome::FileRolledBack };
                 let outcome = commit_outcome(&f).unwrap_or(rolled_back);
-                fail(conn, table, j, committed, f, outcome, done, t)
+                committed.execution_ms = elapsed(t);
+                fail(conn, table, j, committed, f, outcome, done)
             });
         }
     }
@@ -1653,19 +1666,18 @@ fn start_row(conn: &mut Conn, table: &Table, j: &Job, rev: &Revision) -> std::re
 
 /// Run the file's statements after those already applied, in the transaction in progress. At each
 /// commit point the row records the progress, the transaction commits (with the hooks) and a new
-/// one begins; `committed` follows the row as last committed. The row is written at the end. Each
+/// one begins; `progress.committed` follows the row as last committed. The row is written at the end. Each
 /// statement that ran is added to `rep`.
-#[allow(clippy::too_many_arguments)]
 fn in_transaction(
     conn: &mut Conn,
     table: &Table,
     j: &Job,
-    rev: &mut Revision,
-    committed: &mut Revision,
+    progress: &mut Progress,
     opts: &ApplyOptions,
     t: Instant,
     rep: &mut FileReport,
 ) -> std::result::Result<(), Failure> {
+    let Progress { rev, committed } = progress;
     let start = j.start();
     for (index, s) in j.p.sql.statements.iter().enumerate().skip(start) {
         if index > start && j.p.commits_before(index) {
@@ -1716,19 +1728,9 @@ fn no_transaction(
     Ok(())
 }
 
-/// After a rollback: record the failure in the file's row, in a transaction of its own, and build
+/// After a rollback: record the failure in the file's row `rev`, in a transaction of its own, and build
 /// the error. A failure to record it is not reported over the failure itself.
-#[allow(clippy::too_many_arguments)]
-fn fail(
-    conn: &mut Conn,
-    table: &Table,
-    j: &Job,
-    mut rev: Revision,
-    f: Failure,
-    outcome: MigrationOutcome,
-    done: usize,
-    t: Instant,
-) -> Error {
+fn fail(conn: &mut Conn, table: &Table, j: &Job, mut rev: Revision, f: Failure, outcome: MigrationOutcome, done: usize) -> Error {
     // Nothing of a checkpoint stays, and no migration of its version ran: there is no row to write.
     if outcome != MigrationOutcome::Unknown && !j.is_checkpoint() {
         let (message, stmt) = match &f {
@@ -1739,7 +1741,6 @@ fn fail(
         };
         // A rolled-back resume keeps what the earlier run, or an earlier commit point, applied.
         rev.fail(&message, &stmt);
-        rev.execution_ms = elapsed(t);
         let _ = table.replace(conn, &rev, false);
     }
     failure_error(Some(j), f, outcome, done)

@@ -27,8 +27,7 @@ pub(super) struct Reply {
 
 impl Http {
     /// For requests to the host of `url`: https, or plain http to this machine.
-    // rustls deprecates its ring provider in favor of aws-lc, which this workspace does not build.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "rustls deprecates its ring provider in favor of aws-lc, which this workspace does not build")]
     pub(crate) fn new(url: &str) -> Result<Http, String> {
         check_scheme(url)?;
         let plain = url.starts_with("http://");
