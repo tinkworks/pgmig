@@ -727,7 +727,6 @@ dependencies = [
  "pgmig-shadow",
  "pgmig-sql",
  "regex",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -770,11 +769,14 @@ version = "0.2.2"
 dependencies = [
  "log",
  "postgres",
+ "ring",
  "rustls",
+ "rustls-webpki",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

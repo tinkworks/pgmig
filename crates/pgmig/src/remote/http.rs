@@ -1,7 +1,6 @@
 //! HTTPS requests: rustls on the `ring` provider, with the bundled roots or those of
 //! `SSL_CERT_FILE`, through the proxy of the usual environment variables.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -27,14 +26,12 @@ pub(super) struct Reply {
 
 impl Http {
     /// For requests to the host of `url`: https, or plain http to this machine.
-    // rustls deprecates its ring provider in favor of aws-lc, which this workspace does not build.
-    #[allow(deprecated)]
     pub(crate) fn new(url: &str) -> Result<Http, String> {
         check_scheme(url)?;
         let plain = url.starts_with("http://");
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(pgmig_conn::ring_provider())
             .root_certs(roots()?)
             .build();
         let mut config = ureq::Agent::config_builder()

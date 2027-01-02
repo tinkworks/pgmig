@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "tls")]
+mod provider;
+#[cfg(feature = "tls")]
 mod rustls_tls;
 mod tls;
 
@@ -29,6 +31,9 @@ pub use postgres;
 /// against. Only with the `tls` feature.
 #[cfg(feature = "tls")]
 pub use rustls;
+
+#[cfg(feature = "tls")]
+pub use provider::ring_provider;
 
 #[derive(Debug, thiserror::Error)]
 pub struct Error {

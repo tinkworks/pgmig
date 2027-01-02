@@ -24,11 +24,8 @@ use crate::tls::{Roots, TlsOptions, Verification, config_error, hosts_from_hosta
 
 impl TlsOptions {
     /// The rustls configuration, or `None` when TLS is off.
-    // rustls 0.23.48 deprecates its ring default provider in favor of post-quantum aws-lc, which
-    // this workspace does not build (Cargo.toml: ring provider only); the ring provider still works.
-    #[allow(deprecated)]
     pub(crate) fn client_config(&self) -> Result<Option<ClientConfig>, Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::ring_provider();
         let Some(verifier) = self.verifier(provider.clone())? else { return Ok(None) };
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
