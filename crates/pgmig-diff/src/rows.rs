@@ -29,8 +29,8 @@
 //! deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted row, and whether that
 //! delete reaches a row that references a deleted one is not known here. Among the deletes that go last, one that can
 //! cascade to rows that reference another declared table, or change their key, goes before the delete of that table,
-//! whichever is declared first, unless that table references the first one. The planner keeps this order (see
-//! `pgmig_plan`).
+//! whichever is declared first, unless that table references the first one, or rows that its delete cascades to and
+//! that cannot go while they are referenced. The planner keeps this order (see `pgmig_plan`).
 //!
 //! # Partitions that leave
 //!
@@ -463,7 +463,8 @@ fn in_delete_order(model: &Model, late: Vec<(&QualName, Change)>) -> Vec<Change>
 }
 
 /// The tables of `deleting` whose delete goes before the one of `table`: those whose rows, in any partition, can
-/// reference its rows, and those that [`lets_go_of`] finds, unless the rows of `table` can reference theirs.
+/// reference its rows, and those that [`lets_go_of`] finds, unless the rows of `table` can reference theirs, or hold
+/// rows that their delete cascades to, in a table that may not be synced.
 fn deleted_before<'a>(model: &Model, table: &QualName, deleting: &BTreeSet<&'a QualName>) -> BTreeSet<&'a QualName> {
     let references = |from: &QualName, to: &QualName| {
         let to = partition_tree(model, to);
@@ -472,7 +473,11 @@ fn deleted_before<'a>(model: &Model, table: &QualName, deleting: &BTreeSet<&'a Q
     let others = || deleting.iter().copied().filter(|t| *t != table);
     let mut before: BTreeSet<&QualName> = others().filter(|t| references(t, table)).collect();
     if lets_go_of(model, table, deleting) {
-        before.extend(others().filter(|t| lets_go_of(model, table, &BTreeSet::from([*t])) && !references(table, t)));
+        let tree = partition_tree(model, table);
+        let holds = |c: &Constraint| !deletes_cascade(c) && set_on_delete(c).is_empty();
+        let held = cascading_to(model, tree.iter().flat_map(|t| referenced(model, t, holds)), &tree);
+        let first = |t: &QualName| !references(table, t) && !held.contains(t);
+        before.extend(others().filter(|t| first(t) && lets_go_of(model, table, &BTreeSet::from([*t]))));
     }
     before
 }

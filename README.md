@@ -441,7 +441,9 @@ anywhere in the file, once per table; names follow SQL, as in a rename hint.
   `SET DEFAULT`, the delete is last if the plan also updates rows of the table with the key, or neither inserts nor updates
   rows of the referenced one; otherwise it stays first, so that a new row can take a unique value of a deleted one. Of
   two deletes that go last, that of the other table goes first, whichever is declared first, unless the referenced table
-  has a foreign key to it. A row something else still references makes the delete fail or cascade, as the foreign key says.
+  has a foreign key to it, or one without an `ON DELETE` action to a table that its delete cascades to: in this last case
+  the delete of the table declared last goes first. A row something else still references makes the delete fail or cascade,
+  as the foreign key says.
 - Rows are updated one at a time, in key order, so two rows cannot swap their values of a `UNIQUE` column. In a
   table that foreign keys reference, a new or updated row cannot take a unique value from a row the plan deletes
   either, since deletes run last. Such a plan fails and is rolled back: make the change in two steps.
