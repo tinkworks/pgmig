@@ -116,6 +116,14 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
+      # The oldest Rust we promise (`rust-version`). repo-rules compares the version here with the promise. Last, so that main's
+      # saved toolchain is only the pinned one.
+      - run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 check --locked --workspace --target-dir "$RUNNER_TEMP/oldest"
+          # The workspace's own programs turn on features that somebody who uses `pgmig` doesn't get.
+          cargo +1.100.1 check --locked -p pgmig --target-dir "$RUNNER_TEMP/oldest"
+          cargo +1.100.1 check --locked -p pgmig --no-default-features --target-dir "$RUNNER_TEMP/oldest"
 
   # The whole test suite on embedded pgmem, including the corpus and its known-failures ratchet,
   # split into the runs of the matrix. nextest's sliced partition (`i/n`, round-robin over the
