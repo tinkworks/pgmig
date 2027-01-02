@@ -27,7 +27,9 @@
 //! differ in the key. A delete of another table that can cascade to that table, or set a column of the key through
 //! another key's `ON DELETE SET NULL` or `SET DEFAULT`, counts when the plan also updates rows of that table, or only
 //! deletes rows of the declared one. Otherwise a new row may need a unique value of a deleted row, and whether that
-//! delete reaches a row that references a deleted one is not known here. The planner keeps this order (see
+//! delete reaches a row that references a deleted one is not known here. Among the deletes that go last, one that can
+//! cascade to rows that reference another declared table, or change their key, goes before the delete of that table,
+//! whichever is declared first, unless that table references the first one. The planner keeps this order (see
 //! `pgmig_plan`).
 //!
 //! # Partitions that leave
@@ -308,17 +310,17 @@ pub fn diff_rows(
             out.extend(insert);
             out.extend(update);
             out.extend(again);
-            late.extend(delete);
+            late.extend(delete.map(|d| (table, d)));
         } else if referenced {
             out.extend(in_one(insert, again));
-            late.extend(delete);
+            late.extend(delete.map(|d| (table, d)));
         } else {
             out.extend(delete);
             out.extend(update);
             out.extend(in_one(insert, again));
         }
     }
-    out.extend(late.into_iter().rev());
+    out.extend(in_delete_order(model, late));
     follow_leaving(&mut out, model, changes, leaving);
     Ok(out)
 }
@@ -443,6 +445,44 @@ fn released_keys<'a>(
         if set.is_empty() { Vec::new() } else { keys_changed_by(model, &t.name, &set) }
     };
     model.tables.values().filter(|t| counts(&t.name)).flat_map(released).collect()
+}
+
+/// The deletes that run last, each with its table and given with referenced tables first, in the order they run: each
+/// after those of the tables that reference its table, and after those that [`lets_go_of`] finds. In the reverse of
+/// the given order otherwise, and among deletes that wait for each other.
+fn in_delete_order(model: &Model, late: Vec<(&QualName, Change)>) -> Vec<Change> {
+    let tables: BTreeSet<&QualName> = late.iter().map(|(table, _)| *table).collect();
+    let after: BTreeMap<&QualName, BTreeSet<&QualName>> = tables.iter().map(|t| (*t, deleted_before(model, t, &tables))).collect();
+    let mut left: Vec<(&QualName, Change)> = late.into_iter().rev().collect();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let free = left.iter().position(|(table, _)| !left.iter().any(|(other, _)| after[table].contains(other)));
+        out.push(left.remove(free.unwrap_or(0)).1);
+    }
+    out
+}
+
+/// The tables of `deleting` whose delete goes before the one of `table`: those whose rows, in any partition, can
+/// reference its rows, and those that [`lets_go_of`] finds, unless the rows of `table` can reference theirs.
+fn deleted_before<'a>(model: &Model, table: &QualName, deleting: &BTreeSet<&'a QualName>) -> BTreeSet<&'a QualName> {
+    let references = |from: &QualName, to: &QualName| {
+        let to = partition_tree(model, to);
+        partition_tree(model, from).iter().any(|t| referenced(model, t, |_| true).iter().any(|r| to.contains(r)))
+    };
+    let others = || deleting.iter().copied().filter(|t| *t != table);
+    let mut before: BTreeSet<&QualName> = others().filter(|t| references(t, table)).collect();
+    if lets_go_of(model, table, deleting) {
+        before.extend(others().filter(|t| lets_go_of(model, table, &BTreeSet::from([*t])) && !references(table, t)));
+    }
+    before
+}
+
+/// Whether a delete of a table in `deleting` can make rows of another table stop referencing the rows of `table`:
+/// through [`cascaded_keys`] or [`released_keys`].
+fn lets_go_of(model: &Model, table: &QualName, deleting: &BTreeSet<&QualName>) -> bool {
+    let tree = partition_tree(model, table);
+    let keys = cascaded_keys(model, table, deleting, |_| true).into_iter().chain(released_keys(model, table, deleting, |_| true));
+    keys.filter_map(|c| c.references.as_ref()).any(|r| tree.contains(&r.table))
 }
 
 /// The columns that deleting a row the foreign key `c` references sets in the rows that reference it: its own, or those
