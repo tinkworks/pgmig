@@ -57,6 +57,9 @@ make bench                          # inspect and diff at 25 to 1,000 tables (do
 PGMIG_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo t   # against real Postgres
 ```
 
+The workspace is built with the Rust in `rust-toolchain.toml` and promises an older one, `rust-version`. CI compiles it with
+that one too (`cargo +1.100.1 check`): use nothing newer.
+
 After any change: `cargo fmt --all --check && cargo c && cargo lint && cargo t`, and the two CI clippy gates:
 `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` and
 `cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity`.
