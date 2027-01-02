@@ -18,9 +18,7 @@
 //! does raw pointer conversion at the boundary only, and everything past
 //! that is the safe `pgmig::api` surface.
 
-// The workspace denies `unsafe_code`; this crate is the one sanctioned
-// exception (the C ABI boundary), locally allowed here and nowhere else.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "the C ABI boundary: the one crate that may use unsafe, which the workspace denies")]
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;

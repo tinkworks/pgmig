@@ -1203,7 +1203,7 @@ pub const EDITED_MIGRATION: &str = "edited migration";
 /// [`schema_plan_apply`]). The version is the UTC time, or one more than the newest file's when
 /// that is not greater ([`pgmig_migrate::next_version`]); `name` is sanitized to `[a-z0-9_]`.
 pub fn migrate_diff(dir: &Path, name: &str, to: &Source, shadow: &ShadowSpec, opts: &Options) -> Result<MigrateDiff> {
-    migrate_diff_at(dir, name, to, shadow, opts, None, false, SystemTime::now())
+    migrate_diff_with(dir, name, to, shadow, opts, None, false)
 }
 
 /// [`migrate_diff`], opening the plan in `editor` ([`edit_sql`]) before it is written: the file
@@ -1218,7 +1218,7 @@ pub fn migrate_diff_edited(
     opts: &Options,
     editor: &[String],
 ) -> Result<MigrateDiff> {
-    migrate_diff_at(dir, name, to, shadow, opts, Some(editor), false, SystemTime::now())
+    migrate_diff_with(dir, name, to, shadow, opts, Some(editor), false)
 }
 
 /// [`migrate_diff`] ([`migrate_diff_edited`] with an `editor`), and with `verify`, `--verify`:
@@ -1235,20 +1235,7 @@ pub fn migrate_diff_with(
     editor: Option<&[String]>,
     verify: bool,
 ) -> Result<MigrateDiff> {
-    migrate_diff_at(dir, name, to, shadow, opts, editor, verify, SystemTime::now())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn migrate_diff_at(
-    dir: &Path,
-    name: &str,
-    to: &Source,
-    shadow: &ShadowSpec,
-    opts: &Options,
-    editor: Option<&[String]>,
-    verify: bool,
-    now: SystemTime,
-) -> Result<MigrateDiff> {
+    let now = SystemTime::now();
     remote::on_disk(dir, "migrate diff")?;
     opts.validate()?;
     let description = description(name)?;

@@ -64,6 +64,7 @@ unsafe_code = "deny"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
 dbg_macro = "deny"
 todo = "warn"
 unwrap_used = "warn"

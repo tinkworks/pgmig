@@ -752,7 +752,7 @@ fn table_rows(
         }
     }
     let mut delete: Vec<Row> = if w.mode == DataMode::Sync { have.into_keys().chain(unmatched).collect() } else { Vec::new() };
-    delete.sort_by(compare_keys);
+    delete.sort_by(|a, b| compare_keys(a, b));
     let inserted = |rows: Vec<Row>, left_with: BTreeSet<QualName>| {
         (!rows.is_empty()).then(|| Change::InsertRows {
             table: w.table.clone(),
@@ -784,8 +784,7 @@ fn table_rows(
 
 /// An order for a plan's rows that does not depend on the server's collations: integers by value,
 /// before other text by its bytes.
-#[allow(clippy::ptr_arg)]
-fn compare_keys(a: &Row, b: &Row) -> Ordering {
+fn compare_keys(a: &[Option<String>], b: &[Option<String>]) -> Ordering {
     let value = |v: &Option<String>| (v.as_ref().and_then(|v| v.parse::<i128>().ok()).map_or((1, 0), |n| (0, n)), v.clone());
     a.iter().map(value).cmp(b.iter().map(value))
 }
